@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vehicoule</string>
+    <string name="ffi_bridge_title">Native Runtime</string>
+    <string name="ffi_status_ready">Rust FFI bridge initialized</string>
+    <string name="ffi_status_error">Runtime initialization failed: %1$s</string>
+    <string name="ffi_version_label">Core version: %1$s</string>
+    <string name="ffi_active_plugins_label">Active plugins: %1$d</string>
+</resources>

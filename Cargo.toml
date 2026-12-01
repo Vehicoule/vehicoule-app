@@ -28,7 +28,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+uniffi = "0.33"
 url = "2"
 wasmi = { version = "2.0.4", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
 wasmparser = "0.228"
