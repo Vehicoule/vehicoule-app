@@ -109,6 +109,8 @@ CREATE TABLE IF NOT EXISTS downloads (
     local_path TEXT NOT NULL,
     total_bytes INTEGER,
     downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    etag TEXT,
+    last_modified TEXT,
     sha256 TEXT,
     status TEXT NOT NULL,
     error_code TEXT,
@@ -225,8 +227,8 @@ impl LibraryStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Inserts or updates a [`MediaItem`] while preserving existing `liked` state if already present
-    /// when `preserve_user_like` is true.
+    /// Inserts or updates a [`MediaItem`], preserving existing liked state and richer
+    /// non-null metadata fields when updating an existing row.
     pub fn upsert_media_item(&self, item: &MediaItem) -> Result<(), CoreError> {
         let conn = self.lock();
         upsert_media_item_conn(&conn, item)
@@ -585,13 +587,16 @@ impl LibraryStore {
         conn.execute(
             "INSERT INTO downloads (
                 id, media_id, plugin_id, provider_item_id, source_url, local_path,
-                total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                error_code, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(id) DO UPDATE SET
                 source_url = excluded.source_url,
                 local_path = excluded.local_path,
                 total_bytes = excluded.total_bytes,
                 downloaded_bytes = excluded.downloaded_bytes,
+                etag = excluded.etag,
+                last_modified = excluded.last_modified,
                 sha256 = excluded.sha256,
                 status = excluded.status,
                 error_code = excluded.error_code,
@@ -605,6 +610,8 @@ impl LibraryStore {
                 record.local_path,
                 record.total_bytes.map(|v| v as i64),
                 record.downloaded_bytes as i64,
+                record.etag,
+                record.last_modified,
                 record.sha256,
                 record.status.as_str(),
                 record.error_code,
@@ -619,7 +626,8 @@ impl LibraryStore {
         let conn = self.lock();
         conn.query_row(
             "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
-                    total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+                    total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                    error_code, updated_at_ms
              FROM downloads WHERE id = ?1",
             params![download_id],
             row_to_download,
@@ -638,7 +646,8 @@ impl LibraryStore {
         if let Some(st) = status {
             let mut stmt = conn.prepare(
                 "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
-                        total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+                        total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                        error_code, updated_at_ms
                  FROM downloads WHERE status = ?1 ORDER BY updated_at_ms DESC",
             )?;
             let rows = stmt.query_map(params![st.as_str()], row_to_download)?;
@@ -648,7 +657,8 @@ impl LibraryStore {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
-                        total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+                        total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                        error_code, updated_at_ms
                  FROM downloads ORDER BY updated_at_ms DESC",
             )?;
             let rows = stmt.query_map([], row_to_download)?;
@@ -710,11 +720,13 @@ impl LibraryStore {
         Ok(out)
     }
 
-    /// Exports the full user library into a versioned JSON backup document.
+    /// Exports the full user library into a versioned JSON backup document
+    /// from a consistent read transaction snapshot.
     pub fn export_backup_json(&self, now_ms: i64) -> Result<String, CoreError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let media_items = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
                         track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
                         explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
@@ -724,7 +736,7 @@ impl LibraryStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let provider_refs = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
                  FROM provider_refs ORDER BY media_id ASC, role ASC, plugin_id ASC",
             )?;
@@ -732,7 +744,7 @@ impl LibraryStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let collections = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms
                  FROM collections ORDER BY created_at_ms ASC, id ASC",
             )?;
@@ -740,7 +752,7 @@ impl LibraryStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let collection_items = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT collection_id, media_id, position, added_at_ms
                  FROM collection_items ORDER BY collection_id ASC, position ASC",
             )?;
@@ -755,7 +767,7 @@ impl LibraryStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let playback_progress = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT media_id, position_ms, duration_ms, completed, updated_at_ms
                  FROM playback_progress ORDER BY media_id ASC",
             )?;
@@ -771,7 +783,7 @@ impl LibraryStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         let play_history = {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "SELECT id, media_id, started_at_ms, played_ms, completed
                  FROM play_history ORDER BY started_at_ms ASC, id ASC",
             )?;
@@ -786,6 +798,7 @@ impl LibraryStore {
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        tx.commit()?;
 
         let doc = BackupDocument {
             schema_version: BACKUP_SCHEMA_VERSION,
@@ -892,14 +905,14 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
             universe = excluded.universe,
             kind = excluded.kind,
             title = excluded.title,
-            subtitle = excluded.subtitle,
+            subtitle = COALESCE(excluded.subtitle, media_items.subtitle),
             artists_json = excluded.artists_json,
             artist_text = excluded.artist_text,
-            album = excluded.album,
-            album_id = excluded.album_id,
-            track_number = excluded.track_number,
-            disc_number = excluded.disc_number,
-            duration_ms = excluded.duration_ms,
+            album = COALESCE(excluded.album, media_items.album),
+            album_id = COALESCE(excluded.album_id, media_items.album_id),
+            track_number = COALESCE(excluded.track_number, media_items.track_number),
+            disc_number = COALESCE(excluded.disc_number, media_items.disc_number),
+            duration_ms = COALESCE(excluded.duration_ms, media_items.duration_ms),
             isrc = COALESCE(excluded.isrc, media_items.isrc),
             artwork_url = COALESCE(excluded.artwork_url, media_items.artwork_url),
             artwork_plugin_id = COALESCE(excluded.artwork_plugin_id, media_items.artwork_plugin_id),
@@ -940,7 +953,7 @@ fn attach_provider_ref_conn(conn: &Connection, pref: &ProviderRef) -> Result<(),
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(plugin_id, role, provider_item_id) DO UPDATE SET
             media_id = excluded.media_id,
-            pinned_by_user = excluded.pinned_by_user,
+            pinned_by_user = MAX(provider_refs.pinned_by_user, excluded.pinned_by_user),
             extra_json = COALESCE(excluded.extra_json, provider_refs.extra_json),
             updated_at_ms = excluded.updated_at_ms",
         params![
@@ -1072,7 +1085,7 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
 }
 
 fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
-    let status_raw: String = r.get(9)?;
+    let status_raw: String = r.get(11)?;
     Ok(DownloadRecord {
         id: r.get(0)?,
         media_id: MediaId(r.get(1)?),
@@ -1082,10 +1095,12 @@ fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         local_path: r.get(5)?,
         total_bytes: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
         downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
-        sha256: r.get(8)?,
+        etag: r.get(8)?,
+        last_modified: r.get(9)?,
+        sha256: r.get(10)?,
         status: DownloadStatus::parse(&status_raw).unwrap_or(DownloadStatus::Failed),
-        error_code: r.get(10)?,
-        updated_at_ms: r.get(11)?,
+        error_code: r.get(12)?,
+        updated_at_ms: r.get(13)?,
     })
 }
 
@@ -1237,5 +1252,39 @@ mod tests {
                 .len(),
             1
         );
+
+        // Re-ingesting a playback ref with pinned_by_user=false must preserve user pin,
+        // and re-upserting a search item with missing album_id/track_number must keep existing values.
+        let mut enriched = song.clone();
+        enriched.album_id = Some("alb-99".into());
+        enriched.track_number = Some(7);
+        store.upsert_media_item(&enriched).unwrap();
+
+        let mut sparse = song.clone();
+        sparse.album_id = None;
+        sparse.track_number = None;
+        store.upsert_media_item(&sparse).unwrap();
+        let kept = store.get_media_item(&song.id).unwrap().unwrap();
+        assert_eq!(kept.album_id.as_deref(), Some("alb-99"));
+        assert_eq!(kept.track_number, Some(7));
+
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: song.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "ytm-pinned".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 2_500,
+            })
+            .unwrap();
+        let pinned_ref = store
+            .refs_for_media(&song.id)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.provider_item_id == "ytm-pinned")
+            .unwrap();
+        assert!(pinned_ref.pinned_by_user);
     }
 }

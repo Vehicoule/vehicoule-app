@@ -287,5 +287,22 @@ mod tests {
             )
             .await;
         assert!(matches!(mismatch, Err(EgressError::IdentityMismatch)));
+
+        // A 206 response whose Content-Range start does not match the requested offset must fail.
+        let base3 = spawn_http_once(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: \"abc\"\r\nContent-Length: 10\r\n\r\n0123456789",
+        )
+        .await;
+        let bad_start = client
+            .open_range(
+                &format!("{base3}/audio"),
+                4,
+                None,
+                Duration::from_secs(5),
+                GrantToken::new(),
+                CallCancel::new(),
+            )
+            .await;
+        assert!(matches!(bad_start, Err(EgressError::IdentityMismatch)));
     }
 }

@@ -296,20 +296,12 @@ pub struct DownloadRecord {
     pub local_path: String,
     pub total_bytes: Option<u64>,
     pub downloaded_bytes: u64,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
     pub sha256: Option<String>,
     pub status: DownloadStatus,
     pub error_code: Option<String>,
     pub updated_at_ms: i64,
-}
-
-/// Queue repeat behavior.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RepeatMode {
-    #[default]
-    Off,
-    All,
-    One,
 }
 
 /// Dynamic OkLab accent seed computed in Rust (`docs/DESIGN.md`).

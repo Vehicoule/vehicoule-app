@@ -22,11 +22,11 @@ pub use error::CoreError;
 pub use gateway::{BoxFuture, ProviderDescriptor, ProviderGateway};
 pub use matcher::{
     AudioVerificationOutcome, MatchDecision, MatchOutcome, MatchTarget, ScoredCandidate,
-    rank_candidates,
+    apply_audio_verification, rank_candidates,
 };
 pub use model::{
     AccentSeed, BRAND_ACCENT_SEED_RGB, Collection, CollectionItem, CollectionKind, DownloadRecord,
     DownloadStatus, MediaId, MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef,
-    RefRole, RepeatMode, Universe,
+    RefRole, Universe,
 };
-pub use palette::extract_accent_from_bytes;
+pub use palette::{decode_and_extract_accent, extract_accent_from_bytes};

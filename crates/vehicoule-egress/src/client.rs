@@ -369,6 +369,15 @@ impl EgressClient {
             return Err(EgressError::HttpStatus(status));
         }
 
+        if status == 206 {
+            let Some(actual_start) = parse_range_start(resp.headers()) else {
+                return Err(EgressError::IdentityMismatch);
+            };
+            if actual_start != offset {
+                return Err(EgressError::IdentityMismatch);
+            }
+        }
+
         let total_len = parse_total_length(status, resp.headers());
         let identity = ResourceIdentity::from_headers(resp.headers(), total_len);
         if let Some(expected) = expected_identity
@@ -599,6 +608,18 @@ async fn read_bounded_body(
         return Err(EgressError::Revoked);
     }
     Ok(out)
+}
+
+fn parse_range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let cr = headers
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .trim();
+    let rest = cr.strip_prefix("bytes ")?;
+    let (range_part, _) = rest.split_once('/')?;
+    let (start_str, _) = range_part.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
 }
 
 fn parse_total_length(status: u16, headers: &reqwest::header::HeaderMap) -> Option<u64> {

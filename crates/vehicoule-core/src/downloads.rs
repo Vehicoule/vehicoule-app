@@ -62,7 +62,7 @@ impl DownloadManager {
     }
 
     /// Downloads (or resumes from `.part`) a stream strictly through `egress` with
-    /// `ResourceIdentity` verification, incremental SHA-256, and atomic finalization.
+    /// persisted `ResourceIdentity` verification, incremental SHA-256, and atomic finalization.
     pub async fn download_stream(
         &self,
         params: DownloadParams,
@@ -79,6 +79,12 @@ impl DownloadManager {
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.contains_key(&params.download_id) {
+                return Err(CoreError::InvalidInput(format!(
+                    "download already active: {}",
+                    params.download_id
+                )));
+            }
             active.insert(params.download_id.clone(), cancel.clone());
         }
 
@@ -105,7 +111,34 @@ impl DownloadManager {
         grant: GrantToken,
         cancel: CallCancel,
     ) -> Result<DownloadRecord, CoreError> {
-        let existing_offset = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+        let mut existing_offset = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+        let prior_record = self.store.get_download(&params.download_id)?;
+
+        // Reuse persisted ResourceIdentity when resuming an existing `.part` file across restarts.
+        let expected_identity = params.expected_identity.clone().or_else(|| {
+            if existing_offset == 0 {
+                return None;
+            }
+            prior_record.as_ref().and_then(|r| {
+                if r.total_bytes.is_some() || r.etag.is_some() || r.last_modified.is_some() {
+                    Some(ResourceIdentity {
+                        total_len: r.total_bytes,
+                        strong_etag: r.etag.clone(),
+                        last_modified: r.last_modified.clone(),
+                    })
+                } else {
+                    None
+                }
+            })
+        });
+
+        // If `.part` is already >= expected total_len, discard it to avoid an HTTP 416 loop.
+        if let Some(total) = expected_identity.as_ref().and_then(|id| id.total_len)
+            && existing_offset >= total
+        {
+            let _ = std::fs::remove_file(part_path);
+            existing_offset = 0;
+        }
 
         let mut record = DownloadRecord {
             id: params.download_id.clone(),
@@ -114,8 +147,14 @@ impl DownloadManager {
             provider_item_id: params.provider_item_id.clone(),
             source_url: params.source_url.clone(),
             local_path: final_path.to_string_lossy().to_string(),
-            total_bytes: None,
+            total_bytes: expected_identity.as_ref().and_then(|i| i.total_len),
             downloaded_bytes: existing_offset,
+            etag: expected_identity
+                .as_ref()
+                .and_then(|i| i.strong_etag.clone()),
+            last_modified: expected_identity
+                .as_ref()
+                .and_then(|i| i.last_modified.clone()),
             sha256: None,
             status: DownloadStatus::Downloading,
             error_code: None,
@@ -127,7 +166,7 @@ impl DownloadManager {
             .open_range(
                 &params.source_url,
                 existing_offset,
-                params.expected_identity.as_ref(),
+                expected_identity.as_ref(),
                 OPEN_TIMEOUT,
                 grant,
                 cancel,
@@ -136,7 +175,7 @@ impl DownloadManager {
         {
             Ok(s) => s,
             Err(err) => {
-                return Err(self.record_failure(&mut record, part_path, err));
+                return Err(self.record_egress_failure(&mut record, part_path, err));
             }
         };
 
@@ -147,28 +186,24 @@ impl DownloadManager {
             0
         };
         record.total_bytes = stream.identity.total_len;
+        record.etag = stream.identity.strong_etag.clone();
+        record.last_modified = stream.identity.last_modified.clone();
         record.downloaded_bytes = resume_from;
+        record.updated_at_ms = now_epoch_ms();
+        self.store.upsert_download(&record)?;
 
-        let mut hasher = Sha256::new();
-        let mut file = if resume_from > 0 {
-            let mut existing = File::open(part_path)?;
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = existing.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-            }
-            OpenOptions::new().append(true).open(part_path)?
-        } else {
-            File::create(part_path)?
+        let (mut file, mut hasher) = match open_part_and_hash_prefix(part_path, resume_from) {
+            Ok(pair) => pair,
+            Err(io_err) => return Err(self.record_io_failure(&mut record, part_path, io_err)),
         };
 
         loop {
             match stream.read_chunk(CHUNK_READ_TIMEOUT).await {
                 Ok(Some(chunk)) => {
-                    file.write_all(&chunk)?;
+                    if let Err(io_err) = file.write_all(&chunk) {
+                        drop(file);
+                        return Err(self.record_io_failure(&mut record, part_path, io_err));
+                    }
                     hasher.update(&chunk);
                     record.downloaded_bytes =
                         record.downloaded_bytes.saturating_add(chunk.len() as u64);
@@ -176,22 +211,31 @@ impl DownloadManager {
                 Ok(None) => break,
                 Err(err) => {
                     drop(file);
-                    return Err(self.record_failure(&mut record, part_path, err));
+                    return Err(self.record_egress_failure(&mut record, part_path, err));
                 }
             }
         }
 
-        file.sync_all()?;
+        if let Err(io_err) = file.sync_all() {
+            drop(file);
+            return Err(self.record_io_failure(&mut record, part_path, io_err));
+        }
         drop(file);
 
         if let Some(expected_total) = record.total_bytes
             && record.downloaded_bytes != expected_total
         {
-            let err = EgressError::Offline("truncated download stream".into());
-            return Err(self.record_failure(&mut record, part_path, err));
+            if record.downloaded_bytes > expected_total {
+                let _ = std::fs::remove_file(part_path);
+                record.downloaded_bytes = 0;
+            }
+            let err = EgressError::Offline("download size mismatch".into());
+            return Err(self.record_egress_failure(&mut record, part_path, err));
         }
 
-        std::fs::rename(part_path, final_path)?;
+        if let Err(io_err) = std::fs::rename(part_path, final_path) {
+            return Err(self.record_io_failure(&mut record, part_path, io_err));
+        }
         record.sha256 = Some(hex::encode(hasher.finalize()));
         record.status = DownloadStatus::Completed;
         record.error_code = None;
@@ -200,35 +244,47 @@ impl DownloadManager {
         Ok(record)
     }
 
-    fn record_failure(
+    fn record_egress_failure(
         &self,
         record: &mut DownloadRecord,
         part_path: &Path,
         err: EgressError,
     ) -> CoreError {
-        let (status, code, core_err) = match &err {
+        let (status, code, core_err, delete_part) = match &err {
             EgressError::Cancelled => (
                 DownloadStatus::Cancelled,
                 "cancelled",
                 CoreError::DownloadCancelled,
+                true,
             ),
-            EgressError::Revoked => (DownloadStatus::Cancelled, "revoked", CoreError::Revoked),
+            EgressError::Revoked => (
+                DownloadStatus::Cancelled,
+                "revoked",
+                CoreError::Revoked,
+                true,
+            ),
             EgressError::IdentityMismatch => (
                 DownloadStatus::Failed,
                 "identity_mismatch",
                 CoreError::Egress(err.clone()),
+                true,
+            ),
+            EgressError::HttpStatus(416) => (
+                DownloadStatus::Failed,
+                "range_not_satisfiable",
+                CoreError::Egress(err.clone()),
+                true,
             ),
             _ => (
                 DownloadStatus::Failed,
                 "egress_error",
                 CoreError::Egress(err.clone()),
+                false,
             ),
         };
-        if matches!(
-            err,
-            EgressError::Cancelled | EgressError::Revoked | EgressError::IdentityMismatch
-        ) {
+        if delete_part {
             let _ = std::fs::remove_file(part_path);
+            record.downloaded_bytes = 0;
         }
         record.status = status;
         record.error_code = Some(code.to_string());
@@ -236,6 +292,43 @@ impl DownloadManager {
         let _ = self.store.upsert_download(record);
         core_err
     }
+
+    fn record_io_failure(
+        &self,
+        record: &mut DownloadRecord,
+        part_path: &Path,
+        io_err: std::io::Error,
+    ) -> CoreError {
+        let _ = std::fs::remove_file(part_path);
+        record.downloaded_bytes = 0;
+        record.status = DownloadStatus::Failed;
+        record.error_code = Some("io_error".to_string());
+        record.updated_at_ms = now_epoch_ms();
+        let _ = self.store.upsert_download(record);
+        CoreError::from(io_err)
+    }
+}
+
+fn open_part_and_hash_prefix(
+    part_path: &Path,
+    resume_from: u64,
+) -> Result<(File, Sha256), std::io::Error> {
+    let mut hasher = Sha256::new();
+    let file = if resume_from > 0 {
+        let mut existing = File::open(part_path)?;
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = existing.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        OpenOptions::new().append(true).open(part_path)?
+    } else {
+        File::create(part_path)?
+    };
+    Ok((file, hasher))
 }
 
 fn sanitize_file_name(raw: &str) -> String {
@@ -333,7 +426,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn download_resumes_verifies_sha256_and_honors_revocation() {
+    async fn download_resumes_verifies_sha256_persists_identity_and_honors_revocation() {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
         let dir = std::env::temp_dir().join(format!("vehicoule-dl-test-{}", now_epoch_ms()));
@@ -342,10 +435,62 @@ mod tests {
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
 
         let payload = b"0123456789abcdef-vehicoule-audio".to_vec();
-        // Pre-seed partial file to test resume from offset 10.
+        // Pre-seed partial file + persisted ResourceIdentity in SQLite to test cross-restart resume.
+        std::fs::write(dir.join("song.opus.part"), &payload[..10]).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-1".into(),
+                media_id: media_id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid1".into(),
+                source_url: "http://placeholder".into(),
+                local_path: dir.join("song.opus").to_string_lossy().to_string(),
+                total_bytes: Some(payload.len() as u64),
+                downloaded_bytes: 10,
+                etag: Some("\"v1\"".into()),
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Failed,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        // Mismatched ETag on resume must fail with IdentityMismatch and delete `.part`.
+        let bad_url = serve_range(payload.clone(), "v2-different").await;
+        let mismatch = mgr
+            .download_stream(
+                DownloadParams {
+                    download_id: "dl-1".into(),
+                    media_id: media_id.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid1".into(),
+                    source_url: bad_url,
+                    file_name: "song.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            mismatch,
+            CoreError::Egress(EgressError::IdentityMismatch)
+        ));
+        assert!(!dir.join("song.opus.part").exists());
+        assert_eq!(
+            store
+                .get_download("dl-1")
+                .unwrap()
+                .unwrap()
+                .downloaded_bytes,
+            0
+        );
+
+        // Re-seed `.part` with matching ETag -> resumes cleanly and verifies SHA-256.
         std::fs::write(dir.join("song.opus.part"), &payload[..10]).unwrap();
         let url = serve_range(payload.clone(), "v1").await;
-
         let rec = mgr
             .download_stream(
                 DownloadParams {
@@ -355,11 +500,7 @@ mod tests {
                     provider_item_id: "vid1".into(),
                     source_url: url,
                     file_name: "song.opus".into(),
-                    expected_identity: Some(ResourceIdentity {
-                        total_len: Some(payload.len() as u64),
-                        strong_etag: Some("\"v1\"".into()),
-                        last_modified: None,
-                    }),
+                    expected_identity: None,
                 },
                 &egress,
                 GrantToken::new(),
@@ -369,6 +510,7 @@ mod tests {
 
         assert_eq!(rec.status, DownloadStatus::Completed);
         assert_eq!(rec.downloaded_bytes, payload.len() as u64);
+        assert_eq!(rec.etag.as_deref(), Some("\"v1\""));
         let expected_sha = hex::encode(Sha256::digest(&payload));
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);

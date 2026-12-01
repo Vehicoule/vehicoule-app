@@ -148,6 +148,56 @@ pub fn rank_candidates(
     MatchOutcome { decision, ranked }
 }
 
+/// Applies a 3-way [`AudioVerificationOutcome`] to a [`MatchOutcome`].
+///
+/// Only `NeedsAudioVerification` decisions are transformed; all other decisions pass through.
+pub fn apply_audio_verification(
+    outcome: &MatchOutcome,
+    verification: AudioVerificationOutcome,
+) -> MatchDecision {
+    let MatchDecision::NeedsAudioVerification {
+        candidate_index,
+        score,
+    } = outcome.decision
+    else {
+        return outcome.decision.clone();
+    };
+
+    match verification {
+        AudioVerificationOutcome::Matched => MatchDecision::AutoAccept {
+            candidate_index,
+            score,
+        },
+        AudioVerificationOutcome::Unavailable => MatchDecision::NeedsReview {
+            candidate_index,
+            score,
+        },
+        AudioVerificationOutcome::Rejected => {
+            if let Some(fallback) = outcome
+                .ranked
+                .iter()
+                .find(|c| c.candidate_index != candidate_index && !c.requires_audio_verification)
+            {
+                if fallback.score >= AUTO_ACCEPT_THRESHOLD {
+                    MatchDecision::AutoAccept {
+                        candidate_index: fallback.candidate_index,
+                        score: fallback.score,
+                    }
+                } else if fallback.score >= REVIEW_THRESHOLD {
+                    MatchDecision::NeedsReview {
+                        candidate_index: fallback.candidate_index,
+                        score: fallback.score,
+                    }
+                } else {
+                    MatchDecision::NoMatch
+                }
+            } else {
+                MatchDecision::NoMatch
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct EditionFlags {
     live: bool,
@@ -308,8 +358,8 @@ fn score_pair(
 
     // Exact ISRC fast-path (after edition vetoes).
     if let (Some(ti), Some(ci)) = (&target.isrc, &cand.isrc) {
-        let tn = normalize_text(ti);
-        let cn = normalize_text(ci);
+        let tn = normalize_isrc(ti);
+        let cn = normalize_isrc(ci);
         if !tn.is_empty() && tn == cn {
             return Some(0.99);
         }
@@ -492,8 +542,10 @@ fn title_pair_sim(a: &str, b: &str) -> f64 {
     }
     let tok = token_similarity(a, b);
     let lev = normalized_levenshtein(a, b);
-    let contain = if a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a)) {
-        let ratio = (a.len().min(b.len()) as f64) / (a.len().max(b.len()) as f64);
+    let a_chars = a.chars().count();
+    let b_chars = b.chars().count();
+    let contain = if a_chars >= 4 && b_chars >= 4 && (a.contains(b) || b.contains(a)) {
+        let ratio = (a_chars.min(b_chars) as f64) / (a_chars.max(b_chars) as f64);
         0.55 + 0.40 * ratio
     } else {
         0.0
@@ -525,7 +577,11 @@ fn artist_similarity(target: &[String], cand: &[String]) -> f64 {
 }
 
 fn subsequence_abbrev_sim(a: &str, b: &str) -> f64 {
-    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let (short, long) = if a.chars().count() <= b.chars().count() {
+        (a, b)
+    } else {
+        (b, a)
+    };
     if short.contains(' ') || long.contains(' ') {
         return 0.0;
     }
@@ -567,7 +623,8 @@ fn collect_artists(primary: &[String], extra: &[String]) -> Vec<String> {
 
 fn split_artist_list(raw: &str) -> Vec<String> {
     let mut parts = Vec::new();
-    let replaced = raw
+    let lower = raw.to_lowercase();
+    let replaced = lower
         .replace(" feat. ", ",")
         .replace(" ft. ", ",")
         .replace(" featuring ", ",")
@@ -682,7 +739,7 @@ fn inspect_segment(
     {
         extra_artists.push(rest.to_string());
     }
-    if low.contains("live") || low.contains("en vivo") || low.contains("unplugged") {
+    if has_word(&low, "live") || low.contains("en vivo") || has_word(&low, "unplugged") {
         flags.live = true;
         extract_venue_tokens(&low, venue_tokens);
     }
@@ -775,7 +832,7 @@ fn extract_venue_tokens(low: &str, out: &mut BTreeSet<String>) {
 }
 
 fn is_alt_edition_segment(low: &str) -> bool {
-    const MARKERS: &[&str] = &[
+    const SUBSTR_MARKERS: &[&str] = &[
         "english ver",
         "japanese",
         "japanease",
@@ -786,12 +843,22 @@ fn is_alt_edition_segment(low: &str) -> bool {
         "piano version",
         "orchestral",
         "mashup",
-        "demo",
         "reprise",
         "stripped",
         "choir",
     ];
-    MARKERS.iter().any(|m| low.contains(m))
+    SUBSTR_MARKERS.iter().any(|m| low.contains(m)) || has_word(low, "demo")
+}
+
+fn has_word(normalized: &str, word: &str) -> bool {
+    normalized.split_whitespace().any(|tok| tok == word)
+}
+
+fn normalize_isrc(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 fn has_karaoke_or_cover_marker(low: &str) -> bool {
@@ -921,6 +988,80 @@ mod tests {
             forced.decision,
             MatchDecision::AutoAccept {
                 candidate_index: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hyphenated_isrc_word_boundaries_and_audio_verification_work() {
+        // Hyphenated ISRC matches compact ISRC.
+        let target = MatchTarget {
+            title: "Stay Alive (Demons)".into(),
+            artists: vec!["Artist A Feat. Artist B".into()],
+            album: None,
+            duration_ms: Some(200_000),
+            isrc: Some("US-QX9-13-00105".into()),
+            explicit: None,
+        };
+        let mut c1 = cand(
+            "c1",
+            "Stay Alive (Demons)",
+            &["Artist A", "Artist B"],
+            200_000,
+        );
+        c1.isrc = Some("USQX91300105".into());
+        let res = rank_candidates(&target, &[c1], None);
+        assert!(matches!(
+            res.decision,
+            MatchDecision::AutoAccept {
+                candidate_index: 0,
+                ..
+            }
+        ));
+
+        // 3-way AudioVerificationOutcome resolution.
+        let mut web = cand(
+            "web1",
+            "Stay Alive (Demons)",
+            &["Artist A", "Artist B"],
+            200_000,
+        );
+        web.edition_hints
+            .labels
+            .push("requires_audio_verification".into());
+        let fallback = cand(
+            "fb1",
+            "Stay Alive (Demons)",
+            &["Artist A", "Artist B"],
+            201_000,
+        );
+        let verif_outcome = rank_candidates(&target, &[web, fallback], None);
+        assert!(matches!(
+            verif_outcome.decision,
+            MatchDecision::NeedsAudioVerification {
+                candidate_index: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            apply_audio_verification(&verif_outcome, AudioVerificationOutcome::Matched),
+            MatchDecision::AutoAccept {
+                candidate_index: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            apply_audio_verification(&verif_outcome, AudioVerificationOutcome::Unavailable),
+            MatchDecision::NeedsReview {
+                candidate_index: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            apply_audio_verification(&verif_outcome, AudioVerificationOutcome::Rejected),
+            MatchDecision::AutoAccept {
+                candidate_index: 1,
                 ..
             }
         ));

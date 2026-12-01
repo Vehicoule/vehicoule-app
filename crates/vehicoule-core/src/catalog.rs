@@ -4,6 +4,7 @@
 //! also provides `resolve-stream`, ingested tracks immediately receive both
 //! `RefRole::Catalog` and `RefRole::Playback` references.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +13,7 @@ use vehicoule_contract::{
     CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogTrack,
     LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
 };
-use vehicoule_egress::CallCancel;
+use vehicoule_egress::{CallCancel, EgressError};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
@@ -55,10 +56,14 @@ impl CatalogService {
         let now_ms = now_epoch_ms();
 
         let mut remote_items = Vec::new();
+        let mut seen_ids = HashSet::new();
         for provider in providers
             .iter()
             .filter(|p| p.supports_universe(universe) && p.has_capability("search"))
         {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Egress(EgressError::Cancelled));
+            }
             let input = SearchInput {
                 query: query.to_string(),
                 universe: Some(universe.as_str().to_string()),
@@ -66,23 +71,30 @@ impl CatalogService {
                 limit,
                 locale: None,
             };
-            if let Ok(output) = self
+            match self
                 .gateway
                 .search(&provider.id, input, cancel.clone())
                 .await
             {
-                let direct_playback = provider.has_capability("resolve-stream");
-                for item in &output.items {
-                    if let Ok(ingested) = self.ingest_search_item(
-                        &provider.id,
-                        universe,
-                        direct_playback,
-                        item,
-                        now_ms,
-                    ) {
-                        remote_items.push(ingested);
+                Ok(output) => {
+                    let direct_playback = provider.has_capability("resolve-stream");
+                    for item in &output.items {
+                        let ingested = self.ingest_search_item(
+                            &provider.id,
+                            universe,
+                            direct_playback,
+                            item,
+                            now_ms,
+                        )?;
+                        if seen_ids.insert(ingested.id.clone()) {
+                            remote_items.push(ingested);
+                        }
                     }
                 }
+                Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
 
@@ -92,18 +104,27 @@ impl CatalogService {
                 .iter()
                 .filter(|p| p.supports_universe(universe) && p.has_capability("lyrics-search"))
             {
+                if cancel.is_cancelled() {
+                    return Err(CoreError::Egress(EgressError::Cancelled));
+                }
                 let input = LyricsSearchInput {
                     lyric_query: query.to_string(),
                     limit: limit.min(10),
                 };
-                if let Ok(output) = self
+                match self
                     .gateway
                     .lyrics_search(&provider.id, input, cancel.clone())
                     .await
                 {
-                    for cand in output.candidates {
-                        lyric_matches.push((provider.id.clone(), cand));
+                    Ok(output) => {
+                        for cand in output.candidates {
+                            lyric_matches.push((provider.id.clone(), cand));
+                        }
                     }
+                    Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
+                        return Err(err);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -259,14 +280,17 @@ impl CatalogService {
         fallback_artwork_url: Option<&str>,
         now_ms: i64,
     ) -> Result<MediaItem, CoreError> {
-        let existing = self
-            .store
-            .find_by_provider_ref(plugin_id, RefRole::Catalog, &track.provider_id)?
-            .or(self.store.find_by_provider_ref(
-                plugin_id,
-                RefRole::Playback,
-                &track.provider_id,
-            )?);
+        let existing = match self.store.find_by_provider_ref(
+            plugin_id,
+            RefRole::Catalog,
+            &track.provider_id,
+        )? {
+            Some(prev) => Some(prev),
+            None => {
+                self.store
+                    .find_by_provider_ref(plugin_id, RefRole::Playback, &track.provider_id)?
+            }
+        };
 
         let (id, created_at_ms, liked, liked_at_ms) = match existing {
             Some(prev) => (prev.id, prev.created_at_ms, prev.liked, prev.liked_at_ms),
@@ -325,14 +349,18 @@ impl CatalogService {
         now_ms: i64,
     ) -> Result<MediaItem, CoreError> {
         let kind = MediaKind::parse(&search_item.kind).unwrap_or(MediaKind::Track);
-        let existing = self
-            .store
-            .find_by_provider_ref(plugin_id, RefRole::Catalog, &search_item.provider_id)?
-            .or(self.store.find_by_provider_ref(
+        let existing = match self.store.find_by_provider_ref(
+            plugin_id,
+            RefRole::Catalog,
+            &search_item.provider_id,
+        )? {
+            Some(prev) => Some(prev),
+            None => self.store.find_by_provider_ref(
                 plugin_id,
                 RefRole::Playback,
                 &search_item.provider_id,
-            )?);
+            )?,
+        };
 
         let (id, created_at_ms, liked, liked_at_ms) = match existing {
             Some(prev) => (prev.id, prev.created_at_ms, prev.liked, prev.liked_at_ms),

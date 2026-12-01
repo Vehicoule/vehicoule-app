@@ -4,6 +4,7 @@
 //! the caller/plugin-supplied [`EgressClient`] + revocable [`GrantToken`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,7 +14,7 @@ use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, Gra
 
 use crate::error::CoreError;
 use crate::model::AccentSeed;
-use crate::palette::extract_accent_from_bytes;
+use crate::palette::decode_and_extract_accent;
 
 /// Default maximum artwork response size (5 MiB).
 pub const DEFAULT_MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
@@ -59,7 +60,8 @@ impl ArtworkCache {
         let mut total_bytes = 0u64;
         let mut seq = 0u64;
 
-        // Hydrate existing cached files sorted by mtime so oldest files evict first.
+        // Hydrate existing cached files sorted by mtime so oldest files evict first,
+        // and purge any leftover `.tmp` files from interrupted writes.
         let mut disk_files: Vec<(u128, String, PathBuf, u64)> = Vec::new();
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
@@ -70,7 +72,11 @@ impl ArtworkCache {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.ends_with(".tmp") || name.ends_with(".accent") {
+            if name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if name.ends_with(".accent") {
                 continue;
             }
             let meta = entry.metadata()?;
@@ -99,17 +105,19 @@ impl ArtworkCache {
             );
         }
 
+        let effective_max_resp =
+            DEFAULT_MAX_ARTWORK_BYTES.min(max_bytes.min(usize::MAX as u64) as usize);
         let cache = Self {
             cache_dir: dir,
             max_bytes,
-            max_response_bytes: DEFAULT_MAX_ARTWORK_BYTES,
+            max_response_bytes: effective_max_resp,
             state: Mutex::new(LruState {
                 entries,
                 total_bytes,
                 seq,
             }),
         };
-        cache.evict_if_needed();
+        cache.evict_if_needed(None);
         Ok(cache)
     }
 
@@ -146,14 +154,30 @@ impl ArtworkCache {
             return Err(CoreError::Egress(EgressError::HttpStatus(resp.status)));
         }
 
-        let accent = extract_accent_from_bytes(&resp.body);
-        let final_path = self.cache_dir.join(&key);
-        let tmp_path = self.cache_dir.join(format!("{key}.{}.tmp", now_nanos()));
-        std::fs::write(&tmp_path, &resp.body)?;
-        std::fs::rename(&tmp_path, &final_path)?;
-        write_accent_sidecar(&final_path, accent);
-
         let bytes_len = resp.body.len() as u64;
+        if bytes_len > self.max_bytes {
+            return Err(CoreError::Egress(EgressError::ResponseTooLarge {
+                limit: self.max_response_bytes,
+            }));
+        }
+
+        let cache_dir = self.cache_dir.clone();
+        let key_for_io = key.clone();
+        let body = resp.body;
+        let (final_path, accent) = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
+            // Validate & extract OkLab accent before caching so corrupt HTTP 200 bodies
+            // are never persisted.
+            let accent = decode_and_extract_accent(&body)?;
+            let final_path = cache_dir.join(&key_for_io);
+            let tmp_path = cache_dir.join(format!("{key_for_io}.{}.tmp", now_nanos()));
+            std::fs::write(&tmp_path, &body)?;
+            std::fs::rename(&tmp_path, &final_path)?;
+            write_accent_sidecar_atomic(&final_path, accent)?;
+            Ok((final_path, accent))
+        })
+        .await
+        .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
+
         {
             let mut st = self
                 .state
@@ -162,7 +186,7 @@ impl ArtworkCache {
             st.seq += 1;
             let seq = st.seq;
             if let Some(prev) = st.entries.insert(
-                key,
+                key.clone(),
                 CacheEntry {
                     path: final_path.clone(),
                     bytes_len,
@@ -174,7 +198,7 @@ impl ArtworkCache {
             }
             st.total_bytes = st.total_bytes.saturating_add(bytes_len);
         }
-        self.evict_if_needed();
+        self.evict_if_needed(Some(&key));
 
         Ok(CachedArtwork {
             path: final_path,
@@ -206,6 +230,9 @@ impl ArtworkCache {
             return None;
         }
         entry.last_used_seq = seq;
+        if let Ok(file) = OpenOptions::new().write(true).open(&entry.path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
         Some(CachedArtwork {
             path: entry.path.clone(),
             accent: entry.accent,
@@ -213,7 +240,7 @@ impl ArtworkCache {
         })
     }
 
-    fn evict_if_needed(&self) {
+    fn evict_if_needed(&self, keep_key: Option<&str>) {
         let mut st = self
             .state
             .lock()
@@ -222,6 +249,7 @@ impl ArtworkCache {
             let Some(oldest_key) = st
                 .entries
                 .iter()
+                .filter(|(k, _)| keep_key != Some(k.as_str()))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone())
             else {
@@ -248,14 +276,20 @@ fn accent_sidecar_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_accent_sidecar(path: &Path, accent: AccentSeed) {
+fn write_accent_sidecar_atomic(path: &Path, accent: AccentSeed) -> Result<(), CoreError> {
+    let sidecar = accent_sidecar_path(path);
+    let mut tmp = sidecar.as_os_str().to_os_string();
+    tmp.push(format!(".{}.tmp", now_nanos()));
+    let tmp_path = PathBuf::from(tmp);
     let payload = [
         accent.rgb[0],
         accent.rgb[1],
         accent.rgb[2],
         u8::from(accent.is_fallback),
     ];
-    let _ = std::fs::write(accent_sidecar_path(path), payload);
+    std::fs::write(&tmp_path, payload)?;
+    std::fs::rename(&tmp_path, &sidecar)?;
+    Ok(())
 }
 
 fn read_accent_sidecar(path: &Path) -> Option<AccentSeed> {
@@ -314,7 +348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetches_via_egress_caches_with_accent_and_evicts_lru() {
+    async fn fetches_via_egress_caches_with_accent_evicts_lru_and_rejects_corrupt_body() {
         let dir = std::env::temp_dir().join(format!("vehicoule-art-test-{}", now_nanos()));
         let png1 = png_bytes([200, 40, 60]);
         let png2 = png_bytes([40, 180, 90]);
@@ -340,6 +374,14 @@ mod tests {
             .unwrap();
         assert_eq!(cached.path, first.path);
         assert_eq!(cached.accent, first.accent);
+
+        // Corrupt HTTP 200 body must be rejected and not cached.
+        let bad_url = serve_bytes_once(b"<html>not an image</html>".to_vec()).await;
+        let bad_err = cache
+            .get_or_fetch(&bad_url, &egress, &grant, &CallCancel::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_err, CoreError::InvalidInput(_)));
 
         // Fetching a second image exceeding `cap` evicts the first entry.
         let url2 = serve_bytes_once(png2).await;

@@ -1,43 +1,65 @@
 //! Pure-Rust OkLab dynamic artwork accent extractor (`docs/DESIGN.md` §1).
 //!
-//! Downscales artwork to a tiny 32x32 thumbnail, clusters salient chromatic pixels in
-//! OkLab/OkLCh hue buckets, clamps lightness/chroma into a Neutral Expressive accent range,
-//! and falls back to [`BRAND_ACCENT_SEED_RGB`] when artwork is low-chroma or undecodable.
+//! Downscales artwork to a tiny 32x32 thumbnail with strict image decode limits
+//! (decompression-bomb protection), clusters salient chromatic pixels in OkLab/OkLCh hue
+//! buckets, clamps lightness/chroma into a Neutral Expressive accent range, and falls back
+//! to [`crate::model::BRAND_ACCENT_SEED_RGB`] when artwork is low-chroma or undecodable.
+
+use std::io::Cursor;
 
 use image::imageops::FilterType;
+use image::{ImageReader, Limits};
 
+use crate::error::CoreError;
 use crate::model::AccentSeed;
 
 const THUMB_SIZE: u32 = 32;
 const HUE_BINS: usize = 36;
 const MIN_CHROMA_FOR_ACCENT: f32 = 0.045;
+const MIN_CHROMATIC_PIXEL_RATIO: f32 = 0.02;
 const TARGET_LIGHTNESS_MIN: f32 = 0.58;
 const TARGET_LIGHTNESS_MAX: f32 = 0.72;
 const TARGET_CHROMA_MIN: f32 = 0.10;
 const TARGET_CHROMA_MAX: f32 = 0.19;
+const MAX_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 8192;
 
-/// Extracts a Neutral Expressive [`AccentSeed`] from encoded image bytes (JPEG/PNG/WebP).
-pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
-    let Ok(img) = image::load_from_memory(image_bytes) else {
-        return AccentSeed::brand_fallback();
-    };
+/// Decodes image bytes under strict memory/dimension limits and extracts an [`AccentSeed`].
+/// Returns `Err(CoreError::InvalidInput)` if the payload is not a valid supported image.
+pub fn decode_and_extract_accent(image_bytes: &[u8]) -> Result<AccentSeed, CoreError> {
+    let mut reader = ImageReader::new(Cursor::new(image_bytes))
+        .with_guessed_format()
+        .map_err(|e| CoreError::InvalidInput(format!("artwork format probe failed: {e}")))?;
+
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    reader.limits(limits);
+
+    let img = reader
+        .decode()
+        .map_err(|e| CoreError::InvalidInput(format!("artwork decode failed: {e}")))?;
     let thumb = img
         .resize_exact(THUMB_SIZE, THUMB_SIZE, FilterType::Triangle)
         .to_rgba8();
 
     let mut bins = [(0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32); HUE_BINS]; // (weight, sum_l, sum_a, sum_b)
+    let mut opaque_pixels = 0u32;
+    let mut chromatic_pixels = 0u32;
 
     for px in thumb.pixels() {
         let [r, g, b, a] = px.0;
         if a < 128 {
             continue;
         }
+        opaque_pixels += 1;
         let (l, ok_a, ok_b) = srgb_to_oklab(r, g, b);
         let chroma = (ok_a * ok_a + ok_b * ok_b).sqrt();
         if chroma < MIN_CHROMA_FOR_ACCENT || !(0.12..=0.94).contains(&l) {
             continue;
         }
-        // Favor salient mid-lightness, higher-chroma pixels while avoiding tiny neon speckles.
+        chromatic_pixels += 1;
         let lightness_salience = 1.0 - ((l - 0.58).abs() * 1.1).min(0.8);
         let weight = chroma * chroma * lightness_salience;
 
@@ -50,6 +72,12 @@ pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
         bins[bin_idx].3 += ok_b * weight;
     }
 
+    if opaque_pixels == 0
+        || (chromatic_pixels as f32 / opaque_pixels as f32) < MIN_CHROMATIC_PIXEL_RATIO
+    {
+        return Ok(AccentSeed::brand_fallback());
+    }
+
     let best = bins
         .iter()
         .copied()
@@ -57,7 +85,7 @@ pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
         .unwrap_or((0.0, 0.0, 0.0, 0.0));
 
     if best.0 <= 1e-6 {
-        return AccentSeed::brand_fallback();
+        return Ok(AccentSeed::brand_fallback());
     }
 
     let avg_l = best.1 / best.0;
@@ -65,7 +93,7 @@ pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
     let avg_b = best.3 / best.0;
     let avg_c = (avg_a * avg_a + avg_b * avg_b).sqrt();
     if avg_c < MIN_CHROMA_FOR_ACCENT {
-        return AccentSeed::brand_fallback();
+        return Ok(AccentSeed::brand_fallback());
     }
 
     let hue = avg_b.atan2(avg_a);
@@ -73,10 +101,16 @@ pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
     let clamped_c = avg_c.clamp(TARGET_CHROMA_MIN, TARGET_CHROMA_MAX);
     let rgb = oklab_to_srgb(clamped_l, clamped_c * hue.cos(), clamped_c * hue.sin());
 
-    AccentSeed {
+    Ok(AccentSeed {
         rgb,
         is_fallback: false,
-    }
+    })
+}
+
+/// Extracts a Neutral Expressive [`AccentSeed`] from encoded image bytes (JPEG/PNG/WebP),
+/// returning [`AccentSeed::brand_fallback`] on decode error or low-chroma artwork.
+pub fn extract_accent_from_bytes(image_bytes: &[u8]) -> AccentSeed {
+    decode_and_extract_accent(image_bytes).unwrap_or_else(|_| AccentSeed::brand_fallback())
 }
 
 fn srgb_u8_to_linear(v: u8) -> f32 {
@@ -141,22 +175,20 @@ fn oklab_to_srgb(ok_l: f32, ok_a: f32, ok_b: f32) -> [u8; 3] {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use image::{ImageFormat, Rgb, RgbImage};
 
     use super::*;
     use crate::model::BRAND_ACCENT_SEED_RGB;
 
     fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
-        let img = RgbImage::from_pixel(16, 16, Rgb(rgb));
+        let img = RgbImage::from_pixel(32, 32, Rgb(rgb));
         let mut buf = Cursor::new(Vec::new());
         img.write_to(&mut buf, ImageFormat::Png).unwrap();
         buf.into_inner()
     }
 
     #[test]
-    fn extracts_chromatic_accent_and_falls_back_on_gray_or_invalid_bytes() {
+    fn extracts_chromatic_accent_and_falls_back_on_gray_speck_or_invalid_bytes() {
         let warm_png = solid_png([220, 60, 40]);
         let warm = extract_accent_from_bytes(&warm_png);
         assert!(!warm.is_fallback);
@@ -171,6 +203,18 @@ mod tests {
         assert!(gray.is_fallback);
         assert_eq!(gray.rgb, BRAND_ACCENT_SEED_RGB);
 
+        // Grayscale art with a single colored corner pixel must still fall back to brand seed.
+        let mut mostly_gray = RgbImage::from_pixel(32, 32, Rgb([120, 120, 120]));
+        mostly_gray.put_pixel(0, 0, Rgb([255, 0, 0]));
+        let mut speck_buf = Cursor::new(Vec::new());
+        mostly_gray
+            .write_to(&mut speck_buf, ImageFormat::Png)
+            .unwrap();
+        let speck = extract_accent_from_bytes(&speck_buf.into_inner());
+        assert!(speck.is_fallback);
+        assert_eq!(speck.rgb, BRAND_ACCENT_SEED_RGB);
+
+        assert!(decode_and_extract_accent(b"not an image").is_err());
         let broken = extract_accent_from_bytes(b"not an image");
         assert!(broken.is_fallback);
         assert_eq!(broken.rgb, BRAND_ACCENT_SEED_RGB);
