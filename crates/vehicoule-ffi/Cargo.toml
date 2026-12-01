@@ -17,10 +17,13 @@ default = []
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
+vehicoule-contract.workspace = true
+vehicoule-core.workspace = true
 vehicoule-egress.workspace = true
 vehicoule-plugins-host.workspace = true
 vehicoule-trust.workspace = true

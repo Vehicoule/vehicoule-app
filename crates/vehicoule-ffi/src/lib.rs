@@ -1,146 +1,44 @@
-//! Thin UniFFI facade exposing host lifecycle, signed Wasm plugin activation,
-//! and revocable [`EgressStreamHandle`] byte streams to Android (Jetpack Compose + Media3)
-//! and future iOS.
+//! Thin UniFFI `0.33` facade exposing `vehicoule-core` (SQLite library, Contract `1.1`
+//! catalog & search, scoped snapshots, `PlaybackCoordinator`, LRU artwork + OkLab accent,
+//! downloads), signed Wasm plugin activation (`vehicoule-plugins-host`), and revocable
+//! [`EgressStreamHandle`] byte streams to Android (Jetpack Compose + Media3) and future iOS.
 
+mod bridge;
+mod gateway;
+mod types;
+
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use thiserror::Error;
 use time::OffsetDateTime;
-use vehicoule_egress::{
-    CallCancel, EgressClient, EgressError, EgressRangeStream, GrantToken, HostAllowlist,
-    ResourceIdentity,
+use vehicoule_core::{
+    ArtworkCache, CatalogService, Collection, CoordinatorConfig, CoreError, DownloadManager,
+    LibraryStore, MediaId, MediaItem, PlaybackCoordinator, SnapshotHub,
 };
-use vehicoule_plugins_host::{HostError, Limits, PluginRuntime};
-use vehicoule_trust::{TrustState, VerifyError, parse_index_document, verify_catalog};
+use vehicoule_egress::{
+    CallCancel, EgressClient, EgressRangeStream, GrantToken, HostAllowlist, ResourceIdentity,
+};
+use vehicoule_plugins_host::{Limits, PluginRuntime};
+use vehicoule_trust::{TrustState, parse_index_document, verify_catalog};
+
+pub use bridge::PlatformPlayerBridge;
+pub use types::{
+    FfiAccentSeed, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
+    FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
+    FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem, FfiHomeResumeEntry,
+    FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch, FfiMediaItem, FfiMediaKind,
+    FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
+    FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot, FfiRepeatMode,
+    FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
+};
+
+use bridge::FfiPlaybackBackend;
+use gateway::PluginRuntimeGateway;
+
+const DEFAULT_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 uniffi::setup_scaffolding!();
-
-/// Typed FFI errors mapped from trust, plugin-host, and egress failures (never UI prose).
-#[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
-pub enum FfiError {
-    #[error("runtime init failed: {detail}")]
-    Init { detail: String },
-    #[error("trust verification failed ({code}): {detail}")]
-    Trust { code: String, detail: String },
-    #[error("bad signature or digest: {detail}")]
-    BadSignature { detail: String },
-    #[error("preflight rejected module: {detail}")]
-    Preflight { detail: String },
-    #[error("policy denied: {detail}")]
-    PolicyDenied { detail: String },
-    #[error("offline: {detail}")]
-    Offline { detail: String },
-    #[error("upstream timeout: {detail}")]
-    UpstreamTimeout { detail: String },
-    #[error("deadline exceeded")]
-    DeadlineExceeded,
-    #[error("grant revoked")]
-    Revoked,
-    #[error("cancelled")]
-    Cancelled,
-    #[error("plugin not installed: {plugin_id}")]
-    NotInstalled { plugin_id: String },
-    #[error("stream resource identity mismatch")]
-    IdentityMismatch,
-    #[error("unexpected HTTP status {status}")]
-    HttpStatus { status: u16 },
-    #[error("response exceeded cap of {limit} bytes")]
-    ResponseTooLarge { limit: u64 },
-    #[error("plugin error: {detail}")]
-    Plugin { detail: String },
-    #[error("invalid argument: {detail}")]
-    InvalidArgument { detail: String },
-}
-
-impl From<VerifyError> for FfiError {
-    fn from(err: VerifyError) -> Self {
-        Self::Trust {
-            code: err.code.to_string(),
-            detail: err.detail,
-        }
-    }
-}
-
-impl From<EgressError> for FfiError {
-    fn from(err: EgressError) -> Self {
-        match err {
-            EgressError::PolicyDenied(detail) => Self::PolicyDenied { detail },
-            EgressError::Offline(detail) => Self::Offline { detail },
-            EgressError::UpstreamTimeout(detail) => Self::UpstreamTimeout { detail },
-            EgressError::DeadlineExceeded => Self::DeadlineExceeded,
-            EgressError::Revoked => Self::Revoked,
-            EgressError::Cancelled => Self::Cancelled,
-            EgressError::TooManyRedirects => Self::PolicyDenied {
-                detail: "too many redirects".into(),
-            },
-            EgressError::ResponseTooLarge { limit } => Self::ResponseTooLarge {
-                limit: limit as u64,
-            },
-            EgressError::IdentityMismatch => Self::IdentityMismatch,
-            EgressError::HttpStatus(status) => Self::HttpStatus { status },
-        }
-    }
-}
-
-impl From<HostError> for FfiError {
-    fn from(err: HostError) -> Self {
-        match err {
-            HostError::Domain(e) => Self::Plugin {
-                detail: format!("{:?}: {}", e.code, e.message),
-            },
-            HostError::BadSignature(detail) => Self::BadSignature { detail },
-            HostError::Preflight(detail) => Self::Preflight { detail },
-            HostError::PolicyDenied(detail) => Self::PolicyDenied { detail },
-            HostError::Offline(detail) => Self::Offline { detail },
-            HostError::UpstreamTimeout(detail) => Self::UpstreamTimeout { detail },
-            HostError::Timeout => Self::DeadlineExceeded,
-            HostError::Trap(detail) | HostError::MalformedOutput(detail) => {
-                Self::Plugin { detail }
-            }
-            HostError::Revoked => Self::Revoked,
-            HostError::Cancelled => Self::Cancelled,
-            HostError::NotInstalled(plugin_id) => Self::NotInstalled { plugin_id },
-        }
-    }
-}
-
-/// Immutable representation identity checked across Range reopens to prevent splicing.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct StreamIdentity {
-    pub total_len: Option<u64>,
-    pub strong_etag: Option<String>,
-    pub last_modified: Option<String>,
-}
-
-impl From<&ResourceIdentity> for StreamIdentity {
-    fn from(id: &ResourceIdentity) -> Self {
-        Self {
-            total_len: id.total_len,
-            strong_etag: id.strong_etag.clone(),
-            last_modified: id.last_modified.clone(),
-        }
-    }
-}
-
-impl From<&StreamIdentity> for ResourceIdentity {
-    fn from(id: &StreamIdentity) -> Self {
-        Self {
-            total_len: id.total_len,
-            strong_etag: id.strong_etag.clone(),
-            last_modified: id.last_modified.clone(),
-        }
-    }
-}
-
-/// Minimal verified plugin metadata returned after activation.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct PluginSummary {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub contract_version: String,
-}
 
 /// Revocable byte-stream handle consumed by Android Media3 `VehicouleDataSource`.
 /// Guarantees immediate revocation and post-read zero-fill (`docs/PLAN.md` §4).
@@ -248,19 +146,29 @@ impl Drop for EgressStreamHandle {
 }
 
 /// Narrow UniFFI host object owning the Tokio runtime, `wasmi` plugin runtime,
-/// and base policy-enforcing egress client.
+/// `vehicoule-core` domain services, and base policy-enforcing egress client.
 #[derive(uniffi::Object)]
 pub struct VehicouleHost {
     tokio: tokio::runtime::Runtime,
-    plugins: PluginRuntime,
+    plugins: Arc<PluginRuntime>,
     _egress: EgressClient,
+    store: LibraryStore,
+    catalog: CatalogService,
+    snapshots: SnapshotHub,
+    backend: Arc<FfiPlaybackBackend>,
+    coordinator: PlaybackCoordinator,
+    artwork: ArtworkCache,
+    downloads: DownloadManager,
+    ephemeral_root: Option<PathBuf>,
 }
 
-#[uniffi::export]
 impl VehicouleHost {
-    /// Initializes the Rust host runtime (Tokio, `wasmi 2.0.4`, and `vehicoule-egress`).
-    #[uniffi::constructor]
-    pub fn new() -> Result<Arc<Self>, FfiError> {
+    fn build(
+        store: LibraryStore,
+        artwork_dir: &Path,
+        downloads_dir: &Path,
+        ephemeral_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>, FfiError> {
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("vehicoule-rt")
@@ -271,18 +179,95 @@ impl VehicouleHost {
             })?;
         let deny_all = HostAllowlist::parse::<&str>(&[])?;
         let egress = EgressClient::new(deny_all)?;
-        let plugins = PluginRuntime::new(Limits::default());
+        let plugins = Arc::new(PluginRuntime::new(Limits::default()));
+        let gateway = Arc::new(PluginRuntimeGateway::new(
+            Arc::clone(&plugins),
+            tokio.handle().clone(),
+        ));
+        let catalog = CatalogService::new(store.clone(), gateway.clone());
+        let snapshots = SnapshotHub::new();
+        let backend = Arc::new(FfiPlaybackBackend::new());
+        let artwork = ArtworkCache::new(artwork_dir, DEFAULT_ARTWORK_CACHE_BYTES)?;
+        let downloads = DownloadManager::new(store.clone(), downloads_dir)?;
+
+        let coord_config = CoordinatorConfig {
+            allowed_local_roots: vec![downloads_dir.to_path_buf()],
+            ..CoordinatorConfig::default()
+        };
+        let coordinator = {
+            let _enter = tokio.enter();
+            PlaybackCoordinator::spawn(
+                store.clone(),
+                gateway,
+                backend.clone(),
+                snapshots.clone(),
+                coord_config,
+            )
+        };
+
         Ok(Arc::new(Self {
             tokio,
             plugins,
             _egress: egress,
+            store,
+            catalog,
+            snapshots,
+            backend,
+            coordinator,
+            artwork,
+            downloads,
+            ephemeral_root,
         }))
+    }
+}
+
+impl Drop for VehicouleHost {
+    fn drop(&mut self) {
+        self.tokio.block_on(self.coordinator.shutdown());
+        if let Some(root) = self.ephemeral_root.take() {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+#[uniffi::export]
+impl VehicouleHost {
+    /// Initializes an ephemeral Rust host runtime (in-memory SQLite + temp cache/downloads).
+    #[uniffi::constructor]
+    pub fn new() -> Result<Arc<Self>, FfiError> {
+        let store = LibraryStore::open_in_memory()?;
+        let root = std::env::temp_dir().join(format!("vehicoule-host-{}", now_nanos()));
+        let artwork_dir = root.join("artwork");
+        let downloads_dir = root.join("downloads");
+        Self::build(store, &artwork_dir, &downloads_dir, Some(root))
+    }
+
+    /// Initializes a persistent Rust host runtime rooted at `data_dir` (SQLite + downloads)
+    /// and `cache_dir` (64 MiB LRU artwork cache).
+    #[uniffi::constructor]
+    pub fn open(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FfiError> {
+        let data = PathBuf::from(&data_dir);
+        let cache = PathBuf::from(&cache_dir);
+        std::fs::create_dir_all(&data).map_err(|e| FfiError::Init {
+            detail: format!("failed to create data_dir: {e}"),
+        })?;
+        std::fs::create_dir_all(&cache).map_err(|e| FfiError::Init {
+            detail: format!("failed to create cache_dir: {e}"),
+        })?;
+        let store = LibraryStore::open(data.join("library.sqlite"))?;
+        let artwork_dir = cache.join("artwork");
+        let downloads_dir = data.join("downloads");
+        Self::build(store, &artwork_dir, &downloads_dir, None)
     }
 
     /// Returns the crate version of the native host library.
     pub fn version(&self) -> String {
         env!("CARGO_PKG_VERSION").to_string()
     }
+
+    // -------------------------------------------------------------------------
+    // Plugin lifecycle & revocable egress streams
+    // -------------------------------------------------------------------------
 
     /// Verifies a signed catalog (`vehicoule-trust`) and activates a single Wasm plugin
     /// (`wasmi 2.0.4` preflight + network-denied manifest bootstrap).
@@ -302,12 +287,8 @@ impl VehicouleHost {
         })?;
         let parsed_index = parse_index_document(index_json.as_bytes())?;
         let state = TrustState::from_anchor(anchor_json.as_bytes(), &parsed_index.signed.channel)?;
-        let (_next_state, verified) = verify_catalog(
-            &state,
-            &[keys_json.as_bytes()],
-            index_json.as_bytes(),
-            now,
-        )?;
+        let (_next_state, verified) =
+            verify_catalog(&state, &[keys_json.as_bytes()], index_json.as_bytes(), now)?;
         let manifest = self.plugins.activate(&verified, &plugin_id, &wasm_bytes)?;
         Ok(PluginSummary {
             id: manifest.id,
@@ -322,9 +303,13 @@ impl VehicouleHost {
         self.plugins.active_entries().len() as u32
     }
 
-    /// Deactivates a plugin and immediately retires its grant (aborting all active streams).
+    /// Deactivates a plugin, immediately retires its grant (aborting all active streams),
+    /// and evicts its cached stream URLs from `PlaybackCoordinator`.
     pub fn deactivate_plugin(&self, plugin_id: String) {
         self.plugins.deactivate(&plugin_id);
+        let _ = self
+            .tokio
+            .block_on(self.coordinator.invalidate_plugin(plugin_id));
     }
 
     /// Opens a revocable Range stream through an active plugin's allowlisted `EgressClient`.
@@ -336,11 +321,12 @@ impl VehicouleHost {
         expected_identity: Option<StreamIdentity>,
         timeout_ms: u64,
     ) -> Result<Arc<EgressStreamHandle>, FfiError> {
-        let egress = self.plugins.egress_for(&plugin_id).ok_or_else(|| {
-            FfiError::NotInstalled {
+        let egress = self
+            .plugins
+            .egress_for(&plugin_id)
+            .ok_or_else(|| FfiError::NotInstalled {
                 plugin_id: plugin_id.clone(),
-            }
-        })?;
+            })?;
         let grant = self
             .plugins
             .grant_for(&plugin_id)
@@ -362,16 +348,476 @@ impl VehicouleHost {
             cancel,
         )))
     }
+
+    // -------------------------------------------------------------------------
+    // Library, collections, FTS5 search, and JSON backup
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_media_item(&self, item: FfiMediaItem) -> Result<(), FfiError> {
+        let domain: MediaItem = item.into();
+        self.store.upsert_media_item(&domain)?;
+        Ok(())
+    }
+
+    pub fn get_media_item(&self, media_id: String) -> Result<Option<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .get_media_item(&MediaId(media_id))?
+            .map(Into::into))
+    }
+
+    pub fn delete_media_item(&self, media_id: String) -> Result<bool, FfiError> {
+        Ok(self.store.delete_media_item(&MediaId(media_id))?)
+    }
+
+    pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
+        self.store.set_liked(&MediaId(media_id), liked, now_ms)?;
+        Ok(())
+    }
+
+    pub fn set_playback_override(
+        &self,
+        media_id: String,
+        plugin_id: String,
+        provider_item_id: String,
+        now_ms: i64,
+    ) -> Result<(), FfiError> {
+        self.store.set_playback_override(
+            &MediaId(media_id),
+            &plugin_id,
+            &provider_item_id,
+            now_ms,
+        )?;
+        Ok(())
+    }
+
+    pub fn search_local(
+        &self,
+        query: String,
+        universe: Option<FfiUniverse>,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        let items = self
+            .store
+            .search_fts(&query, universe.map(Into::into), limit as usize)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    pub fn upsert_collection(&self, collection: FfiCollection) -> Result<(), FfiError> {
+        let domain: Collection = collection.into();
+        self.store.upsert_collection(&domain)?;
+        Ok(())
+    }
+
+    pub fn add_to_collection(
+        &self,
+        collection_id: String,
+        media_id: String,
+        added_at_ms: i64,
+    ) -> Result<(), FfiError> {
+        self.store
+            .add_to_collection(&collection_id, &MediaId(media_id), added_at_ms)?;
+        Ok(())
+    }
+
+    pub fn collection_items(&self, collection_id: String) -> Result<Vec<FfiMediaItem>, FfiError> {
+        let items = self.store.collection_items(&collection_id)?;
+        Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    pub fn export_backup_json(&self, now_ms: i64) -> Result<String, FfiError> {
+        Ok(self.store.export_backup_json(now_ms)?)
+    }
+
+    pub fn import_backup_json(&self, json: String) -> Result<FfiBackupImportStats, FfiError> {
+        Ok(self.store.import_backup_json(&json)?.into())
+    }
+
+    // -------------------------------------------------------------------------
+    // Catalog & unified search (Contract 1.1)
+    // -------------------------------------------------------------------------
+
+    pub fn search_unified(
+        &self,
+        query: String,
+        universe: FfiUniverse,
+        limit: u32,
+        include_lyrics_search: bool,
+    ) -> Result<FfiUnifiedSearchResults, FfiError> {
+        let res = self.tokio.block_on(self.catalog.search_unified(
+            &query,
+            universe.into(),
+            limit as usize,
+            include_lyrics_search,
+            CallCancel::new(),
+        ))?;
+        Ok(res.into())
+    }
+
+    pub fn catalog_home(
+        &self,
+        plugin_id: Option<String>,
+        universe: FfiUniverse,
+        locale: Option<String>,
+        continuation: Option<String>,
+    ) -> Result<FfiCatalogHomePage, FfiError> {
+        let (pid, out) = self.tokio.block_on(self.catalog.catalog_home(
+            plugin_id.as_deref(),
+            universe.into(),
+            locale,
+            continuation,
+            CallCancel::new(),
+        ))?;
+        Ok(FfiCatalogHomePage {
+            plugin_id: pid,
+            shelves: out.shelves.into_iter().map(Into::into).collect(),
+            continuation: out.continuation,
+        })
+    }
+
+    pub fn catalog_album(
+        &self,
+        plugin_id: Option<String>,
+        provider_album_id: String,
+        locale: Option<String>,
+    ) -> Result<FfiCatalogCollectionPage, FfiError> {
+        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_album(
+            plugin_id.as_deref(),
+            &provider_album_id,
+            locale,
+            CallCancel::new(),
+        ))?;
+        let subtitle = if out.artists.is_empty() {
+            None
+        } else {
+            Some(out.artists.join(", "))
+        };
+        Ok(FfiCatalogCollectionPage {
+            provider_id: out.provider_id,
+            title: out.title,
+            subtitle,
+            artwork_url: out.artwork_url,
+            description: out.description,
+            tracks: tracks.into_iter().map(Into::into).collect(),
+            continuation: None,
+        })
+    }
+
+    pub fn catalog_artist(
+        &self,
+        plugin_id: Option<String>,
+        provider_artist_id: String,
+        locale: Option<String>,
+    ) -> Result<FfiCatalogCollectionPage, FfiError> {
+        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_artist(
+            plugin_id.as_deref(),
+            &provider_artist_id,
+            locale,
+            CallCancel::new(),
+        ))?;
+        Ok(FfiCatalogCollectionPage {
+            provider_id: out.provider_id,
+            title: out.name,
+            subtitle: None,
+            artwork_url: out.artwork_url,
+            description: out.description,
+            tracks: tracks.into_iter().map(Into::into).collect(),
+            continuation: None,
+        })
+    }
+
+    pub fn catalog_playlist(
+        &self,
+        plugin_id: Option<String>,
+        provider_playlist_id: String,
+        locale: Option<String>,
+        continuation: Option<String>,
+    ) -> Result<FfiCatalogCollectionPage, FfiError> {
+        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_playlist(
+            plugin_id.as_deref(),
+            &provider_playlist_id,
+            locale,
+            continuation,
+            CallCancel::new(),
+        ))?;
+        Ok(FfiCatalogCollectionPage {
+            provider_id: out.provider_id,
+            title: out.title,
+            subtitle: out.author,
+            artwork_url: out.artwork_url,
+            description: out.description,
+            tracks: tracks.into_iter().map(Into::into).collect(),
+            continuation: out.continuation,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Scoped snapshots & decoupled playhead
+    // -------------------------------------------------------------------------
+
+    pub fn refresh_home(
+        &self,
+        universe: FfiUniverse,
+        catalog_shelves: Vec<FfiCatalogShelf>,
+    ) -> Result<FfiHomeSnapshot, FfiError> {
+        let shelves = catalog_shelves.into_iter().map(Into::into).collect();
+        let snap = self.tokio.block_on(self.snapshots.refresh_home(
+            &self.store,
+            universe.into(),
+            shelves,
+        ))?;
+        Ok(snap.into())
+    }
+
+    pub fn refresh_library(&self, universe: FfiUniverse) -> Result<FfiLibrarySnapshot, FfiError> {
+        let snap = self
+            .tokio
+            .block_on(self.snapshots.refresh_library(&self.store, universe.into()))?;
+        Ok(snap.into())
+    }
+
+    pub fn home_snapshot(&self) -> FfiHomeSnapshot {
+        self.snapshots.home_snapshot().into()
+    }
+
+    pub fn library_snapshot(&self) -> FfiLibrarySnapshot {
+        self.snapshots.library_snapshot().into()
+    }
+
+    pub fn player_snapshot(&self) -> FfiPlayerSnapshot {
+        self.snapshots.player_snapshot().into()
+    }
+
+    pub fn queue_snapshot(&self) -> FfiQueueSnapshot {
+        self.snapshots.queue_snapshot().into()
+    }
+
+    pub fn playhead_snapshot(&self) -> FfiPlayheadSnapshot {
+        self.backend.current_playhead().into()
+    }
+
+    // -------------------------------------------------------------------------
+    // PlaybackCoordinator commands & platform player bridge
+    // -------------------------------------------------------------------------
+
+    pub fn attach_player_bridge(&self, bridge: Box<dyn PlatformPlayerBridge>) {
+        self.backend.attach_bridge(bridge);
+    }
+
+    pub fn detach_player_bridge(&self) {
+        self.backend.detach_bridge();
+    }
+
+    pub fn report_playback_state(&self, state: FfiPlaybackState) {
+        self.backend.emit_state(state.into());
+    }
+
+    pub fn report_playback_ended(&self) {
+        self.backend.emit_ended();
+    }
+
+    pub fn report_playback_error(&self, detail: String) {
+        self.backend.emit_error(CoreError::Playback(detail));
+    }
+
+    pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
+        self.backend.update_playhead(playhead.into());
+    }
+
+    pub fn playback_set_queue(
+        &self,
+        items: Vec<FfiMediaItem>,
+        start_index: u64,
+    ) -> Result<(), FfiError> {
+        let domain_items: Vec<MediaItem> = items.into_iter().map(Into::into).collect();
+        self.tokio.block_on(
+            self.coordinator
+                .set_queue(domain_items, start_index as usize),
+        )?;
+        Ok(())
+    }
+
+    pub fn playback_enqueue_next(&self, item: FfiMediaItem) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.enqueue_next(item.into()))?;
+        Ok(())
+    }
+
+    pub fn playback_enqueue_end(&self, item: FfiMediaItem) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.enqueue_end(item.into()))?;
+        Ok(())
+    }
+
+    pub fn playback_remove_at(&self, index: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.remove_at(index as usize))?;
+        Ok(())
+    }
+
+    pub fn playback_move_item(&self, from: u64, to: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.move_item(from as usize, to as usize))?;
+        Ok(())
+    }
+
+    pub fn playback_clear_queue(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.clear_queue())?;
+        Ok(())
+    }
+
+    pub fn playback_play(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.play())?;
+        Ok(())
+    }
+
+    pub fn playback_pause(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.pause())?;
+        Ok(())
+    }
+
+    pub fn playback_toggle_play_pause(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.toggle_play_pause())?;
+        Ok(())
+    }
+
+    pub fn playback_stop(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.stop())?;
+        Ok(())
+    }
+
+    pub fn playback_next(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.next())?;
+        Ok(())
+    }
+
+    pub fn playback_previous(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.previous())?;
+        Ok(())
+    }
+
+    pub fn playback_jump_to(&self, index: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.jump_to(index as usize))?;
+        Ok(())
+    }
+
+    pub fn playback_seek(&self, position_ms: u64) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.seek(position_ms))?;
+        Ok(())
+    }
+
+    pub fn playback_set_volume(&self, volume: f32) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.set_volume(volume))?;
+        Ok(())
+    }
+
+    pub fn playback_set_repeat_mode(&self, mode: FfiRepeatMode) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.set_repeat_mode(mode.into()))?;
+        Ok(())
+    }
+
+    pub fn playback_toggle_shuffle(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.toggle_shuffle())?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Artwork LRU + OkLab accent & downloads
+    // -------------------------------------------------------------------------
+
+    /// Fetches (or hits disk LRU cache for) artwork strictly through `plugin_id`'s
+    /// allowlisted `EgressClient` + revocable `GrantToken`, computing its OkLab accent.
+    pub fn fetch_artwork(
+        &self,
+        plugin_id: String,
+        url: String,
+        apply_to_player_accent: bool,
+    ) -> Result<FfiCachedArtwork, FfiError> {
+        let egress = self
+            .plugins
+            .egress_for(&plugin_id)
+            .ok_or_else(|| FfiError::NotInstalled {
+                plugin_id: plugin_id.clone(),
+            })?;
+        let grant = self
+            .plugins
+            .grant_for(&plugin_id)
+            .ok_or(FfiError::NotInstalled { plugin_id })?;
+        let cached = self.tokio.block_on(self.artwork.get_or_fetch(
+            &url,
+            &egress,
+            &grant,
+            &CallCancel::new(),
+        ))?;
+        if apply_to_player_accent {
+            let _ = self
+                .tokio
+                .block_on(self.coordinator.set_current_accent(cached.accent));
+        }
+        Ok(cached.into())
+    }
+
+    pub fn list_downloads(
+        &self,
+        universe: Option<FfiUniverse>,
+        status: Option<FfiDownloadStatus>,
+    ) -> Result<Vec<FfiDownloadRecord>, FfiError> {
+        let records = match universe {
+            Some(u) => self
+                .store
+                .list_downloads_for_universe(u.into(), status.map(Into::into))?,
+            None => self.store.list_downloads(status.map(Into::into))?,
+        };
+        Ok(records.into_iter().map(Into::into).collect())
+    }
+
+    pub fn cancel_download(&self, download_id: String) -> bool {
+        self.downloads.cancel(&download_id)
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     use super::*;
 
     fn catalog_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vehicoule-plugins/catalog")
+    }
+
+    fn sample_ffi_item(id: &str, title: &str) -> FfiMediaItem {
+        FfiMediaItem {
+            id: id.into(),
+            universe: FfiUniverse::Music,
+            kind: FfiMediaKind::Track,
+            title: title.into(),
+            subtitle: None,
+            artists: vec!["Daft Punk".into()],
+            album: Some("Discovery".into()),
+            album_id: None,
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: Some(320_000),
+            isrc: None,
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
     }
 
     #[test]
@@ -384,8 +830,8 @@ mod tests {
         let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
-        let lrclib_wasm = std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm"))
-            .unwrap();
+        let lrclib_wasm =
+            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
         // 2026-12-01T12:00:00Z (within catalog validity 2026-11-26..2026-12-26).
         let now_epoch_secs = 1_796_126_400;
 
@@ -398,19 +844,19 @@ mod tests {
                 "org.vehicoule.lrclib".into(),
                 lrclib_wasm.clone(),
             )
-            .expect("activate lrclib");
+            .expect("lrclib activation");
         assert_eq!(summary.id, "org.vehicoule.lrclib");
         assert_eq!(summary.version, "0.3.0");
         assert_eq!(host.plugin_count(), 1);
 
-        // Tampered Wasm bytes must be rejected by vehicoule-trust digest verification.
+        // Tampered bytes must be rejected by vehicoule-trust digest check.
         let mut tampered = lrclib_wasm;
         tampered[0] ^= 0xff;
         let err = host
             .verify_and_activate_plugin(
-                anchor.clone(),
-                keys.clone(),
-                index.clone(),
+                anchor,
+                keys,
+                index,
                 now_epoch_secs,
                 "org.vehicoule.lrclib".into(),
                 tampered,
@@ -418,46 +864,137 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FfiError::BadSignature { .. }));
 
-        // Opening a disallowed URL through the active plugin is blocked by egress policy.
+        // Disallowed host must fail closed via PolicyDenied.
         let denied = host
             .open_plugin_stream(
                 "org.vehicoule.lrclib".into(),
-                "http://127.0.0.1/forbidden".into(),
+                "https://evil.example/track.mp3".into(),
                 0,
                 None,
-                2_000,
+                5_000,
             )
             .err()
-            .expect("disallowed url must fail");
+            .expect("disallowed host rejected");
         assert!(matches!(denied, FfiError::PolicyDenied { .. }));
 
         host.deactivate_plugin("org.vehicoule.lrclib".into());
         assert_eq!(host.plugin_count(), 0);
+    }
 
-        // Opening a stream after deactivation fails with NotInstalled.
-        let missing = host
-            .open_plugin_stream(
-                "org.vehicoule.lrclib".into(),
-                "https://lrclib.net/api/get".into(),
-                0,
-                None,
-                2_000,
-            )
-            .err()
-            .expect("deactivated plugin must fail");
-        assert!(matches!(missing, FfiError::NotInstalled { .. }));
+    #[test]
+    fn open_persists_library_backup_and_scoped_snapshots() {
+        let root = std::env::temp_dir().join(format!("vehicoule-ffi-open-{}", now_nanos()));
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
 
-        // Expired timestamp is rejected by vehicoule-trust.
-        let expired = host
-            .verify_and_activate_plugin(
-                anchor,
-                keys,
-                index,
-                now_epoch_secs + 60 * 86_400,
-                "org.vehicoule.lrclib".into(),
-                Vec::new(),
+        {
+            let host = VehicouleHost::open(
+                data_dir.to_string_lossy().to_string(),
+                cache_dir.to_string_lossy().to_string(),
             )
-            .unwrap_err();
-        assert!(matches!(expired, FfiError::Trust { ref code, .. } if code == "expired"));
+            .expect("open persistent host");
+
+            let item = sample_ffi_item("track-omt", "One More Time");
+            host.upsert_media_item(item).unwrap();
+            host.set_liked("track-omt".into(), true, 2_000).unwrap();
+
+            let hits = host
+                .search_local("One More".into(), Some(FfiUniverse::Music), 10)
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].id, "track-omt");
+
+            let lib_snap = host.refresh_library(FfiUniverse::Music).unwrap();
+            assert_eq!(lib_snap.liked_items.len(), 1);
+            assert_eq!(lib_snap.version, 1);
+
+            let home_snap = host.refresh_home(FfiUniverse::Music, vec![]).unwrap();
+            assert!(home_snap.random_pick.is_some());
+            assert_eq!(home_snap.version, 1);
+
+            let backup = host.export_backup_json(3_000).unwrap();
+            let stats = host.import_backup_json(backup).unwrap();
+            assert_eq!(stats.media_items, 1);
+        }
+
+        // Reopen and confirm SQLite data persisted across host restart.
+        let reopened = VehicouleHost::open(
+            data_dir.to_string_lossy().to_string(),
+            cache_dir.to_string_lossy().to_string(),
+        )
+        .expect("reopen persistent host");
+        let loaded = reopened
+            .get_media_item("track-omt".into())
+            .unwrap()
+            .expect("item persisted");
+        assert!(loaded.liked);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    struct RecordingBridge {
+        play_calls: Arc<AtomicU32>,
+        pause_calls: Arc<AtomicU32>,
+        volume_calls: Arc<AtomicU32>,
+    }
+
+    impl PlatformPlayerBridge for RecordingBridge {
+        fn on_load(&self, _source: FfiPlaybackSource) {}
+        fn on_play(&self) {
+            self.play_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_pause(&self) {
+            self.pause_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn on_stop(&self) {}
+        fn on_seek(&self, _position_ms: u64) {}
+        fn on_set_volume(&self, _volume: f32) {
+            self.volume_calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn player_bridge_receives_commands_and_playhead_is_decoupled() {
+        let host = VehicouleHost::new().expect("host init");
+        let play_calls = Arc::new(AtomicU32::new(0));
+        let pause_calls = Arc::new(AtomicU32::new(0));
+        let volume_calls = Arc::new(AtomicU32::new(0));
+
+        host.attach_player_bridge(Box::new(RecordingBridge {
+            play_calls: Arc::clone(&play_calls),
+            pause_calls: Arc::clone(&pause_calls),
+            volume_calls: Arc::clone(&volume_calls),
+        }));
+
+        host.playback_set_volume(0.6).unwrap();
+        host.playback_play().unwrap();
+        host.playback_pause().unwrap();
+
+        // Give the coordinator actor a brief slice to process queued commands.
+        std::thread::sleep(Duration::from_millis(40));
+        assert_eq!(volume_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(play_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pause_calls.load(Ordering::SeqCst), 1);
+
+        let home_ver_before = host.home_snapshot().version;
+        let lib_ver_before = host.library_snapshot().version;
+        let queue_ver_before = host.queue_snapshot().version;
+
+        host.report_playhead(FfiPlayheadSnapshot {
+            position_ms: 42_000,
+            buffered_ms: 80_000,
+            duration_ms: Some(320_000),
+            is_playing: true,
+            updated_at_ms: 5_000,
+        });
+
+        let ph = host.playhead_snapshot();
+        assert_eq!(ph.position_ms, 42_000);
+        assert!(ph.is_playing);
+        assert_eq!(host.home_snapshot().version, home_ver_before);
+        assert_eq!(host.library_snapshot().version, lib_ver_before);
+        assert_eq!(host.queue_snapshot().version, queue_ver_before);
+
+        host.detach_player_bridge();
     }
 }

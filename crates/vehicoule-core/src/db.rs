@@ -249,6 +249,18 @@ impl LibraryStore {
         .map_err(CoreError::from)
     }
 
+    /// Deletes a [`MediaItem`] by ID, cascading to refs, collection entries, progress,
+    /// history, and downloads, and updating the FTS5 index via triggers.
+    /// Returns `true` if a row was deleted.
+    pub fn delete_media_item(&self, id: &MediaId) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM media_items WHERE id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Attaches or updates a [`ProviderRef`] for a [`MediaId`].
     pub fn attach_provider_ref(&self, pref: &ProviderRef) -> Result<(), CoreError> {
         let conn = self.lock();
@@ -1326,5 +1338,211 @@ mod tests {
             .find(|r| r.provider_item_id == "ytm-pinned")
             .unwrap();
         assert!(pinned_ref.pinned_by_user);
+    }
+
+    #[test]
+    fn file_backed_store_uses_wal_and_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "vehicoule-db-wal-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("library.sqlite");
+
+        let song = sample_track(
+            "Veridis Quo",
+            "Daft Punk",
+            Universe::Music,
+            MediaKind::Track,
+        );
+        {
+            let store = LibraryStore::open(&db_path).expect("open file-backed store");
+            let mode: String = store
+                .lock()
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .expect("query journal_mode");
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            store.upsert_media_item(&song).unwrap();
+        }
+
+        // Reopen from disk and verify persistence + FTS5 index.
+        let reopened = LibraryStore::open(&db_path).expect("reopen file-backed store");
+        let loaded = reopened
+            .get_media_item(&song.id)
+            .unwrap()
+            .expect("item persisted across reopen");
+        assert_eq!(loaded.title, "Veridis Quo");
+        let hits = reopened
+            .search_fts("Veridis", Some(Universe::Music), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, song.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_backup_rolls_back_atomically_on_malformed_or_unsupported_version() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let existing = sample_track(
+            "Around the World",
+            "Daft Punk",
+            Universe::Music,
+            MediaKind::Track,
+        );
+        store.upsert_media_item(&existing).unwrap();
+
+        // 1. Malformed JSON must fail with BackupFormat and leave existing DB untouched.
+        let err = store.import_backup_json("{not valid json").unwrap_err();
+        assert!(matches!(err, CoreError::BackupFormat(_)));
+        assert!(store.get_media_item(&existing.id).unwrap().is_some());
+
+        // 2. Unsupported schema version must fail with BackupFormat.
+        let unsupported = r#"{"schemaVersion":999,"exportedAtMs":1,"mediaItems":[],"providerRefs":[],"collections":[],"collectionItems":[],"playbackProgress":[],"playHistory":[]}"#;
+        let err2 = store.import_backup_json(unsupported).unwrap_err();
+        assert!(matches!(err2, CoreError::BackupFormat(_)));
+
+        // 3. Valid JSON that fails a FK constraint mid-transaction must roll back completely.
+        let orphan_item = sample_track("New Song", "New Artist", Universe::Music, MediaKind::Track);
+        let broken_doc = BackupDocument {
+            schema_version: BACKUP_SCHEMA_VERSION,
+            exported_at_ms: 2_000,
+            media_items: vec![orphan_item.clone()],
+            provider_refs: vec![ProviderRef {
+                media_id: MediaId("nonexistent-media-id".into()),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Catalog,
+                provider_item_id: "bad-ref".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 2_000,
+            }],
+            collections: vec![],
+            collection_items: vec![],
+            playback_progress: vec![],
+            play_history: vec![],
+        };
+        let broken_json = serde_json::to_string(&broken_doc).unwrap();
+        let fk_err = store.import_backup_json(&broken_json).unwrap_err();
+        assert!(matches!(fk_err, CoreError::Storage(_)));
+
+        // Orphan item inserted before the failing FK must have been rolled back.
+        assert!(store.get_media_item(&orphan_item.id).unwrap().is_none());
+        assert!(store.get_media_item(&existing.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn delete_media_item_cascades_and_updates_fts5_triggers() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut song = sample_track(
+            "Digital Love",
+            "Daft Punk",
+            Universe::Music,
+            MediaKind::Track,
+        );
+        store.upsert_media_item(&song).unwrap();
+
+        // Update title and verify FTS5 UPDATE trigger removes old token and indexes new one.
+        song.title = "Harder Better Faster Stronger".into();
+        song.updated_at_ms = 2_000;
+        store.upsert_media_item(&song).unwrap();
+        assert!(
+            store
+                .search_fts("Digital", Some(Universe::Music), 10)
+                .unwrap()
+                .is_empty(),
+            "old title token should be removed by FTS5 UPDATE trigger"
+        );
+        assert_eq!(
+            store
+                .search_fts("Harder", Some(Universe::Music), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Attach child rows across all cascading tables.
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: song.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-hbfs".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 2_100,
+            })
+            .unwrap();
+        let col = Collection {
+            id: "col-cascade".into(),
+            universe: Universe::Music,
+            kind: CollectionKind::Playlist,
+            title: "Favorites".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 2_100,
+            updated_at_ms: 2_100,
+        };
+        store.upsert_collection(&col).unwrap();
+        store.add_to_collection(&col.id, &song.id, 2_100).unwrap();
+        store
+            .upsert_progress(&PlaybackProgress {
+                media_id: song.id.clone(),
+                position_ms: 12_000,
+                duration_ms: Some(224_000),
+                completed: false,
+                updated_at_ms: 2_100,
+            })
+            .unwrap();
+        store
+            .record_play_history(&song.id, 2_100, 60_000, false)
+            .unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-cascade".into(),
+                media_id: song.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-hbfs".into(),
+                source_url: "https://example.invalid/stream".into(),
+                local_path: "/tmp/hbfs.opus".into(),
+                total_bytes: Some(1024),
+                downloaded_bytes: 1024,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Completed,
+                error_code: None,
+                updated_at_ms: 2_100,
+            })
+            .unwrap();
+
+        // Deleting the media item must cascade and trigger FTS5 DELETE.
+        assert!(store.delete_media_item(&song.id).unwrap());
+        assert!(!store.delete_media_item(&song.id).unwrap());
+        assert!(store.get_media_item(&song.id).unwrap().is_none());
+        assert!(store.refs_for_media(&song.id).unwrap().is_empty());
+        assert!(store.collection_items(&col.id).unwrap().is_empty());
+        assert!(
+            store
+                .recent_progress(Universe::Music, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .recent_history(Universe::Music, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.get_download("dl-cascade").unwrap().is_none());
+        assert!(
+            store
+                .search_fts("Harder", Some(Universe::Music), 10)
+                .unwrap()
+                .is_empty(),
+            "FTS5 DELETE trigger should remove deleted item"
+        );
     }
 }

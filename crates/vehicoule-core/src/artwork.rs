@@ -409,4 +409,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn artwork_rejects_payload_exceeding_max_cap() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-art-cap-{}", now_nanos()));
+        // Cap the cache to 128 bytes so a normal PNG exceeds `max_response_bytes`.
+        let cache = ArtworkCache::new(&dir, 128).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let grant = GrantToken::new();
+
+        let oversized = vec![0x89u8; 512];
+        let url = serve_bytes_once(oversized).await;
+        let err = cache
+            .get_or_fetch(&url, &egress, &grant, &CallCancel::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CoreError::Egress(EgressError::ResponseTooLarge { .. })
+        ));
+        assert_eq!(cache.total_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn artwork_honors_revoked_grant_and_cancelled_call() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-art-revoke-{}", now_nanos()));
+        let cache = ArtworkCache::new(&dir, 1024 * 1024).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        let revoked_grant = GrantToken::new();
+        revoked_grant.retire();
+        let url1 = serve_bytes_once(png_bytes([180, 60, 80])).await;
+        let err1 = cache
+            .get_or_fetch(&url1, &egress, &revoked_grant, &CallCancel::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, CoreError::Egress(EgressError::Revoked)));
+
+        let active_grant = GrantToken::new();
+        let cancelled = CallCancel::new();
+        cancelled.cancel();
+        let url2 = serve_bytes_once(png_bytes([60, 180, 80])).await;
+        let err2 = cache
+            .get_or_fetch(&url2, &egress, &active_grant, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, CoreError::Egress(EgressError::Cancelled)));
+        assert_eq!(cache.total_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

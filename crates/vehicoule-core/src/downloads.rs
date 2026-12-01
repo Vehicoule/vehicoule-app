@@ -342,10 +342,11 @@ fn sanitize_file_name(raw: &str) -> String {
             }
         })
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    let trimmed = cleaned.trim_start_matches(['.', '_']);
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "download.bin".to_string()
     } else {
-        cleaned
+        trimmed.to_string()
     }
 }
 
@@ -537,6 +538,142 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, CoreError::Revoked));
         assert!(!dir.join("revoked.opus.part").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_file_name_blocks_traversal_absolute_and_dot_names() {
+        for raw in ["../../etc/passwd", "/etc/shadow", "..", ".", "", "a/b\\c"] {
+            let safe = sanitize_file_name(raw);
+            assert!(!safe.is_empty());
+            assert_ne!(safe, ".");
+            assert_ne!(safe, "..");
+            assert!(!safe.contains('/'));
+            assert!(!safe.contains('\\'));
+            assert!(
+                !safe.starts_with(".."),
+                "sanitized name '{safe}' must not start with '..'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_cancel_aborts_mid_stream_and_removes_part() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = std::env::temp_dir().join(format!("vehicoule-dl-cancel-{}", now_epoch_ms()));
+        let mgr = Arc::new(DownloadManager::new(store.clone(), &dir).unwrap());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        let first_chunk_sent = Arc::new(Notify::new());
+        let release_server = Arc::new(Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sent_flag = Arc::clone(&first_chunk_sent);
+        let release_flag = Arc::clone(&release_server);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&[b'a'; 64]).await;
+                let _ = sock.flush().await;
+                sent_flag.notify_one();
+                // Hold the socket open until the client cancels.
+                release_flag.notified().await;
+            }
+        });
+
+        let mgr_task = Arc::clone(&mgr);
+        let dl_handle = tokio::spawn(async move {
+            mgr_task
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-cancel".into(),
+                        media_id,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-cancel".into(),
+                        source_url: format!("http://{addr}/slow.opus"),
+                        file_name: "slow.opus".into(),
+                        expected_identity: None,
+                    },
+                    &egress,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        first_chunk_sent.notified().await;
+        // Wait briefly so the first chunk is read and active map is guaranteed populated.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(mgr.cancel("dl-cancel"));
+        release_server.notify_one();
+
+        let err = dl_handle.await.unwrap().unwrap_err();
+        assert!(matches!(err, CoreError::DownloadCancelled));
+        assert!(!dir.join("slow.opus.part").exists());
+        assert!(!dir.join("slow.opus").exists());
+        let rec = store.get_download("dl-cancel").unwrap().unwrap();
+        assert_eq!(rec.status, DownloadStatus::Cancelled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_restarts_cleanly_when_server_returns_200_instead_of_206() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = std::env::temp_dir().join(format!("vehicoule-dl-200-{}", now_epoch_ms()));
+        let mgr = DownloadManager::new(store.clone(), &dir).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        let payload = b"full-fresh-payload-overwriting-stale-part".to_vec();
+        // Pre-seed a `.part` file with stale bytes so client sends `Range: bytes=8-`.
+        std::fs::write(dir.join("fresh.opus.part"), b"STALEPFX").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let rec = mgr
+            .download_stream(
+                DownloadParams {
+                    download_id: "dl-200".into(),
+                    media_id,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-200".into(),
+                    source_url: format!("http://{addr}/fresh.opus"),
+                    file_name: "fresh.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(rec.status, DownloadStatus::Completed);
+        assert_eq!(rec.downloaded_bytes, payload.len() as u64);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2170,10 +2170,13 @@ dependencies = [
 name = "vehicoule-ffi"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "thiserror",
  "time",
  "tokio",
  "uniffi",
+ "vehicoule-contract",
+ "vehicoule-core",
  "vehicoule-egress",
  "vehicoule-plugins-host",
  "vehicoule-trust",
