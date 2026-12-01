@@ -1,0 +1,1241 @@
+//! Unified 3-universe SQLite store (WAL + FTS5) and atomic JSON backup/restore.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::model::{
+    Collection, CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem,
+    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, Universe,
+};
+
+const SCHEMA_VERSION: i32 = 1;
+const BACKUP_SCHEMA_VERSION: u32 = 1;
+
+const SCHEMA_V1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS media_items (
+    id TEXT PRIMARY KEY NOT NULL,
+    universe TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    subtitle TEXT,
+    artists_json TEXT NOT NULL DEFAULT '[]',
+    artist_text TEXT NOT NULL DEFAULT '',
+    album TEXT,
+    album_id TEXT,
+    track_number INTEGER,
+    disc_number INTEGER,
+    duration_ms INTEGER,
+    isrc TEXT,
+    artwork_url TEXT,
+    artwork_plugin_id TEXT,
+    explicit INTEGER NOT NULL DEFAULT 0,
+    liked INTEGER NOT NULL DEFAULT 0,
+    liked_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_media_items_universe_kind ON media_items(universe, kind);
+CREATE INDEX IF NOT EXISTS idx_media_items_liked ON media_items(universe, liked, liked_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS provider_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    plugin_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    provider_item_id TEXT NOT NULL,
+    pinned_by_user INTEGER NOT NULL DEFAULT 0,
+    extra_json TEXT,
+    updated_at_ms INTEGER NOT NULL,
+    UNIQUE(plugin_id, role, provider_item_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_refs_media_role ON provider_refs(media_id, role);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id TEXT PRIMARY KEY NOT NULL,
+    universe TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    artwork_url TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_collections_universe_kind ON collections(universe, kind);
+
+CREATE TABLE IF NOT EXISTS collection_items (
+    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    added_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, position)
+);
+
+CREATE INDEX IF NOT EXISTS idx_collection_items_media ON collection_items(media_id);
+
+CREATE TABLE IF NOT EXISTS playback_progress (
+    media_id TEXT PRIMARY KEY NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    position_ms INTEGER NOT NULL,
+    duration_ms INTEGER,
+    completed INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_playback_progress_updated ON playback_progress(updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS play_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    started_at_ms INTEGER NOT NULL,
+    played_ms INTEGER NOT NULL,
+    completed INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_play_history_started ON play_history(started_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_play_history_media ON play_history(media_id);
+
+CREATE TABLE IF NOT EXISTS downloads (
+    id TEXT PRIMARY KEY NOT NULL,
+    media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+    plugin_id TEXT NOT NULL,
+    provider_item_id TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    local_path TEXT NOT NULL,
+    total_bytes INTEGER,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT,
+    status TEXT NOT NULL,
+    error_code TEXT,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_downloads_media ON downloads(media_id);
+CREATE INDEX IF NOT EXISTS idx_downloads_status ON downloads(status, updated_at_ms DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS media_items_fts USING fts5(
+    title,
+    subtitle,
+    artist_text,
+    album,
+    content='media_items',
+    content_rowid='rowid',
+    tokenize='unicode61 remove_diacritics 2'
+);
+
+CREATE TRIGGER IF NOT EXISTS media_items_ai AFTER INSERT ON media_items BEGIN
+    INSERT INTO media_items_fts(rowid, title, subtitle, artist_text, album)
+    VALUES (new.rowid, new.title, COALESCE(new.subtitle, ''), new.artist_text, COALESCE(new.album, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS media_items_ad AFTER DELETE ON media_items BEGIN
+    INSERT INTO media_items_fts(media_items_fts, rowid, title, subtitle, artist_text, album)
+    VALUES ('delete', old.rowid, old.title, COALESCE(old.subtitle, ''), old.artist_text, COALESCE(old.album, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS media_items_au AFTER UPDATE ON media_items BEGIN
+    INSERT INTO media_items_fts(media_items_fts, rowid, title, subtitle, artist_text, album)
+    VALUES ('delete', old.rowid, old.title, COALESCE(old.subtitle, ''), old.artist_text, COALESCE(old.album, ''));
+    INSERT INTO media_items_fts(rowid, title, subtitle, artist_text, album)
+    VALUES (new.rowid, new.title, COALESCE(new.subtitle, ''), new.artist_text, COALESCE(new.album, ''));
+END;
+"#;
+
+/// Portable JSON backup document covering user library, refs, collections, progress, and history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupDocument {
+    pub schema_version: u32,
+    pub exported_at_ms: i64,
+    pub media_items: Vec<MediaItem>,
+    pub provider_refs: Vec<ProviderRef>,
+    pub collections: Vec<Collection>,
+    pub collection_items: Vec<CollectionItem>,
+    pub playback_progress: Vec<PlaybackProgress>,
+    pub play_history: Vec<PlayHistoryEntry>,
+}
+
+/// Summary returned after restoring a [`BackupDocument`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackupImportStats {
+    pub media_items: usize,
+    pub provider_refs: usize,
+    pub collections: usize,
+    pub collection_items: usize,
+    pub playback_progress: usize,
+    pub play_history: usize,
+}
+
+/// Thread-safe handle to the unified 3-universe SQLite library.
+#[derive(Clone)]
+pub struct LibraryStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl LibraryStore {
+    /// Opens (or creates) a persistent SQLite library at `path` with WAL + FTS5 enabled.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init_connection(conn, true)
+    }
+
+    /// Opens an in-memory SQLite library (for ephemeral sessions and unit tests).
+    pub fn open_in_memory() -> Result<Self, CoreError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_connection(conn, false)
+    }
+
+    fn init_connection(conn: Connection, enable_wal: bool) -> Result<Self, CoreError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "busy_timeout", 5_000i64)?;
+        if enable_wal {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+
+        let current_version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if current_version > SCHEMA_VERSION {
+            return Err(CoreError::Storage(format!(
+                "unsupported schema version {current_version} (max {SCHEMA_VERSION})"
+            )));
+        }
+        if current_version < 1 {
+            conn.execute_batch(SCHEMA_V1_SQL)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Inserts or updates a [`MediaItem`] while preserving existing `liked` state if already present
+    /// when `preserve_user_like` is true.
+    pub fn upsert_media_item(&self, item: &MediaItem) -> Result<(), CoreError> {
+        let conn = self.lock();
+        upsert_media_item_conn(&conn, item)
+    }
+
+    /// Fetches a single [`MediaItem`] by internal [`MediaId`].
+    pub fn get_media_item(&self, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items WHERE id = ?1",
+            params![id.as_str()],
+            row_to_media_item,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    /// Attaches or updates a [`ProviderRef`] for a [`MediaId`].
+    pub fn attach_provider_ref(&self, pref: &ProviderRef) -> Result<(), CoreError> {
+        let conn = self.lock();
+        attach_provider_ref_conn(&conn, pref)
+    }
+
+    /// Pins a user-chosen playback override for `media_id` and `plugin_id`.
+    pub fn set_playback_override(
+        &self,
+        media_id: &MediaId,
+        plugin_id: &str,
+        provider_item_id: &str,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE provider_refs SET pinned_by_user = 0
+             WHERE media_id = ?1 AND role = 'playback'",
+            params![media_id.as_str()],
+        )?;
+        attach_provider_ref_conn(
+            &tx,
+            &ProviderRef {
+                media_id: media_id.clone(),
+                plugin_id: plugin_id.to_string(),
+                role: RefRole::Playback,
+                provider_item_id: provider_item_id.to_string(),
+                pinned_by_user: true,
+                extra_json: None,
+                updated_at_ms: now_ms,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Resolves an existing [`MediaItem`] by `(plugin_id, role, provider_item_id)`.
+    pub fn find_by_provider_ref(
+        &self,
+        plugin_id: &str,
+        role: RefRole,
+        provider_item_id: &str,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items m
+             INNER JOIN provider_refs r ON r.media_id = m.id
+             WHERE r.plugin_id = ?1 AND r.role = ?2 AND r.provider_item_id = ?3",
+            params![plugin_id, role.as_str(), provider_item_id],
+            row_to_media_item,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    /// Lists all [`ProviderRef`]s attached to `media_id` (user-pinned refs first).
+    pub fn refs_for_media(&self, media_id: &MediaId) -> Result<Vec<ProviderRef>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
+             FROM provider_refs
+             WHERE media_id = ?1
+             ORDER BY pinned_by_user DESC, updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![media_id.as_str()], row_to_provider_ref)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Sets or clears the liked flag on a [`MediaItem`].
+    pub fn set_liked(
+        &self,
+        media_id: &MediaId,
+        liked: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        let liked_at = if liked { Some(now_ms) } else { None };
+        let updated = conn.execute(
+            "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![i64::from(liked), liked_at, now_ms, media_id.as_str()],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Lists liked items for a universe ordered by most recently liked.
+    pub fn list_liked(
+        &self,
+        universe: Universe,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items
+             WHERE universe = ?1 AND liked = 1
+             ORDER BY liked_at_ms DESC, updated_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![universe.as_str(), limit as i64], row_to_media_item)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Creates or updates a user collection (playlist, album, series, reading list, watched folder).
+    pub fn upsert_collection(&self, collection: &Collection) -> Result<(), CoreError> {
+        let conn = self.lock();
+        upsert_collection_conn(&conn, collection)
+    }
+
+    /// Appends a [`MediaId`] to a collection at the next position.
+    pub fn add_to_collection(
+        &self,
+        collection_id: &str,
+        media_id: &MediaId,
+        now_ms: i64,
+    ) -> Result<i64, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let next_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM collection_items WHERE collection_id = ?1",
+            params![collection_id],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![collection_id, media_id.as_str(), next_pos, now_ms],
+        )?;
+        tx.execute(
+            "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, collection_id],
+        )?;
+        tx.commit()?;
+        Ok(next_pos)
+    }
+
+    /// Removes the item at `position` from a collection.
+    pub fn remove_from_collection(
+        &self,
+        collection_id: &str,
+        position: i64,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND position = ?2",
+            params![collection_id, position],
+        )?;
+        if deleted > 0 {
+            tx.execute(
+                "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
+                params![now_ms, collection_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    /// Lists collections in a universe ordered by most recently updated.
+    pub fn list_collections(
+        &self,
+        universe: Universe,
+        kind: Option<CollectionKind>,
+    ) -> Result<Vec<Collection>, CoreError> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Some(k) = kind {
+            let mut stmt = conn.prepare(
+                "SELECT id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms
+                 FROM collections
+                 WHERE universe = ?1 AND kind = ?2
+                 ORDER BY updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![universe.as_str(), k.as_str()], row_to_collection)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms
+                 FROM collections
+                 WHERE universe = ?1
+                 ORDER BY updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![universe.as_str()], row_to_collection)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns ordered [`MediaItem`] entries inside a collection.
+    pub fn collection_items(&self, collection_id: &str) -> Result<Vec<MediaItem>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM collection_items ci
+             INNER JOIN media_items m ON m.id = ci.media_id
+             WHERE ci.collection_id = ?1
+             ORDER BY ci.position ASC",
+        )?;
+        let rows = stmt.query_map(params![collection_id], row_to_media_item)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Upserts playback resume progress for a [`MediaId`].
+    pub fn upsert_progress(&self, progress: &PlaybackProgress) -> Result<(), CoreError> {
+        let conn = self.lock();
+        upsert_progress_conn(&conn, progress)
+    }
+
+    /// Lists recently updated playback progress entries for a universe.
+    pub fn recent_progress(
+        &self,
+        universe: Universe,
+        limit: usize,
+    ) -> Result<Vec<(MediaItem, PlaybackProgress)>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms,
+                    p.position_ms, p.duration_ms, p.completed, p.updated_at_ms
+             FROM playback_progress p
+             INNER JOIN media_items m ON m.id = p.media_id
+             WHERE m.universe = ?1
+             ORDER BY p.updated_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![universe.as_str(), limit as i64], |r| {
+            let item = row_to_media_item(r)?;
+            let prog = PlaybackProgress {
+                media_id: item.id.clone(),
+                position_ms: r.get::<_, i64>(19)?.max(0) as u64,
+                duration_ms: r.get::<_, Option<i64>>(20)?.map(|v| v.max(0) as u64),
+                completed: r.get::<_, i64>(21)? != 0,
+                updated_at_ms: r.get(22)?,
+            };
+            Ok((item, prog))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Records a play history session.
+    pub fn record_play_history(
+        &self,
+        media_id: &MediaId,
+        started_at_ms: i64,
+        played_ms: u64,
+        completed: bool,
+    ) -> Result<i64, CoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO play_history (media_id, started_at_ms, played_ms, completed)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                media_id.as_str(),
+                started_at_ms,
+                played_ms as i64,
+                i64::from(completed)
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Lists recent play history entries for a universe.
+    pub fn recent_history(
+        &self,
+        universe: Universe,
+        limit: usize,
+    ) -> Result<Vec<(PlayHistoryEntry, MediaItem)>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms,
+                    h.id, h.started_at_ms, h.played_ms, h.completed
+             FROM play_history h
+             INNER JOIN media_items m ON m.id = h.media_id
+             WHERE m.universe = ?1
+             ORDER BY h.started_at_ms DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![universe.as_str(), limit as i64], |r| {
+            let item = row_to_media_item(r)?;
+            let entry = PlayHistoryEntry {
+                id: r.get(19)?,
+                media_id: item.id.clone(),
+                started_at_ms: r.get(20)?,
+                played_ms: r.get::<_, i64>(21)?.max(0) as u64,
+                completed: r.get::<_, i64>(22)? != 0,
+            };
+            Ok((entry, item))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Returns a random library pick (*Ta pioche*) for a universe.
+    pub fn random_pick(
+        &self,
+        universe: Universe,
+        kind: MediaKind,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items
+             WHERE universe = ?1 AND kind = ?2
+             ORDER BY RANDOM()
+             LIMIT 1",
+            params![universe.as_str(), kind.as_str()],
+            row_to_media_item,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    /// Inserts or updates a persistent download record.
+    pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), CoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO downloads (
+                id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(id) DO UPDATE SET
+                source_url = excluded.source_url,
+                local_path = excluded.local_path,
+                total_bytes = excluded.total_bytes,
+                downloaded_bytes = excluded.downloaded_bytes,
+                sha256 = excluded.sha256,
+                status = excluded.status,
+                error_code = excluded.error_code,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                record.id,
+                record.media_id.as_str(),
+                record.plugin_id,
+                record.provider_item_id,
+                record.source_url,
+                record.local_path,
+                record.total_bytes.map(|v| v as i64),
+                record.downloaded_bytes as i64,
+                record.sha256,
+                record.status.as_str(),
+                record.error_code,
+                record.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a download record by ID.
+    pub fn get_download(&self, download_id: &str) -> Result<Option<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                    total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+             FROM downloads WHERE id = ?1",
+            params![download_id],
+            row_to_download,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    /// Lists downloads ordered by most recently updated.
+    pub fn list_downloads(
+        &self,
+        status: Option<DownloadStatus>,
+    ) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Some(st) = status {
+            let mut stmt = conn.prepare(
+                "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                        total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+                 FROM downloads WHERE status = ?1 ORDER BY updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![st.as_str()], row_to_download)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                        total_bytes, downloaded_bytes, sha256, status, error_code, updated_at_ms
+                 FROM downloads ORDER BY updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map([], row_to_download)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Searches local library items using SQLite FTS5 prefix matching (safely sanitized).
+    pub fn search_fts(
+        &self,
+        raw_query: &str,
+        universe: Option<Universe>,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        let Some(fts_query) = sanitize_fts_query(raw_query) else {
+            return Ok(Vec::new());
+        };
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Some(u) = universe {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                        m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                        m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                        m.created_at_ms, m.updated_at_ms
+                 FROM media_items_fts f
+                 INNER JOIN media_items m ON m.rowid = f.rowid
+                 WHERE media_items_fts MATCH ?1 AND m.universe = ?2
+                 ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(
+                params![fts_query, u.as_str(), limit as i64],
+                row_to_media_item,
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                        m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                        m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                        m.created_at_ms, m.updated_at_ms
+                 FROM media_items_fts f
+                 INNER JOIN media_items m ON m.rowid = f.rowid
+                 WHERE media_items_fts MATCH ?1
+                 ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![fts_query, limit as i64], row_to_media_item)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Exports the full user library into a versioned JSON backup document.
+    pub fn export_backup_json(&self, now_ms: i64) -> Result<String, CoreError> {
+        let conn = self.lock();
+        let media_items = {
+            let mut stmt = conn.prepare(
+                "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                        track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                        explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+                 FROM media_items ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_media_item)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let provider_refs = {
+            let mut stmt = conn.prepare(
+                "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
+                 FROM provider_refs ORDER BY media_id ASC, role ASC, plugin_id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_provider_ref)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let collections = {
+            let mut stmt = conn.prepare(
+                "SELECT id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms
+                 FROM collections ORDER BY created_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], row_to_collection)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let collection_items = {
+            let mut stmt = conn.prepare(
+                "SELECT collection_id, media_id, position, added_at_ms
+                 FROM collection_items ORDER BY collection_id ASC, position ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(CollectionItem {
+                    collection_id: r.get(0)?,
+                    media_id: MediaId(r.get(1)?),
+                    position: r.get(2)?,
+                    added_at_ms: r.get(3)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let playback_progress = {
+            let mut stmt = conn.prepare(
+                "SELECT media_id, position_ms, duration_ms, completed, updated_at_ms
+                 FROM playback_progress ORDER BY media_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PlaybackProgress {
+                    media_id: MediaId(r.get(0)?),
+                    position_ms: r.get::<_, i64>(1)?.max(0) as u64,
+                    duration_ms: r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64),
+                    completed: r.get::<_, i64>(3)? != 0,
+                    updated_at_ms: r.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let play_history = {
+            let mut stmt = conn.prepare(
+                "SELECT id, media_id, started_at_ms, played_ms, completed
+                 FROM play_history ORDER BY started_at_ms ASC, id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(PlayHistoryEntry {
+                    id: r.get(0)?,
+                    media_id: MediaId(r.get(1)?),
+                    started_at_ms: r.get(2)?,
+                    played_ms: r.get::<_, i64>(3)?.max(0) as u64,
+                    completed: r.get::<_, i64>(4)? != 0,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let doc = BackupDocument {
+            schema_version: BACKUP_SCHEMA_VERSION,
+            exported_at_ms: now_ms,
+            media_items,
+            provider_refs,
+            collections,
+            collection_items,
+            playback_progress,
+            play_history,
+        };
+        serde_json::to_string_pretty(&doc).map_err(|e| CoreError::BackupFormat(e.to_string()))
+    }
+
+    /// Atomically imports a JSON backup document (idempotent upsert inside a single transaction).
+    pub fn import_backup_json(&self, json: &str) -> Result<BackupImportStats, CoreError> {
+        let doc: BackupDocument =
+            serde_json::from_str(json).map_err(|e| CoreError::BackupFormat(e.to_string()))?;
+        if doc.schema_version != BACKUP_SCHEMA_VERSION {
+            return Err(CoreError::BackupFormat(format!(
+                "unsupported backup schemaVersion {}",
+                doc.schema_version
+            )));
+        }
+
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        for item in &doc.media_items {
+            upsert_media_item_conn(&tx, item)?;
+        }
+        for pref in &doc.provider_refs {
+            attach_provider_ref_conn(&tx, pref)?;
+        }
+        for col in &doc.collections {
+            upsert_collection_conn(&tx, col)?;
+        }
+        for ci in &doc.collection_items {
+            tx.execute(
+                "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(collection_id, position) DO UPDATE SET
+                    media_id = excluded.media_id,
+                    added_at_ms = excluded.added_at_ms",
+                params![
+                    ci.collection_id,
+                    ci.media_id.as_str(),
+                    ci.position,
+                    ci.added_at_ms
+                ],
+            )?;
+        }
+        for prog in &doc.playback_progress {
+            upsert_progress_conn(&tx, prog)?;
+        }
+        for h in &doc.play_history {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM play_history
+                    WHERE media_id = ?1 AND started_at_ms = ?2 AND played_ms = ?3
+                )",
+                params![h.media_id.as_str(), h.started_at_ms, h.played_ms as i64],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute(
+                    "INSERT INTO play_history (media_id, started_at_ms, played_ms, completed)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        h.media_id.as_str(),
+                        h.started_at_ms,
+                        h.played_ms as i64,
+                        i64::from(h.completed)
+                    ],
+                )?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(BackupImportStats {
+            media_items: doc.media_items.len(),
+            provider_refs: doc.provider_refs.len(),
+            collections: doc.collections.len(),
+            collection_items: doc.collection_items.len(),
+            playback_progress: doc.playback_progress.len(),
+            play_history: doc.play_history.len(),
+        })
+    }
+}
+
+fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), CoreError> {
+    let artists_json = serde_json::to_string(&item.artists)
+        .map_err(|e| CoreError::Storage(format!("serialize artists failed: {e}")))?;
+    let artist_text = item.artists.join(" ");
+    conn.execute(
+        "INSERT INTO media_items (
+            id, universe, kind, title, subtitle, artists_json, artist_text, album, album_id,
+            track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+            explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+         )
+         ON CONFLICT(id) DO UPDATE SET
+            universe = excluded.universe,
+            kind = excluded.kind,
+            title = excluded.title,
+            subtitle = excluded.subtitle,
+            artists_json = excluded.artists_json,
+            artist_text = excluded.artist_text,
+            album = excluded.album,
+            album_id = excluded.album_id,
+            track_number = excluded.track_number,
+            disc_number = excluded.disc_number,
+            duration_ms = excluded.duration_ms,
+            isrc = COALESCE(excluded.isrc, media_items.isrc),
+            artwork_url = COALESCE(excluded.artwork_url, media_items.artwork_url),
+            artwork_plugin_id = COALESCE(excluded.artwork_plugin_id, media_items.artwork_plugin_id),
+            explicit = excluded.explicit,
+            liked = CASE WHEN excluded.liked = 1 THEN 1 ELSE media_items.liked END,
+            liked_at_ms = COALESCE(excluded.liked_at_ms, media_items.liked_at_ms),
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            item.id.as_str(),
+            item.universe.as_str(),
+            item.kind.as_str(),
+            item.title,
+            item.subtitle,
+            artists_json,
+            artist_text,
+            item.album,
+            item.album_id,
+            item.track_number.map(i64::from),
+            item.disc_number.map(i64::from),
+            item.duration_ms.map(|v| v as i64),
+            item.isrc,
+            item.artwork_url,
+            item.artwork_plugin_id,
+            i64::from(item.explicit),
+            i64::from(item.liked),
+            item.liked_at_ms,
+            item.created_at_ms,
+            item.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn attach_provider_ref_conn(conn: &Connection, pref: &ProviderRef) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO provider_refs (
+            media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(plugin_id, role, provider_item_id) DO UPDATE SET
+            media_id = excluded.media_id,
+            pinned_by_user = excluded.pinned_by_user,
+            extra_json = COALESCE(excluded.extra_json, provider_refs.extra_json),
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            pref.media_id.as_str(),
+            pref.plugin_id,
+            pref.role.as_str(),
+            pref.provider_item_id,
+            i64::from(pref.pinned_by_user),
+            pref.extra_json,
+            pref.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_collection_conn(conn: &Connection, col: &Collection) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO collections (
+            id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(id) DO UPDATE SET
+            universe = excluded.universe,
+            kind = excluded.kind,
+            title = excluded.title,
+            description = excluded.description,
+            artwork_url = excluded.artwork_url,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            col.id,
+            col.universe.as_str(),
+            col.kind.as_str(),
+            col.title,
+            col.description,
+            col.artwork_url,
+            col.created_at_ms,
+            col.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_progress_conn(conn: &Connection, progress: &PlaybackProgress) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO playback_progress (media_id, position_ms, duration_ms, completed, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(media_id) DO UPDATE SET
+            position_ms = excluded.position_ms,
+            duration_ms = COALESCE(excluded.duration_ms, playback_progress.duration_ms),
+            completed = excluded.completed,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            progress.media_id.as_str(),
+            progress.position_ms as i64,
+            progress.duration_ms.map(|v| v as i64),
+            i64::from(progress.completed),
+            progress.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+fn sanitize_fts_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\"*"))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+fn row_to_media_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
+    let universe_raw: String = r.get(1)?;
+    let kind_raw: String = r.get(2)?;
+    let artists_json: String = r.get(5)?;
+    let artists: Vec<String> = serde_json::from_str(&artists_json).unwrap_or_default();
+    Ok(MediaItem {
+        id: MediaId(r.get(0)?),
+        universe: Universe::parse(&universe_raw).unwrap_or(Universe::Music),
+        kind: MediaKind::parse(&kind_raw).unwrap_or(MediaKind::Track),
+        title: r.get(3)?,
+        subtitle: r.get(4)?,
+        artists,
+        album: r.get(6)?,
+        album_id: r.get(7)?,
+        track_number: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+        disc_number: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
+        duration_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
+        isrc: r.get(11)?,
+        artwork_url: r.get(12)?,
+        artwork_plugin_id: r.get(13)?,
+        explicit: r.get::<_, i64>(14)? != 0,
+        liked: r.get::<_, i64>(15)? != 0,
+        liked_at_ms: r.get(16)?,
+        created_at_ms: r.get(17)?,
+        updated_at_ms: r.get(18)?,
+    })
+}
+
+fn row_to_provider_ref(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProviderRef> {
+    let role_raw: String = r.get(2)?;
+    Ok(ProviderRef {
+        media_id: MediaId(r.get(0)?),
+        plugin_id: r.get(1)?,
+        role: RefRole::parse(&role_raw).unwrap_or(RefRole::Catalog),
+        provider_item_id: r.get(3)?,
+        pinned_by_user: r.get::<_, i64>(4)? != 0,
+        extra_json: r.get(5)?,
+        updated_at_ms: r.get(6)?,
+    })
+}
+
+fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
+    let universe_raw: String = r.get(1)?;
+    let kind_raw: String = r.get(2)?;
+    Ok(Collection {
+        id: r.get(0)?,
+        universe: Universe::parse(&universe_raw).unwrap_or(Universe::Music),
+        kind: CollectionKind::parse(&kind_raw).unwrap_or(CollectionKind::Playlist),
+        title: r.get(3)?,
+        description: r.get(4)?,
+        artwork_url: r.get(5)?,
+        created_at_ms: r.get(6)?,
+        updated_at_ms: r.get(7)?,
+    })
+}
+
+fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
+    let status_raw: String = r.get(9)?;
+    Ok(DownloadRecord {
+        id: r.get(0)?,
+        media_id: MediaId(r.get(1)?),
+        plugin_id: r.get(2)?,
+        provider_item_id: r.get(3)?,
+        source_url: r.get(4)?,
+        local_path: r.get(5)?,
+        total_bytes: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+        downloaded_bytes: r.get::<_, i64>(7)?.max(0) as u64,
+        sha256: r.get(8)?,
+        status: DownloadStatus::parse(&status_raw).unwrap_or(DownloadStatus::Failed),
+        error_code: r.get(10)?,
+        updated_at_ms: r.get(11)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(title: &str, artist: &str, universe: Universe, kind: MediaKind) -> MediaItem {
+        MediaItem {
+            id: MediaId::new(),
+            universe,
+            kind,
+            title: title.into(),
+            subtitle: None,
+            artists: vec![artist.into()],
+            album: Some("Discovery".into()),
+            album_id: None,
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: Some(240_000),
+            isrc: Some("FR1234567890".into()),
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        }
+    }
+
+    #[test]
+    fn three_universe_crud_fts5_and_backup_restore_roundtrip() {
+        let store = LibraryStore::open_in_memory().expect("in-memory db");
+
+        let song = sample_track(
+            "Instant Crush",
+            "Daft Punk",
+            Universe::Music,
+            MediaKind::Track,
+        );
+        let movie = sample_track(
+            "Spirited Away",
+            "Hayao Miyazaki",
+            Universe::Video,
+            MediaKind::Movie,
+        );
+        let book = sample_track("Dune", "Frank Herbert", Universe::Books, MediaKind::Book);
+
+        store.upsert_media_item(&song).unwrap();
+        store.upsert_media_item(&movie).unwrap();
+        store.upsert_media_item(&book).unwrap();
+
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: song.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Catalog,
+                provider_item_id: "ytm-1".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 1_100,
+            })
+            .unwrap();
+        store
+            .set_playback_override(&song.id, "org.vehicoule.ytm", "ytm-pinned", 1_200)
+            .unwrap();
+
+        let found = store
+            .find_by_provider_ref("org.vehicoule.ytm", RefRole::Playback, "ytm-pinned")
+            .unwrap()
+            .expect("found by playback ref");
+        assert_eq!(found.id, song.id);
+        let refs = store.refs_for_media(&song.id).unwrap();
+        assert!(refs[0].pinned_by_user);
+
+        // FTS5 search with punctuation sanitization & universe scoping.
+        let hits = store
+            .search_fts("Daft: (Instant)!", Some(Universe::Music), 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, song.id);
+        assert!(
+            store
+                .search_fts("Spirited", Some(Universe::Music), 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .search_fts("Spirited", Some(Universe::Video), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Likes, collections, progress, history.
+        store.set_liked(&song.id, true, 1_300).unwrap();
+        assert_eq!(store.list_liked(Universe::Music, 10).unwrap().len(), 1);
+
+        let col = Collection {
+            id: "pl-1".into(),
+            universe: Universe::Music,
+            kind: CollectionKind::Playlist,
+            title: "Night Drive".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 1_400,
+            updated_at_ms: 1_400,
+        };
+        store.upsert_collection(&col).unwrap();
+        store.add_to_collection(&col.id, &song.id, 1_450).unwrap();
+        assert_eq!(store.collection_items(&col.id).unwrap().len(), 1);
+
+        store
+            .upsert_progress(&PlaybackProgress {
+                media_id: book.id.clone(),
+                position_ms: 42_000,
+                duration_ms: Some(100_000),
+                completed: false,
+                updated_at_ms: 1_500,
+            })
+            .unwrap();
+        store
+            .record_play_history(&song.id, 1_600, 120_000, false)
+            .unwrap();
+
+        // Export JSON backup and restore into a brand new database twice (idempotent).
+        let backup_json = store.export_backup_json(2_000).unwrap();
+        let restored = LibraryStore::open_in_memory().unwrap();
+        let stats1 = restored.import_backup_json(&backup_json).unwrap();
+        let stats2 = restored.import_backup_json(&backup_json).unwrap();
+        assert_eq!(stats1.media_items, 3);
+        assert_eq!(stats1, stats2);
+        assert_eq!(restored.list_liked(Universe::Music, 10).unwrap().len(), 1);
+        assert_eq!(restored.collection_items(&col.id).unwrap().len(), 1);
+        assert_eq!(
+            restored.recent_progress(Universe::Books, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            restored.recent_history(Universe::Music, 10).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            restored
+                .search_fts("Frank Herbert", Some(Universe::Books), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
