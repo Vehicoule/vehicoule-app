@@ -331,6 +331,8 @@ fn open_part_and_hash_prefix(
     Ok((file, hasher))
 }
 
+const MAX_DOWNLOAD_FILE_NAME_LEN: usize = 200;
+
 fn sanitize_file_name(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -343,10 +345,10 @@ fn sanitize_file_name(raw: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim_start_matches(['.', '_']);
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    if trimmed.is_empty() {
         "download.bin".to_string()
     } else {
-        trimmed.to_string()
+        trimmed.chars().take(MAX_DOWNLOAD_FILE_NAME_LEN).collect()
     }
 }
 
@@ -555,7 +557,10 @@ mod tests {
                 !safe.starts_with(".."),
                 "sanitized name '{safe}' must not start with '..'"
             );
+            assert!(safe.len() <= MAX_DOWNLOAD_FILE_NAME_LEN);
         }
+        let overlong = sanitize_file_name(&"a".repeat(300));
+        assert_eq!(overlong.len(), MAX_DOWNLOAD_FILE_NAME_LEN);
     }
 
     #[tokio::test]
@@ -610,8 +615,6 @@ mod tests {
         });
 
         first_chunk_sent.notified().await;
-        // Wait briefly so the first chunk is read and active map is guaranteed populated.
-        tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(mgr.cancel("dl-cancel"));
         release_server.notify_one();
 

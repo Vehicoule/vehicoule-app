@@ -2171,10 +2171,12 @@ name = "vehicoule-ffi"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
  "time",
  "tokio",
  "uniffi",
+ "uuid",
  "vehicoule-contract",
  "vehicoule-core",
  "vehicoule-egress",

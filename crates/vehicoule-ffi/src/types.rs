@@ -6,8 +6,8 @@ use vehicoule_contract::{CatalogItemRef, CatalogShelf, TrackCandidate};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeSnapshot, LibrarySnapshot, MediaId, MediaItem, MediaKind,
-    PlayHistoryEntry, PlaybackProgress, PlaybackSource, PlaybackState, PlayerSnapshot,
-    PlayheadSnapshot, QueueEntry, QueueSnapshot, RepeatMode, UnifiedSearchResults, Universe,
+    PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot,
+    QueueEntry, QueueSnapshot, RepeatMode, UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -744,6 +744,47 @@ impl From<LibrarySnapshot> for FfiLibrarySnapshot {
     }
 }
 
+/// Typed player error variant exposed on [`FfiPlayerSnapshot`] so UI localizes cleanly
+/// without receiving raw English `Display` strings (`AGENTS.md` §4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPlayerError {
+    NoActiveProvider,
+    NoMatch,
+    Revoked,
+    Offline,
+    UpstreamTimeout,
+    PolicyDenied,
+    HttpStatus { status: u16 },
+    Playback,
+    Storage,
+    Io,
+    Plugin,
+}
+
+impl From<CoreError> for FfiPlayerError {
+    fn from(err: CoreError) -> Self {
+        match err {
+            CoreError::NoActiveProvider => Self::NoActiveProvider,
+            CoreError::NoMatch => Self::NoMatch,
+            CoreError::Revoked => Self::Revoked,
+            CoreError::Egress(EgressError::Revoked) => Self::Revoked,
+            CoreError::Egress(EgressError::Offline(_)) => Self::Offline,
+            CoreError::Egress(EgressError::UpstreamTimeout(_) | EgressError::DeadlineExceeded) => {
+                Self::UpstreamTimeout
+            }
+            CoreError::Egress(EgressError::PolicyDenied(_) | EgressError::TooManyRedirects) => {
+                Self::PolicyDenied
+            }
+            CoreError::Egress(EgressError::HttpStatus(status)) => Self::HttpStatus { status },
+            CoreError::Egress(_) => Self::Playback,
+            CoreError::Playback(_) | CoreError::DownloadCancelled => Self::Playback,
+            CoreError::Storage(_) | CoreError::BackupFormat(_) => Self::Storage,
+            CoreError::Io(_) | CoreError::NotFound(_) | CoreError::InvalidInput(_) => Self::Io,
+            CoreError::Provider(_) => Self::Plugin,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiPlayerSnapshot {
     pub current_item: Option<FfiMediaItem>,
@@ -752,7 +793,7 @@ pub struct FfiPlayerSnapshot {
     pub shuffle: bool,
     pub volume: f32,
     pub accent: FfiAccentSeed,
-    pub last_error: Option<String>,
+    pub last_error: Option<FfiPlayerError>,
     pub version: u64,
 }
 
@@ -765,7 +806,7 @@ impl From<PlayerSnapshot> for FfiPlayerSnapshot {
             shuffle: s.shuffle,
             volume: s.volume,
             accent: s.accent.into(),
-            last_error: s.last_error.map(|e| e.to_string()),
+            last_error: s.last_error.map(Into::into),
             version: s.version,
         }
     }
@@ -847,11 +888,13 @@ impl From<FfiPlayheadSnapshot> for PlayheadSnapshot {
 }
 
 /// Policy-enforced playback source handed to Android Media3 (`VehicouleDataSource`).
+/// Remote streams carry an opaque host-minted `stream_token` (never a raw URL) so players
+/// can only open bytes through `VehicouleHost::open_playback_stream` (`docs/PLAN.md` §4.4).
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiPlaybackSource {
     RemoteStream {
+        stream_token: String,
         plugin_id: String,
-        url: String,
         mime: String,
         content_length: Option<u64>,
     },
@@ -860,26 +903,16 @@ pub enum FfiPlaybackSource {
     },
 }
 
-impl From<PlaybackSource> for FfiPlaybackSource {
-    fn from(src: PlaybackSource) -> Self {
-        match src {
-            PlaybackSource::RemoteStream {
-                plugin_id,
-                url,
-                mime,
-                content_length,
-                ..
-            } => Self::RemoteStream {
-                plugin_id,
-                url,
-                mime,
-                content_length,
-            },
-            PlaybackSource::LocalFile { path, .. } => Self::LocalFile {
-                path: path.to_string_lossy().to_string(),
-            },
-        }
-    }
+/// Input parameters for starting or resuming an offline download over `vehicoule-egress`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiDownloadParams {
+    pub download_id: String,
+    pub media_id: String,
+    pub plugin_id: String,
+    pub provider_item_id: String,
+    pub source_url: String,
+    pub file_name: String,
+    pub expected_identity: Option<StreamIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -980,8 +1013,10 @@ pub struct FfiCatalogCollectionPage {
     pub provider_id: String,
     pub title: String,
     pub subtitle: Option<String>,
+    pub year: Option<u32>,
     pub artwork_url: Option<String>,
     pub description: Option<String>,
     pub tracks: Vec<FfiMediaItem>,
+    pub shelves: Vec<FfiCatalogShelf>,
     pub continuation: Option<String>,
 }

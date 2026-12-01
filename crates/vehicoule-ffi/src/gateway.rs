@@ -153,9 +153,7 @@ impl ProviderGateway for PluginRuntimeGateway {
     }
 
     fn egress_for(&self, plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
-        let egress = self.plugins.egress_for(plugin_id)?;
-        let grant = self.plugins.grant_for(plugin_id)?;
-        Some((egress, grant))
+        self.plugins.egress_and_grant_for(plugin_id)
     }
 }
 

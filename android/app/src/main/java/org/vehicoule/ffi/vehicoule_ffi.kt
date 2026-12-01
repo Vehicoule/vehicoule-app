@@ -815,6 +815,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_player_bridge(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_export_backup_json(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_artwork(
@@ -828,6 +830,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_library_snapshot(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_plugin_stream(
     ): Int
@@ -981,6 +985,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_player_bridge(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_media(`ptr`: Long,`params`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_export_backup_json(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_artwork(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`applyToPlayerAccent`: Byte,uniffi_out_err: Pointer, 
@@ -995,6 +1001,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_plugin_stream(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_clear_queue(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1224,13 +1232,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_collection_items() and 0xFFFF) != 44798) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin() and 0xFFFF) != 41523) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin() and 0xFFFF) != 39434) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_delete_media_item() and 0xFFFF) != 7784) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_player_bridge() and 0xFFFF) != 37611) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media() and 0xFFFF) != 19434) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_export_backup_json() and 0xFFFF) != 63083) {
@@ -1252,6 +1263,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads() and 0xFFFF) != 61024) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream() and 0xFFFF) != 58661) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_plugin_stream() and 0xFFFF) != 21070) {
@@ -1356,7 +1370,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_media_item() and 0xFFFF) != 10004) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin() and 0xFFFF) != 40393) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin() and 0xFFFF) != 64590) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_version() and 0xFFFF) != 61669) {
@@ -1365,7 +1379,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_new() and 0xFFFF) != 54692) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open() and 0xFFFF) != 22658) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open() and 0xFFFF) != 20947) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load() and 0xFFFF) != 57839) {
@@ -2259,7 +2273,7 @@ public object FfiConverterTypeEgressStreamHandle: FfiConverter<EgressStreamHandl
 
 /**
  * Narrow UniFFI host object owning the Tokio runtime, `wasmi` plugin runtime,
- * `vehicoule-core` domain services, and base policy-enforcing egress client.
+ * `vehicoule-core` domain services, and crash-safe `TrustState` persistence.
  */
 public interface VehicouleHostInterface {
     
@@ -2281,13 +2295,19 @@ public interface VehicouleHostInterface {
     
     /**
      * Deactivates a plugin, immediately retires its grant (aborting all active streams),
-     * and evicts its cached stream URLs from `PlaybackCoordinator`.
+     * invalidates its registered playback tokens, and evicts its cached stream URLs.
      */
     fun `deactivatePlugin`(`pluginId`: kotlin.String)
     
     fun `deleteMediaItem`(`mediaId`: kotlin.String): kotlin.Boolean
     
     fun `detachPlayerBridge`()
+    
+    /**
+     * Starts or resumes a verifiable, cancellable offline download strictly through
+     * the active plugin's allowlisted `EgressClient` + revocable `GrantToken`.
+     */
+    fun `downloadMedia`(`params`: FfiDownloadParams): FfiDownloadRecord
     
     fun `exportBackupJson`(`nowMs`: kotlin.Long): kotlin.String
     
@@ -2306,6 +2326,12 @@ public interface VehicouleHostInterface {
     fun `librarySnapshot`(): FfiLibrarySnapshot
     
     fun `listDownloads`(`universe`: FfiUniverse?, `status`: FfiDownloadStatus?): List<FfiDownloadRecord>
+    
+    /**
+     * Opens a revocable Range stream from an opaque `stream_token` emitted by
+     * `PlatformPlayerBridge::on_load`, keeping raw stream URLs out of platform players.
+     */
+    fun `openPlaybackStream`(`streamToken`: kotlin.String, `offset`: kotlin.ULong, `expectedIdentity`: StreamIdentity?, `timeoutMs`: kotlin.ULong): EgressStreamHandle
     
     /**
      * Opens a revocable Range stream through an active plugin's allowlisted `EgressClient`.
@@ -2382,8 +2408,8 @@ public interface VehicouleHostInterface {
     fun `upsertMediaItem`(`item`: FfiMediaItem)
     
     /**
-     * Verifies a signed catalog (`vehicoule-trust`) and activates a single Wasm plugin
-     * (`wasmi 2.0.4` preflight + network-denied manifest bootstrap).
+     * Verifies a signed catalog (`vehicoule-trust` with monotonic anti-rollback `TrustState`)
+     * and activates a single Wasm plugin (`wasmi 2.0.4` preflight + network-denied manifest).
      */
     fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary
     
@@ -2397,7 +2423,7 @@ public interface VehicouleHostInterface {
 
 /**
  * Narrow UniFFI host object owning the Tokio runtime, `wasmi` plugin runtime,
- * `vehicoule-core` domain services, and base policy-enforcing egress client.
+ * `vehicoule-core` domain services, and crash-safe `TrustState` persistence.
  */
 open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 {
@@ -2647,7 +2673,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
     /**
      * Deactivates a plugin, immediately retires its grant (aborting all active streams),
-     * and evicts its cached stream URLs from `PlaybackCoordinator`.
+     * invalidates its registered playback tokens, and evicts its cached stream URLs.
      */override fun `deactivatePlugin`(`pluginId`: kotlin.String)
         = 
     callWithHandle {
@@ -2686,6 +2712,25 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Starts or resumes a verifiable, cancellable offline download strictly through
+     * the active plugin's allowlisted `EgressClient` + revocable `GrantToken`.
+     */
+    @Throws(FfiException::class)override fun `downloadMedia`(`params`: FfiDownloadParams): FfiDownloadRecord {
+            return FfiConverterTypeFfiDownloadRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_media(
+        it,
+        
+        FfiConverterTypeFfiDownloadParams.lower(`params`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -2790,6 +2835,28 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterOptionalTypeFfiUniverse.lower(`universe`),
         FfiConverterOptionalTypeFfiDownloadStatus.lower(`status`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Opens a revocable Range stream from an opaque `stream_token` emitted by
+     * `PlatformPlayerBridge::on_load`, keeping raw stream URLs out of platform players.
+     */
+    @Throws(FfiException::class)override fun `openPlaybackStream`(`streamToken`: kotlin.String, `offset`: kotlin.ULong, `expectedIdentity`: StreamIdentity?, `timeoutMs`: kotlin.ULong): EgressStreamHandle {
+            return FfiConverterTypeEgressStreamHandle.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(
+        it,
+        
+        FfiConverterString.lower(`streamToken`),
+        FfiConverterULong.lower(`offset`),
+        FfiConverterOptionalTypeStreamIdentity.lower(`expectedIdentity`),
+        FfiConverterULong.lower(`timeoutMs`),_status)
 }
     }
     )
@@ -3285,8 +3352,8 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 
     
     /**
-     * Verifies a signed catalog (`vehicoule-trust`) and activates a single Wasm plugin
-     * (`wasmi 2.0.4` preflight + network-denied manifest bootstrap).
+     * Verifies a signed catalog (`vehicoule-trust` with monotonic anti-rollback `TrustState`)
+     * and activates a single Wasm plugin (`wasmi 2.0.4` preflight + network-denied manifest).
      */
     @Throws(FfiException::class)override fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary {
             return FfiConverterTypePluginSummary.lift(
@@ -3332,8 +3399,8 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     companion object {
         
     /**
-     * Initializes a persistent Rust host runtime rooted at `data_dir` (SQLite + downloads)
-     * and `cache_dir` (64 MiB LRU artwork cache).
+     * Initializes a persistent Rust host runtime rooted at `data_dir` (SQLite + downloads +
+     * crash-safe `TrustState`) and `cache_dir` (64 MiB LRU artwork cache).
      */
     @Throws(FfiException::class) fun `open`(`dataDir`: kotlin.String, `cacheDir`: kotlin.String): VehicouleHost {
             return FfiConverterTypeVehicouleHost.lift(
@@ -3538,11 +3605,15 @@ data class FfiCatalogCollectionPage (
     , 
     var `subtitle`: kotlin.String?
     , 
+    var `year`: kotlin.UInt?
+    , 
     var `artworkUrl`: kotlin.String?
     , 
     var `description`: kotlin.String?
     , 
     var `tracks`: List<FfiMediaItem>
+    , 
+    var `shelves`: List<FfiCatalogShelf>
     , 
     var `continuation`: kotlin.String?
     
@@ -3564,9 +3635,11 @@ public object FfiConverterTypeFfiCatalogCollectionPage: FfiConverterRustBuffer<F
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterSequenceTypeFfiMediaItem.read(buf),
+            FfiConverterSequenceTypeFfiCatalogShelf.read(buf),
             FfiConverterOptionalString.read(buf),
         )
     }
@@ -3575,9 +3648,11 @@ public object FfiConverterTypeFfiCatalogCollectionPage: FfiConverterRustBuffer<F
             FfiConverterString.allocationSize(value.`providerId`) +
             FfiConverterString.allocationSize(value.`title`) +
             FfiConverterOptionalString.allocationSize(value.`subtitle`) +
+            FfiConverterOptionalUInt.allocationSize(value.`year`) +
             FfiConverterOptionalString.allocationSize(value.`artworkUrl`) +
             FfiConverterOptionalString.allocationSize(value.`description`) +
             FfiConverterSequenceTypeFfiMediaItem.allocationSize(value.`tracks`) +
+            FfiConverterSequenceTypeFfiCatalogShelf.allocationSize(value.`shelves`) +
             FfiConverterOptionalString.allocationSize(value.`continuation`)
     )
 
@@ -3585,9 +3660,11 @@ public object FfiConverterTypeFfiCatalogCollectionPage: FfiConverterRustBuffer<F
             FfiConverterString.write(value.`providerId`, buf)
             FfiConverterString.write(value.`title`, buf)
             FfiConverterOptionalString.write(value.`subtitle`, buf)
+            FfiConverterOptionalUInt.write(value.`year`, buf)
             FfiConverterOptionalString.write(value.`artworkUrl`, buf)
             FfiConverterOptionalString.write(value.`description`, buf)
             FfiConverterSequenceTypeFfiMediaItem.write(value.`tracks`, buf)
+            FfiConverterSequenceTypeFfiCatalogShelf.write(value.`shelves`, buf)
             FfiConverterOptionalString.write(value.`continuation`, buf)
     }
 }
@@ -3806,6 +3883,72 @@ public object FfiConverterTypeFfiCollection: FfiConverterRustBuffer<FfiCollectio
             FfiConverterOptionalString.write(value.`artworkUrl`, buf)
             FfiConverterLong.write(value.`createdAtMs`, buf)
             FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
+/**
+ * Input parameters for starting or resuming an offline download over `vehicoule-egress`.
+ */
+data class FfiDownloadParams (
+    var `downloadId`: kotlin.String
+    , 
+    var `mediaId`: kotlin.String
+    , 
+    var `pluginId`: kotlin.String
+    , 
+    var `providerItemId`: kotlin.String
+    , 
+    var `sourceUrl`: kotlin.String
+    , 
+    var `fileName`: kotlin.String
+    , 
+    var `expectedIdentity`: StreamIdentity?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiDownloadParams: FfiConverterRustBuffer<FfiDownloadParams> {
+    override fun read(buf: ByteBuffer): FfiDownloadParams {
+        return FfiDownloadParams(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalTypeStreamIdentity.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiDownloadParams) = (
+            FfiConverterString.allocationSize(value.`downloadId`) +
+            FfiConverterString.allocationSize(value.`mediaId`) +
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`providerItemId`) +
+            FfiConverterString.allocationSize(value.`sourceUrl`) +
+            FfiConverterString.allocationSize(value.`fileName`) +
+            FfiConverterOptionalTypeStreamIdentity.allocationSize(value.`expectedIdentity`)
+    )
+
+    override fun write(value: FfiDownloadParams, buf: ByteBuffer) {
+            FfiConverterString.write(value.`downloadId`, buf)
+            FfiConverterString.write(value.`mediaId`, buf)
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`providerItemId`, buf)
+            FfiConverterString.write(value.`sourceUrl`, buf)
+            FfiConverterString.write(value.`fileName`, buf)
+            FfiConverterOptionalTypeStreamIdentity.write(value.`expectedIdentity`, buf)
     }
 }
 
@@ -4401,7 +4544,7 @@ data class FfiPlayerSnapshot (
     , 
     var `accent`: FfiAccentSeed
     , 
-    var `lastError`: kotlin.String?
+    var `lastError`: FfiPlayerError?
     , 
     var `version`: kotlin.ULong
     
@@ -4426,7 +4569,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterBoolean.read(buf),
             FfiConverterFloat.read(buf),
             FfiConverterTypeFfiAccentSeed.read(buf),
-            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalTypeFfiPlayerError.read(buf),
             FfiConverterULong.read(buf),
         )
     }
@@ -4438,7 +4581,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterBoolean.allocationSize(value.`shuffle`) +
             FfiConverterFloat.allocationSize(value.`volume`) +
             FfiConverterTypeFfiAccentSeed.allocationSize(value.`accent`) +
-            FfiConverterOptionalString.allocationSize(value.`lastError`) +
+            FfiConverterOptionalTypeFfiPlayerError.allocationSize(value.`lastError`) +
             FfiConverterULong.allocationSize(value.`version`)
     )
 
@@ -4449,7 +4592,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterBoolean.write(value.`shuffle`, buf)
             FfiConverterFloat.write(value.`volume`, buf)
             FfiConverterTypeFfiAccentSeed.write(value.`accent`, buf)
-            FfiConverterOptionalString.write(value.`lastError`, buf)
+            FfiConverterOptionalTypeFfiPlayerError.write(value.`lastError`, buf)
             FfiConverterULong.write(value.`version`, buf)
     }
 }
@@ -5375,12 +5518,14 @@ public object FfiConverterTypeFfiMediaKind: FfiConverterRustBuffer<FfiMediaKind>
 
 /**
  * Policy-enforced playback source handed to Android Media3 (`VehicouleDataSource`).
+ * Remote streams carry an opaque host-minted `stream_token` (never a raw URL) so players
+ * can only open bytes through `VehicouleHost::open_playback_stream` (`docs/PLAN.md` §4.4).
  */
 sealed class FfiPlaybackSource {
     
     data class RemoteStream(
+        val `streamToken`: kotlin.String, 
         val `pluginId`: kotlin.String, 
-        val `url`: kotlin.String, 
         val `mime`: kotlin.String, 
         val `contentLength`: kotlin.ULong?) : FfiPlaybackSource()
         
@@ -5433,8 +5578,8 @@ public object FfiConverterTypeFfiPlaybackSource : FfiConverterRustBuffer<FfiPlay
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
+                + FfiConverterString.allocationSize(value.`streamToken`)
                 + FfiConverterString.allocationSize(value.`pluginId`)
-                + FfiConverterString.allocationSize(value.`url`)
                 + FfiConverterString.allocationSize(value.`mime`)
                 + FfiConverterOptionalULong.allocationSize(value.`contentLength`)
             )
@@ -5452,8 +5597,8 @@ public object FfiConverterTypeFfiPlaybackSource : FfiConverterRustBuffer<FfiPlay
         when(value) {
             is FfiPlaybackSource.RemoteStream -> {
                 buf.putInt(1)
+                FfiConverterString.write(value.`streamToken`, buf)
                 FfiConverterString.write(value.`pluginId`, buf)
-                FfiConverterString.write(value.`url`, buf)
                 FfiConverterString.write(value.`mime`, buf)
                 FfiConverterOptionalULong.write(value.`contentLength`, buf)
                 Unit
@@ -5590,6 +5735,209 @@ public object FfiConverterTypeFfiPlaybackState : FfiConverterRustBuffer<FfiPlayb
             is FfiPlaybackState.Error -> {
                 buf.putInt(6)
                 FfiConverterString.write(value.`detail`, buf)
+                Unit
+            }
+        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+/**
+ * Typed player error variant exposed on [`FfiPlayerSnapshot`] so UI localizes cleanly
+ * without receiving raw English `Display` strings (`AGENTS.md` §4).
+ */
+sealed class FfiPlayerError {
+    
+    object NoActiveProvider : FfiPlayerError()
+    
+    
+    object NoMatch : FfiPlayerError()
+    
+    
+    object Revoked : FfiPlayerError()
+    
+    
+    object Offline : FfiPlayerError()
+    
+    
+    object UpstreamTimeout : FfiPlayerError()
+    
+    
+    object PolicyDenied : FfiPlayerError()
+    
+    
+    data class HttpStatus(
+        val `status`: kotlin.UShort) : FfiPlayerError()
+        
+    {
+        
+
+        companion object
+    }
+    
+    object Playback : FfiPlayerError()
+    
+    
+    object Storage : FfiPlayerError()
+    
+    
+    object Io : FfiPlayerError()
+    
+    
+    object Plugin : FfiPlayerError()
+    
+    
+
+    
+
+    
+    
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPlayerError : FfiConverterRustBuffer<FfiPlayerError>{
+    override fun read(buf: ByteBuffer): FfiPlayerError {
+        return when(buf.getInt()) {
+            1 -> FfiPlayerError.NoActiveProvider
+            2 -> FfiPlayerError.NoMatch
+            3 -> FfiPlayerError.Revoked
+            4 -> FfiPlayerError.Offline
+            5 -> FfiPlayerError.UpstreamTimeout
+            6 -> FfiPlayerError.PolicyDenied
+            7 -> FfiPlayerError.HttpStatus(
+                FfiConverterUShort.read(buf),
+                )
+            8 -> FfiPlayerError.Playback
+            9 -> FfiPlayerError.Storage
+            10 -> FfiPlayerError.Io
+            11 -> FfiPlayerError.Plugin
+            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
+        }
+    }
+
+    override fun allocationSize(value: FfiPlayerError): ULong = when(value) {
+        is FfiPlayerError.NoActiveProvider -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.NoMatch -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.Revoked -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.Offline -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.UpstreamTimeout -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.PolicyDenied -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.HttpStatus -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterUShort.allocationSize(value.`status`)
+            )
+        }
+        is FfiPlayerError.Playback -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.Storage -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.Io -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.Plugin -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+    }
+
+    override fun write(value: FfiPlayerError, buf: ByteBuffer) {
+        when(value) {
+            is FfiPlayerError.NoActiveProvider -> {
+                buf.putInt(1)
+                Unit
+            }
+            is FfiPlayerError.NoMatch -> {
+                buf.putInt(2)
+                Unit
+            }
+            is FfiPlayerError.Revoked -> {
+                buf.putInt(3)
+                Unit
+            }
+            is FfiPlayerError.Offline -> {
+                buf.putInt(4)
+                Unit
+            }
+            is FfiPlayerError.UpstreamTimeout -> {
+                buf.putInt(5)
+                Unit
+            }
+            is FfiPlayerError.PolicyDenied -> {
+                buf.putInt(6)
+                Unit
+            }
+            is FfiPlayerError.HttpStatus -> {
+                buf.putInt(7)
+                FfiConverterUShort.write(value.`status`, buf)
+                Unit
+            }
+            is FfiPlayerError.Playback -> {
+                buf.putInt(8)
+                Unit
+            }
+            is FfiPlayerError.Storage -> {
+                buf.putInt(9)
+                Unit
+            }
+            is FfiPlayerError.Io -> {
+                buf.putInt(10)
+                Unit
+            }
+            is FfiPlayerError.Plugin -> {
+                buf.putInt(11)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -6089,6 +6437,38 @@ public object FfiConverterOptionalTypeFfiDownloadStatus: FfiConverterRustBuffer<
         } else {
             buf.put(1)
             FfiConverterTypeFfiDownloadStatus.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiPlayerError: FfiConverterRustBuffer<FfiPlayerError?> {
+    override fun read(buf: ByteBuffer): FfiPlayerError? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiPlayerError.read(buf)
+    }
+
+    override fun allocationSize(value: FfiPlayerError?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiPlayerError.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiPlayerError?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiPlayerError.write(value, buf)
         }
     }
 }
