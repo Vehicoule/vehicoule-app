@@ -2,7 +2,7 @@
 //! and foreign mobile bindings (Android Kotlin / future iOS Swift).
 
 use thiserror::Error;
-use vehicoule_contract::{CatalogItemRef, CatalogShelf, TrackCandidate};
+use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, TrackCandidate};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeSnapshot, LibrarySnapshot, MediaId, MediaItem, MediaKind,
@@ -11,7 +11,6 @@ use vehicoule_core::{
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
-use vehicoule_trust::VerifyError;
 
 /// Typed FFI errors mapped from trust, plugin-host, egress, and core failures (never UI prose).
 #[derive(Debug, Clone, PartialEq, Eq, Error, uniffi::Error)]
@@ -64,15 +63,6 @@ pub enum FfiError {
     Io { detail: String },
 }
 
-impl From<VerifyError> for FfiError {
-    fn from(err: VerifyError) -> Self {
-        Self::Trust {
-            code: err.code.to_string(),
-            detail: err.detail,
-        }
-    }
-}
-
 impl From<EgressError> for FfiError {
     fn from(err: EgressError) -> Self {
         match err {
@@ -100,6 +90,8 @@ impl From<HostError> for FfiError {
             HostError::Domain(e) => Self::Plugin {
                 detail: format!("{:?}: {}", e.code, e.message),
             },
+            HostError::Trust { code, detail } => Self::Trust { code, detail },
+            HostError::Io(detail) => Self::Io { detail },
             HostError::BadSignature(detail) => Self::BadSignature { detail },
             HostError::Preflight(detail) => Self::Preflight { detail },
             HostError::PolicyDenied(detail) => Self::PolicyDenied { detail },
@@ -343,14 +335,14 @@ impl From<RepeatMode> for FfiRepeatMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiPlaybackState {
     Idle,
     Loading,
     Buffering,
     Playing,
     Paused,
-    Error { detail: String },
+    Error,
 }
 
 impl From<FfiPlaybackState> for PlaybackState {
@@ -361,7 +353,7 @@ impl From<FfiPlaybackState> for PlaybackState {
             FfiPlaybackState::Buffering => Self::Buffering,
             FfiPlaybackState::Playing => Self::Playing,
             FfiPlaybackState::Paused => Self::Paused,
-            FfiPlaybackState::Error { detail } => Self::Error(detail),
+            FfiPlaybackState::Error => Self::Error,
         }
     }
 }
@@ -374,7 +366,7 @@ impl From<PlaybackState> for FfiPlaybackState {
             PlaybackState::Buffering => Self::Buffering,
             PlaybackState::Playing => Self::Playing,
             PlaybackState::Paused => Self::Paused,
-            PlaybackState::Error(detail) => Self::Error { detail },
+            PlaybackState::Error => Self::Error,
         }
     }
 }

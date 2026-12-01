@@ -18,7 +18,7 @@ use vehicoule_egress::{CallCancel, EgressError};
 use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::gateway::{ProviderDescriptor, ProviderGateway};
-use crate::model::{MediaId, MediaItem, MediaKind, ProviderRef, RefRole, Universe};
+use crate::model::{MediaId, MediaItem, MediaKind, Universe};
 
 /// Combined results from local FTS5 and active remote search / lyrics-search plugins.
 #[derive(Debug, Clone)]
@@ -269,7 +269,8 @@ impl CatalogService {
         Ok((out, tracks))
     }
 
-    /// Ingests a [`CatalogTrack`] into SQLite, reusing any existing [`MediaId`] for that provider.
+    /// Atomically ingests a [`CatalogTrack`] into SQLite inside a single `BEGIN IMMEDIATE`
+    /// transaction, reusing any existing [`MediaId`] for that provider.
     /// When `supports_resolve_stream` is true, attaches both `RefRole::Catalog` and
     /// `RefRole::Playback` so playback resolves directly with zero matching overhead.
     pub fn ingest_catalog_track(
@@ -280,23 +281,6 @@ impl CatalogService {
         fallback_artwork_url: Option<&str>,
         now_ms: i64,
     ) -> Result<MediaItem, CoreError> {
-        let existing = match self.store.find_by_provider_ref(
-            plugin_id,
-            RefRole::Catalog,
-            &track.provider_id,
-        )? {
-            Some(prev) => Some(prev),
-            None => {
-                self.store
-                    .find_by_provider_ref(plugin_id, RefRole::Playback, &track.provider_id)?
-            }
-        };
-
-        let (id, created_at_ms, liked, liked_at_ms) = match existing {
-            Some(prev) => (prev.id, prev.created_at_ms, prev.liked, prev.liked_at_ms),
-            None => (MediaId::new(), now_ms, false, None),
-        };
-
         let artwork_url = track
             .artwork_url
             .clone()
@@ -308,7 +292,7 @@ impl CatalogService {
             .unwrap_or(false);
 
         let item = MediaItem {
-            id: id.clone(),
+            id: MediaId::new(),
             universe: Universe::Music,
             kind: MediaKind::Track,
             title: track.title.clone(),
@@ -323,23 +307,21 @@ impl CatalogService {
             artwork_plugin_id: artwork_url.as_ref().map(|_| plugin_id.to_string()),
             artwork_url,
             explicit,
-            liked,
-            liked_at_ms,
-            created_at_ms,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        self.store.upsert_media_item(&item)?;
-        self.attach_catalog_and_optional_playback_refs(
-            &id,
+        self.store.ingest_provider_item(
             plugin_id,
             &track.provider_id,
             supports_resolve_stream,
-            now_ms,
-        )?;
-        Ok(item)
+            item,
+        )
     }
 
-    /// Ingests a [`SearchItem`] into SQLite with the same zero-matching rule for playable tracks.
+    /// Atomically ingests a [`SearchItem`] into SQLite with the same zero-matching rule for
+    /// playable tracks.
     pub fn ingest_search_item(
         &self,
         plugin_id: &str,
@@ -349,24 +331,6 @@ impl CatalogService {
         now_ms: i64,
     ) -> Result<MediaItem, CoreError> {
         let kind = MediaKind::parse(&search_item.kind).unwrap_or(MediaKind::Track);
-        let existing = match self.store.find_by_provider_ref(
-            plugin_id,
-            RefRole::Catalog,
-            &search_item.provider_id,
-        )? {
-            Some(prev) => Some(prev),
-            None => self.store.find_by_provider_ref(
-                plugin_id,
-                RefRole::Playback,
-                &search_item.provider_id,
-            )?,
-        };
-
-        let (id, created_at_ms, liked, liked_at_ms) = match existing {
-            Some(prev) => (prev.id, prev.created_at_ms, prev.liked, prev.liked_at_ms),
-            None => (MediaId::new(), now_ms, false, None),
-        };
-
         let explicit = search_item
             .edition_hints
             .as_ref()
@@ -374,7 +338,7 @@ impl CatalogService {
             .unwrap_or(false);
 
         let item = MediaItem {
-            id: id.clone(),
+            id: MediaId::new(),
             universe,
             kind,
             title: search_item.title.clone(),
@@ -392,56 +356,18 @@ impl CatalogService {
                 .map(|_| plugin_id.to_string()),
             artwork_url: search_item.artwork_url.clone(),
             explicit,
-            liked,
-            liked_at_ms,
-            created_at_ms,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        self.store.upsert_media_item(&item)?;
         let attach_playback = supports_resolve_stream
             && matches!(
                 kind,
                 MediaKind::Track | MediaKind::Movie | MediaKind::Episode
             );
-        self.attach_catalog_and_optional_playback_refs(
-            &id,
-            plugin_id,
-            &search_item.provider_id,
-            attach_playback,
-            now_ms,
-        )?;
-        Ok(item)
-    }
-
-    fn attach_catalog_and_optional_playback_refs(
-        &self,
-        media_id: &MediaId,
-        plugin_id: &str,
-        provider_item_id: &str,
-        attach_playback: bool,
-        now_ms: i64,
-    ) -> Result<(), CoreError> {
-        self.store.attach_provider_ref(&ProviderRef {
-            media_id: media_id.clone(),
-            plugin_id: plugin_id.to_string(),
-            role: RefRole::Catalog,
-            provider_item_id: provider_item_id.to_string(),
-            pinned_by_user: false,
-            extra_json: None,
-            updated_at_ms: now_ms,
-        })?;
-        if attach_playback {
-            self.store.attach_provider_ref(&ProviderRef {
-                media_id: media_id.clone(),
-                plugin_id: plugin_id.to_string(),
-                role: RefRole::Playback,
-                provider_item_id: provider_item_id.to_string(),
-                pinned_by_user: false,
-                extra_json: None,
-                updated_at_ms: now_ms,
-            })?;
-        }
-        Ok(())
+        self.store
+            .ingest_provider_item(plugin_id, &search_item.provider_id, attach_playback, item)
     }
 
     fn resolve_catalog_provider(
@@ -474,6 +400,7 @@ fn now_epoch_ms() -> i64 {
 mod tests {
     use super::*;
     use crate::gateway::BoxFuture;
+    use crate::model::{PlaybackProgress, ProviderRef, RefRole};
     use vehicoule_contract::{
         CandidatesInput, CandidatesOutput, LyricsInput, LyricsOutput, LyricsSearchOutput,
         ResolveInput, ResolveOutput, SearchOutput,
@@ -889,5 +816,211 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::NoActiveProvider));
+    }
+
+    #[test]
+    fn concurrent_ingestion_returns_single_media_id_and_preserves_user_state() {
+        use std::path::PathBuf;
+        use std::sync::Barrier;
+        use std::thread;
+
+        use uuid::Uuid;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("vehicoule-catalog-race-{}", Uuid::new_v4())),
+        );
+        let db_path = dir.0.join("library.sqlite");
+        let root_store = LibraryStore::open(&db_path).expect("open wal store");
+
+        let track = CatalogTrack {
+            provider_id: "ytm-atomic-track".into(),
+            title: "Instant Crush".into(),
+            artists: vec!["Daft Punk".into()],
+            album: Some("Random Access Memories".into()),
+            album_id: Some("alb-ram".into()),
+            track_number: Some(5),
+            disc_number: Some(1),
+            duration_ms: Some(337_000),
+            isrc: Some("USQX91300105".into()),
+            artwork_url: None,
+            edition_hints: None,
+        };
+        let search_item = SearchItem {
+            provider_id: "ytm-atomic-track".into(),
+            kind: "track".into(),
+            title: "Instant Crush".into(),
+            artists: vec!["Daft Punk".into()],
+            album: Some("Random Access Memories".into()),
+            duration_ms: Some(337_000),
+            isrc: None,
+            artwork_url: None,
+            edition_hints: None,
+        };
+
+        // Wave 1: 8 independent SQLite connections racing to ingest the exact same track.
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let path = db_path.clone();
+            let bar = Arc::clone(&barrier);
+            let tr = track.clone();
+            let si = search_item.clone();
+            handles.push(thread::spawn(move || {
+                let store = LibraryStore::open(&path).expect("worker open wal store");
+                let gateway = Arc::new(StubGateway::with_providers(vec![]));
+                let catalog = CatalogService::new(store, gateway);
+                bar.wait();
+                if i % 2 == 0 {
+                    catalog
+                        .ingest_catalog_track(
+                            "org.vehicoule.ytm",
+                            true,
+                            &tr,
+                            None,
+                            1_000 + i as i64,
+                        )
+                        .expect("ingest catalog track")
+                        .id
+                } else {
+                    catalog
+                        .ingest_search_item(
+                            "org.vehicoule.ytm",
+                            Universe::Music,
+                            true,
+                            &si,
+                            1_000 + i as i64,
+                        )
+                        .expect("ingest search item")
+                        .id
+                }
+            }));
+        }
+
+        let ids: Vec<MediaId> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker panicked"))
+            .collect();
+        let canonical_id = ids[0].clone();
+        assert!(
+            ids.iter().all(|id| id == &canonical_id),
+            "all concurrent ingestions must resolve to one canonical MediaId: {ids:?}"
+        );
+
+        // Attach user state (like + playback progress) to the canonical MediaId.
+        root_store.set_liked(&canonical_id, true, 2_000).unwrap();
+        root_store
+            .upsert_progress(&PlaybackProgress {
+                media_id: canonical_id.clone(),
+                position_ms: 95_000,
+                duration_ms: Some(337_000),
+                completed: false,
+                updated_at_ms: 2_100,
+            })
+            .unwrap();
+
+        // Wave 2: re-ingest concurrently and verify user likes, progress, and ID survive intact.
+        let barrier2 = Arc::new(Barrier::new(workers));
+        let mut handles2 = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let path = db_path.clone();
+            let bar = Arc::clone(&barrier2);
+            let tr = track.clone();
+            handles2.push(thread::spawn(move || {
+                let store = LibraryStore::open(&path).expect("worker open wal store");
+                let gateway = Arc::new(StubGateway::with_providers(vec![]));
+                let catalog = CatalogService::new(store, gateway);
+                bar.wait();
+                catalog
+                    .ingest_catalog_track("org.vehicoule.ytm", true, &tr, None, 3_000 + i as i64)
+                    .expect("re-ingest catalog track")
+            }));
+        }
+        for h in handles2 {
+            let item = h.join().expect("wave 2 worker panicked");
+            assert_eq!(item.id, canonical_id);
+            assert!(item.liked, "re-ingestion must preserve liked state");
+        }
+
+        let stored = root_store.get_media_item(&canonical_id).unwrap().unwrap();
+        assert!(stored.liked);
+        let prog = root_store.recent_progress(Universe::Music, 10).unwrap();
+        assert_eq!(prog.len(), 1);
+        assert_eq!(prog[0].0.id, canonical_id);
+        assert_eq!(prog[0].1.position_ms, 95_000);
+        assert_eq!(
+            root_store
+                .search_fts("Instant Crush", Some(Universe::Music), 10)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn non_explicit_attach_provider_ref_does_not_rebind_existing_media_id() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let make_item = |title: &str| MediaItem {
+            id: MediaId::new(),
+            universe: Universe::Music,
+            kind: MediaKind::Track,
+            title: title.into(),
+            subtitle: None,
+            artists: vec![],
+            album: None,
+            album_id: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms: None,
+            isrc: None,
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: 1_000,
+            updated_at_ms: 1_000,
+        };
+
+        let original = make_item("Original");
+        let interloper = make_item("Interloper");
+        store.upsert_media_item(&original).unwrap();
+        store.upsert_media_item(&interloper).unwrap();
+
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: original.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Catalog,
+                provider_item_id: "ytm-shared".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 1_100,
+            })
+            .unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: interloper.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Catalog,
+                provider_item_id: "ytm-shared".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 1_200,
+            })
+            .unwrap();
+
+        let resolved = store
+            .find_by_provider_ref("org.vehicoule.ytm", RefRole::Catalog, "ytm-shared")
+            .unwrap()
+            .expect("provider ref exists");
+        assert_eq!(resolved.id, original.id);
     }
 }

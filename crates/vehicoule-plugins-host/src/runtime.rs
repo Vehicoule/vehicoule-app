@@ -2,12 +2,14 @@
 //! and revocable per-activation grants (`docs/PLAN.md` §4, `CONTRACT.md` §1–§2).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use time::OffsetDateTime;
 use vehicoule_contract::{
     CONTRACT_MINOR, ContractError, ErrorCode, InvokeResponse, Manifest, PluginFailureSubcode,
 };
@@ -18,6 +20,7 @@ use wasmi::{Engine, Module};
 use crate::HostError;
 use crate::kernel::{DenyAllTransport, EgressTransport, HttpTransport, PluginInstance, new_engine};
 use crate::preflight::{Limits, preflight};
+use crate::trust::{CommitCheck, TrustStateStore};
 
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -41,20 +44,143 @@ struct PluginSlot {
     limits: Limits,
 }
 
-/// Manages activated Wasm plugins in-process on `wasmi 2.0.4`.
+/// Verified, preflighted, and manifest-bootstrapped plugin ready to be committed atomically
+/// into [`PluginRuntime`] via [`PluginRuntime::commit_prepared_plugin`].
+pub struct PreparedPlugin {
+    repository: String,
+    channel: String,
+    index_revision: u64,
+    manifest: Manifest,
+    slot: Arc<PluginSlot>,
+}
+
+impl PreparedPlugin {
+    /// Returns the verified plugin identifier.
+    pub fn plugin_id(&self) -> &str {
+        &self.manifest.id
+    }
+}
+
+/// Manages activated Wasm plugins in-process on `wasmi 2.0.4` and serialized catalog trust state.
 pub struct PluginRuntime {
     engine: Engine,
     limits: Limits,
+    trust: TrustStateStore,
     slots: Mutex<HashMap<String, Arc<PluginSlot>>>,
 }
 
 impl PluginRuntime {
+    /// Creates a runtime with an ephemeral in-memory [`TrustStateStore`].
     pub fn new(limits: Limits) -> Self {
+        Self::with_trust_dir(limits, None)
+    }
+
+    /// Creates a runtime whose [`TrustStateStore`] persists crash-safely into `trust_dir`
+    /// when `Some(...)`, or stays in memory when `None`.
+    pub fn with_trust_dir(limits: Limits, trust_dir: Option<PathBuf>) -> Self {
         Self {
             engine: new_engine(),
             limits,
+            trust: TrustStateStore::new(trust_dir),
             slots: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns the runtime's serialized [`TrustStateStore`].
+    #[cfg(test)]
+    pub(crate) fn trust_store(&self) -> &TrustStateStore {
+        &self.trust
+    }
+
+    /// Verifies a signed catalog via `vehicoule-trust` and atomically advances/persists
+    /// [`TrustStateStore`] under a mutex before returning [`VerifiedIndex`].
+    pub fn verify_catalog(
+        &self,
+        anchor_bytes: &[u8],
+        keys_docs: &[&[u8]],
+        index_bytes: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<VerifiedIndex, HostError> {
+        self.trust
+            .verify_catalog(anchor_bytes, keys_docs, index_bytes, now)
+    }
+
+    /// Verifies the signed catalog (advancing and persisting monotonic `TrustState`),
+    /// runs digest/preflight checks, parses Wasm, and bootstraps `manifest` without yet
+    /// replacing any live plugin slot. Call [`Self::commit_prepared_plugin`] to install.
+    pub fn prepare_verified_plugin(
+        &self,
+        anchor_bytes: &[u8],
+        keys_docs: &[&[u8]],
+        index_bytes: &[u8],
+        now: OffsetDateTime,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<PreparedPlugin, HostError> {
+        let verified = self.verify_catalog(anchor_bytes, keys_docs, index_bytes, now)?;
+        let (manifest, slot) = self.build_verified_slot(&verified, plugin_id, wasm_bytes)?;
+        let payload = verified.payload();
+        Ok(PreparedPlugin {
+            repository: payload.repository.clone(),
+            channel: payload.channel.clone(),
+            index_revision: payload.revision,
+            manifest,
+            slot,
+        })
+    }
+
+    /// Commits a [`PreparedPlugin`] into the live slot table iff the channel's monotonic
+    /// [`TrustStateStore`] has not superseded its catalog revision or revoked the plugin.
+    pub fn commit_prepared_plugin(&self, prepared: PreparedPlugin) -> Result<Manifest, HostError> {
+        let PreparedPlugin {
+            repository,
+            channel,
+            index_revision,
+            manifest,
+            slot,
+        } = prepared;
+        let slot_to_install = Arc::clone(&slot);
+        self.trust.run_if_still_authorized(
+            CommitCheck {
+                repository: &repository,
+                channel: &channel,
+                verified_revision: index_revision,
+                entry: &slot.entry,
+            },
+            move || {
+                let mut slots = self
+                    .slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(prev) = slots.insert(slot_to_install.entry.id.clone(), slot_to_install)
+                {
+                    prev.grant.retire();
+                }
+            },
+        )?;
+        Ok(manifest)
+    }
+
+    /// Atomically verifies the signed catalog (advancing and persisting monotonic `TrustState`)
+    /// and activates `plugin_id` from the verified index, refusing stale slot overwrites.
+    pub fn verify_and_activate(
+        &self,
+        anchor_bytes: &[u8],
+        keys_docs: &[&[u8]],
+        index_bytes: &[u8],
+        now: OffsetDateTime,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<Manifest, HostError> {
+        let prepared = self.prepare_verified_plugin(
+            anchor_bytes,
+            keys_docs,
+            index_bytes,
+            now,
+            plugin_id,
+            wasm_bytes,
+        )?;
+        self.commit_prepared_plugin(prepared)
     }
 
     /// Activates a plugin strictly from a cryptographically verified [`VerifiedIndex`]:
@@ -66,6 +192,23 @@ impl PluginRuntime {
         plugin_id: &str,
         wasm_bytes: &[u8],
     ) -> Result<Manifest, HostError> {
+        let (manifest, slot) = self.build_verified_slot(index, plugin_id, wasm_bytes)?;
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = slots.insert(slot.entry.id.clone(), slot) {
+            prev.grant.retire();
+        }
+        Ok(manifest)
+    }
+
+    fn build_verified_slot(
+        &self,
+        index: &VerifiedIndex,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<(Manifest, Arc<PluginSlot>), HostError> {
         // 1. Cryptographic revocation, size, and SHA-256 verification via vehicoule-trust.
         let entry = index
             .verify_artifact(plugin_id, wasm_bytes)
@@ -100,7 +243,7 @@ impl PluginRuntime {
         verify_manifest_matches_entry(&manifest, &entry)?;
 
         let slot = Arc::new(PluginSlot {
-            entry: entry.clone(),
+            entry,
             negotiated_contract,
             module,
             egress,
@@ -108,12 +251,7 @@ impl PluginRuntime {
             instance: Mutex::new(Some(instance)),
             limits: self.limits,
         });
-
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(prev) = slots.insert(entry.id.clone(), slot) {
-            prev.grant.retire();
-        }
-        Ok(manifest)
+        Ok((manifest, slot))
     }
 
     /// Retires and removes a plugin slot, immediately cancelling all in-flight HTTP calls & streams.
@@ -350,10 +488,11 @@ pub fn host_error_to_contract(err: &HostError) -> ContractError {
             "request denied by host policy",
         ),
         HostError::Timeout => host_failure(PluginFailureSubcode::Timeout, "plugin call timed out"),
-        HostError::BadSignature(_) => host_failure(
+        HostError::BadSignature(_) | HostError::Trust { .. } => host_failure(
             PluginFailureSubcode::BadSignature,
             "plugin signature or digest verification failed",
         ),
+        HostError::Io(_) => ContractError::unavailable("plugin host storage error"),
         HostError::MalformedOutput(_) => host_failure(
             PluginFailureSubcode::MalformedOutput,
             "plugin returned malformed output",

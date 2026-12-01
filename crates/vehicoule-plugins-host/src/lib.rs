@@ -4,10 +4,12 @@
 pub mod kernel;
 pub mod preflight;
 pub mod runtime;
+pub mod trust;
 
 pub use kernel::{DenyAllTransport, EgressTransport, HttpTransport};
 pub use preflight::{Limits, preflight};
-pub use runtime::{PluginRuntime, host_error_to_contract};
+pub use runtime::{PluginRuntime, PreparedPlugin, host_error_to_contract};
+pub use trust::TrustStateStore;
 
 use thiserror::Error;
 use vehicoule_contract::ContractError;
@@ -18,6 +20,10 @@ use vehicoule_egress::EgressError;
 pub enum HostError {
     #[error("plugin domain error: {0:?}")]
     Domain(ContractError),
+    #[error("trust verification failed ({code}): {detail}")]
+    Trust { code: String, detail: String },
+    #[error("host io error: {0}")]
+    Io(String),
     #[error("bad signature or digest: {0}")]
     BadSignature(String),
     #[error("preflight rejected module: {0}")]
@@ -269,5 +275,267 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, HostError::Timeout));
+    }
+
+    #[test]
+    fn concurrent_verify_and_activate_never_rolls_back_trust_state() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        use uuid::Uuid;
+        use vehicoule_trust::{
+            INDEX_DOMAIN_PREFIX, IndexPayload, KEYS_DOMAIN_PREFIX, KeyFile, KeysPayload, Role,
+            key_entry, parse_index_document, payload_digest, sign_document,
+        };
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let trust_dir = TempDirGuard(
+            std::env::temp_dir().join(format!("vehicoule-trust-race-{}", Uuid::new_v4())),
+        );
+        let catalog = plugins_repo().join("catalog");
+        let real_index =
+            parse_index_document(&std::fs::read(catalog.join("index.json")).unwrap()).unwrap();
+        let lrclib_entry = real_index
+            .signed
+            .plugins
+            .into_iter()
+            .find(|p| p.id == "org.vehicoule.lrclib")
+            .expect("lrclib entry in catalog");
+        let lrclib_wasm = std::fs::read(catalog.join(&lrclib_entry.url)).expect("read lrclib wasm");
+
+        let (root_sk, _) = KeyFile::generate();
+        let (cat_sk, _) = KeyFile::generate();
+        let keys_payload = KeysPayload {
+            doc_type: "keys".into(),
+            schema_version: 1,
+            repository: "vehicoule-test".into(),
+            version: 1,
+            expires: "2031-01-01T00:00:00Z".into(),
+            keys: vec![
+                key_entry(&root_sk, Role::Root, Some("root-1")),
+                key_entry(&cat_sk, Role::Catalog, Some("cat-1")),
+            ],
+            revoked_key_ids: vec![],
+        };
+        let keys_json = sign_document(KEYS_DOMAIN_PREFIX, &keys_payload, &[&root_sk]).unwrap();
+        let keys_digest = payload_digest(KEYS_DOMAIN_PREFIX, &keys_payload).unwrap();
+
+        let make_index = |revision: u64, generated_at: &str| {
+            let payload = IndexPayload {
+                doc_type: "index".into(),
+                schema_version: 1,
+                repository: "vehicoule-test".into(),
+                channel: "team".into(),
+                revision,
+                generated_at: generated_at.into(),
+                expires: "2030-01-20T00:00:00Z".into(),
+                keys_version: 1,
+                keys_digest: keys_digest.clone(),
+                plugins: vec![lrclib_entry.clone()],
+                revoked: vec![],
+            };
+            sign_document(INDEX_DOMAIN_PREFIX, &payload, &[&cat_sk]).unwrap()
+        };
+
+        let index_rev1 = Arc::new(make_index(1, "2030-01-01T00:00:00Z"));
+        let index_rev2 = Arc::new(make_index(2, "2030-01-02T00:00:00Z"));
+        let anchor = Arc::new(keys_json);
+        let wasm = Arc::new(lrclib_wasm);
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+
+        let runtime = Arc::new(PluginRuntime::with_trust_dir(
+            Limits::default(),
+            Some(trust_dir.0.clone()),
+        ));
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+
+        for i in 0..workers {
+            let rt = Arc::clone(&runtime);
+            let bar = Arc::clone(&barrier);
+            let anc = Arc::clone(&anchor);
+            let idx = if i % 2 == 0 {
+                Arc::clone(&index_rev2)
+            } else {
+                Arc::clone(&index_rev1)
+            };
+            let is_rev2 = i % 2 == 0;
+            let bytes = Arc::clone(&wasm);
+
+            handles.push(thread::spawn(move || {
+                bar.wait();
+                let res = rt.verify_and_activate(
+                    anc.as_bytes(),
+                    &[anc.as_bytes()],
+                    idx.as_bytes(),
+                    now,
+                    "org.vehicoule.lrclib",
+                    &bytes,
+                );
+                if is_rev2 {
+                    assert!(res.is_ok(), "rev 2 activation must succeed: {res:?}");
+                } else if let Err(err) = res {
+                    assert!(
+                        matches!(err, HostError::Trust { ref code, .. } if code == "rollback"),
+                        "rev 1 after rev 2 must fail strictly with rollback, got: {err:?}"
+                    );
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        // In-memory state must be pinned at revision 2 (never rolled back to 1).
+        let mem_state = runtime
+            .trust_store()
+            .state_for("vehicoule-test", "team")
+            .expect("trust state loaded in memory");
+        assert_eq!(mem_state.index_revision, 2);
+
+        // On-disk persisted state must be valid, pinned at revision 2, with zero leftover tmp files.
+        let disk_path = runtime
+            .trust_store()
+            .state_path("vehicoule-test", "team")
+            .expect("trust dir configured");
+        let saved = std::fs::read(&disk_path).expect("read persisted trust state");
+        let restored = TrustState::restore(&saved, anchor.as_bytes(), "team")
+            .expect("restore persisted trust state");
+        assert_eq!(restored.index_revision, 2);
+
+        let entries: Vec<_> = std::fs::read_dir(&trust_dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "no temporary trust files may remain");
+
+        // Fresh runtime reloading from disk must also reject rev 1 rollback.
+        let reloaded = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.0.clone()));
+        let rollback_err = reloaded
+            .verify_and_activate(
+                anchor.as_bytes(),
+                &[anchor.as_bytes()],
+                index_rev1.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &wasm,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(rollback_err, HostError::Trust { ref code, .. } if code == "rollback"),
+            "expected rollback after restart, got: {rollback_err:?}"
+        );
+    }
+
+    #[test]
+    fn stale_prepared_plugin_cannot_overwrite_newer_revision_slot() {
+        use vehicoule_trust::{
+            INDEX_DOMAIN_PREFIX, IndexPayload, KEYS_DOMAIN_PREFIX, KeyFile, KeysPayload, Role,
+            key_entry, parse_index_document, payload_digest, sign_document,
+        };
+
+        let catalog = plugins_repo().join("catalog");
+        let real_index =
+            parse_index_document(&std::fs::read(catalog.join("index.json")).unwrap()).unwrap();
+        let lrclib_entry = real_index
+            .signed
+            .plugins
+            .into_iter()
+            .find(|p| p.id == "org.vehicoule.lrclib")
+            .expect("lrclib entry in catalog");
+        let lrclib_wasm = std::fs::read(catalog.join(&lrclib_entry.url)).unwrap();
+
+        let (root_sk, _) = KeyFile::generate();
+        let (cat_sk, _) = KeyFile::generate();
+        let keys_payload = KeysPayload {
+            doc_type: "keys".into(),
+            schema_version: 1,
+            repository: "vehicoule-test".into(),
+            version: 1,
+            expires: "2031-01-01T00:00:00Z".into(),
+            keys: vec![
+                key_entry(&root_sk, Role::Root, Some("root-1")),
+                key_entry(&cat_sk, Role::Catalog, Some("cat-1")),
+            ],
+            revoked_key_ids: vec![],
+        };
+        let keys_json = sign_document(KEYS_DOMAIN_PREFIX, &keys_payload, &[&root_sk]).unwrap();
+        let keys_digest = payload_digest(KEYS_DOMAIN_PREFIX, &keys_payload).unwrap();
+
+        let make_index = |revision: u64, generated_at: &str| {
+            let payload = IndexPayload {
+                doc_type: "index".into(),
+                schema_version: 1,
+                repository: "vehicoule-test".into(),
+                channel: "team".into(),
+                revision,
+                generated_at: generated_at.into(),
+                expires: "2030-01-20T00:00:00Z".into(),
+                keys_version: 1,
+                keys_digest: keys_digest.clone(),
+                plugins: vec![lrclib_entry.clone()],
+                revoked: vec![],
+            };
+            sign_document(INDEX_DOMAIN_PREFIX, &payload, &[&cat_sk]).unwrap()
+        };
+
+        let index_rev1 = make_index(1, "2030-01-01T00:00:00Z");
+        let index_rev2 = make_index(2, "2030-01-02T00:00:00Z");
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+
+        let runtime = PluginRuntime::new(Limits::default());
+        // Thread A prepares rev 1 while unlocked.
+        let stale_prepared = runtime
+            .prepare_verified_plugin(
+                keys_json.as_bytes(),
+                &[keys_json.as_bytes()],
+                index_rev1.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
+            )
+            .expect("prepare rev 1");
+
+        // Thread B verifies and commits rev 2 first.
+        runtime
+            .verify_and_activate(
+                keys_json.as_bytes(),
+                &[keys_json.as_bytes()],
+                index_rev2.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
+            )
+            .expect("activate rev 2");
+        let rev2_grant = runtime.grant_for("org.vehicoule.lrclib").unwrap();
+        assert!(!rev2_grant.is_revoked());
+
+        // Thread A tries to commit its stale rev 1 PreparedPlugin -> rejected with rollback!
+        let err = runtime.commit_prepared_plugin(stale_prepared).unwrap_err();
+        assert!(
+            matches!(err, HostError::Trust { ref code, .. } if code == "rollback"),
+            "stale rev 1 commit must be rejected as rollback, got: {err:?}"
+        );
+        assert!(
+            !rev2_grant.is_revoked(),
+            "rev 2 grant must remain live after rejecting stale rev 1 commit"
+        );
+    }
+
+    #[test]
+    fn trust_state_paths_do_not_collide_on_sanitized_idents() {
+        let dir = PathBuf::from("/tmp/vehicoule-trust-paths");
+        let p1 = trust::trust_state_path(&dir, "org.vehicoule", "v1.0");
+        let p2 = trust::trust_state_path(&dir, "org_vehicoule", "v1_0");
+        assert_ne!(p1, p2);
     }
 }

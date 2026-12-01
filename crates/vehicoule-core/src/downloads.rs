@@ -29,11 +29,31 @@ pub struct DownloadParams {
     pub expected_identity: Option<ResourceIdentity>,
 }
 
+struct ActiveDownload {
+    cancel: CallCancel,
+    final_path: PathBuf,
+}
+
+struct ActiveDownloadGuard<'a> {
+    active: &'a Mutex<HashMap<String, ActiveDownload>>,
+    download_id: String,
+}
+
+impl Drop for ActiveDownloadGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&self.download_id);
+    }
+}
+
 /// Manages offline media downloads strictly through `vehicoule-egress::EgressRangeStream`.
 pub struct DownloadManager {
     store: LibraryStore,
     downloads_dir: PathBuf,
-    active: Mutex<HashMap<String, CallCancel>>,
+    active: Mutex<HashMap<String, ActiveDownload>>,
 }
 
 impl DownloadManager {
@@ -47,14 +67,21 @@ impl DownloadManager {
         })
     }
 
+    pub(crate) fn paths_for(&self, download_id: &str, file_name: &str) -> (PathBuf, PathBuf) {
+        let scoped = scoped_file_name(download_id, file_name);
+        let final_path = self.downloads_dir.join(&scoped);
+        let part_path = self.downloads_dir.join(format!("{scoped}.part"));
+        (final_path, part_path)
+    }
+
     /// Immediately cancels an active download by ID. Returns `true` if one was active.
     pub fn cancel(&self, download_id: &str) -> bool {
         let active = self
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cancel) = active.get(download_id) {
-            cancel.cancel();
+        if let Some(entry) = active.get(download_id) {
+            entry.cancel.cancel();
             true
         } else {
             false
@@ -69,9 +96,13 @@ impl DownloadManager {
         egress: &EgressClient,
         grant: GrantToken,
     ) -> Result<DownloadRecord, CoreError> {
-        let safe_name = sanitize_file_name(&params.file_name);
-        let final_path = self.downloads_dir.join(&safe_name);
-        let part_path = self.downloads_dir.join(format!("{safe_name}.part"));
+        if params.download_id.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "download_id must not be empty".into(),
+            ));
+        }
+
+        let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
 
         let cancel = CallCancel::new();
         {
@@ -79,27 +110,29 @@ impl DownloadManager {
                 .active
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if active.contains_key(&params.download_id) {
+            if active.contains_key(&params.download_id)
+                || active.values().any(|entry| entry.final_path == final_path)
+            {
                 return Err(CoreError::InvalidInput(format!(
                     "download already active: {}",
                     params.download_id
                 )));
             }
-            active.insert(params.download_id.clone(), cancel.clone());
+            active.insert(
+                params.download_id.clone(),
+                ActiveDownload {
+                    cancel: cancel.clone(),
+                    final_path: final_path.clone(),
+                },
+            );
         }
+        let _active_guard = ActiveDownloadGuard {
+            active: &self.active,
+            download_id: params.download_id.clone(),
+        };
 
-        let res = self
-            .run_download(&params, &final_path, &part_path, egress, grant, cancel)
-            .await;
-
-        {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active.remove(&params.download_id);
-        }
-        res
+        self.run_download(&params, &final_path, &part_path, egress, grant, cancel)
+            .await
     }
 
     async fn run_download(
@@ -168,8 +201,8 @@ impl DownloadManager {
                 existing_offset,
                 expected_identity.as_ref(),
                 OPEN_TIMEOUT,
-                grant,
-                cancel,
+                grant.clone(),
+                cancel.clone(),
             )
             .await
         {
@@ -231,6 +264,13 @@ impl DownloadManager {
             }
             let err = EgressError::Offline("download size mismatch".into());
             return Err(self.record_egress_failure(&mut record, part_path, err));
+        }
+
+        if grant.is_revoked() {
+            return Err(self.record_egress_failure(&mut record, part_path, EgressError::Revoked));
+        }
+        if cancel.is_cancelled() {
+            return Err(self.record_egress_failure(&mut record, part_path, EgressError::Cancelled));
         }
 
         if let Err(io_err) = std::fs::rename(part_path, final_path) {
@@ -332,6 +372,8 @@ fn open_part_and_hash_prefix(
 }
 
 const MAX_DOWNLOAD_FILE_NAME_LEN: usize = 200;
+const MAX_DOWNLOAD_ID_PREFIX_LEN: usize = 32;
+const MAX_PRESERVED_EXT_LEN: usize = 16;
 
 fn sanitize_file_name(raw: &str) -> String {
     let cleaned: String = raw
@@ -348,8 +390,57 @@ fn sanitize_file_name(raw: &str) -> String {
     if trimmed.is_empty() {
         "download.bin".to_string()
     } else {
-        trimmed.chars().take(MAX_DOWNLOAD_FILE_NAME_LEN).collect()
+        truncate_preserving_extension(trimmed, MAX_DOWNLOAD_FILE_NAME_LEN)
     }
+}
+
+/// Derives a deterministic, collision-resistant filename uniquely scoped by `download_id`
+/// while keeping the total length bounded and preserving the original file extension.
+fn scoped_file_name(download_id: &str, raw_file_name: &str) -> String {
+    let id_digest = hex::encode(Sha256::digest(download_id.as_bytes()));
+    let id_hash = &id_digest[..16];
+    let safe_id: String = download_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed_id: String = safe_id
+        .trim_matches('_')
+        .chars()
+        .take(MAX_DOWNLOAD_ID_PREFIX_LEN)
+        .collect();
+    let prefix = if trimmed_id.is_empty() {
+        format!("{id_hash}_")
+    } else {
+        format!("{trimmed_id}_{id_hash}_")
+    };
+
+    let safe_name = sanitize_file_name(raw_file_name);
+    let budget = MAX_DOWNLOAD_FILE_NAME_LEN.saturating_sub(prefix.len());
+    let bounded_name = truncate_preserving_extension(&safe_name, budget);
+    format!("{prefix}{bounded_name}")
+}
+
+fn truncate_preserving_extension(name: &str, max_len: usize) -> String {
+    if name.len() <= max_len {
+        return name.to_string();
+    }
+    if let Some(dot_idx) = name.rfind('.')
+        && dot_idx > 0
+    {
+        let ext = &name[dot_idx..];
+        if ext.len() <= MAX_PRESERVED_EXT_LEN && ext.len() < max_len {
+            let stem_budget = max_len - ext.len();
+            let stem = &name[..stem_budget];
+            return format!("{stem}{ext}");
+        }
+    }
+    name[..max_len].to_string()
 }
 
 fn now_epoch_ms() -> i64 {
@@ -361,12 +452,34 @@ fn now_epoch_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use uuid::Uuid;
     use vehicoule_egress::HostAllowlist;
 
     use super::*;
     use crate::model::{MediaItem, MediaKind, Universe};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("{prefix}-{}", Uuid::new_v4())))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn insert_dummy_track(store: &LibraryStore) -> MediaId {
         let id = MediaId::new();
@@ -432,14 +545,15 @@ mod tests {
     async fn download_resumes_verifies_sha256_persists_identity_and_honors_revocation() {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
-        let dir = std::env::temp_dir().join(format!("vehicoule-dl-test-{}", now_epoch_ms()));
-        let mgr = DownloadManager::new(store.clone(), &dir).unwrap();
+        let dir = TempDirGuard::new("vehicoule-dl-test");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
 
         let payload = b"0123456789abcdef-vehicoule-audio".to_vec();
+        let (final_path, part_path) = mgr.paths_for("dl-1", "song.opus");
         // Pre-seed partial file + persisted ResourceIdentity in SQLite to test cross-restart resume.
-        std::fs::write(dir.join("song.opus.part"), &payload[..10]).unwrap();
+        std::fs::write(&part_path, &payload[..10]).unwrap();
         store
             .upsert_download(&DownloadRecord {
                 id: "dl-1".into(),
@@ -447,7 +561,7 @@ mod tests {
                 plugin_id: "org.vehicoule.ytm".into(),
                 provider_item_id: "vid1".into(),
                 source_url: "http://placeholder".into(),
-                local_path: dir.join("song.opus").to_string_lossy().to_string(),
+                local_path: final_path.to_string_lossy().to_string(),
                 total_bytes: Some(payload.len() as u64),
                 downloaded_bytes: 10,
                 etag: Some("\"v1\"".into()),
@@ -481,7 +595,7 @@ mod tests {
             mismatch,
             CoreError::Egress(EgressError::IdentityMismatch)
         ));
-        assert!(!dir.join("song.opus.part").exists());
+        assert!(!part_path.exists());
         assert_eq!(
             store
                 .get_download("dl-1")
@@ -491,10 +605,11 @@ mod tests {
             0
         );
 
-        // Re-seed `.part` with matching ETag -> resumes cleanly and verifies SHA-256.
-        std::fs::write(dir.join("song.opus.part"), &payload[..10]).unwrap();
+        // Re-seed `.part` and instantiate a fresh DownloadManager to verify cross-restart resume.
+        std::fs::write(&part_path, &payload[..10]).unwrap();
+        let restarted_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let url = serve_range(payload.clone(), "v1").await;
-        let rec = mgr
+        let rec = restarted_mgr
             .download_stream(
                 DownloadParams {
                     download_id: "dl-1".into(),
@@ -517,12 +632,14 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(&payload));
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
+        assert!(rec.local_path.ends_with(".opus"));
 
         // Revoked grant fails immediately and leaves no partial file behind.
         let revoked_grant = GrantToken::new();
         revoked_grant.retire();
+        let (_, revoked_part) = restarted_mgr.paths_for("dl-2", "revoked.opus");
         let url2 = serve_range(payload, "v1").await;
-        let err = mgr
+        let err = restarted_mgr
             .download_stream(
                 DownloadParams {
                     download_id: "dl-2".into(),
@@ -539,9 +656,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Revoked));
-        assert!(!dir.join("revoked.opus.part").exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!revoked_part.exists());
     }
 
     #[test]
@@ -559,19 +674,126 @@ mod tests {
             );
             assert!(safe.len() <= MAX_DOWNLOAD_FILE_NAME_LEN);
         }
-        let overlong = sanitize_file_name(&"a".repeat(300));
+        let overlong = sanitize_file_name(&format!("{}.opus", "a".repeat(300)));
         assert_eq!(overlong.len(), MAX_DOWNLOAD_FILE_NAME_LEN);
+        assert!(overlong.ends_with(".opus"));
+
+        // Distinct download_ids that sanitize identically must still produce distinct filenames.
+        let scoped_a = scoped_file_name("dl/1", "track.opus");
+        let scoped_b = scoped_file_name("dl_1", "track.opus");
+        assert_ne!(scoped_a, scoped_b);
+        assert!(scoped_a.ends_with(".opus"));
+        assert!(scoped_b.ends_with(".opus"));
+        assert!(scoped_a.len() <= MAX_DOWNLOAD_FILE_NAME_LEN);
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_with_same_file_name_produce_distinct_intact_files() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_a = insert_dummy_track(&store);
+        let media_b = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-concurrent");
+        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+        let egress = Arc::new(EgressClient::new_for_loopback_tests(
+            HostAllowlist::parse(&["example.com"]).unwrap(),
+        ));
+
+        let payload_a = b"ALPHA-AUDIO-STREAM-CONTENT-0000111122223333".to_vec();
+        let payload_b = b"BRAVO-AUDIO-STREAM-CONTENT-9999888877776666".to_vec();
+
+        // Synchronize both HTTP servers so both downloads are actively writing `.part` concurrently.
+        let both_started = Arc::new(tokio::sync::Barrier::new(2));
+        let spawn_coordinated = |payload: Vec<u8>, bar: Arc<tokio::sync::Barrier>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let mid = payload.len() / 2;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&payload[..mid]).await;
+                    let _ = sock.flush().await;
+                    bar.wait().await;
+                    let _ = sock.write_all(&payload[mid..]).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            format!("http://{addr}/same.opus")
+        };
+
+        let url_a = spawn_coordinated(payload_a.clone(), Arc::clone(&both_started)).await;
+        let url_b = spawn_coordinated(payload_b.clone(), Arc::clone(&both_started)).await;
+
+        let mgr_a = Arc::clone(&mgr);
+        let egress_a = Arc::clone(&egress);
+        let task_a = tokio::spawn(async move {
+            mgr_a
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-alpha".into(),
+                        media_id: media_a,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-a".into(),
+                        source_url: url_a,
+                        file_name: "track.opus".into(),
+                        expected_identity: None,
+                    },
+                    &egress_a,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        let mgr_b = Arc::clone(&mgr);
+        let egress_b = Arc::clone(&egress);
+        let task_b = tokio::spawn(async move {
+            mgr_b
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-bravo".into(),
+                        media_id: media_b,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-b".into(),
+                        source_url: url_b,
+                        file_name: "track.opus".into(),
+                        expected_identity: None,
+                    },
+                    &egress_b,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        let rec_a = task_a.await.unwrap().expect("download A succeeded");
+        let rec_b = task_b.await.unwrap().expect("download B succeeded");
+
+        assert_ne!(rec_a.local_path, rec_b.local_path);
+        assert!(rec_a.local_path.ends_with(".opus"));
+        assert!(rec_b.local_path.ends_with(".opus"));
+        assert_eq!(std::fs::read(&rec_a.local_path).unwrap(), payload_a);
+        assert_eq!(std::fs::read(&rec_b.local_path).unwrap(), payload_b);
+        assert_eq!(
+            rec_a.sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(&payload_a)).as_str())
+        );
+        assert_eq!(
+            rec_b.sha256.as_deref(),
+            Some(hex::encode(Sha256::digest(&payload_b)).as_str())
+        );
     }
 
     #[tokio::test]
     async fn download_cancel_aborts_mid_stream_and_removes_part() {
-        use std::sync::Arc;
-        use tokio::sync::Notify;
-
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
-        let dir = std::env::temp_dir().join(format!("vehicoule-dl-cancel-{}", now_epoch_ms()));
-        let mgr = Arc::new(DownloadManager::new(store.clone(), &dir).unwrap());
+        let dir = TempDirGuard::new("vehicoule-dl-cancel");
+        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+        let (final_path, part_path) = mgr.paths_for("dl-cancel", "slow.opus");
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
 
@@ -620,26 +842,25 @@ mod tests {
 
         let err = dl_handle.await.unwrap().unwrap_err();
         assert!(matches!(err, CoreError::DownloadCancelled));
-        assert!(!dir.join("slow.opus.part").exists());
-        assert!(!dir.join("slow.opus").exists());
+        assert!(!part_path.exists());
+        assert!(!final_path.exists());
         let rec = store.get_download("dl-cancel").unwrap().unwrap();
         assert_eq!(rec.status, DownloadStatus::Cancelled);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn download_restarts_cleanly_when_server_returns_200_instead_of_206() {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
-        let dir = std::env::temp_dir().join(format!("vehicoule-dl-200-{}", now_epoch_ms()));
-        let mgr = DownloadManager::new(store.clone(), &dir).unwrap();
+        let dir = TempDirGuard::new("vehicoule-dl-200");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let (_, part_path) = mgr.paths_for("dl-200", "fresh.opus");
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
 
         let payload = b"full-fresh-payload-overwriting-stale-part".to_vec();
         // Pre-seed a `.part` file with stale bytes so client sends `Range: bytes=8-`.
-        std::fs::write(dir.join("fresh.opus.part"), b"STALEPFX").unwrap();
+        std::fs::write(&part_path, b"STALEPFX").unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -677,7 +898,5 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(&payload));
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -16,6 +16,8 @@ pub mod palette;
 pub mod playback;
 pub mod snapshots;
 
+pub use vehicoule_contract as contract;
+
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
 pub use catalog::{CatalogService, UnifiedSearchResults};
 pub use db::{BackupDocument, BackupImportStats, LibraryStore};

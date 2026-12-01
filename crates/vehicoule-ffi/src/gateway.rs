@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use vehicoule_contract::{
+use vehicoule_core::contract::{
     CandidatesInput, CandidatesOutput, CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput,
     CatalogArtistOutput, CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput,
     CatalogPlaylistOutput, LyricsInput, LyricsOutput, LyricsSearchInput, LyricsSearchOutput,

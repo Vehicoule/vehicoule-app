@@ -1370,7 +1370,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_media_item() and 0xFFFF) != 10004) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin() and 0xFFFF) != 64590) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin() and 0xFFFF) != 50459) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_version() and 0xFFFF) != 61669) {
@@ -2273,7 +2273,7 @@ public object FfiConverterTypeEgressStreamHandle: FfiConverter<EgressStreamHandl
 
 /**
  * Narrow UniFFI host object owning the Tokio runtime, `wasmi` plugin runtime,
- * `vehicoule-core` domain services, and crash-safe `TrustState` persistence.
+ * `vehicoule-core` domain services, and delegated `vehicoule-plugins-host` trust persistence.
  */
 public interface VehicouleHostInterface {
     
@@ -2408,8 +2408,10 @@ public interface VehicouleHostInterface {
     fun `upsertMediaItem`(`item`: FfiMediaItem)
     
     /**
-     * Verifies a signed catalog (`vehicoule-trust` with monotonic anti-rollback `TrustState`)
-     * and activates a single Wasm plugin (`wasmi 2.0.4` preflight + network-denied manifest).
+     * Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
+     * monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
+     * + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
+     * before committing the replacement slot.
      */
     fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary
     
@@ -2423,7 +2425,7 @@ public interface VehicouleHostInterface {
 
 /**
  * Narrow UniFFI host object owning the Tokio runtime, `wasmi` plugin runtime,
- * `vehicoule-core` domain services, and crash-safe `TrustState` persistence.
+ * `vehicoule-core` domain services, and delegated `vehicoule-plugins-host` trust persistence.
  */
 open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 {
@@ -3352,8 +3354,10 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 
     
     /**
-     * Verifies a signed catalog (`vehicoule-trust` with monotonic anti-rollback `TrustState`)
-     * and activates a single Wasm plugin (`wasmi 2.0.4` preflight + network-denied manifest).
+     * Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
+     * monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
+     * + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
+     * before committing the replacement slot.
      */
     @Throws(FfiException::class)override fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary {
             return FfiConverterTypePluginSummary.lift(
@@ -5616,128 +5620,37 @@ public object FfiConverterTypeFfiPlaybackSource : FfiConverterRustBuffer<FfiPlay
 
 
 
-sealed class FfiPlaybackState {
-    
-    object Idle : FfiPlaybackState()
-    
-    
-    object Loading : FfiPlaybackState()
-    
-    
-    object Buffering : FfiPlaybackState()
-    
-    
-    object Playing : FfiPlaybackState()
-    
-    
-    object Paused : FfiPlaybackState()
-    
-    
-    data class Error(
-        val `detail`: kotlin.String) : FfiPlaybackState()
-        
-    {
-        
 
-        companion object
-    }
+enum class FfiPlaybackState {
     
+    IDLE,
+    LOADING,
+    BUFFERING,
+    PLAYING,
+    PAUSED,
+    ERROR;
 
-    
-
-    
     
 
 
     companion object
 }
 
+
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiPlaybackState : FfiConverterRustBuffer<FfiPlaybackState>{
-    override fun read(buf: ByteBuffer): FfiPlaybackState {
-        return when(buf.getInt()) {
-            1 -> FfiPlaybackState.Idle
-            2 -> FfiPlaybackState.Loading
-            3 -> FfiPlaybackState.Buffering
-            4 -> FfiPlaybackState.Playing
-            5 -> FfiPlaybackState.Paused
-            6 -> FfiPlaybackState.Error(
-                FfiConverterString.read(buf),
-                )
-            else -> throw RuntimeException("invalid enum value, something is very wrong!!")
-        }
+public object FfiConverterTypeFfiPlaybackState: FfiConverterRustBuffer<FfiPlaybackState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiPlaybackState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
     }
 
-    override fun allocationSize(value: FfiPlaybackState): ULong = when(value) {
-        is FfiPlaybackState.Idle -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-            )
-        }
-        is FfiPlaybackState.Loading -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-            )
-        }
-        is FfiPlaybackState.Buffering -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-            )
-        }
-        is FfiPlaybackState.Playing -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-            )
-        }
-        is FfiPlaybackState.Paused -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-            )
-        }
-        is FfiPlaybackState.Error -> {
-            // Add the size for the Int that specifies the variant plus the size needed for all fields
-            (
-                4UL
-                + FfiConverterString.allocationSize(value.`detail`)
-            )
-        }
-    }
+    override fun allocationSize(value: FfiPlaybackState) = 4UL
 
     override fun write(value: FfiPlaybackState, buf: ByteBuffer) {
-        when(value) {
-            is FfiPlaybackState.Idle -> {
-                buf.putInt(1)
-                Unit
-            }
-            is FfiPlaybackState.Loading -> {
-                buf.putInt(2)
-                Unit
-            }
-            is FfiPlaybackState.Buffering -> {
-                buf.putInt(3)
-                Unit
-            }
-            is FfiPlaybackState.Playing -> {
-                buf.putInt(4)
-                Unit
-            }
-            is FfiPlaybackState.Paused -> {
-                buf.putInt(5)
-                Unit
-            }
-            is FfiPlaybackState.Error -> {
-                buf.putInt(6)
-                FfiConverterString.write(value.`detail`, buf)
-                Unit
-            }
-        }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+        buf.putInt(value.ordinal + 1)
     }
 }
 

@@ -9,7 +9,9 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
 tokio.workspace = true
+uuid.workspace = true
 vehicoule-contract.workspace = true
 vehicoule-egress.workspace = true
 vehicoule-trust.workspace = true
@@ -18,3 +20,4 @@ wasmparser.workspace = true
 
 [dev-dependencies]
 time = { version = "0.3", features = ["macros"] }
+vehicoule-trust = { workspace = true, features = ["signing"] }

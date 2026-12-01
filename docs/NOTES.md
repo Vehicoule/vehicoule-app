@@ -20,3 +20,12 @@ Short, high-signal engineering notes captured during implementation so future mi
 - **`0.42` hardening options**:
   - Top-level `protocol_whitelist` does not exist in `0.42` (`-5` / `MPV_ERROR_OPTION_NOT_FOUND`). Set `stream-lavf-o=protocol_whitelist=vehicoule` and `demuxer-lavf-o=protocol_whitelist=vehicoule` (alongside `access-references=no`, `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, `cover-art-auto=no`, `config=no`, `load-scripts=no`).
   - `osc=no` and `ytdl=no` return `-5` on our stripped LGPL build (no Lua/OSC compiled in) and must be applied as best-effort optional options.
+
+## Concurrency, Seams & End-to-End Checklist
+
+- **Parallel invocations on same/different keys**: scope derived filesystem/cache resources by canonical ID (never user-supplied filename alone) and enforce mutual exclusion on both ID and derived path; test concurrent calls deterministically with `Barrier`.
+- **Generation-bumped cancellation**: every `Stop`, `ClearQueue`, `Cancel`, route change, or view teardown must bump a monotonic generation counter (in addition to aborting/cancelling tasks) so already-queued async completions, stale search responses, or view fetches are rejected before mutating state or calling backends.
+- **Single-lock / `BEGIN IMMEDIATE` atomic read-modify-write**: guard file persistence (`TrustStateStore`: mutex + unique temp file + `sync_all` + `rename`) and SQLite lookup-then-upsert (`BEGIN IMMEDIATE`, never silently rebinding `provider_refs.media_id`) atomically so older/concurrent writes cannot roll back revisions or split identities.
+- **Full invalidation on replace and delete**: replacing or deleting a plugin, item, or account must invalidate all derived caches (`StreamUrlCache`), opaque tokens (`FfiPlaybackBackend`), grants, and active subscriptions identically to explicit deactivation.
+- **Producer-to-consumer end-to-end seams**: whenever a module writes a table, file, snapshot, or event (e.g., `downloads` -> `PlaybackCoordinator::resolve_item`, or typed `last_error` -> UI), add an integration test proving the real downstream consumer reads that exact source of truth end-to-end.
+- **UI task lifecycles (GPUI & Compose)**: bind view-scoped async tasks to entity/screen cancellation tokens and guard every UI state write with request/route generation checks so rapid navigation or typing never flashes stale results or leaks tasks.
