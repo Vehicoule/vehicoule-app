@@ -40,11 +40,7 @@ jobs:
         with:
           workspaces: vehicoule-app -> target
 
-      - name: Check workspace
-        working-directory: vehicoule-app
-        run: cargo check --workspace
-
-      - name: Check Clippy
+      - name: Check Clippy (all targets)
         working-directory: vehicoule-app
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -82,6 +78,7 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.9.2
+          cache-read-only: false
 
       - name: Install Android SDK 37.1, Build-Tools 37.0.0 & NDK 30
         run: |
@@ -116,7 +113,12 @@ jobs:
 
       - name: Build Android native Rust library (arm64-v8a)
         working-directory: vehicoule-app
-        run: cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release
+          else
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi
+          fi
 
       - name: Run Android JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/android
