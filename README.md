@@ -1,1 +1,21 @@
-# vehicoule-app
+# Vehicoule
+
+Local-first, zero-backend media application for **Music**, **Video**, and **Books**, built on a shared Rust core (`vehicoule-core` + `vehicoule-egress` + `wasmi` plugin host), **GPUI** on Desktop, and **Jetpack Compose + Media3** on Android.
+
+- Architecture, security invariants, and milestone roadmap: [docs/PLAN.md](docs/PLAN.md)
+- Visual design language (Neutral Expressive + curated M3E): [docs/DESIGN.md](docs/DESIGN.md)
+- Engineering rules, crate DAG, and PR/CI workflow: [AGENTS.md](AGENTS.md)
+- Signed Wasm plugins, Contract v1.1, and `vehicoule-trust`: [Vehicoule/vehicoule-plugins](https://github.com/Vehicoule/vehicoule-plugins)
+
+## Development Environment
+
+All toolchains (Rust, `cargo-ndk`, Android SDK/NDK, Temurin 25, Gradle 9, LGPL `libmpv`) are pinned via Nix (`flake.nix` + `flake.lock`):
+
+```bash
+nix develop --profile .nix/dev --command bash -lc '
+  cargo check --workspace &&
+  cargo clippy --workspace --all-targets -- -D warnings &&
+  cargo test --workspace &&
+  cd android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+'
+```

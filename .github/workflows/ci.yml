@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    name: Rust Workspace & Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@v4
+        with:
+          path: vehicoule-app
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: main
+          path: vehicoule-plugins
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vehicoule-app -> target
+
+      - name: Check Clippy (all targets)
+        working-directory: vehicoule-app
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace unit tests
+        working-directory: vehicoule-app
+        run: cargo test --workspace
+
+      - name: Lint shell scripts
+        working-directory: vehicoule-app
+        run: shellcheck android/build-rust-ffi.sh
+
+  android:
+    name: Android FFI, Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@v4
+        with:
+          path: vehicoule-app
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@v4
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: main
+          path: vehicoule-plugins
+
+      - name: Set up Temurin 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle 9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.9.2
+          cache-read-only: false
+
+      - name: Install Android SDK 37.1, Build-Tools 37.0.0 & NDK 30
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.1" \
+            "build-tools;37.0.0" \
+            "ndk;30.0.16248370"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (with Android arm64 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache cargo-ndk
+        id: cache-cargo-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: ${{ runner.os }}-cargo-ndk-4.1.2
+
+      - name: Install cargo-ndk
+        if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-ndk --version 4.1.2
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: vehicoule-app -> target
+          key: android-arm64
+
+      - name: Build Android native Rust library (arm64-v8a)
+        working-directory: vehicoule-app
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release
+          else
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi
+          fi
+
+      - name: Run Android JVM unit tests and assemble debug APK
+        working-directory: vehicoule-app/android
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon

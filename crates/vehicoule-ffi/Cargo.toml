@@ -1,0 +1,26 @@
+[package]
+name = "vehicoule-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+vehicoule-egress.workspace = true
+vehicoule-plugins-host.workspace = true
+vehicoule-trust.workspace = true

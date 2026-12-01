@@ -1,0 +1,32 @@
+# Nix GC root profile
+/.nix/
+/.nix
+
+# Rust build artifacts
+/target/
+**/target/
+
+# Android / Gradle build artifacts
+/android/.gradle/
+/android/**/build/
+/android/app/src/main/jniLibs/
+/android/local.properties
+*.apk
+*.aab
+*.hprof
+
+# IDE & OS
+.DS_Store
+.idea/
+.vscode/
+*.iml
+
+# Local secrets & signing keys
+.env
+.env.*
+*.key
+*.pem
+*.jks
+*.keystore
+*signing-key*
+*.wasm

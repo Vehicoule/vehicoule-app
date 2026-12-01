@@ -1,0 +1,10 @@
+[package]
+name = "vehicoule-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vehicoule-core.workspace = true
+vehicoule-playback-desktop.workspace = true
+vehicoule-plugins-host.workspace = true
