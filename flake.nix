@@ -286,6 +286,12 @@
         ANDROID_SDK_ROOT = "${androidSdk}/libexec/android-sdk";
         LIBMPV_LGPL_DIR = "${libmpv-lgpl}/lib";
         VEHICOULE_NATIVE_LICENSES = "${desktop-native-licenses}";
+
+        shellHook = ''
+          if [ -n "''${SSL_CERT_FILE:-}" ] && [ -z "''${CARGO_HTTP_CAINFO:-}" ]; then
+            export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
+          fi
+        '';
       };
     in
     {
