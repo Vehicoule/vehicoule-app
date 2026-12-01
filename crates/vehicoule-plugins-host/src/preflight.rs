@@ -70,7 +70,8 @@ pub fn preflight(
         | WasmFeatures::REFERENCE_TYPES;
     let mut validator = Validator::new_with_features(features);
 
-    let allowed_imports: BTreeSet<&str> = required_host_imports.iter().map(String::as_str).collect();
+    let allowed_imports: BTreeSet<&str> =
+        required_host_imports.iter().map(String::as_str).collect();
     let mut func_types: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
     let mut import_func_type_indices: Vec<u32> = Vec::new();
     let mut defined_func_type_indices: Vec<u32> = Vec::new();
@@ -140,8 +141,7 @@ pub fn preflight(
             }
             Payload::MemorySection(reader) => {
                 for mem in reader {
-                    let mem =
-                        mem.map_err(|e| HostError::Preflight(format!("bad memory: {e}")))?;
+                    let mem = mem.map_err(|e| HostError::Preflight(format!("bad memory: {e}")))?;
                     memory_count += 1;
                     if memory_count > 1 || mem.shared || mem.memory64 {
                         return Err(HostError::Preflight(
@@ -181,7 +181,9 @@ pub fn preflight(
             }
             Payload::DataSection(reader) => {
                 if reader.count() > limits.max_data_segments {
-                    return Err(HostError::Preflight("data segment count exceeds cap".into()));
+                    return Err(HostError::Preflight(
+                        "data segment count exceeds cap".into(),
+                    ));
                 }
             }
             Payload::ElementSection(reader) => {
@@ -204,7 +206,9 @@ pub fn preflight(
                             *defined_func_type_indices
                                 .get(idx - import_len)
                                 .ok_or_else(|| {
-                                    HostError::Preflight("vehicoule_invoke index out of range".into())
+                                    HostError::Preflight(
+                                        "vehicoule_invoke index out of range".into(),
+                                    )
                                 })?
                         };
                         let (params, results) =

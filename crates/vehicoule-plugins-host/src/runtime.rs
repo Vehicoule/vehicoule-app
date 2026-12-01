@@ -141,6 +141,16 @@ impl PluginRuntime {
             .map(|s| s.egress.clone())
     }
 
+    /// Atomically returns both the plugin's allowlisted `EgressClient` and revocable
+    /// `GrantToken` under a single slot lock so concurrent reactivation cannot mix slots.
+    pub fn egress_and_grant_for(&self, plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(plugin_id)
+            .map(|s| (s.egress.clone(), s.grant.clone()))
+    }
+
     /// Invokes a contract method using the slot's real `EgressClient`.
     pub fn invoke<P: Serialize, R: DeserializeOwned>(
         &self,
@@ -297,7 +307,10 @@ fn parse_contract_minor(version: &str) -> Result<u32, HostError> {
         .map_err(|_| HostError::Preflight(format!("invalid contract minor: {version}")))
 }
 
-fn verify_manifest_matches_entry(manifest: &Manifest, entry: &PluginEntry) -> Result<(), HostError> {
+fn verify_manifest_matches_entry(
+    manifest: &Manifest,
+    entry: &PluginEntry,
+) -> Result<(), HostError> {
     if manifest.id != entry.id
         || manifest.version != entry.version
         || manifest.contract_version != entry.contract_version
@@ -332,12 +345,11 @@ pub fn host_error_to_contract(err: &HostError) -> ContractError {
             ContractError::new(ErrorCode::Transient, "upstream request timed out")
                 .with_provider_code("UPSTREAM_TIMEOUT")
         }
-        HostError::PolicyDenied(_) => {
-            host_failure(PluginFailureSubcode::PolicyDenied, "request denied by host policy")
-        }
-        HostError::Timeout => {
-            host_failure(PluginFailureSubcode::Timeout, "plugin call timed out")
-        }
+        HostError::PolicyDenied(_) => host_failure(
+            PluginFailureSubcode::PolicyDenied,
+            "request denied by host policy",
+        ),
+        HostError::Timeout => host_failure(PluginFailureSubcode::Timeout, "plugin call timed out"),
         HostError::BadSignature(_) => host_failure(
             PluginFailureSubcode::BadSignature,
             "plugin signature or digest verification failed",

@@ -22,7 +22,10 @@ pub trait HttpTransport: Send + Sync {
 pub struct DenyAllTransport;
 
 impl HttpTransport for DenyAllTransport {
-    fn execute(&self, _req: EgressRequest) -> Result<vehicoule_egress::EgressResponse, EgressError> {
+    fn execute(
+        &self,
+        _req: EgressRequest,
+    ) -> Result<vehicoule_egress::EgressResponse, EgressError> {
         Err(EgressError::PolicyDenied(
             "network denied during manifest bootstrap".into(),
         ))
@@ -106,12 +109,7 @@ impl ExtismState {
         }
     }
 
-    fn reset_call(
-        &mut self,
-        input: Vec<u8>,
-        deadline: Instant,
-        transport: Arc<dyn HttpTransport>,
-    ) {
+    fn reset_call(&mut self, input: Vec<u8>, deadline: Instant, transport: Arc<dyn HttpTransport>) {
         self.input = input;
         self.output_offset = 0;
         self.output_len = 0;
@@ -224,7 +222,9 @@ impl ExtismState {
         }
 
         let req_json: Value = serde_json::from_slice(&req_bytes).map_err(|_| {
-            self.host_egress_error = Some(EgressError::PolicyDenied("malformed http_request JSON".into()));
+            self.host_egress_error = Some(EgressError::PolicyDenied(
+                "malformed http_request JSON".into(),
+            ));
             wasmi::Error::new("malformed http_request JSON")
         })?;
         let url = req_json
@@ -297,43 +297,61 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
         })
         .unwrap();
     linker
-        .func_wrap(m, "length", |mut c: Caller<'_, ExtismState>, off: u64| -> u64 {
-            c.data_mut().get_block(off).map(|b| b.len() as u64).unwrap_or(0)
-        })
+        .func_wrap(
+            m,
+            "length",
+            |mut c: Caller<'_, ExtismState>, off: u64| -> u64 {
+                c.data_mut()
+                    .get_block(off)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
+            },
+        )
         .unwrap();
     linker
         .func_wrap(
             m,
             "length_unsafe",
             |mut c: Caller<'_, ExtismState>, off: u64| -> u64 {
-                c.data_mut().get_block(off).map(|b| b.len() as u64).unwrap_or(0)
+                c.data_mut()
+                    .get_block(off)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0)
             },
         )
         .unwrap();
     linker
-        .func_wrap(m, "load_u8", |mut c: Caller<'_, ExtismState>, off: u64| -> u32 {
-            let st = c.data_mut();
-            st.find_block_idx(off)
-                .map(|i| {
-                    let (base, buf) = &st.blocks[i];
-                    buf[(off - *base) as usize] as u32
-                })
-                .unwrap_or(0)
-        })
+        .func_wrap(
+            m,
+            "load_u8",
+            |mut c: Caller<'_, ExtismState>, off: u64| -> u32 {
+                let st = c.data_mut();
+                st.find_block_idx(off)
+                    .map(|i| {
+                        let (base, buf) = &st.blocks[i];
+                        buf[(off - *base) as usize] as u32
+                    })
+                    .unwrap_or(0)
+            },
+        )
         .unwrap();
     linker
-        .func_wrap(m, "load_u64", |mut c: Caller<'_, ExtismState>, off: u64| -> u64 {
-            let st = c.data_mut();
-            st.find_block_idx(off)
-                .and_then(|i| {
-                    let (base, buf) = &st.blocks[i];
-                    let rel = (off - *base) as usize;
-                    buf.get(rel..rel + 8)
-                        .and_then(|s| s.try_into().ok())
-                        .map(u64::from_le_bytes)
-                })
-                .unwrap_or(0)
-        })
+        .func_wrap(
+            m,
+            "load_u64",
+            |mut c: Caller<'_, ExtismState>, off: u64| -> u64 {
+                let st = c.data_mut();
+                st.find_block_idx(off)
+                    .and_then(|i| {
+                        let (base, buf) = &st.blocks[i];
+                        let rel = (off - *base) as usize;
+                        buf.get(rel..rel + 8)
+                            .and_then(|s| s.try_into().ok())
+                            .map(u64::from_le_bytes)
+                    })
+                    .unwrap_or(0)
+            },
+        )
         .unwrap();
     linker
         .func_wrap(
@@ -405,9 +423,13 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
         )
         .unwrap();
     linker
-        .func_wrap(m, "error_set", |mut c: Caller<'_, ExtismState>, off: u64| {
-            c.data_mut().error_offset = off;
-        })
+        .func_wrap(
+            m,
+            "error_set",
+            |mut c: Caller<'_, ExtismState>, off: u64| {
+                c.data_mut().error_offset = off;
+            },
+        )
         .unwrap();
     linker
         .func_wrap(
@@ -431,7 +453,10 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
         .func_wrap(
             m,
             "var_set",
-            |mut c: Caller<'_, ExtismState>, key_off: u64, val_off: u64| -> Result<(), wasmi::Error> {
+            |mut c: Caller<'_, ExtismState>,
+             key_off: u64,
+             val_off: u64|
+             -> Result<(), wasmi::Error> {
                 let st = c.data_mut();
                 let key = st
                     .get_block(key_off)
@@ -484,7 +509,13 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
         )
         .unwrap();
     // Guest logs are intentionally discarded (`CONTRACT.md` §2).
-    for log_fn in ["log_warn", "log_info", "log_debug", "log_error", "log_trace"] {
+    for log_fn in [
+        "log_warn",
+        "log_info",
+        "log_debug",
+        "log_error",
+        "log_trace",
+    ] {
         linker
             .func_wrap(m, log_fn, |_: Caller<'_, ExtismState>, _off: u64| {})
             .unwrap();
@@ -501,7 +532,11 @@ pub struct PluginInstance {
 }
 
 impl PluginInstance {
-    pub fn instantiate(engine: &Engine, module: &Module, limits: Limits) -> Result<Self, HostError> {
+    pub fn instantiate(
+        engine: &Engine,
+        module: &Module,
+        limits: Limits,
+    ) -> Result<Self, HostError> {
         let linker = build_linker(engine);
         let mut store = Store::new(engine, ExtismState::new(limits, Arc::new(DenyAllTransport)));
         store

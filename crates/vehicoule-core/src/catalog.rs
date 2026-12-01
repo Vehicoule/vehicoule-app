@@ -482,6 +482,16 @@ mod tests {
 
     struct StubGateway {
         providers: Vec<ProviderDescriptor>,
+        failing_search_plugins: Vec<String>,
+    }
+
+    impl StubGateway {
+        fn with_providers(providers: Vec<ProviderDescriptor>) -> Self {
+            Self {
+                providers,
+                failing_search_plugins: Vec::new(),
+            }
+        }
     }
 
     impl ProviderGateway for StubGateway {
@@ -491,24 +501,31 @@ mod tests {
 
         fn search<'a>(
             &'a self,
-            _plugin_id: &'a str,
+            plugin_id: &'a str,
             input: SearchInput,
             _cancel: CallCancel,
         ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            let should_fail = self.failing_search_plugins.iter().any(|id| id == plugin_id);
+            let plugin_id = plugin_id.to_string();
             Box::pin(async move {
+                if should_fail {
+                    return Err(CoreError::Io("simulated provider outage".into()));
+                }
+                let item = SearchItem {
+                    provider_id: format!("vid-{}", plugin_id),
+                    kind: "track".into(),
+                    title: "Bohemian Rhapsody".into(),
+                    artists: vec!["Queen".into()],
+                    album: Some("A Night at the Opera".into()),
+                    duration_ms: Some(355_000),
+                    isrc: None,
+                    artwork_url: None,
+                    edition_hints: None,
+                };
+                // Return a duplicate item inside the same response to verify deduplication.
                 Ok(SearchOutput {
                     query: input.query,
-                    items: vec![SearchItem {
-                        provider_id: "vid123".into(),
-                        kind: "track".into(),
-                        title: "Bohemian Rhapsody".into(),
-                        artists: vec!["Queen".into()],
-                        album: Some("A Night at the Opera".into()),
-                        duration_ms: Some(355_000),
-                        isrc: None,
-                        artwork_url: None,
-                        edition_hints: None,
-                    }],
+                    items: vec![item.clone(), item],
                 })
             })
         }
@@ -521,8 +538,20 @@ mod tests {
         ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
             Box::pin(async {
                 Ok(CatalogHomeOutput {
-                    shelves: vec![],
-                    continuation: None,
+                    shelves: vec![vehicoule_contract::CatalogShelf {
+                        id: Some("shelf-quick".into()),
+                        title: "Quick Picks".into(),
+                        subtitle: None,
+                        items: vec![vehicoule_contract::CatalogItemRef {
+                            provider_id: "vid-home-1".into(),
+                            kind: "track".into(),
+                            title: "Aerodynamic".into(),
+                            subtitle: Some("Daft Punk".into()),
+                            artwork_url: None,
+                            explicit: None,
+                        }],
+                    }],
+                    continuation: Some("next-token".into()),
                 })
             })
         }
@@ -562,19 +591,63 @@ mod tests {
         fn catalog_artist<'a>(
             &'a self,
             _plugin_id: &'a str,
-            _input: CatalogArtistInput,
+            input: CatalogArtistInput,
             _cancel: CallCancel,
         ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
-            Box::pin(async { Err(CoreError::NoActiveProvider) })
+            Box::pin(async move {
+                Ok(CatalogArtistOutput {
+                    provider_id: input.provider_id,
+                    name: "Daft Punk".into(),
+                    artwork_url: None,
+                    description: None,
+                    top_tracks: vec![CatalogTrack {
+                        provider_id: "artist-top-1".into(),
+                        title: "Get Lucky".into(),
+                        artists: vec!["Daft Punk".into()],
+                        album: Some("Random Access Memories".into()),
+                        album_id: None,
+                        track_number: Some(8),
+                        disc_number: Some(1),
+                        duration_ms: Some(369_000),
+                        isrc: None,
+                        artwork_url: None,
+                        edition_hints: None,
+                    }],
+                    shelves: vec![],
+                })
+            })
         }
 
         fn catalog_playlist<'a>(
             &'a self,
             _plugin_id: &'a str,
-            _input: CatalogPlaylistInput,
+            input: CatalogPlaylistInput,
             _cancel: CallCancel,
         ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
-            Box::pin(async { Err(CoreError::NoActiveProvider) })
+            Box::pin(async move {
+                Ok(CatalogPlaylistOutput {
+                    provider_id: input.provider_id,
+                    title: "French Touch".into(),
+                    author: Some("Curator".into()),
+                    artwork_url: None,
+                    description: None,
+                    track_count: Some(1),
+                    tracks: vec![CatalogTrack {
+                        provider_id: "pl-track-1".into(),
+                        title: "Music Sounds Better With You".into(),
+                        artists: vec!["Stardust".into()],
+                        album: None,
+                        album_id: None,
+                        track_number: None,
+                        disc_number: None,
+                        duration_ms: Some(261_000),
+                        isrc: None,
+                        artwork_url: None,
+                        edition_hints: None,
+                    }],
+                    continuation: None,
+                })
+            })
         }
 
         fn candidates<'a>(
@@ -607,10 +680,24 @@ mod tests {
         fn lyrics_search<'a>(
             &'a self,
             _plugin_id: &'a str,
-            _input: LyricsSearchInput,
+            input: LyricsSearchInput,
             _cancel: CallCancel,
         ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
-            Box::pin(async { Err(CoreError::NoActiveProvider) })
+            Box::pin(async move {
+                Ok(LyricsSearchOutput {
+                    query: input.lyric_query,
+                    candidates: vec![TrackCandidate {
+                        provider_id: "lrc-1".into(),
+                        title: "Bohemian Rhapsody".into(),
+                        artists: vec!["Queen".into()],
+                        album: Some("A Night at the Opera".into()),
+                        duration_ms: Some(355_000),
+                        isrc: None,
+                        artwork_url: None,
+                        edition_hints: vehicoule_contract::EditionHints::default(),
+                    }],
+                })
+            })
         }
 
         fn egress_for(&self, _plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
@@ -621,24 +708,22 @@ mod tests {
     #[tokio::test]
     async fn zero_matching_fast_path_attaches_playback_ref_only_when_capable() {
         let store = LibraryStore::open_in_memory().unwrap();
-        let gateway = Arc::new(StubGateway {
-            providers: vec![
-                ProviderDescriptor {
-                    id: "org.vehicoule.ytm".into(),
-                    name: "YouTube Music".into(),
-                    version: "0.4.0".into(),
-                    universes: vec![Universe::Music],
-                    capabilities: vec!["catalog".into(), "search".into(), "resolve-stream".into()],
-                },
-                ProviderDescriptor {
-                    id: "org.vehicoule.catalog_only".into(),
-                    name: "Catalog Only".into(),
-                    version: "0.1.0".into(),
-                    universes: vec![Universe::Music],
-                    capabilities: vec!["catalog".into()],
-                },
-            ],
-        });
+        let gateway = Arc::new(StubGateway::with_providers(vec![
+            ProviderDescriptor {
+                id: "org.vehicoule.ytm".into(),
+                name: "YouTube Music".into(),
+                version: "0.4.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["catalog".into(), "search".into(), "resolve-stream".into()],
+            },
+            ProviderDescriptor {
+                id: "org.vehicoule.catalog_only".into(),
+                name: "Catalog Only".into(),
+                version: "0.1.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["catalog".into()],
+            },
+        ]));
         let catalog = CatalogService::new(store.clone(), gateway);
 
         // YTM supports both catalog & resolve-stream -> Playback ref attached immediately.
@@ -663,5 +748,146 @@ mod tests {
         let refs2 = store.refs_for_media(&cat_tracks[0].id).unwrap();
         assert!(refs2.iter().any(|r| r.role == RefRole::Catalog));
         assert!(!refs2.iter().any(|r| r.role == RefRole::Playback));
+    }
+
+    #[tokio::test]
+    async fn search_unified_merges_local_remote_and_lyric_matches_with_dedup() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        store
+            .upsert_media_item(&MediaItem {
+                id: MediaId("local-bohemian".into()),
+                universe: Universe::Music,
+                kind: MediaKind::Track,
+                title: "Bohemian Rhapsody (Local)".into(),
+                subtitle: None,
+                artists: vec!["Queen".into()],
+                album: None,
+                album_id: None,
+                track_number: None,
+                disc_number: None,
+                duration_ms: Some(355_000),
+                isrc: None,
+                artwork_url: None,
+                artwork_plugin_id: None,
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        let gateway = Arc::new(StubGateway::with_providers(vec![
+            ProviderDescriptor {
+                id: "org.vehicoule.ytm".into(),
+                name: "YTM".into(),
+                version: "0.4.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["search".into(), "resolve-stream".into()],
+            },
+            ProviderDescriptor {
+                id: "org.vehicoule.lrclib".into(),
+                name: "LRCLIB".into(),
+                version: "0.2.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["lyrics-search".into()],
+            },
+        ]));
+        let catalog = CatalogService::new(store, gateway);
+
+        let res = catalog
+            .search_unified("Bohemian", Universe::Music, 10, true, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(res.local_items.len(), 1);
+        assert_eq!(res.local_items[0].id.as_str(), "local-bohemian");
+        // Duplicate SearchItem returned by provider must be deduplicated into 1 remote item.
+        assert_eq!(res.remote_items.len(), 1);
+        assert_eq!(res.lyric_matches.len(), 1);
+        assert_eq!(res.lyric_matches[0].0, "org.vehicoule.lrclib");
+    }
+
+    #[tokio::test]
+    async fn catalog_home_artist_and_playlist_ingest_tracks() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let gateway = Arc::new(StubGateway::with_providers(vec![ProviderDescriptor {
+            id: "org.vehicoule.ytm".into(),
+            name: "YTM".into(),
+            version: "0.4.0".into(),
+            universes: vec![Universe::Music],
+            capabilities: vec!["catalog".into(), "resolve-stream".into()],
+        }]));
+        let catalog = CatalogService::new(store.clone(), gateway);
+
+        let (plugin_id, home) = catalog
+            .catalog_home(None, Universe::Music, None, None, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(plugin_id, "org.vehicoule.ytm");
+        assert_eq!(home.shelves.len(), 1);
+        assert_eq!(home.continuation.as_deref(), Some("next-token"));
+
+        let (artist, top_tracks) = catalog
+            .catalog_artist(None, "artist-dp", None, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(artist.name, "Daft Punk");
+        assert_eq!(top_tracks.len(), 1);
+        let artist_refs = store.refs_for_media(&top_tracks[0].id).unwrap();
+        assert!(artist_refs.iter().any(|r| r.role == RefRole::Playback));
+
+        let (playlist, pl_tracks) = catalog
+            .catalog_playlist(None, "pl-ft", None, None, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(playlist.title, "French Touch");
+        assert_eq!(pl_tracks.len(), 1);
+        let pl_refs = store.refs_for_media(&pl_tracks[0].id).unwrap();
+        assert!(pl_refs.iter().any(|r| r.role == RefRole::Playback));
+    }
+
+    #[tokio::test]
+    async fn search_unified_resilient_to_partial_provider_failure() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let gateway = Arc::new(StubGateway {
+            providers: vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.broken".into(),
+                    name: "Broken".into(),
+                    version: "0.1.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.healthy".into(),
+                    name: "Healthy".into(),
+                    version: "0.1.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into(), "resolve-stream".into()],
+                },
+            ],
+            failing_search_plugins: vec!["org.vehicoule.broken".into()],
+        });
+        let catalog = CatalogService::new(store, gateway);
+
+        let res = catalog
+            .search_unified("Queen", Universe::Music, 10, false, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(res.remote_items.len(), 1);
+        assert_eq!(res.remote_items[0].title, "Bohemian Rhapsody");
+    }
+
+    #[tokio::test]
+    async fn catalog_returns_no_active_provider_when_none_installed() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let gateway = Arc::new(StubGateway::with_providers(vec![]));
+        let catalog = CatalogService::new(store, gateway);
+
+        let err = catalog
+            .catalog_home(None, Universe::Music, None, None, CallCancel::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::NoActiveProvider));
     }
 }
