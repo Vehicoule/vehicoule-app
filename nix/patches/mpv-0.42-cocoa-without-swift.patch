@@ -1,0 +1,82 @@
+From: Vehicoule packaging
+Subject: [PATCH] macOS: build libmpv with Cocoa but without Swift
+
+mpv 0.42.0 assumes Cocoa implies Swift. Building LGPL libmpv with -Dcplayer=false
+-Dswift-build=disabled -Dvulkan=disabled, while keeping -Dcocoa=enabled -Dgl-cocoa=enabled
+-Dvideotoolbox-gl=enabled (needed for the OpenGL render API with VideoToolbox interop), needs:
+
+- player/clipboard/clipboard-mac.m only with Swift: it includes the generated osdep/mac/swift.h;
+- cocoa_* bridge hooks when !HAVE_SWIFT: player/main.c and input/input.c call them under
+  HAVE_COCOA, but app_bridge.m only defines them under HAVE_SWIFT. libmpv links with dynamic
+  lookup, so they resolved to NULL and mpv_create() crashed. The stubs are no-ops, except that
+  the "mac" client handed to cocoa_set_mpv_handle() is destroyed: otherwise it never initializes
+  and the core waits for it forever before playing anything;
+- IOSurface in the Cocoa frameworks: hwdec_mac_gl.c uses it; only the Swift deps linked it.
+--- a/meson.build	2026-11-24 06:16:13
++++ b/meson.build	2026-11-24 06:16:13
+@@ -429,7 +429,7 @@
+     timer_source = files('osdep/timer-darwin.c')
+ endif
+ 
+-cocoa = dependency('appleframeworks', modules: ['Cocoa', 'IOKit', 'QuartzCore'],
++cocoa = dependency('appleframeworks', modules: ['Cocoa', 'IOKit', 'IOSurface', 'QuartzCore'],
+                    required: get_option('cocoa'))
+ features += {'cocoa': cocoa.found()}
+ if features['cocoa']
+@@ -437,8 +437,7 @@
+     path_source += files('osdep/path-mac.m')
+     sources += files('osdep/language-mac.c',
+                      'osdep/utils-mac.c',
+-                     'osdep/mac/app_bridge.m',
+-                     'player/clipboard/clipboard-mac.m')
++                     'osdep/mac/app_bridge.m')
+     main_fn_source = files('osdep/main-fn-mac.c')
+ endif
+ 
+@@ -1652,6 +1651,7 @@
+                            'video/out/mac/title_bar.swift',
+                            'video/out/mac/view.swift',
+                            'video/out/mac/window.swift')
++    sources += files('player/clipboard/clipboard-mac.m')
+ endif
+ 
+ macos_10_15_4_features = get_option('macos-10-15-4-features').require(
+--- a/osdep/mac/app_bridge.m	2026-11-24 06:16:13
++++ b/osdep/mac/app_bridge.m	2026-11-24 06:21:40
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "config.h"
++#include "mpv/client.h"
+ 
+ #import "osdep/mac/app_bridge_objc.h"
+ 
+@@ -164,5 +165,17 @@
+ int cocoa_main(int argc, char *argv[])
+ {
+     return [(Application *)[Application sharedApplication] main:argc :argv];
++}
++#else
++// libmpv built without Swift: there is no AppHub to drive the hooks player/ and input/ call.
++void cocoa_init_media_keys(void) {}
++void cocoa_uninit_media_keys(void) {}
++void cocoa_set_input_context(struct input_ctx *input_context) {}
++
++// Release the "mac" client: nothing would ever wait on it, and playback only starts once every
++// client is initialized. The API user still holds a strong handle, so the core stays alive.
++void cocoa_set_mpv_handle(struct mpv_handle *ctx)
++{
++    mpv_destroy(ctx);
+ }
+ #endif
+--- a/player/clipboard/clipboard.c	2026-11-24 06:16:13
++++ b/player/clipboard/clipboard.c	2026-11-24 06:16:13
+@@ -40,7 +40,7 @@
+ #if HAVE_WIN32_DESKTOP
+     &clipboard_backend_win32,
+ #endif
+-#if HAVE_COCOA
++#if HAVE_COCOA && HAVE_SWIFT
+     &clipboard_backend_mac,
+ #endif
+ #if HAVE_WAYLAND && HAVE_WAYLAND_PROTOCOLS_1_39

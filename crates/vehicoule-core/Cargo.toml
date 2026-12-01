@@ -1,0 +1,9 @@
+[package]
+name = "vehicoule-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vehicoule-contract.workspace = true
+vehicoule-egress.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "vehicoule-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+vehicoule-core.workspace = true
+vehicoule-egress.workspace = true
+vehicoule-plugins-host.workspace = true

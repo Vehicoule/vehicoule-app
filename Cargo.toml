@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vehicoule-egress",
+    "crates/vehicoule-plugins-host",
+    "crates/vehicoule-core",
+    "crates/vehicoule-playback-desktop",
+    "crates/vehicoule-ffi",
+    "desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+vehicoule-egress = { path = "crates/vehicoule-egress" }
+vehicoule-plugins-host = { path = "crates/vehicoule-plugins-host" }
+vehicoule-core = { path = "crates/vehicoule-core" }
+vehicoule-playback-desktop = { path = "crates/vehicoule-playback-desktop" }
+vehicoule-ffi = { path = "crates/vehicoule-ffi" }
+
+# Pin shared contract from the sibling plugins repository (clean boundary).
+vehicoule-contract = { path = "../vehicoule-plugins/crates/vehicoule-contract" }
