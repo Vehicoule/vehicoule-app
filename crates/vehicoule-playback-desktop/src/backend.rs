@@ -1,11 +1,13 @@
 //! Hardened LGPL `libmpv 0.42` backend implementing [`vehicoule_core::PlaybackBackend`].
 //!
 //! Security invariants (`docs/PLAN.md` §4):
-//! - `config=no`, `load-scripts=no`, `ytdl=no`, `access-references=no`, `protocol_whitelist=vehicoule`.
-//! - Every audio stream (remote or authorized local) is fed strictly via `mpv_stream_cb`.
+//! - `config=no`, `load-scripts=no`, `access-references=no`, `load-unsafe-playlists=no`,
+//!   `sub-auto=no`, `audio-file-auto=no`, `cover-art-auto=no`,
+//!   `stream-lavf-o=protocol_whitelist=vehicoule`, `demuxer-lavf-o=protocol_whitelist=vehicoule`.
+//! - Every audio stream (remote or authorized local) is fed strictly via `vehicoule://` `mpv_stream_cb`.
 //! - Event-driven `mpv_observe_property` updates decoupled `watch::Sender<PlayheadSnapshot>`.
 
-use std::ffi::{CStr, CString, c_int, c_void};
+use std::ffi::{CString, c_int, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +32,7 @@ const PROP_PAUSED_FOR_CACHE: u64 = 2;
 const PROP_TIME_POS: u64 = 3;
 const PROP_DURATION: u64 = 4;
 const PROP_CACHE_DURATION: u64 = 5;
+const PROP_IDLE_ACTIVE: u64 = 6;
 
 /// Runtime options for [`MpvPlaybackBackend`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -45,20 +48,40 @@ pub struct MpvConfig {
 struct SendMpvHandle(*mut MpvHandle);
 
 // SAFETY: `libmpv` documents that `mpv_handle` functions are thread-safe (except
-// `mpv_terminate_destroy`, which is called once in `Drop` after joining the event thread).
+// `mpv_terminate_destroy`, which is called once in `MpvHandleGuard::drop` after joining
+// the event thread).
 unsafe impl Send for SendMpvHandle {}
 // SAFETY: Same as `Send`.
 unsafe impl Sync for SendMpvHandle {}
 
-/// Desktop `libmpv 0.42` playback backend.
-pub struct MpvPlaybackBackend {
+/// RAII owner of `mpv_handle` ensuring `mpv_terminate_destroy` always runs BEFORE
+/// `registry` (stream_cb `user_data`) and `api` (`libloading::Library`) are dropped,
+/// even if initialization fails midway.
+struct MpvHandleGuard {
     api: Arc<MpvApi>,
     handle: SendMpvHandle,
     registry: Arc<StreamRegistry>,
-    events_tx: broadcast::Sender<BackendEvent>,
-    playhead_tx: watch::Sender<PlayheadSnapshot>,
+}
+
+impl Drop for MpvHandleGuard {
+    fn drop(&mut self) {
+        self.registry.cancel_all();
+        // SAFETY: Event thread is already joined (or never spawned). `mpv_terminate_destroy`
+        // closes all active `mpv_stream_cb` cookies before returning, so `self.registry` and
+        // `self.api` remain valid for every callback until this call returns.
+        unsafe { (self.api.terminate_destroy)(self.handle.0) };
+    }
+}
+
+/// Desktop `libmpv 0.42` playback backend.
+pub struct MpvPlaybackBackend {
+    // Field drop order is significant: `event_thread` is joined in `Drop::drop` BEFORE
+    // `guard` drops and calls `mpv_terminate_destroy`.
     shutdown: Arc<AtomicBool>,
     event_thread: Mutex<Option<JoinHandle<()>>>,
+    events_tx: broadcast::Sender<BackendEvent>,
+    playhead_tx: watch::Sender<PlayheadSnapshot>,
+    guard: MpvHandleGuard,
 }
 
 impl MpvPlaybackBackend {
@@ -72,65 +95,58 @@ impl MpvPlaybackBackend {
             return Err(CoreError::Playback("mpv_create returned null".into()));
         }
         let handle = SendMpvHandle(raw);
+        let registry = StreamRegistry::new(tokio_handle);
+        let guard = MpvHandleGuard {
+            api: api.clone(),
+            handle,
+            registry: registry.clone(),
+        };
 
-        let setup_res = (|| -> Result<(), CoreError> {
-            // Mandatory security & audio-only hardening BEFORE `mpv_initialize` (`docs/PLAN.md` §4).
-            set_required_option(&api, handle, "config", "no")?;
-            set_required_option(&api, handle, "load-scripts", "no")?;
-            set_required_option(&api, handle, "osd-level", "0")?;
-            set_required_option(&api, handle, "terminal", "no")?;
-            set_required_option(&api, handle, "vo", "null")?;
-            set_required_option(&api, handle, "vid", "no")?;
-            set_required_option(&api, handle, "access-references", "no")?;
-            set_required_option(&api, handle, "load-unsafe-playlists", "no")?;
-            set_required_option(&api, handle, "sub-auto", "no")?;
-            set_required_option(&api, handle, "audio-file-auto", "no")?;
-            set_required_option(&api, handle, "cover-art-auto", "no")?;
-            set_required_option(
-                &api,
-                handle,
-                "stream-lavf-o",
-                "protocol_whitelist=vehicoule",
-            )?;
-            set_required_option(
-                &api,
-                handle,
-                "demuxer-lavf-o",
-                "protocol_whitelist=vehicoule",
-            )?;
-            if config.audio_null {
-                set_required_option(&api, handle, "ao", "null")?;
-            }
-            // Best-effort options (compiled out in LGPL builds with Lua/ytdl/OSC disabled).
-            set_optional_option(&api, handle, "osc", "no")?;
-            set_optional_option(&api, handle, "ytdl", "no")?;
+        // Mandatory security & audio-only hardening BEFORE `mpv_initialize` (`docs/PLAN.md` §4).
+        set_required_option(&api, handle, "config", "no")?;
+        set_required_option(&api, handle, "load-scripts", "no")?;
+        set_required_option(&api, handle, "osd-level", "0")?;
+        set_required_option(&api, handle, "terminal", "no")?;
+        set_required_option(&api, handle, "vo", "null")?;
+        set_required_option(&api, handle, "vid", "no")?;
+        set_required_option(&api, handle, "access-references", "no")?;
+        set_required_option(&api, handle, "load-unsafe-playlists", "no")?;
+        set_required_option(&api, handle, "sub-auto", "no")?;
+        set_required_option(&api, handle, "audio-file-auto", "no")?;
+        set_required_option(&api, handle, "cover-art-auto", "no")?;
+        set_required_option(
+            &api,
+            handle,
+            "stream-lavf-o",
+            "protocol_whitelist=vehicoule",
+        )?;
+        set_required_option(
+            &api,
+            handle,
+            "demuxer-lavf-o",
+            "protocol_whitelist=vehicoule",
+        )?;
+        if config.audio_null {
+            set_required_option(&api, handle, "ao", "null")?;
+        }
+        // Best-effort options (compiled out in LGPL builds with Lua/ytdl/OSC disabled).
+        set_optional_option(&api, handle, "osc", "no")?;
+        set_optional_option(&api, handle, "ytdl", "no")?;
 
-            // SAFETY: `handle` is a valid uninitialized `mpv_handle`.
-            let rc = unsafe { (api.initialize)(handle.0) };
-            if rc < MPV_ERROR_SUCCESS {
-                return Err(CoreError::Playback(format!(
-                    "mpv_initialize failed with code {rc}"
-                )));
-            }
-            Ok(())
-        })();
-
-        if let Err(err) = setup_res {
-            // SAFETY: Destroy the handle on failed initialization to prevent leaks.
-            unsafe { (api.terminate_destroy)(handle.0) };
-            return Err(err);
+        // SAFETY: `handle.0` is a valid uninitialized `mpv_handle`.
+        let rc = unsafe { (api.initialize)(handle.0) };
+        if rc < MPV_ERROR_SUCCESS {
+            return Err(CoreError::Playback(format!(
+                "mpv_initialize failed with code {rc}"
+            )));
         }
 
-        let registry = StreamRegistry::new(tokio_handle);
         let proto = CString::new("vehicoule").expect("static cstr");
         let reg_ptr = Arc::as_ptr(&registry) as *mut c_void;
-        // SAFETY: `registry` is stored inside `MpvPlaybackBackend` and dropped ONLY AFTER
-        // `mpv_terminate_destroy` completes in `Drop`.
+        // SAFETY: `guard` holds `registry` alive until after `mpv_terminate_destroy` completes.
         let rc =
             unsafe { (api.stream_cb_add_ro)(handle.0, proto.as_ptr(), reg_ptr, mpv_open_ro_cb) };
         if rc < MPV_ERROR_SUCCESS {
-            // SAFETY: Clean up handle if registering the custom protocol fails.
-            unsafe { (api.terminate_destroy)(handle.0) };
             return Err(CoreError::Playback(format!(
                 "mpv_stream_cb_add_ro failed with code {rc}"
             )));
@@ -143,6 +159,13 @@ impl MpvPlaybackBackend {
             handle,
             PROP_PAUSED_FOR_CACHE,
             "paused-for-cache",
+            MPV_FORMAT_FLAG,
+        )?;
+        observe_prop(
+            &api,
+            handle,
+            PROP_IDLE_ACTIVE,
+            "idle-active",
             MPV_FORMAT_FLAG,
         )?;
         observe_prop(&api, handle, PROP_TIME_POS, "time-pos", MPV_FORMAT_DOUBLE)?;
@@ -171,55 +194,74 @@ impl MpvPlaybackBackend {
             .map_err(|e| CoreError::Playback(format!("failed to spawn mpv event thread: {e}")))?;
 
         Ok(Self {
-            api,
-            handle,
-            registry,
-            events_tx,
-            playhead_tx,
             shutdown,
             event_thread: Mutex::new(Some(event_thread)),
+            events_tx,
+            playhead_tx,
+            guard,
         })
     }
 
-    /// Directly issues `loadfile <uri> replace` (internal helper; also used in security tests
-    /// to verify `protocol_whitelist=vehicoule` blocks raw `http://` and `file://` URLs).
-    fn load_uri_raw(&self, uri: &str) -> Result<(), CoreError> {
-        run_command(&self.api, self.handle, &["loadfile", uri, "replace"])
+    /// Loads a URI strictly validated to use the custom `vehicoule://` protocol.
+    pub(crate) fn load_uri_raw(&self, uri: &str) -> Result<(), CoreError> {
+        if !uri.starts_with("vehicoule://") {
+            return Err(CoreError::Playback(
+                "disallowed protocol: only vehicoule:// URIs are permitted".into(),
+            ));
+        }
+        run_command(
+            &self.guard.api,
+            self.guard.handle,
+            &["loadfile", uri, "replace"],
+        )
+    }
+
+    #[cfg(test)]
+    fn load_uri_unchecked(&self, uri: &str) -> Result<(), CoreError> {
+        run_command(
+            &self.guard.api,
+            self.guard.handle,
+            &["loadfile", uri, "replace"],
+        )
     }
 }
 
 impl PlaybackBackend for MpvPlaybackBackend {
     fn load(&self, source: PlaybackSource) -> Result<(), CoreError> {
-        let uri = self.registry.register(source);
+        let uri = self.guard.registry.register_replacing(source);
         // Ensure playback starts unpaused when loading a new track.
-        let _ = set_flag_property(&self.api, self.handle, "pause", false);
+        let _ = set_flag_property(&self.guard.api, self.guard.handle, "pause", false);
         if let Err(err) = self.load_uri_raw(&uri) {
-            self.registry.remove_uri(&uri);
+            self.guard.registry.remove_uri(&uri);
             return Err(err);
         }
         Ok(())
     }
 
     fn play(&self) -> Result<(), CoreError> {
-        set_flag_property(&self.api, self.handle, "pause", false)
+        set_flag_property(&self.guard.api, self.guard.handle, "pause", false)
     }
 
     fn pause(&self) -> Result<(), CoreError> {
-        set_flag_property(&self.api, self.handle, "pause", true)
+        set_flag_property(&self.guard.api, self.guard.handle, "pause", true)
     }
 
     fn stop(&self) -> Result<(), CoreError> {
-        run_command(&self.api, self.handle, &["stop"])
+        run_command(&self.guard.api, self.guard.handle, &["stop"])
     }
 
     fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
         let secs = format!("{:.3}", position_ms as f64 / 1_000.0);
-        run_command(&self.api, self.handle, &["seek", &secs, "absolute"])
+        run_command(
+            &self.guard.api,
+            self.guard.handle,
+            &["seek", &secs, "absolute"],
+        )
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
         let pct = f64::from(volume.clamp(0.0, 1.0)) * 100.0;
-        set_double_property(&self.api, self.handle, "volume", pct)
+        set_double_property(&self.guard.api, self.guard.handle, "volume", pct)
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent> {
@@ -234,9 +276,10 @@ impl PlaybackBackend for MpvPlaybackBackend {
 impl Drop for MpvPlaybackBackend {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
-        let _ = run_command(&self.api, self.handle, &["quit"]);
+        self.guard.registry.cancel_all();
+        let _ = run_command(&self.guard.api, self.guard.handle, &["quit"]);
         // SAFETY: `mpv_wakeup` is thread-safe and interrupts `mpv_wait_event`.
-        unsafe { (self.api.wakeup)(self.handle.0) };
+        unsafe { (self.guard.api.wakeup)(self.guard.handle.0) };
 
         if let Some(join) = self
             .event_thread
@@ -246,11 +289,28 @@ impl Drop for MpvPlaybackBackend {
         {
             let _ = join.join();
         }
-        // SAFETY: Event thread has exited; `mpv_terminate_destroy` closes all active
-        // `mpv_stream_cb` cookies before returning, so `self.registry` and `self.api`
-        // remain alive until every callback has finished.
-        unsafe { (self.api.terminate_destroy)(self.handle.0) };
+        // `self.guard` drops next, invoking `mpv_terminate_destroy` while `registry` & `api` are live.
     }
+}
+
+fn emit_transport_state(
+    paused: bool,
+    buffering: bool,
+    playhead: &mut PlayheadSnapshot,
+    playhead_tx: &watch::Sender<PlayheadSnapshot>,
+    events_tx: &broadcast::Sender<BackendEvent>,
+) {
+    let state = if buffering {
+        PlaybackState::Buffering
+    } else if paused {
+        PlaybackState::Paused
+    } else {
+        PlaybackState::Playing
+    };
+    playhead.is_playing = state == PlaybackState::Playing;
+    playhead.updated_at_ms = now_epoch_ms();
+    playhead_tx.send_replace(*playhead);
+    let _ = events_tx.send(BackendEvent::StateChanged(state));
 }
 
 fn run_event_loop(
@@ -263,6 +323,7 @@ fn run_event_loop(
     let mut playhead = PlayheadSnapshot::default();
     let mut paused = false;
     let mut buffering = false;
+    let mut file_loaded = false;
 
     while !shutdown.load(Ordering::Acquire) {
         // SAFETY: `handle.0` is live until `Drop` joins this thread.
@@ -276,6 +337,7 @@ fn run_event_loop(
             MPV_EVENT_NONE => continue,
             MPV_EVENT_SHUTDOWN => break,
             MPV_EVENT_START_FILE => {
+                file_loaded = false;
                 playhead = PlayheadSnapshot {
                     position_ms: 0,
                     buffered_ms: 0,
@@ -283,27 +345,21 @@ fn run_event_loop(
                     is_playing: false,
                     updated_at_ms: now_epoch_ms(),
                 };
-                let _ = playhead_tx.send(playhead);
+                playhead_tx.send_replace(playhead);
                 let _ = events_tx.send(BackendEvent::StateChanged(PlaybackState::Loading));
             }
             MPV_EVENT_FILE_LOADED => {
-                let state = if paused {
-                    PlaybackState::Paused
-                } else {
-                    PlaybackState::Playing
-                };
-                playhead.is_playing = state == PlaybackState::Playing;
-                playhead.updated_at_ms = now_epoch_ms();
-                let _ = playhead_tx.send(playhead);
-                let _ = events_tx.send(BackendEvent::StateChanged(state));
+                file_loaded = true;
+                emit_transport_state(paused, buffering, &mut playhead, &playhead_tx, &events_tx);
             }
             MPV_EVENT_END_FILE => {
+                file_loaded = false;
                 if !evt.data.is_null() {
                     // SAFETY: For `MPV_EVENT_END_FILE`, `evt.data` points to `MpvEventEndFile`.
                     let end = unsafe { &*(evt.data as *const MpvEventEndFile) };
                     playhead.is_playing = false;
                     playhead.updated_at_ms = now_epoch_ms();
-                    let _ = playhead_tx.send(playhead);
+                    playhead_tx.send_replace(playhead);
                     match end.reason {
                         MPV_END_FILE_REASON_EOF => {
                             let _ = events_tx.send(BackendEvent::Ended);
@@ -327,32 +383,41 @@ fn run_event_loop(
                     continue;
                 }
                 match evt.reply_userdata {
+                    PROP_IDLE_ACTIVE if prop.format == MPV_FORMAT_FLAG => {
+                        // SAFETY: `MPV_FORMAT_FLAG` stores a `c_int`.
+                        let idle = unsafe { *(prop.data as *const c_int) } != 0;
+                        if idle {
+                            file_loaded = false;
+                            playhead.is_playing = false;
+                            playhead.updated_at_ms = now_epoch_ms();
+                            playhead_tx.send_replace(playhead);
+                        }
+                    }
                     PROP_PAUSE if prop.format == MPV_FORMAT_FLAG => {
                         // SAFETY: `MPV_FORMAT_FLAG` stores a `c_int` (0 or 1).
                         paused = unsafe { *(prop.data as *const c_int) } != 0;
-                        let state = if buffering {
-                            PlaybackState::Buffering
-                        } else if paused {
-                            PlaybackState::Paused
-                        } else {
-                            PlaybackState::Playing
-                        };
-                        playhead.is_playing = state == PlaybackState::Playing;
-                        playhead.updated_at_ms = now_epoch_ms();
-                        let _ = playhead_tx.send(playhead);
-                        let _ = events_tx.send(BackendEvent::StateChanged(state));
+                        if file_loaded {
+                            emit_transport_state(
+                                paused,
+                                buffering,
+                                &mut playhead,
+                                &playhead_tx,
+                                &events_tx,
+                            );
+                        }
                     }
                     PROP_PAUSED_FOR_CACHE if prop.format == MPV_FORMAT_FLAG => {
                         // SAFETY: `MPV_FORMAT_FLAG` stores a `c_int`.
                         buffering = unsafe { *(prop.data as *const c_int) } != 0;
-                        let state = if buffering {
-                            PlaybackState::Buffering
-                        } else if paused {
-                            PlaybackState::Paused
-                        } else {
-                            PlaybackState::Playing
-                        };
-                        let _ = events_tx.send(BackendEvent::StateChanged(state));
+                        if file_loaded {
+                            emit_transport_state(
+                                paused,
+                                buffering,
+                                &mut playhead,
+                                &playhead_tx,
+                                &events_tx,
+                            );
+                        }
                     }
                     PROP_TIME_POS if prop.format == MPV_FORMAT_DOUBLE => {
                         // SAFETY: `MPV_FORMAT_DOUBLE` stores an `f64`.
@@ -360,7 +425,7 @@ fn run_event_loop(
                         if secs.is_finite() && secs >= 0.0 {
                             playhead.position_ms = (secs * 1_000.0) as u64;
                             playhead.updated_at_ms = now_epoch_ms();
-                            let _ = playhead_tx.send(playhead);
+                            playhead_tx.send_replace(playhead);
                         }
                     }
                     PROP_DURATION if prop.format == MPV_FORMAT_DOUBLE => {
@@ -369,7 +434,7 @@ fn run_event_loop(
                         if secs.is_finite() && secs >= 0.0 {
                             playhead.duration_ms = Some((secs * 1_000.0) as u64);
                             playhead.updated_at_ms = now_epoch_ms();
-                            let _ = playhead_tx.send(playhead);
+                            playhead_tx.send_replace(playhead);
                         }
                     }
                     PROP_CACHE_DURATION if prop.format == MPV_FORMAT_DOUBLE => {
@@ -379,15 +444,10 @@ fn run_event_loop(
                             playhead.buffered_ms =
                                 playhead.position_ms.saturating_add((secs * 1_000.0) as u64);
                             playhead.updated_at_ms = now_epoch_ms();
-                            let _ = playhead_tx.send(playhead);
+                            playhead_tx.send_replace(playhead);
                         }
                     }
-                    _ => {
-                        if !prop.name.is_null() {
-                            // SAFETY: Diagnostic ignore for unobserved property names.
-                            let _ = unsafe { CStr::from_ptr(prop.name) };
-                        }
-                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -593,31 +653,38 @@ mod tests {
         format!("http://{addr}/tone.wav")
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn live_libmpv_enforces_protocol_whitelist_and_plays_via_egress_stream_cb() {
-        let backend = match MpvPlaybackBackend::new(
+    fn init_live_mpv() -> Option<MpvPlaybackBackend> {
+        match MpvPlaybackBackend::new(
             tokio::runtime::Handle::current(),
             MpvConfig { audio_null: true },
         ) {
-            Ok(b) => b,
+            Ok(b) => Some(b),
             Err(err) => {
-                // On CI runners without libmpv installed (ubuntu-latest), skip cleanly.
                 if std::env::var("LIBMPV_LGPL_DIR").is_ok() {
                     panic!("LIBMPV_LGPL_DIR is set but libmpv failed to init: {err}");
                 }
                 eprintln!("skipping live libmpv test (no libmpv on host): {err}");
-                return;
+                None
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_blocks_raw_http_and_file_uris() {
+        let Some(backend) = init_live_mpv() else {
+            return;
         };
-
         let mut events = backend.subscribe_events();
-        let playhead = backend.playhead_watch();
 
-        // 1. Raw http:// URL must be blocked by protocol_whitelist=vehicoule.
+        // Rust boundary rejects file:// and http:// URIs before reaching libmpv.
+        assert!(backend.load_uri_raw("file:///etc/hosts").is_err());
+        assert!(backend.load_uri_raw("http://127.0.0.1/tone.wav").is_err());
+
+        // Even bypassing load_uri_raw, libmpv itself blocks raw http:// via protocol_whitelist=vehicoule.
         let wav = synthetic_wav_250ms();
-        let url = spawn_wav_server(wav.clone()).await;
-        backend.load_uri_raw(&url).unwrap();
-        let blocked_evt = tokio::time::timeout(Duration::from_secs(3), async {
+        let url = spawn_wav_server(wav).await;
+        backend.load_uri_unchecked(&url).unwrap();
+        let blocked = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
                     Ok(BackendEvent::Error(_)) => return true,
@@ -628,12 +695,19 @@ mod tests {
         })
         .await
         .expect("timed out waiting for raw http:// rejection");
-        assert!(
-            blocked_evt,
-            "raw http:// must fail under protocol_whitelist=vehicoule"
-        );
+        assert!(blocked, "raw http:// must fail inside libmpv");
+    }
 
-        // 2. Playing via PlaybackSource::RemoteStream (vehicoule:// + EgressRangeStream) succeeds!
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_plays_wav_via_vehicoule_stream_cb_and_observes_events() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let playhead = backend.playhead_watch();
+
+        let wav = synthetic_wav_250ms();
+        let url = spawn_wav_server(wav.clone()).await;
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         backend
@@ -665,22 +739,30 @@ mod tests {
             "expected observed duration >= 200ms, got {:?}",
             playhead.borrow().duration_ms
         );
+    }
 
-        // 3. Loading a stream with a retired GrantToken fails cleanly with BackendEvent::Error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_revoked_grant_stops_playback_cleanly() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let wav = synthetic_wav_250ms();
         let retired = GrantToken::new();
         retired.retire();
-        let egress2 =
+        let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         backend
             .load(PlaybackSource::RemoteStream {
                 plugin_id: "org.vehicoule.ytm".into(),
                 url: spawn_wav_server(wav.clone()).await,
-                egress: egress2,
+                egress,
                 grant: retired,
                 mime: "audio/wav".into(),
                 content_length: Some(wav.len() as u64),
             })
             .unwrap();
+
         let revoked_err = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {

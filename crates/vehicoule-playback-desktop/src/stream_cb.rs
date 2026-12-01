@@ -34,6 +34,7 @@ pub struct StreamRegistry {
     tokio: tokio::runtime::Handle,
     next_id: AtomicU64,
     sources: Mutex<HashMap<String, PlaybackSource>>,
+    in_flight_cancels: Mutex<Vec<CallCancel>>,
 }
 
 impl StreamRegistry {
@@ -42,6 +43,7 @@ impl StreamRegistry {
             tokio,
             next_id: AtomicU64::new(1),
             sources: Mutex::new(HashMap::new()),
+            in_flight_cancels: Mutex::new(Vec::new()),
         })
     }
 
@@ -57,6 +59,19 @@ impl StreamRegistry {
         format!("vehicoule://{token}")
     }
 
+    /// Replaces any previously un-opened URI tokens so rapid `load()` calls never leak entries.
+    pub fn register_replacing(&self, source: PlaybackSource) -> String {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let token = format!("stream-{id}");
+        let mut map = self
+            .sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.clear();
+        map.insert(token.clone(), source);
+        format!("vehicoule://{token}")
+    }
+
     /// Removes a previously registered URI (e.g. if `loadfile` failed before `open_cb`).
     pub fn remove_uri(&self, uri: &str) {
         if let Some(token) = uri.strip_prefix("vehicoule://") {
@@ -66,6 +81,31 @@ impl StreamRegistry {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             map.remove(token);
         }
+    }
+
+    /// Immediately cancels all in-flight opens and active stream reads (called during `Drop`).
+    pub fn cancel_all(&self) {
+        let mut list = self
+            .in_flight_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for c in list.drain(..) {
+            c.cancel();
+        }
+        let mut map = self
+            .sources
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.clear();
+    }
+
+    fn track_cancel(&self, cancel: CallCancel) {
+        let mut list = self
+            .in_flight_cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.retain(|c| !c.is_cancelled());
+        list.push(cancel);
     }
 
     fn take_source(&self, uri: &str) -> Option<PlaybackSource> {
@@ -131,6 +171,7 @@ impl VehicouleStream {
     pub fn open(uri: &str, registry: &StreamRegistry) -> Result<Self, StreamCbError> {
         let source = registry.take_source(uri).ok_or(StreamCbError::NotFound)?;
         let cancel = CallCancel::new();
+        registry.track_cancel(cancel.clone());
         match source {
             PlaybackSource::RemoteStream {
                 url,
@@ -210,17 +251,13 @@ impl VehicouleStream {
                 ..
             } => {
                 if grant.is_revoked() {
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                     dst.fill(0);
                     return Err(StreamCbError::Revoked);
                 }
 
                 while *pending_offset >= pending.len() {
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                     match tokio.block_on(stream.read_chunk(STREAM_READ_TIMEOUT)) {
                         Ok(Some(chunk)) => {
                             if !chunk.is_empty() {
@@ -248,24 +285,18 @@ impl VehicouleStream {
                 // Post-read revocation/cancellation check + mandatory zero-fill (`docs/PLAN.md` §4).
                 if grant.is_revoked() {
                     dst[..n].fill(0);
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                     return Err(StreamCbError::Revoked);
                 }
                 if self.cancel.is_cancelled() {
                     dst[..n].fill(0);
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                     return Err(StreamCbError::Cancelled);
                 }
 
                 *pending_offset += n;
                 if *pending_offset >= pending.len() {
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                 }
                 *pos = pos.saturating_add(n as u64);
                 Ok(n)
@@ -285,7 +316,8 @@ impl VehicouleStream {
     }
 
     /// Seeks to `offset`. Fast no-op when `offset == current_pos` (handles libmpv's initial
-    /// `seek(0)` without reopening HTTP). Enforces `ResourceIdentity` on every remote reopen.
+    /// `seek(0)` without reopening HTTP). Enforces `ResourceIdentity` on every remote reopen
+    /// and preserves buffered state if the seek fails.
     pub fn seek(&mut self, offset: u64) -> Result<u64, StreamCbError> {
         if self.cancel.is_cancelled() {
             return Err(StreamCbError::Cancelled);
@@ -305,18 +337,12 @@ impl VehicouleStream {
                 ..
             } => {
                 if grant.is_revoked() {
-                    pending.fill(0);
-                    pending.clear();
-                    *pending_offset = 0;
+                    zero_and_clear(pending, pending_offset);
                     return Err(StreamCbError::Revoked);
                 }
                 if offset == *pos {
                     return Ok(offset);
                 }
-
-                pending.fill(0);
-                pending.clear();
-                *pending_offset = 0;
 
                 let reopened = tokio.block_on(egress.open_range(
                     url,
@@ -330,6 +356,8 @@ impl VehicouleStream {
                 if offset > 0 && reopened.status != 206 {
                     return Err(StreamCbError::Unsupported);
                 }
+                // Only discard buffered bytes once the new stream is validated.
+                zero_and_clear(pending, pending_offset);
                 **stream = reopened;
                 *pos = offset;
                 Ok(offset)
@@ -359,6 +387,12 @@ impl VehicouleStream {
     pub fn cancel(&self) {
         self.cancel.cancel();
     }
+}
+
+fn zero_and_clear(pending: &mut Vec<u8>, offset: &mut usize) {
+    pending.fill(0);
+    pending.clear();
+    *offset = 0;
 }
 
 fn validate_local_file(
@@ -468,7 +502,7 @@ unsafe extern "C" fn mpv_seek_cb(cookie: *mut c_void, offset: i64) -> i64 {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match guard.seek(offset as u64) {
-            Ok(pos) => pos as i64,
+            Ok(pos) => i64::try_from(pos).unwrap_or(i64::from(MPV_ERROR_GENERIC)),
             Err(StreamCbError::Unsupported) => i64::from(MPV_ERROR_UNSUPPORTED),
             Err(_) => i64::from(MPV_ERROR_GENERIC),
         }
@@ -520,6 +554,7 @@ unsafe extern "C" fn mpv_close_cb(cookie: *mut c_void) {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CString;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -570,10 +605,162 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stream_cb_seek0_noop_identity_check_and_revocation_zero_fill() {
+    async fn remote_stream_initial_seek0_is_noop() {
+        let payload = b"0123456789ABCDEF".to_vec();
+        let (url, hits) = spawn_range_server(payload.clone(), vec!["v1"]).await;
+        let registry = StreamRegistry::new(tokio::runtime::Handle::current());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let uri = registry.register(PlaybackSource::RemoteStream {
+            plugin_id: "org.vehicoule.ytm".into(),
+            url,
+            egress,
+            grant: GrantToken::new(),
+            mime: "audio/wav".into(),
+            content_length: Some(payload.len() as u64),
+        });
+
+        let reg = registry.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = VehicouleStream::open(&uri, &reg).unwrap();
+            assert_eq!(stream.size(), Some(payload.len() as u64));
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(stream.seek(0).unwrap(), 0);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "seek(0) after open must not reopen HTTP"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_stream_seek_enforces_resource_identity_and_preserves_state_on_failure() {
         let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_vec();
         let (url, hits) = spawn_range_server(payload.clone(), vec!["v1", "v1", "v2-spliced"]).await;
+        let registry = StreamRegistry::new(tokio::runtime::Handle::current());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let uri = registry.register(PlaybackSource::RemoteStream {
+            plugin_id: "org.vehicoule.ytm".into(),
+            url,
+            egress,
+            grant: GrantToken::new(),
+            mime: "audio/wav".into(),
+            content_length: Some(payload.len() as u64),
+        });
 
+        let reg = registry.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = VehicouleStream::open(&uri, &reg).unwrap();
+            let mut buf = [0u8; 6];
+            assert_eq!(stream.read(&mut buf).unwrap(), 6);
+            assert_eq!(&buf, b"012345");
+
+            // Seek to offset 10 with matching ETag succeeds.
+            assert_eq!(stream.seek(10).unwrap(), 10);
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
+            assert_eq!(stream.read(&mut buf).unwrap(), 6);
+            assert_eq!(&buf, b"ABCDEF");
+
+            // Seek to offset 20 when ETag rotates fails with IdentityMismatch AND preserves buffered state.
+            assert_eq!(stream.seek(20), Err(StreamCbError::IdentityMismatch));
+            assert_eq!(stream.read(&mut buf).unwrap(), 6);
+            assert_eq!(&buf, b"GHIJKL");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_stream_cancel_cb_aborts_blocked_read_via_call_cancel() {
+        // Server accepts the Range request, sends headers, then stalls before sending body bytes.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/100\r\nContent-Length: 100\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = release_rx.await;
+            }
+        });
+
+        let registry = StreamRegistry::new(tokio::runtime::Handle::current());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let uri = registry.register(PlaybackSource::RemoteStream {
+            plugin_id: "org.vehicoule.ytm".into(),
+            url: format!("http://{addr}/stalled.wav"),
+            egress,
+            grant: GrantToken::new(),
+            mime: "audio/wav".into(),
+            content_length: Some(100),
+        });
+
+        let reg_open = registry.clone();
+        let (cookie_addr, read_fn, cancel_fn, close_fn) = tokio::task::spawn_blocking(move || {
+            let c_uri = CString::new(uri).unwrap();
+            let mut info = MpvStreamCbInfo {
+                cookie: std::ptr::null_mut(),
+                read_fn: None,
+                seek_fn: None,
+                size_fn: None,
+                close_fn: None,
+                cancel_fn: None,
+            };
+            let reg_ptr = Arc::as_ptr(&reg_open) as *mut c_void;
+            // SAFETY: Runs off Tokio worker thread (matching libmpv's demuxer thread).
+            let rc = unsafe { mpv_open_ro_cb(reg_ptr, c_uri.as_ptr() as *mut c_char, &mut info) };
+            assert_eq!(rc, MPV_ERROR_SUCCESS);
+            (
+                info.cookie as usize,
+                info.read_fn.unwrap(),
+                info.cancel_fn.unwrap(),
+                info.close_fn.unwrap(),
+            )
+        })
+        .await
+        .unwrap();
+
+        let read_task = tokio::task::spawn_blocking(move || {
+            let mut out = [0x77u8; 16];
+            // SAFETY: Valid cookie and writable buffer.
+            let n = unsafe {
+                read_fn(
+                    cookie_addr as *mut c_void,
+                    out.as_mut_ptr() as *mut c_char,
+                    16,
+                )
+            };
+            (n, out)
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Invoke cancel_fn from another thread while read_cb is blocked on network I/O.
+        // SAFETY: `cancel_fn` is lock-free and safe to call concurrently with `read_fn`.
+        unsafe { cancel_fn(cookie_addr as *mut c_void) };
+
+        let (n, out) = tokio::time::timeout(Duration::from_secs(2), read_task)
+            .await
+            .expect("cancel_fn must unblock read_cb immediately")
+            .unwrap();
+        assert_eq!(n, -1);
+        assert_eq!(out, [0u8; 16], "cancelled C buffer must be zero-filled");
+
+        // SAFETY: Close cookie after read_task has completed.
+        unsafe { close_fn(cookie_addr as *mut c_void) };
+        let _ = release_tx.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_stream_grant_revocation_zero_fills_c_buffer() {
+        let payload = b"SECRET_AUDIO_BYTES_123456".to_vec();
+        let (url, _) = spawn_range_server(payload.clone(), vec!["v1"]).await;
         let registry = StreamRegistry::new(tokio::runtime::Handle::current());
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
@@ -587,55 +774,118 @@ mod tests {
             content_length: Some(payload.len() as u64),
         });
 
-        let reg_clone = registry.clone();
-        let grant_clone = grant.clone();
+        let reg_open = registry.clone();
         tokio::task::spawn_blocking(move || {
-            let mut stream = VehicouleStream::open(&uri, &reg_clone).unwrap();
-            assert_eq!(stream.size(), Some(payload.len() as u64));
-            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let c_uri = CString::new(uri).unwrap();
+            let mut info = MpvStreamCbInfo {
+                cookie: std::ptr::null_mut(),
+                read_fn: None,
+                seek_fn: None,
+                size_fn: None,
+                close_fn: None,
+                cancel_fn: None,
+            };
+            let reg_ptr = Arc::as_ptr(&reg_open) as *mut c_void;
+            // SAFETY: Valid registry pointer and writable `MpvStreamCbInfo`, off Tokio worker.
+            let rc = unsafe { mpv_open_ro_cb(reg_ptr, c_uri.as_ptr() as *mut c_char, &mut info) };
+            assert_eq!(rc, MPV_ERROR_SUCCESS);
+            let cookie_addr = info.cookie as usize;
+            let read_fn = info.read_fn.unwrap();
+            let close_fn = info.close_fn.unwrap();
 
-            // libmpv issues seek(0) right after open: must be a no-op (still 1 HTTP request).
-            assert_eq!(stream.seek(0).unwrap(), 0);
-            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let mut buf = [0xAAu8; 8];
+            // SAFETY: Valid cookie and buffer.
+            let first = unsafe {
+                read_fn(
+                    cookie_addr as *mut c_void,
+                    buf.as_mut_ptr() as *mut c_char,
+                    8,
+                )
+            };
+            assert_eq!(first, 8);
+            assert_eq!(&buf, b"SECRET_A");
 
-            let mut buf = [0u8; 6];
-            assert_eq!(stream.read(&mut buf).unwrap(), 6);
-            assert_eq!(&buf, b"012345");
+            // Retire grant mid-stream -> subsequent C read returns -1 and zero-fills `buf`.
+            grant.retire();
+            buf.fill(0xCC);
+            // SAFETY: Valid cookie and buffer.
+            let after = unsafe {
+                read_fn(
+                    cookie_addr as *mut c_void,
+                    buf.as_mut_ptr() as *mut c_char,
+                    8,
+                )
+            };
+            assert_eq!(after, -1);
+            assert_eq!(buf, [0u8; 8]);
 
-            // Seek to offset 10 with matching ETag "v1" succeeds.
-            assert_eq!(stream.seek(10).unwrap(), 10);
-            assert_eq!(hits.load(Ordering::SeqCst), 2);
-            assert_eq!(stream.read(&mut buf).unwrap(), 6);
-            assert_eq!(&buf, b"ABCDEF");
-
-            // Seek to offset 20 when server rotates ETag to "v2-spliced" fails with IdentityMismatch.
-            assert_eq!(stream.seek(20), Err(StreamCbError::IdentityMismatch));
-
-            // Revoking the grant immediately blocks reads and zero-fills destination buffer.
-            let mut poisoned = [0xAAu8; 6];
-            grant_clone.retire();
-            assert_eq!(stream.read(&mut poisoned), Err(StreamCbError::Revoked));
-            assert_eq!(poisoned, [0u8; 6]);
+            // SAFETY: Reclaim cookie.
+            unsafe { close_fn(cookie_addr as *mut c_void) };
         })
         .await
         .unwrap();
     }
 
-    #[test]
-    fn local_file_outside_allowed_root_is_rejected() {
+    #[tokio::test]
+    async fn local_file_allows_authorized_file_and_rejects_unregistered_file_uri_traversal_and_symlink_escape()
+     {
         let base =
-            std::env::temp_dir().join(format!("vehicoule-local-test-{}", std::process::id()));
-        let allowed = base.join("allowed");
-        let outside = base.join("outside.bin");
+            std::env::temp_dir().join(format!("vehicoule-local-allowlist-{}", std::process::id()));
+        let allowed = base.join("downloads");
+        let outside = base.join("outside.wav");
+        let inside = allowed.join("ok.wav");
+        let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::write(&outside, b"secret").unwrap();
+        std::fs::write(&inside, b"authorized-audio").unwrap();
 
-        let err = validate_local_file(&outside, Some(&allowed)).unwrap_err();
-        assert!(err.to_string().contains("outside authorized folder"));
+        let registry = StreamRegistry::new(tokio::runtime::Handle::current());
 
-        let inside = allowed.join("ok.bin");
-        std::fs::write(&inside, b"ok").unwrap();
-        assert!(validate_local_file(&inside, Some(&allowed)).is_ok());
+        // 1. Authorized downloaded file inside `allowed` succeeds through `vehicoule://`.
+        let ok_uri = registry.register(PlaybackSource::LocalFile {
+            path: inside.clone(),
+            allowed_root: Some(allowed.clone()),
+        });
+        let mut ok_stream = VehicouleStream::open(&ok_uri, &registry).unwrap();
+        let mut out = [0u8; 16];
+        assert_eq!(ok_stream.read(&mut out).unwrap(), 16);
+        assert_eq!(&out, b"authorized-audio");
+
+        // 2. `file://` URI and unregistered `vehicoule://` token are rejected.
+        assert_eq!(
+            VehicouleStream::open(&format!("file://{}", inside.display()), &registry).err(),
+            Some(StreamCbError::NotFound)
+        );
+        assert_eq!(
+            VehicouleStream::open("vehicoule://unregistered-token", &registry).err(),
+            Some(StreamCbError::NotFound)
+        );
+
+        // 3. `../` path traversal escaping `allowed` is rejected.
+        let traversal = allowed.join("..").join("outside.wav");
+        let trav_uri = registry.register(PlaybackSource::LocalFile {
+            path: traversal,
+            allowed_root: Some(allowed.clone()),
+        });
+        assert!(matches!(
+            VehicouleStream::open(&trav_uri, &registry),
+            Err(StreamCbError::Io(_))
+        ));
+
+        // 4. Symlink inside `allowed` pointing outside `allowed` is rejected after canonicalization.
+        #[cfg(unix)]
+        {
+            let link_path = allowed.join("escape.wav");
+            std::os::unix::fs::symlink(&outside, &link_path).unwrap();
+            let link_uri = registry.register(PlaybackSource::LocalFile {
+                path: link_path,
+                allowed_root: Some(allowed.clone()),
+            });
+            assert!(matches!(
+                VehicouleStream::open(&link_uri, &registry),
+                Err(StreamCbError::Io(_))
+            ));
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

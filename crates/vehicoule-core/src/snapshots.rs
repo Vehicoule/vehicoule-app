@@ -196,12 +196,12 @@ impl SnapshotHub {
 
     pub fn publish_player(&self, mut snap: PlayerSnapshot) {
         snap.version = self.inner.player_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.inner.player_tx.send(snap);
+        self.inner.player_tx.send_replace(snap);
     }
 
     pub fn publish_queue(&self, mut snap: QueueSnapshot) {
         snap.version = self.inner.queue_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        let _ = self.inner.queue_tx.send(snap);
+        self.inner.queue_tx.send_replace(snap);
     }
 
     /// Rebuilds and publishes [`HomeSnapshot`] from SQLite off the async worker thread.
@@ -236,7 +236,7 @@ impl SnapshotHub {
             catalog_shelves,
             version,
         };
-        let _ = self.inner.home_tx.send(snap.clone());
+        self.inner.home_tx.send_replace(snap.clone());
         Ok(snap)
     }
 
@@ -252,7 +252,7 @@ impl SnapshotHub {
                 let liked = store.list_liked(universe, 100)?;
                 let cols = store.list_collections(universe, None)?;
                 let hist = store.recent_history(universe, 50)?;
-                let dls = store.list_downloads(None)?;
+                let dls = store.list_downloads_for_universe(universe, None)?;
                 Ok::<_, CoreError>((liked, cols, hist, dls))
             })
             .await
@@ -267,7 +267,7 @@ impl SnapshotHub {
             downloads,
             version,
         };
-        let _ = self.inner.library_tx.send(snap.clone());
+        self.inner.library_tx.send_replace(snap.clone());
         Ok(snap)
     }
 }
