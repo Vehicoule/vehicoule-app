@@ -107,8 +107,8 @@ impl HostAllowlist {
 /// Validates and canonicalizes an outbound HTTPS URL against `allowlist`.
 /// Rejects userinfo, non-HTTPS schemes, non-443 ports, IP literals, and unlisted hosts.
 pub fn validate_url(raw: &str, allowlist: &HostAllowlist) -> Result<Url, EgressError> {
-    let url = Url::parse(raw)
-        .map_err(|e| EgressError::PolicyDenied(format!("malformed url: {e}")))?;
+    let url =
+        Url::parse(raw).map_err(|e| EgressError::PolicyDenied(format!("malformed url: {e}")))?;
     if url.scheme() != "https" {
         return Err(EgressError::PolicyDenied(format!(
             "disallowed scheme: {}",

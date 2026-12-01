@@ -97,7 +97,7 @@ impl CallCancel {
 #[derive(Debug, Clone)]
 struct PolicyDnsResolver {
     dns_timeout: Duration,
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
     allow_loopback: bool,
 }
 
@@ -105,7 +105,7 @@ impl Resolve for PolicyDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         let timeout = self.dns_timeout;
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
         let allow_loopback = self.allow_loopback;
 
         Box::pin(async move {
@@ -126,9 +126,9 @@ impl Resolve for PolicyDnsResolver {
             let mut saw_any = false;
             for addr in lookup {
                 saw_any = true;
-                #[cfg(test)]
+                #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
                 let ok = is_public_ip(addr.ip()) || (allow_loopback && addr.ip().is_loopback());
-                #[cfg(not(test))]
+                #[cfg(not(any(test, all(feature = "test-support", debug_assertions))))]
                 let ok = is_public_ip(addr.ip());
                 if ok {
                     allowed.push(addr);
@@ -226,7 +226,7 @@ impl ResourceIdentity {
 pub struct EgressClient {
     http: reqwest::Client,
     allowlist: Arc<HostAllowlist>,
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
     allow_loopback_http: bool,
 }
 
@@ -234,7 +234,7 @@ impl EgressClient {
     pub fn new(allowlist: HostAllowlist) -> Result<Self, EgressError> {
         let resolver = PolicyDnsResolver {
             dns_timeout: DEFAULT_DNS_TIMEOUT,
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
             allow_loopback: false,
         };
         let http = reqwest::Client::builder()
@@ -249,13 +249,13 @@ impl EgressClient {
         Ok(Self {
             http,
             allowlist: Arc::new(allowlist),
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
             allow_loopback_http: false,
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_loopback_tests(allowlist: HostAllowlist) -> Self {
+    #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
+    pub fn new_for_loopback_tests(allowlist: HostAllowlist) -> Self {
         let resolver = PolicyDnsResolver {
             dns_timeout: DEFAULT_DNS_TIMEOUT,
             allow_loopback: true,
@@ -276,7 +276,7 @@ impl EgressClient {
     }
 
     fn validate_hop_url(&self, raw: &str) -> Result<Url, EgressError> {
-        #[cfg(test)]
+        #[cfg(any(test, all(feature = "test-support", debug_assertions)))]
         if self.allow_loopback_http {
             let url = Url::parse(raw)
                 .map_err(|e| EgressError::PolicyDenied(format!("malformed url: {e}")))?;
@@ -367,6 +367,15 @@ impl EgressClient {
         let status = resp.status().as_u16();
         if status != 200 && status != 206 {
             return Err(EgressError::HttpStatus(status));
+        }
+
+        if status == 206 {
+            let Some(actual_start) = parse_range_start(resp.headers()) else {
+                return Err(EgressError::IdentityMismatch);
+            };
+            if actual_start != offset {
+                return Err(EgressError::IdentityMismatch);
+            }
         }
 
         let total_len = parse_total_length(status, resp.headers());
@@ -464,7 +473,9 @@ impl EgressClient {
                     strip_cross_origin_headers(headers);
                 }
                 if status == 303
-                    || (matches!(status, 301 | 302) && *method != Method::GET && *method != Method::HEAD)
+                    || (matches!(status, 301 | 302)
+                        && *method != Method::GET
+                        && *method != Method::HEAD)
                 {
                     *method = Method::GET;
                     body.clear();
@@ -597,6 +608,18 @@ async fn read_bounded_body(
         return Err(EgressError::Revoked);
     }
     Ok(out)
+}
+
+fn parse_range_start(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let cr = headers
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?
+        .trim();
+    let rest = cr.strip_prefix("bytes ")?;
+    let (range_part, _) = rest.split_once('/')?;
+    let (start_str, _) = range_part.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
 }
 
 fn parse_total_length(status: u16, headers: &reqwest::header::HeaderMap) -> Option<u64> {

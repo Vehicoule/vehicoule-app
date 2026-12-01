@@ -9,6 +9,7 @@ pub use client::{
     ResourceIdentity,
 };
 pub use policy::{HostAllowlist, is_public_ip, validate_url};
+pub use reqwest::Method;
 
 use thiserror::Error;
 
@@ -109,7 +110,12 @@ mod tests {
             assert!(!is_public_ip(ip), "expected {s} to be blocked");
         }
 
-        let public = ["1.1.1.1", "8.8.8.8", "142.250.185.78", "2606:4700:4700::1111"];
+        let public = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "142.250.185.78",
+            "2606:4700:4700::1111",
+        ];
         for s in public {
             let ip: IpAddr = s.parse().unwrap();
             assert!(is_public_ip(ip), "expected {s} to be allowed");
@@ -162,7 +168,8 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: secret=1\r\nContent-Length: 11\r\n\r\nhello world",
         )
         .await;
-        let client = EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let client =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         let grant = GrantToken::new();
         let cancel = CallCancel::new();
 
@@ -186,10 +193,8 @@ mod tests {
         assert!(resp.headers.contains_key("content-type"));
         assert!(!resp.headers.contains_key("set-cookie"));
 
-        let base2 = spawn_http_once(
-            "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n1234567890",
-        )
-        .await;
+        let base2 =
+            spawn_http_once("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n1234567890").await;
         let err = client
             .execute(
                 EgressRequest {
@@ -218,7 +223,8 @@ mod tests {
                 .into_boxed_str(),
         );
         let origin = spawn_http_once(redirect_resp).await;
-        let client = EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let client =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         let err = client
             .execute(
                 EgressRequest {
@@ -243,10 +249,18 @@ mod tests {
             "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: \"abc\"\r\nContent-Length: 10\r\n\r\n0123456789",
         )
         .await;
-        let client = EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let client =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         let grant = GrantToken::new();
         let mut stream = client
-            .open_range(&format!("{base}/audio"), 0, None, Duration::from_secs(5), grant.clone(), CallCancel::new())
+            .open_range(
+                &format!("{base}/audio"),
+                0,
+                None,
+                Duration::from_secs(5),
+                grant.clone(),
+                CallCancel::new(),
+            )
             .await
             .unwrap();
         assert_eq!(stream.identity.total_len, Some(10));
@@ -273,5 +287,22 @@ mod tests {
             )
             .await;
         assert!(matches!(mismatch, Err(EgressError::IdentityMismatch)));
+
+        // A 206 response whose Content-Range start does not match the requested offset must fail.
+        let base3 = spawn_http_once(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nETag: \"abc\"\r\nContent-Length: 10\r\n\r\n0123456789",
+        )
+        .await;
+        let bad_start = client
+            .open_range(
+                &format!("{base3}/audio"),
+                4,
+                None,
+                Duration::from_secs(5),
+                GrantToken::new(),
+                CallCancel::new(),
+            )
+            .await;
+        assert!(matches!(bad_start, Err(EgressError::IdentityMismatch)));
     }
 }

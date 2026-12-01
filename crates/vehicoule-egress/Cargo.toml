@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Guarded by `debug_assertions` in code so release builds can never compile loopback bypasses.
+test-support = []
+
 [dependencies]
 reqwest.workspace = true
 thiserror.workspace = true
