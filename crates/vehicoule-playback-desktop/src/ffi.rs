@@ -120,11 +120,10 @@ pub struct MpvApi {
     pub stream_cb_add_ro: FnMpvStreamCbAddRo,
 }
 
-// SAFETY: `libmpv` function pointers are process-global immutable symbols valid across threads
-// for as long as `_lib` remains loaded inside `Arc<MpvApi>`.
-unsafe impl Send for MpvApi {}
-// SAFETY: Same as `Send` — function pointers are read-only once resolved.
-unsafe impl Sync for MpvApi {}
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MpvApi>();
+};
 
 impl MpvApi {
     /// Dynamically loads LGPL `libmpv` from `$LIBMPV_LGPL_DIR`, macOS `.app` `../Frameworks/`,

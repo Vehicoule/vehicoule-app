@@ -3,15 +3,15 @@
 //! decoupled playhead clock (`docs/PLAN.md` §5).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vehicoule_contract::{CandidatesInput, ResolveInput, Stream};
-use vehicoule_egress::{CallCancel, EgressClient, GrantToken};
+use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
@@ -46,14 +46,15 @@ pub enum PlaybackSource {
 }
 
 /// High-level player transport state published in [`PlayerSnapshot`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Typed error details live solely in [`PlayerSnapshot::last_error`] (never UI prose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Idle,
     Loading,
     Buffering,
     Playing,
     Paused,
-    Error(String),
+    Error,
 }
 
 /// High-frequency playhead tick published strictly on its own decoupled `watch` channel.
@@ -186,8 +187,8 @@ impl StreamUrlCache {
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
     pub pre_resolve_debounce: Duration,
-    /// Authorized local directories (downloads + watched folders). When non-empty, local files
-    /// outside these roots are refused before reaching the platform backend.
+    /// Authorized local directories (downloads + watched folders). Local files outside these
+    /// roots (or when this list is empty) are refused fail-closed before reaching the backend.
     pub allowed_local_roots: Vec<PathBuf>,
 }
 
@@ -224,8 +225,13 @@ enum PlaybackCommand {
     SetVolume(f32),
     SetRepeatMode(RepeatMode),
     ToggleShuffle,
-    InvalidatePlugin(String),
+    InvalidatePlugin {
+        plugin_id: String,
+        ack: oneshot::Sender<()>,
+    },
     SetCurrentAccent(AccentSeed),
+    #[cfg(test)]
+    FlushPersistence(oneshot::Sender<()>),
     Shutdown,
 }
 
@@ -238,6 +244,8 @@ enum PersistOp {
         completed: bool,
     },
     AttachPlaybackRef(ProviderRef),
+    #[cfg(test)]
+    Fence(oneshot::Sender<()>),
 }
 
 enum ResolvedTarget {
@@ -306,9 +314,13 @@ impl PlaybackCoordinator {
             load_in_flight: false,
             active_load_cancel: None,
             active_load_task: None,
+            pre_resolve_gen: 0,
             pre_resolve_task: None,
             pre_resolve_cancel: None,
             pre_resolved_next: false,
+            plugin_epoch: 0,
+            load_started_plugin_epoch: 0,
+            invalidated_plugin_epochs: HashMap::new(),
         };
 
         tokio::spawn(actor.run(rx));
@@ -408,12 +420,28 @@ impl PlaybackCoordinator {
     }
 
     pub async fn invalidate_plugin(&self, plugin_id: String) -> Result<(), CoreError> {
-        self.send(PlaybackCommand::InvalidatePlugin(plugin_id))
-            .await
+        self.stream_cache.invalidate_plugin(&plugin_id);
+        let (ack, ack_rx) = oneshot::channel();
+        self.send(PlaybackCommand::InvalidatePlugin { plugin_id, ack })
+            .await?;
+        let _ = ack_rx.await;
+        Ok(())
     }
 
     pub async fn set_current_accent(&self, accent: AccentSeed) -> Result<(), CoreError> {
         self.send(PlaybackCommand::SetCurrentAccent(accent)).await
+    }
+
+    #[cfg(test)]
+    async fn flush_persistence(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .send(PlaybackCommand::FlushPersistence(tx))
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
     }
 
     pub async fn shutdown(&self) {
@@ -455,16 +483,20 @@ struct CoordinatorActor {
     load_in_flight: bool,
     active_load_cancel: Option<CallCancel>,
     active_load_task: Option<JoinHandle<()>>,
+    pre_resolve_gen: u64,
     pre_resolve_task: Option<JoinHandle<()>>,
     pre_resolve_cancel: Option<CallCancel>,
     pre_resolved_next: bool,
+    plugin_epoch: u64,
+    load_started_plugin_epoch: u64,
+    invalidated_plugin_epochs: HashMap<String, u64>,
 }
 
 impl CoordinatorActor {
     async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
         let mut backend_events = self.backend.subscribe_events();
         let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
-        let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<MediaId>(8);
+        let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<(u64, MediaId)>(8);
 
         self.publish_all();
 
@@ -491,17 +523,24 @@ impl CoordinatorActor {
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                Some(resolved_media_id) = pre_done_rx.recv() => {
-                    let next_id = self
-                        .next_queue_index()
-                        .and_then(|i| self.queue.get(i))
-                        .map(|m| &m.id);
-                    if next_id == Some(&resolved_media_id) {
-                        self.pre_resolved_next = true;
-                        self.publish_queue();
-                    }
+                Some((pre_gen, resolved_media_id)) = pre_done_rx.recv() => {
+                    self.handle_pre_resolve_completion(pre_gen, resolved_media_id);
                 }
             }
+        }
+    }
+
+    fn handle_pre_resolve_completion(&mut self, pre_gen: u64, resolved_media_id: MediaId) {
+        if pre_gen != self.pre_resolve_gen || self.state != PlaybackState::Playing {
+            return;
+        }
+        let next_id = self
+            .next_queue_index()
+            .and_then(|i| self.queue.get(i))
+            .map(|m| &m.id);
+        if next_id == Some(&resolved_media_id) {
+            self.pre_resolved_next = true;
+            self.publish_queue();
         }
     }
 
@@ -509,7 +548,7 @@ impl CoordinatorActor {
         &mut self,
         cmd: PlaybackCommand,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
-        pre_done_tx: &mpsc::Sender<MediaId>,
+        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
     ) {
         match cmd {
             PlaybackCommand::SetQueue { items, start_index } => {
@@ -520,6 +559,7 @@ impl CoordinatorActor {
                     self.cancel_active_load();
                     self.shuffle_order.clear();
                     self.current_index = None;
+                    self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
@@ -562,6 +602,7 @@ impl CoordinatorActor {
                             self.cancel_active_load();
                             self.shuffle_order.clear();
                             self.current_index = None;
+                            self.active_remote = None;
                             self.state = PlaybackState::Idle;
                             let _ = self.backend.stop();
                         } else {
@@ -651,6 +692,7 @@ impl CoordinatorActor {
                 self.flush_current_progress(false, true);
                 self.cancel_active_load();
                 self.cancel_pre_resolve();
+                self.active_remote = None;
                 self.state = PlaybackState::Idle;
                 let _ = self.backend.stop();
                 self.publish_player();
@@ -662,6 +704,7 @@ impl CoordinatorActor {
                     self.start_load_index(next_idx, false, load_done_tx);
                 } else {
                     self.cancel_active_load();
+                    self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_player();
@@ -724,23 +767,34 @@ impl CoordinatorActor {
                     self.schedule_pre_resolve(pre_done_tx);
                 }
             }
-            PlaybackCommand::InvalidatePlugin(plugin_id) => {
+            PlaybackCommand::InvalidatePlugin { plugin_id, ack } => {
                 self.stream_cache.invalidate_plugin(&plugin_id);
+                self.plugin_epoch = self.plugin_epoch.wrapping_add(1);
+                self.invalidated_plugin_epochs
+                    .insert(plugin_id.clone(), self.plugin_epoch);
+                self.cancel_pre_resolve();
                 if self
                     .active_remote
                     .as_ref()
                     .is_some_and(|(pid, _)| pid == &plugin_id)
                 {
                     self.cancel_active_load();
-                    self.cancel_pre_resolve();
+                    self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
+                } else {
+                    self.publish_queue();
                 }
+                let _ = ack.send(());
             }
             PlaybackCommand::SetCurrentAccent(accent) => {
                 self.accent = accent;
                 self.publish_player();
+            }
+            #[cfg(test)]
+            PlaybackCommand::FlushPersistence(ack) => {
+                let _ = self.persist_tx.try_send(PersistOp::Fence(ack));
             }
             PlaybackCommand::Shutdown => {}
         }
@@ -764,6 +818,19 @@ impl CoordinatorActor {
                 provider_id,
                 stream,
             }) => {
+                // Reject any completion whose plugin was invalidated/replaced while resolving.
+                if self
+                    .invalidated_plugin_epochs
+                    .get(&plugin_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > self.load_started_plugin_epoch
+                {
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    self.publish_player();
+                    return;
+                }
                 let Some((egress, grant)) = self.gateway.egress_for(&plugin_id) else {
                     self.set_error(CoreError::NoActiveProvider);
                     return;
@@ -793,7 +860,7 @@ impl CoordinatorActor {
         &mut self,
         event: BackendEvent,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
-        pre_done_tx: &mpsc::Sender<MediaId>,
+        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
     ) {
         // Ignore stale events from a previously active track while a newer track is resolving.
         if self.load_in_flight {
@@ -823,13 +890,15 @@ impl CoordinatorActor {
                 } else if let Some(next_idx) = self.next_queue_index() {
                     self.start_load_index(next_idx, false, load_done_tx);
                 } else {
+                    self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     self.publish_player();
                 }
             }
             BackendEvent::Error(err) => {
                 // Single automatic refresh retry if a cached stream URL expired or failed (e.g. 403/410).
-                if !self.retried_current_stream
+                if self.state != PlaybackState::Idle
+                    && !self.retried_current_stream
                     && let (Some(cur), Some((pid, prov_id))) =
                         (self.current_index, self.active_remote.clone())
                 {
@@ -855,6 +924,8 @@ impl CoordinatorActor {
         self.load_gen = self.load_gen.wrapping_add(1);
         let generation = self.load_gen;
         self.load_in_flight = true;
+        self.load_started_plugin_epoch = self.plugin_epoch;
+        self.active_remote = None;
         self.current_index = Some(index);
         self.state = PlaybackState::Loading;
         self.last_error = None;
@@ -893,6 +964,9 @@ impl CoordinatorActor {
     }
 
     fn cancel_active_load(&mut self) {
+        // Bump generation so any `LoadCompletion` already queued in `load_done_rx` before
+        // `Stop` / `ClearQueue` / `SetQueue` / `InvalidatePlugin` is guaranteed rejected.
+        self.load_gen = self.load_gen.wrapping_add(1);
         self.load_in_flight = false;
         if let Some(cancel) = self.active_load_cancel.take() {
             cancel.cancel();
@@ -902,7 +976,7 @@ impl CoordinatorActor {
         }
     }
 
-    fn schedule_pre_resolve(&mut self, pre_done_tx: &mpsc::Sender<MediaId>) {
+    fn schedule_pre_resolve(&mut self, pre_done_tx: &mpsc::Sender<(u64, MediaId)>) {
         self.cancel_pre_resolve();
         let Some(next_idx) = self.next_queue_index() else {
             return;
@@ -914,6 +988,8 @@ impl CoordinatorActor {
             return;
         };
 
+        self.pre_resolve_gen = self.pre_resolve_gen.wrapping_add(1);
+        let pre_gen = self.pre_resolve_gen;
         let cancel = CallCancel::new();
         self.pre_resolve_cancel = Some(cancel.clone());
 
@@ -945,12 +1021,13 @@ impl CoordinatorActor {
             .await
             .is_ok()
             {
-                let _ = done_tx.try_send(next_item.id);
+                let _ = done_tx.try_send((pre_gen, next_item.id));
             }
         }));
     }
 
     fn cancel_pre_resolve(&mut self) {
+        self.pre_resolve_gen = self.pre_resolve_gen.wrapping_add(1);
         if let Some(cancel) = self.pre_resolve_cancel.take() {
             cancel.cancel();
         }
@@ -1066,7 +1143,7 @@ impl CoordinatorActor {
     }
 
     fn set_error(&mut self, err: CoreError) {
-        self.state = PlaybackState::Error(err.to_string());
+        self.state = PlaybackState::Error;
         self.last_error = Some(err);
         self.publish_player();
     }
@@ -1080,7 +1157,7 @@ impl CoordinatorActor {
         let current_item = self.current_index.and_then(|i| self.queue.get(i)).cloned();
         self.snapshots.publish_player(PlayerSnapshot {
             current_item,
-            state: self.state.clone(),
+            state: self.state,
             repeat_mode: self.repeat_mode,
             shuffle: self.shuffle,
             volume: self.volume,
@@ -1100,6 +1177,27 @@ impl CoordinatorActor {
     }
 }
 
+fn resolve_authorized_local_path(
+    path: &Path,
+    roots: &[PathBuf],
+) -> Option<Result<(PathBuf, Option<PathBuf>), CoreError>> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if let Some(matching_root) = roots.iter().find(|r| {
+        std::fs::canonicalize(r)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    }) {
+        Some(Ok((canon, Some(matching_root.clone()))))
+    } else {
+        Some(Err(CoreError::Playback(
+            "local file outside authorized roots".into(),
+        )))
+    }
+}
+
 async fn resolve_item(
     store: &LibraryStore,
     gateway: &Arc<dyn ProviderGateway>,
@@ -1109,30 +1207,29 @@ async fn resolve_item(
     item: &MediaItem,
     cancel: CallCancel,
 ) -> Result<ResolvedTarget, CoreError> {
-    // 1. Load attached provider refs and probe any local file off the async worker thread.
+    // 1. Load attached provider refs + completed offline downloads and probe local files off the
+    // async worker thread. Uses `downloads` directly as single source of truth for offline files.
     let store_clone = store.clone();
     let media_id = item.id.clone();
     let roots = allowed_local_roots.to_vec();
     let (refs, local_match) = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
         let refs = store_clone.refs_for_media(&media_id)?;
+        let downloads = store_clone.completed_downloads_for_media(&media_id)?;
+
         let mut local_found: Option<Result<(PathBuf, Option<PathBuf>), CoreError>> = None;
-        if let Some(local_ref) = refs.iter().find(|r| r.role == RefRole::LocalFile) {
-            let path = PathBuf::from(&local_ref.provider_item_id);
-            if let Ok(canon) = std::fs::canonicalize(&path)
-                && canon.is_file()
-            {
-                if roots.is_empty() {
-                    local_found = Some(Ok((canon, None)));
-                } else if let Some(matching_root) = roots.iter().find(|r| {
-                    std::fs::canonicalize(r)
-                        .map(|cr| canon.starts_with(&cr))
-                        .unwrap_or(false)
-                }) {
-                    local_found = Some(Ok((canon, Some(matching_root.clone()))));
-                } else {
-                    local_found = Some(Err(CoreError::Playback(
-                        "local file outside authorized roots".into(),
-                    )));
+        for dl in &downloads {
+            let path = PathBuf::from(&dl.local_path);
+            if let Some(res) = resolve_authorized_local_path(&path, &roots) {
+                local_found = Some(res);
+                break;
+            }
+        }
+        if local_found.is_none() {
+            for local_ref in refs.iter().filter(|r| r.role == RefRole::LocalFile) {
+                let path = PathBuf::from(&local_ref.provider_item_id);
+                if let Some(res) = resolve_authorized_local_path(&path, &roots) {
+                    local_found = Some(res);
+                    break;
                 }
             }
         }
@@ -1253,9 +1350,12 @@ async fn resolve_with_cache(
                 provider_id: provider_id.to_string(),
                 preferred_client: None,
             },
-            cancel,
+            cancel.clone(),
         )
         .await?;
+    if cancel.is_cancelled() {
+        return Err(CoreError::Egress(EgressError::Cancelled));
+    }
     let best = pick_best_stream(&resolved.streams)
         .cloned()
         .ok_or_else(|| CoreError::Playback("provider returned no playable streams".into()))?;
@@ -1284,6 +1384,8 @@ fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistO
             let _ = tokio::task::spawn_blocking(move || {
                 // Coalesce repeated progress writes per MediaId inside the batch.
                 let mut latest_progress: HashMap<String, PlaybackProgress> = HashMap::new();
+                #[cfg(test)]
+                let mut fences: Vec<oneshot::Sender<()>> = Vec::new();
                 for op in batch {
                     match op {
                         PersistOp::Progress(p) => {
@@ -1305,10 +1407,18 @@ fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistO
                         PersistOp::AttachPlaybackRef(pref) => {
                             let _ = store_clone.attach_provider_ref(&pref);
                         }
+                        #[cfg(test)]
+                        PersistOp::Fence(ack) => {
+                            fences.push(ack);
+                        }
                     }
                 }
                 for prog in latest_progress.into_values() {
                     let _ = store_clone.upsert_progress(&prog);
+                }
+                #[cfg(test)]
+                for ack in fences {
+                    let _ = ack.send(());
                 }
             })
             .await;
@@ -1354,10 +1464,22 @@ mod tests {
     use crate::gateway::{BoxFuture, ProviderDescriptor};
     use crate::model::{MediaKind, Universe};
 
+    const TEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+    async fn wait_watch<T: Clone>(rx: &mut watch::Receiver<T>, pred: impl FnMut(&T) -> bool) -> T {
+        tokio::time::timeout(TEST_TIMEOUT, rx.wait_for(pred))
+            .await
+            .expect("timed out waiting for watch condition")
+            .expect("watch channel closed")
+            .clone()
+    }
+
     struct FakeBackend {
         events_tx: broadcast::Sender<BackendEvent>,
         playhead_tx: watch::Sender<PlayheadSnapshot>,
         loaded_urls: Mutex<Vec<String>>,
+        loaded_local_files: Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
+        load_count_tx: watch::Sender<usize>,
         fail_loads: AtomicUsize,
     }
 
@@ -1365,12 +1487,19 @@ mod tests {
         fn new() -> Self {
             let (events_tx, _) = broadcast::channel(32);
             let (playhead_tx, _) = watch::channel(PlayheadSnapshot::default());
+            let (load_count_tx, _) = watch::channel(0);
             Self {
                 events_tx,
                 playhead_tx,
                 loaded_urls: Mutex::new(Vec::new()),
+                loaded_local_files: Mutex::new(Vec::new()),
+                load_count_tx,
                 fail_loads: AtomicUsize::new(0),
             }
+        }
+
+        fn load_count_watch(&self) -> watch::Receiver<usize> {
+            self.load_count_tx.subscribe()
         }
 
         fn emit_playhead(&self, position_ms: u64) {
@@ -1396,9 +1525,18 @@ mod tests {
 
     impl PlaybackBackend for FakeBackend {
         fn load(&self, source: PlaybackSource) -> Result<(), CoreError> {
-            if let PlaybackSource::RemoteStream { url, .. } = source {
-                self.loaded_urls.lock().unwrap().push(url);
+            match source {
+                PlaybackSource::RemoteStream { url, .. } => {
+                    self.loaded_urls.lock().unwrap().push(url);
+                }
+                PlaybackSource::LocalFile { path, allowed_root } => {
+                    self.loaded_local_files
+                        .lock()
+                        .unwrap()
+                        .push((path, allowed_root));
+                }
             }
+            self.load_count_tx.send_modify(|n| *n += 1);
             if self.fail_loads.load(Ordering::SeqCst) > 0 {
                 self.fail_loads.fetch_sub(1, Ordering::SeqCst);
                 let _ = self
@@ -1710,6 +1848,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::new());
         backend.fail_loads.store(5, Ordering::SeqCst);
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
 
         let coord = PlaybackCoordinator::spawn(
             store,
@@ -1719,14 +1858,12 @@ mod tests {
             CoordinatorConfig::default(),
         );
         coord.set_queue(vec![t1], 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        let snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
 
         // Initial resolve + exactly 1 refresh retry = 2 resolve calls (never an infinite loop).
         assert_eq!(gateway.resolve_calls.lock().unwrap().len(), 2);
-        assert!(matches!(
-            hub.player_snapshot().state,
-            PlaybackState::Error(_)
-        ));
+        assert_eq!(snap.state, PlaybackState::Error);
+        assert!(snap.last_error.is_some());
         coord.shutdown().await;
     }
 
@@ -1737,6 +1874,7 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
 
         let coord = PlaybackCoordinator::spawn(
             store,
@@ -1746,7 +1884,7 @@ mod tests {
             CoordinatorConfig::default(),
         );
         coord.set_queue(vec![t1], 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
 
         assert_eq!(gateway.candidate_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1768,6 +1906,7 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
         let coord = PlaybackCoordinator::spawn(
             store,
             gateway.clone(),
@@ -1783,7 +1922,13 @@ mod tests {
             .set_queue(vec![t_fallback, t_pinned], 0)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item
+                    .as_ref()
+                    .is_some_and(|i| i.title == "Digital Love")
+        })
+        .await;
         assert_eq!(gateway.candidate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             gateway.resolve_calls.lock().unwrap().as_slice(),
@@ -1792,7 +1937,13 @@ mod tests {
 
         // Next track has user-pinned override -> resolves directly with 0 extra candidates calls.
         coord.next().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item
+                    .as_ref()
+                    .is_some_and(|i| i.title == "Harder Better")
+        })
+        .await;
         assert_eq!(gateway.candidate_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             gateway
@@ -1815,6 +1966,9 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+        let mut queue_rx = hub.subscribe_queue();
+        let mut loads_rx = backend.load_count_watch();
 
         let coord = PlaybackCoordinator::spawn(
             store,
@@ -1827,31 +1981,38 @@ mod tests {
             },
         );
         coord.set_queue(tracks.clone(), 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_watch(&mut loads_rx, |&n| n >= 1).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
 
         // RepeatMode::One repeats current index on Ended.
         coord.set_repeat_mode(RepeatMode::One).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        wait_watch(&mut player_rx, |s| s.repeat_mode == RepeatMode::One).await;
+        let loads_before = *loads_rx.borrow();
         backend.emit_ended();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
         assert_eq!(hub.queue_snapshot().current_index, Some(0));
 
         // RepeatMode::All wraps around from last track to index 0.
         coord.set_repeat_mode(RepeatMode::All).await.unwrap();
+        let loads_before = *loads_rx.borrow();
         coord.jump_to(5).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+        wait_watch(&mut queue_rx, |q| q.current_index == Some(5)).await;
+        let loads_before = *loads_rx.borrow();
         coord.next().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+        wait_watch(&mut queue_rx, |q| q.current_index == Some(0)).await;
         assert_eq!(hub.queue_snapshot().current_index, Some(0));
 
         // Shuffle visits all 6 tracks without repeating before wrapping.
         coord.toggle_shuffle().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(hub.player_snapshot().shuffle);
+        wait_watch(&mut player_rx, |s| s.shuffle).await;
         let mut visited = vec![0usize];
         for _ in 0..5 {
+            let loads_before = *loads_rx.borrow();
             coord.next().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            wait_watch(&mut loads_rx, |&n| n > loads_before).await;
             visited.push(hub.queue_snapshot().current_index.unwrap());
         }
         let mut sorted = visited.clone();
@@ -1872,6 +2033,7 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
 
         let coord = PlaybackCoordinator::spawn(
             store,
@@ -1881,16 +2043,18 @@ mod tests {
             CoordinatorConfig::default(),
         );
         coord.set_queue(vec![t1], 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
 
         let p_ver = hub.player_snapshot().version;
         let q_ver = hub.queue_snapshot().version;
         let h_ver = hub.home_snapshot().version;
         let l_ver = hub.library_snapshot().version;
 
+        let mut playhead_rx = coord.playhead_watch();
         backend.emit_playhead(12_345);
         backend.emit_playhead(23_456);
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        wait_watch(&mut playhead_rx, |ph| ph.position_ms == 23_456).await;
+        tokio::task::yield_now().await;
 
         assert_eq!(coord.playhead_watch().borrow().position_ms, 23_456);
         assert_eq!(hub.player_snapshot().version, p_ver);
@@ -1911,6 +2075,8 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+        let mut queue_rx = hub.subscribe_queue();
 
         let coord = PlaybackCoordinator::spawn(
             store,
@@ -1918,18 +2084,25 @@ mod tests {
             backend.clone(),
             hub.clone(),
             CoordinatorConfig {
-                pre_resolve_debounce: Duration::from_millis(70),
+                pre_resolve_debounce: Duration::from_millis(80),
                 ..CoordinatorConfig::default()
             },
         );
 
         // Start on T1, rapidly skip past T2 to T3 before debounce fires.
         coord.set_queue(vec![t1, t2, t3, t4], 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.title == "T1")
+        })
+        .await;
         coord.jump_to(2).await.unwrap();
 
-        // Wait past debounce: T4 (next after T3) is pre-resolved; T2 was never resolved!
-        tokio::time::sleep(Duration::from_millis(140)).await;
+        // Wait deterministically for T3's pre-resolve (T4) to finish; T2 was never resolved!
+        wait_watch(&mut queue_rx, |q| {
+            q.current_index == Some(2) && q.pre_resolved_next
+        })
+        .await;
 
         assert!(hub.queue_snapshot().pre_resolved_next);
         assert!(
@@ -1950,7 +2123,11 @@ mod tests {
         // Advancing to T4 hits StreamUrlCache without an extra resolve call.
         let resolves_before = gateway.resolve_calls.lock().unwrap().len();
         backend.emit_ended();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.title == "T4")
+        })
+        .await;
         assert_eq!(gateway.resolve_calls.lock().unwrap().len(), resolves_before);
         coord.shutdown().await;
     }
@@ -1962,6 +2139,7 @@ mod tests {
         let gateway = Arc::new(MockGateway::new());
         let backend = Arc::new(FakeBackend::new());
         let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
 
         let coord = PlaybackCoordinator::spawn(
             store.clone(),
@@ -1971,14 +2149,15 @@ mod tests {
             CoordinatorConfig::default(),
         );
         coord.set_queue(vec![t1.clone()], 0).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
 
         // Multiple pauses save progress without duplicating play_history rows.
         backend.emit_playhead(15_000);
         coord.pause().await.unwrap();
         backend.emit_playhead(30_000);
         coord.pause().await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Paused).await;
+        coord.flush_persistence().await;
 
         let prog = store.recent_progress(Universe::Music, 5).unwrap();
         assert_eq!(prog.len(), 1);
@@ -1987,7 +2166,8 @@ mod tests {
 
         // Ending the track records exactly one completed history entry.
         backend.emit_ended();
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+        coord.flush_persistence().await;
         let hist = store.recent_history(Universe::Music, 5).unwrap();
         assert_eq!(hist.len(), 1);
         assert!(hist[0].0.completed);
@@ -1995,6 +2175,456 @@ mod tests {
 
         // Backend error after track ended is ignored or cleanly handled on stop.
         backend.emit_error("late noise");
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stop_and_clear_queue_reject_in_flight_load_completions() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = make_track(&store, "Instant Crush", Some("vid-ic"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let (persist_tx, _persist_rx) = mpsc::channel(16);
+        let (load_done_tx, mut load_done_rx) = mpsc::channel(16);
+        let (pre_done_tx, _pre_done_rx) = mpsc::channel(8);
+
+        let mut actor = CoordinatorActor {
+            store,
+            gateway,
+            backend: backend.clone(),
+            snapshots: hub.clone(),
+            stream_cache: StreamUrlCache::new(),
+            persist_tx,
+            config: CoordinatorConfig::default(),
+            queue: Vec::new(),
+            shuffle_order: Vec::new(),
+            current_index: None,
+            state: PlaybackState::Idle,
+            repeat_mode: RepeatMode::Off,
+            shuffle: false,
+            volume: 1.0,
+            accent: AccentSeed::brand_fallback(),
+            last_error: None,
+            current_started_at_ms: None,
+            history_recorded_for_load: false,
+            active_remote: None,
+            retried_current_stream: false,
+            load_gen: 0,
+            load_in_flight: false,
+            active_load_cancel: None,
+            active_load_task: None,
+            pre_resolve_gen: 0,
+            pre_resolve_task: None,
+            pre_resolve_cancel: None,
+            pre_resolved_next: false,
+            plugin_epoch: 0,
+            load_started_plugin_epoch: 0,
+            invalidated_plugin_epochs: HashMap::new(),
+        };
+
+        // Case 1: resolution finishes and queues `LoadCompletion` right before `Stop`.
+        actor.handle_command(
+            PlaybackCommand::SetQueue {
+                items: vec![t1.clone()],
+                start_index: 0,
+            },
+            &load_done_tx,
+            &pre_done_tx,
+        );
+        let done_before_stop = tokio::time::timeout(TEST_TIMEOUT, load_done_rx.recv())
+            .await
+            .expect("resolve completed")
+            .expect("load_done open");
+        assert!(done_before_stop.result.is_ok());
+
+        actor.handle_command(PlaybackCommand::Stop, &load_done_tx, &pre_done_tx);
+        actor.handle_load_completion(done_before_stop);
+
+        assert!(
+            backend.loaded_urls.lock().unwrap().is_empty(),
+            "stale completion after Stop must never call backend.load()"
+        );
+        assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
+
+        // Case 2: resolution finishes and queues `LoadCompletion` right before `ClearQueue`.
+        actor.handle_command(
+            PlaybackCommand::SetQueue {
+                items: vec![t1],
+                start_index: 0,
+            },
+            &load_done_tx,
+            &pre_done_tx,
+        );
+        let done_before_clear = tokio::time::timeout(TEST_TIMEOUT, load_done_rx.recv())
+            .await
+            .expect("resolve completed")
+            .expect("load_done open");
+        assert!(done_before_clear.result.is_ok());
+
+        actor.handle_command(PlaybackCommand::ClearQueue, &load_done_tx, &pre_done_tx);
+        actor.handle_load_completion(done_before_clear);
+
+        assert!(
+            backend.loaded_urls.lock().unwrap().is_empty(),
+            "stale completion after ClearQueue must never call backend.load()"
+        );
+        assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
+        assert!(hub.queue_snapshot().entries.is_empty());
+    }
+
+    struct EmptyGateway;
+
+    impl ProviderGateway for EmptyGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            Vec::new()
+        }
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: SearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_home<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogHomeInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogAlbumInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogArtistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn candidates<'a>(
+            &'a self,
+            _: &'a str,
+            _: CandidatesInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: ResolveInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsSearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn downloaded_track_plays_offline_without_active_providers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        use crate::downloads::{DownloadManager, DownloadParams};
+        use crate::model::DownloadStatus;
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDirGuard(
+            std::env::temp_dir().join(format!("vehicoule-offline-play-{}", Uuid::new_v4())),
+        );
+        let downloads_dir = root.0.join("downloads");
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track = make_track(&store, "Offline Opus", None);
+        let mgr = DownloadManager::new(store.clone(), &downloads_dir).unwrap();
+
+        let payload = b"OFFLINE-PLAYABLE-AUDIO-PAYLOAD".to_vec();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = payload.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let record = mgr
+            .download_stream(
+                DownloadParams {
+                    download_id: "dl-offline-1".into(),
+                    media_id: track.id.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-offline".into(),
+                    source_url: format!("http://{addr}/offline.opus"),
+                    file_name: "offline.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .expect("download completes");
+        assert_eq!(record.status, DownloadStatus::Completed);
+
+        // Zero active remote providers: PlaybackCoordinator must play the completed download.
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            Arc::new(EmptyGateway),
+            backend.clone(),
+            hub.clone(),
+            CoordinatorConfig {
+                allowed_local_roots: vec![downloads_dir.clone()],
+                ..CoordinatorConfig::default()
+            },
+        );
+
+        coord.set_queue(vec![track], 0).await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+
+        let loaded = backend.loaded_local_files.lock().unwrap().clone();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].0,
+            std::fs::canonicalize(&record.local_path).unwrap()
+        );
+        assert_eq!(loaded[0].1.as_deref(), Some(downloads_dir.as_path()));
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn completed_download_outside_authorized_roots_is_rejected() {
+        use crate::model::{DownloadRecord, DownloadStatus};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = TempDirGuard(
+            std::env::temp_dir().join(format!("vehicoule-offline-escape-{}", Uuid::new_v4())),
+        );
+        let downloads_dir = root.0.join("downloads");
+        let outside_dir = root.0.join("outside");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let rogue_track = make_track(&store, "Rogue Path", None);
+        let outside_file = outside_dir.join("escape.opus");
+        std::fs::write(&outside_file, b"rogue").unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-rogue".into(),
+                media_id: rogue_track.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-rogue".into(),
+                source_url: "https://example.invalid/escape.opus".into(),
+                local_path: outside_file.to_string_lossy().to_string(),
+                total_bytes: Some(5),
+                downloaded_bytes: 5,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Completed,
+                error_code: None,
+                updated_at_ms: 9_999,
+            })
+            .unwrap();
+
+        // Both a mismatched root and empty `allowed_local_roots` must fail closed.
+        for roots in [vec![downloads_dir], Vec::new()] {
+            let backend = Arc::new(FakeBackend::new());
+            let hub = SnapshotHub::new();
+            let mut player_rx = hub.subscribe_player();
+            let coord = PlaybackCoordinator::spawn(
+                store.clone(),
+                Arc::new(EmptyGateway),
+                backend.clone(),
+                hub,
+                CoordinatorConfig {
+                    allowed_local_roots: roots,
+                    ..CoordinatorConfig::default()
+                },
+            );
+            coord.set_queue(vec![rogue_track.clone()], 0).await.unwrap();
+            let err_snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+            assert!(matches!(err_snap.last_error, Some(CoreError::Playback(_))));
+            assert!(backend.loaded_local_files.lock().unwrap().is_empty());
+            coord.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn invalidate_plugin_rejects_in_flight_load_and_stale_pre_resolve() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = make_track(&store, "Track One", Some("vid-1"));
+        let t2 = make_track(&store, "Track Two", Some("vid-2"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let (persist_tx, _persist_rx) = mpsc::channel(16);
+        let (load_done_tx, mut load_done_rx) = mpsc::channel(16);
+        let (pre_done_tx, _pre_done_rx) = mpsc::channel(8);
+
+        let mut actor = CoordinatorActor {
+            store,
+            gateway,
+            backend: backend.clone(),
+            snapshots: hub.clone(),
+            stream_cache: StreamUrlCache::new(),
+            persist_tx,
+            config: CoordinatorConfig::default(),
+            queue: Vec::new(),
+            shuffle_order: Vec::new(),
+            current_index: None,
+            state: PlaybackState::Idle,
+            repeat_mode: RepeatMode::Off,
+            shuffle: false,
+            volume: 1.0,
+            accent: AccentSeed::brand_fallback(),
+            last_error: None,
+            current_started_at_ms: None,
+            history_recorded_for_load: false,
+            active_remote: None,
+            retried_current_stream: false,
+            load_gen: 0,
+            load_in_flight: false,
+            active_load_cancel: None,
+            active_load_task: None,
+            pre_resolve_gen: 0,
+            pre_resolve_task: None,
+            pre_resolve_cancel: None,
+            pre_resolved_next: false,
+            plugin_epoch: 0,
+            load_started_plugin_epoch: 0,
+            invalidated_plugin_epochs: HashMap::new(),
+        };
+
+        // Start loading T1 from `org.vehicoule.ytm` (`active_remote` is still None while loading).
+        actor.handle_command(
+            PlaybackCommand::SetQueue {
+                items: vec![t1, t2.clone()],
+                start_index: 0,
+            },
+            &load_done_tx,
+            &pre_done_tx,
+        );
+        let in_flight_done = tokio::time::timeout(TEST_TIMEOUT, load_done_rx.recv())
+            .await
+            .expect("resolve completed")
+            .expect("load_done open");
+        let stale_pre_gen = actor.pre_resolve_gen;
+
+        // Invalidate `org.vehicoule.ytm` before the in-flight completion is delivered.
+        let (ack_tx, ack_rx) = oneshot::channel();
+        actor.handle_command(
+            PlaybackCommand::InvalidatePlugin {
+                plugin_id: "org.vehicoule.ytm".into(),
+                ack: ack_tx,
+            },
+            &load_done_tx,
+            &pre_done_tx,
+        );
+        ack_rx.await.unwrap();
+
+        // Delivering the in-flight completion must be rejected and never call backend.load().
+        actor.handle_load_completion(in_flight_done);
+        assert!(backend.loaded_urls.lock().unwrap().is_empty());
+        assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
+
+        // Delivering a stale pre-resolve completion from before invalidation must be ignored.
+        actor.handle_pre_resolve_completion(stale_pre_gen, t2.id);
+        assert!(!hub.queue_snapshot().pre_resolved_next);
+    }
+
+    #[tokio::test]
+    async fn late_backend_error_after_stop_does_not_restart_playback() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = make_track(&store, "Around The World", Some("vid-atw"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store,
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+        coord.set_queue(vec![t1], 0).await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        assert_eq!(gateway.resolve_calls.lock().unwrap().len(), 1);
+
+        coord.stop().await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+
+        // A late backend error after Stop must never trigger the auto-retry branch.
+        backend.emit_error("late disconnect");
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+        assert_eq!(
+            gateway.resolve_calls.lock().unwrap().len(),
+            1,
+            "late error after Stop must not re-resolve or restart playback"
+        );
         coord.shutdown().await;
     }
 }

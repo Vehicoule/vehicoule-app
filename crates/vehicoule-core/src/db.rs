@@ -237,16 +237,7 @@ impl LibraryStore {
     /// Fetches a single [`MediaItem`] by internal [`MediaId`].
     pub fn get_media_item(&self, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
         let conn = self.lock();
-        conn.query_row(
-            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
-                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
-                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
-             FROM media_items WHERE id = ?1",
-            params![id.as_str()],
-            row_to_media_item,
-        )
-        .optional()
-        .map_err(CoreError::from)
+        get_media_item_conn(&conn, id)
     }
 
     /// Deletes a [`MediaItem`] by ID, cascading to refs, collection entries, progress,
@@ -261,10 +252,78 @@ impl LibraryStore {
         Ok(deleted > 0)
     }
 
-    /// Attaches or updates a [`ProviderRef`] for a [`MediaId`].
+    /// Attaches or updates a [`ProviderRef`] for a [`MediaId`] without silently rebinding an
+    /// existing `(plugin_id, role, provider_item_id)` to a different [`MediaId`].
     pub fn attach_provider_ref(&self, pref: &ProviderRef) -> Result<(), CoreError> {
         let conn = self.lock();
-        attach_provider_ref_conn(&conn, pref)
+        attach_provider_ref_conn(&conn, pref, false)
+    }
+
+    /// Atomically ingests a provider-backed [`MediaItem`] inside a single `BEGIN IMMEDIATE`
+    /// SQLite transaction: looks up any existing `MediaId` by `(plugin_id, Catalog|Playback,
+    /// provider_item_id)`, upserts the item while preserving likes and richer metadata, and
+    /// attaches `RefRole::Catalog` (plus `RefRole::Playback` when `attach_playback` is true)
+    /// without ever rebinding an existing ref to a different `MediaId`.
+    pub fn ingest_provider_item(
+        &self,
+        plugin_id: &str,
+        provider_item_id: &str,
+        attach_playback: bool,
+        mut item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let existing =
+            match find_by_provider_ref_conn(&tx, plugin_id, RefRole::Catalog, provider_item_id)? {
+                Some(prev) => Some(prev),
+                None => {
+                    find_by_provider_ref_conn(&tx, plugin_id, RefRole::Playback, provider_item_id)?
+                }
+            };
+
+        if let Some(prev) = existing {
+            item.id = prev.id;
+            item.created_at_ms = prev.created_at_ms;
+            item.liked = item.liked || prev.liked;
+            item.liked_at_ms = item.liked_at_ms.or(prev.liked_at_ms);
+        }
+
+        upsert_media_item_conn(&tx, &item)?;
+
+        let now_ms = item.updated_at_ms;
+        attach_provider_ref_conn(
+            &tx,
+            &ProviderRef {
+                media_id: item.id.clone(),
+                plugin_id: plugin_id.to_string(),
+                role: RefRole::Catalog,
+                provider_item_id: provider_item_id.to_string(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: now_ms,
+            },
+            false,
+        )?;
+        if attach_playback {
+            attach_provider_ref_conn(
+                &tx,
+                &ProviderRef {
+                    media_id: item.id.clone(),
+                    plugin_id: plugin_id.to_string(),
+                    role: RefRole::Playback,
+                    provider_item_id: provider_item_id.to_string(),
+                    pinned_by_user: false,
+                    extra_json: None,
+                    updated_at_ms: now_ms,
+                },
+                false,
+            )?;
+        }
+
+        let persisted = get_media_item_conn(&tx, &item.id)?.unwrap_or(item);
+        tx.commit()?;
+        Ok(persisted)
     }
 
     /// Pins a user-chosen playback override for `media_id` and `plugin_id`.
@@ -293,6 +352,7 @@ impl LibraryStore {
                 extra_json: None,
                 updated_at_ms: now_ms,
             },
+            true,
         )?;
         tx.commit()?;
         Ok(())
@@ -306,19 +366,7 @@ impl LibraryStore {
         provider_item_id: &str,
     ) -> Result<Option<MediaItem>, CoreError> {
         let conn = self.lock();
-        conn.query_row(
-            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                    m.created_at_ms, m.updated_at_ms
-             FROM media_items m
-             INNER JOIN provider_refs r ON r.media_id = m.id
-             WHERE r.plugin_id = ?1 AND r.role = ?2 AND r.provider_item_id = ?3",
-            params![plugin_id, role.as_str(), provider_item_id],
-            row_to_media_item,
-        )
-        .optional()
-        .map_err(CoreError::from)
+        find_by_provider_ref_conn(&conn, plugin_id, role, provider_item_id)
     }
 
     /// Lists all [`ProviderRef`]s attached to `media_id` (user-pinned refs first).
@@ -648,6 +696,27 @@ impl LibraryStore {
         .map_err(CoreError::from)
     }
 
+    /// Lists completed downloads for `media_id` ordered by most recently updated.
+    pub fn completed_downloads_for_media(
+        &self,
+        media_id: &MediaId,
+    ) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                    total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                    error_code, updated_at_ms
+             FROM downloads
+             WHERE media_id = ?1 AND status = ?2
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(
+            params![media_id.as_str(), DownloadStatus::Completed.as_str()],
+            row_to_download,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
     /// Lists downloads ordered by most recently updated.
     pub fn list_downloads(
         &self,
@@ -883,7 +952,7 @@ impl LibraryStore {
             upsert_media_item_conn(&tx, item)?;
         }
         for pref in &doc.provider_refs {
-            attach_provider_ref_conn(&tx, pref)?;
+            attach_provider_ref_conn(&tx, pref, true)?;
         }
         for col in &doc.collections {
             upsert_collection_conn(&tx, col)?;
@@ -998,8 +1067,46 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
     Ok(())
 }
 
-fn attach_provider_ref_conn(conn: &Connection, pref: &ProviderRef) -> Result<(), CoreError> {
-    conn.execute(
+fn get_media_item_conn(conn: &Connection, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
+    conn.query_row(
+        "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+         FROM media_items WHERE id = ?1",
+        params![id.as_str()],
+        row_to_media_item,
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn find_by_provider_ref_conn(
+    conn: &Connection,
+    plugin_id: &str,
+    role: RefRole,
+    provider_item_id: &str,
+) -> Result<Option<MediaItem>, CoreError> {
+    conn.query_row(
+        "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                m.created_at_ms, m.updated_at_ms
+         FROM media_items m
+         INNER JOIN provider_refs r ON r.media_id = m.id
+         WHERE r.plugin_id = ?1 AND r.role = ?2 AND r.provider_item_id = ?3",
+        params![plugin_id, role.as_str(), provider_item_id],
+        row_to_media_item,
+    )
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn attach_provider_ref_conn(
+    conn: &Connection,
+    pref: &ProviderRef,
+    allow_rebind: bool,
+) -> Result<(), CoreError> {
+    let sql = if allow_rebind {
         "INSERT INTO provider_refs (
             media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -1007,7 +1114,19 @@ fn attach_provider_ref_conn(conn: &Connection, pref: &ProviderRef) -> Result<(),
             media_id = excluded.media_id,
             pinned_by_user = MAX(provider_refs.pinned_by_user, excluded.pinned_by_user),
             extra_json = COALESCE(excluded.extra_json, provider_refs.extra_json),
-            updated_at_ms = excluded.updated_at_ms",
+            updated_at_ms = excluded.updated_at_ms"
+    } else {
+        "INSERT INTO provider_refs (
+            media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(plugin_id, role, provider_item_id) DO UPDATE SET
+            pinned_by_user = MAX(provider_refs.pinned_by_user, excluded.pinned_by_user),
+            extra_json = COALESCE(excluded.extra_json, provider_refs.extra_json),
+            updated_at_ms = excluded.updated_at_ms
+         WHERE provider_refs.media_id = excluded.media_id"
+    };
+    conn.execute(
+        sql,
         params![
             pref.media_id.as_str(),
             pref.plugin_id,
