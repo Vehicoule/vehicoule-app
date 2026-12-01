@@ -23,6 +23,8 @@ pub enum CoreError {
     NoActiveProvider,
     #[error("no matching playback candidate")]
     NoMatch,
+    #[error("playback error: {0}")]
+    Playback(String),
     #[error("download cancelled")]
     DownloadCancelled,
     #[error("grant revoked")]

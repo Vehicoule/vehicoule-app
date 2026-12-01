@@ -1,2 +1,9 @@
-//! Desktop playback engine: LGPL libmpv dynamic C bridge, mpv_stream_cb over
-//! vehicoule-egress, event-driven property observation, and OS media controls.
+//! Desktop playback engine: LGPL `libmpv 0.42` dynamic C ABI bridge, `mpv_stream_cb`
+//! over `vehicoule-egress::EgressRangeStream`, and event-driven property observation.
+
+pub mod backend;
+pub mod ffi;
+pub mod stream_cb;
+
+pub use backend::{MpvConfig, MpvPlaybackBackend};
+pub use stream_cb::{StreamCbError, StreamRegistry, VehicouleStream};

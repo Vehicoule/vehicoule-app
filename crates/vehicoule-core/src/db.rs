@@ -669,6 +669,46 @@ impl LibraryStore {
         Ok(out)
     }
 
+    /// Lists downloads belonging to items in a specific [`Universe`].
+    pub fn list_downloads_for_universe(
+        &self,
+        universe: Universe,
+        status: Option<DownloadStatus>,
+    ) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        let mut out = Vec::new();
+        if let Some(st) = status {
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.media_id, d.plugin_id, d.provider_item_id, d.source_url,
+                        d.local_path, d.total_bytes, d.downloaded_bytes, d.etag,
+                        d.last_modified, d.sha256, d.status, d.error_code, d.updated_at_ms
+                 FROM downloads d
+                 INNER JOIN media_items m ON m.id = d.media_id
+                 WHERE m.universe = ?1 AND d.status = ?2
+                 ORDER BY d.updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![universe.as_str(), st.as_str()], row_to_download)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT d.id, d.media_id, d.plugin_id, d.provider_item_id, d.source_url,
+                        d.local_path, d.total_bytes, d.downloaded_bytes, d.etag,
+                        d.last_modified, d.sha256, d.status, d.error_code, d.updated_at_ms
+                 FROM downloads d
+                 INNER JOIN media_items m ON m.id = d.media_id
+                 WHERE m.universe = ?1
+                 ORDER BY d.updated_at_ms DESC",
+            )?;
+            let rows = stmt.query_map(params![universe.as_str()], row_to_download)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Searches local library items using SQLite FTS5 prefix matching (safely sanitized).
     pub fn search_fts(
         &self,
