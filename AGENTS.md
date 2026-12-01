@@ -29,5 +29,5 @@
 5. **Visual sign-off**:
    - Every UI milestone begins with design tokens + 3 reference screens validated visually by the user before building the remaining screens.
 6. **Done means**:
-   - `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and (once Android is wired) `:android:testDebugUnitTest` + `:android:assembleDebug` all pass inside `nix develop`.
+   - `cargo check --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cd android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` all pass inside `nix develop --profile .nix/dev`.
    - Security invariants in `docs/PLAN.md` §4 are never weakened.
