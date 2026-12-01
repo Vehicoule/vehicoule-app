@@ -1,16 +1,18 @@
 # Vehicoule · Design Language
 
-Vehicoule uses **one coherent visual identity** across **Android (curated Material 3 Expressive)** and **Desktop (GPUI custom tokens)** — sharing the same palette philosophy, typography family, artwork semantics, spacing rhythm, and modern floating chrome without forcing mobile widgets onto desktop.
+Vehicoule uses a **Neutral Expressive** visual identity (inspired by modern Google apps such as Gemini: calm neutral surfaces, crisp expressive typography, surgical dynamic artwork accents, and layered floating chrome) shared across **Desktop (GPUI custom tokens)** and **Android (Neutral Expressive palette + curated Material 3 Expressive components & motion)**.
 
 ## 1. Shared Brand & Visual Identity
 
-- **Typography**: **Google Sans Flex** on both platforms, with a small, crisp scale (Display / Title / Section / Body / Label / Caption) and proper optical sizing.
-- **Color & Dynamic Palette**:
-  - Neutral dark/light/OLED surfaces (very low surface chroma so the page never turns muddy).
-  - Accent color derived from **Playing artwork** (default, debounced on track change, low-chroma art falls back to the Vehicoule brand seed), **Wallpaper** (Android 12+), or fixed **Brand seed**.
+- **Typography**: **Google Sans Flex** on both platforms, with a small, crisp scale (Display / Title / Section / Body / Label / Caption), proper optical sizing, and tabular numerals (`tnum`) for durations and timestamps.
+- **Neutral Expressive Color & Dynamic Accent**:
+  - **Calm, near-neutral surfaces** (dark, light, and pure black OLED) with minimal surface chroma so content never looks muddy and feels at home on macOS, Windows, Linux, and Android alike.
+  - **Surgical dynamic accent** computed once in `vehicoule-core` (OkLab on a downscaled thumbnail, falling back to the Vehicoule brand seed on low-chroma art; Android also supports Wallpaper / fixed Brand seed). Accent lives in a subtle atmospheric halo (Player / Album header), primary Play/Pause, active nav indicator, and progress bar — never painting whole backgrounds.
   - Modes: System / Light / Dark / Black (OLED). Contrast: Standard / High (WCAG AA 4.5:1 text, 3:1 icons).
-- **Floating & Translucent Chrome**:
-  - Modern layered feel: floating player bar / pill toolbars and subtle frosted/blurred glass where the platform supports it natively (macOS `WindowBackgroundAppearance::Blurred` + translucent surfaces on GPUI; subtle scrims / floating bars on Android).
+- **Floating Chrome & Surface/Blur Tokens**:
+  - Define 3 semantic surface tokens (`chrome`, `floating`, `scrim`) with consistent opacity, hairline `1px` border, and optional blur radius, plus a clean opaque/high-contrast fallback on every platform:
+    - **Desktop (GPUI)**: shared semi-translucent `floating`/`chrome` tokens for Windows & Linux; evaluate native `WindowBackgroundAppearance::Blurred` vs. custom neutral translucent surfaces on macOS during M2 visual sign-off.
+    - **Android (Compose)**: native progressive `Modifier.blur(BlurRadiusSpec.verticalGradient(...))` for soft list-edge fades and artwork halos; backdrop glass blur (e.g. `Haze`) on floating dock/bars with clean fallback for API < 31 and High Contrast / reduced transparency.
   - Never put unreadable text or clutter directly over content artwork; keep imagery sharp and clean.
 - **Artwork Shapes (Semantic)**:
   - Albums: rounded square (`radius 12–16`).
@@ -22,15 +24,15 @@ Vehicoule uses **one coherent visual identity** across **Android (curated Materi
 
 ## 2. Platform Expression
 
-### Android — Jetpack Compose (Curated M3 Expressive)
-- Use a **small, disciplined set of M3E components** (floating toolbar / navigation chrome, expressive play/pause morph, clean bottom sheets for Up Next & Lyrics, tonal active states, subtle blur/floating layers where clean and fast).
+### Android — Jetpack Compose (Neutral Expressive + Curated M3 Expressive)
+- Neutral Expressive surfaces & palette paired with a **focused, tasteful set of M3E components and motion** (`MotionScheme.expressive()`): floating bottom toolbar/dock, smooth Play/Pause shape morph, fluid bottom sheets for Up Next & Lyrics, subtle expressive shapes on mixes/playlists, tonal active indicators, and tactile feedback — without loud multi-color blocks or oversized typography.
 - Strictly enforce **≥ 48 dp touch targets** on every interactive control.
 - Avoid stacking competing custom primitives alongside M3 components; one implementation per concept.
 
-### Desktop — GPUI (Custom Tokens)
-- Custom lightweight `ThemeTokens` struct mirroring the exact semantic color, spacing, radius, and typography roles above — **no M3E bloat** (no oversized 45 sp hero titles crammed into small cards, no mobile-sized paddings).
-- Native integrated titlebar (`TitlebarOptions`, native traffic lights on macOS), crisp desktop density, hover states, right-click context menus, first-class keyboard shortcuts (`⌘F`, space, arrows, `⌘,`).
-- Fluid 3-zone layout (compact rail/sidebar · main canvas · contextual player bar / expandable queue & lyrics pane).
+### Desktop — GPUI (Custom Neutral Expressive Tokens)
+- Custom lightweight `ThemeTokens` struct mirroring the exact semantic surface, blur/translucency, accent, spacing, radius, and typography roles above — **no mobile bloat**.
+- Native integrated titlebar (`TitlebarOptions`, native traffic lights on macOS), crisp desktop density, clear hover states, right-click context menus, first-class keyboard shortcuts (`⌘F`, space, arrows, `⌘,`).
+- Fluid 3-zone layout (compact rail/sidebar · main canvas · floating player bar + expandable queue & lyrics drawer).
 
 ## 3. Craft & Discipline Rules
 

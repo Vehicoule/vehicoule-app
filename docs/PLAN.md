@@ -51,24 +51,32 @@ vehicoule/
 ├── crates/
 │   ├── vehicoule-egress/           # HTTP/1.1 client, DNS/IP policy, allowlist, EgressSeekableStream
 │   ├── vehicoule-plugins-host/     # wasmi 2.0 Extism host, preflight, TrustState, grant lifecycle
-│   ├── vehicoule-core/             # MediaId, SQLite library, matcher, playback actor, downloads, backup
+│   ├── vehicoule-core/             # MediaId, SQLite library, matcher, playback actor, artwork/palette, downloads, backup
 │   ├── vehicoule-playback-desktop/ # libmpv LGPL C bridge, mpv_stream_cb, OS media controls
 │   └── vehicoule-ffi/              # Thin UniFFI facade (commands, scoped snapshots, EgressStreamHandle)
-├── desktop/                        # GPUI desktop application (custom tokens aligned with docs/DESIGN.md)
-└── android/                        # Jetpack Compose (curated M3E) + Media3 + SAF
+├── desktop/                        # GPUI desktop application (Neutral Expressive tokens aligned with docs/DESIGN.md)
+└── android/                        # Jetpack Compose (Neutral Expressive + curated M3E) + Media3 + SAF
 ```
 
 Key architectural rules:
-- **Decoupled playhead clock**: playback position ticks never flow through root screen snapshots.
-- **One actor, no blocking I/O**: `PlaybackCoordinator` never blocks its command loop on SQLite commits.
-- **No root-wide invalidation**: desktop GPUI views and Android Compose screens subscribe only to their scoped slice.
+- **Unified 3-universe SQLite schema (WAL + FTS5)**: lean core tables (`media_items`, `provider_refs`, `collections`, `collection_items`, `playback_progress`, `play_history`, `downloads`) serving Music, Video, and Books without parallel schemas.
+- **Zero unnecessary matching**: when a plugin provides both `catalog` and `resolve-stream` (Contract `1.1`), tracks already carry a `ProviderRef(playback)` and resolve directly in one call. Host-owned matching runs only across distinct catalog/playback plugins, local enrichment, or fallback.
+- **Early debounced pre-resolve + stream URL cache**: pre-resolve the next queue track right after the current track starts playing (short debounce, e.g. 1–1.5 s, cancelled on rapid skips) rather than waiting until the end of the track, so skipping is instant; reuse cached stream URLs until shortly before `expiresAt`.
+- **Artwork cache & dynamic accent in `vehicoule-core`**: artwork is fetched exclusively through `vehicoule-egress` into a bounded disk LRU cache, and the dynamic accent seed is computed once in Rust (OkLab on a tiny downscaled thumbnail, fallback to brand seed on low-chroma art) so Desktop and Android always render identical palettes with zero direct UI networking.
+- **Decoupled playhead clock**: playback position ticks (`position_ms`, `buffered_ms`, `duration_ms`) flow over a dedicated `watch`/atomic channel, never through root screen snapshots.
+- **One actor, no blocking I/O**: `PlaybackCoordinator` never blocks its command loop on SQLite commits, and talks to `libmpv` / Media3 behind a minimal `PlaybackBackend` boundary.
+- **No root-wide invalidation**: desktop GPUI views and Android Compose screens subscribe only to scoped view snapshots (`HomeSnapshot`, `LibrarySnapshot`, `PlayerSnapshot`, `QueueSnapshot`).
 - **Desktop & Android shells stay separate**: they share `vehicoule-core` and `docs/DESIGN.md` tokens/semantics, never a contorted cross-platform mega-shell.
 
-## 6. Milestones
+## 6. Milestones & Fresh-Session Handoff
 
-1. **M0 — Workspace, Contracts & Android FFI Proof**: clean repo bootstrap (done), extract `vehicoule-trust` in `../vehicoule-plugins`, finalize Contract `1.1` (catalog capability), and prove `vehicoule-ffi` + `wasmi` + Media3 `EgressStreamHandle` on Android emulator.
-2. **M1 — Rust Engine (`egress` + `plugins-host` + `core`)**: full TUF/egress/conformance test suite passing against `../vehicoule-plugins` golden vectors & artifacts; SQLite library, matcher (matching v1 benchmark floor ≥ 97 % auto-accept / < 0.5 % false accept), playback coordinator, downloads, backup/restore.
-3. **M2 — Desktop GPUI Music v1**: design tokens + 3 reference screens signed off visually → full Music v1 screens, macOS Now Playing, LGPL `.app` packaging.
-4. **M3 — Android Jetpack Compose Music v1**: curated M3E design pass (3 reference screens signed off visually) → full Music v1 screens, Media3 `MediaSessionService`, SAF local import.
-5. **M4 — Video**: `libmpv` hardware surface (`gpui::surface` / `PaintNativeView`) on Desktop + Media3/`libass-android` on Android; Video plugins.
-6. **M5 — Books**: Readium on Android + Desktop EPUB/PDF/CBZ reader; Books plugins; "Read with music".
+Each milestone is designed to be executed cleanly in a **fresh agent session**. At the end of a milestone, update the table below so the next session has exact ground truth from `AGENTS.md`, `docs/PLAN.md`, and `docs/DESIGN.md`.
+
+| Milestone | Status | Scope & Exit Criteria |
+|---|---|---|
+| **M0 — Workspace, Contracts & Android FFI Proof** | **Done** | Fresh repo + Nix devShell (`.nix/dev`); `vehicoule-trust` & Contract `1.1` (`catalog`) + pure-Rust `vehicoule-conformance` + YTM `0.4.0` (`catalogHome/Album/Artist/Playlist` + square artwork) in `../vehicoule-plugins`; `vehicoule-egress` (7 tests) + `vehicoule-plugins-host` (`wasmi 2.0.4`, 3 tests) + `vehicoule-ffi` (UniFFI `0.33`, 1 test) + Android `VehicouleDataSource` (4 JVM tests, `:app:assembleDebug` OK, `libvehicoule_ffi.so` = 5.74 MiB stripped). |
+| **M1 — Rust Engine (`core` + `playback-desktop`)** | **Next** | Implement `vehicoule-core` (SQLite WAL+FTS5 3-universe schema, `MediaId`/`ProviderRef`, catalog service over Contract `1.1`, pure matcher/ranker, `PlaybackCoordinator` with early debounced pre-resolve + `StreamUrlCache` + decoupled playhead clock, `egress`-backed artwork LRU cache + OkLab accent extractor, downloads, backup/restore, scoped snapshots) and `vehicoule-playback-desktop` (LGPL `libmpv 0.42` + `mpv_stream_cb` over `EgressRangeStream`, OS media controls). Wire scoped commands/snapshots into `vehicoule-ffi`. |
+| **M2 — Desktop GPUI Music v1** | Pending | Neutral Expressive `ThemeTokens` + **visual sign-off on 3 reference screens (Home, Album Detail, Player)** → full Music v1 screens, macOS Now Playing, LGPL `.app` packaging. |
+| **M3 — Android Jetpack Compose Music v1** | Pending | Neutral Expressive + curated M3E pass + **visual sign-off on 3 reference screens** → full Music v1 screens, Media3 `MediaSessionService`, SAF local import. |
+| **M4 — Video** | Pending | `libmpv` hardware surface (`gpui::surface` / `PaintNativeView`) on Desktop + Media3/`libass-android` on Android; Video plugins. |
+| **M5 — Books** | Pending | Readium on Android + Desktop EPUB/PDF/CBZ reader; Books plugins; "Read with music". |
