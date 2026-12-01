@@ -16,13 +16,14 @@
    - `vehicoule-ffi` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-egress`
    - `desktop/` (GPUI) → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-playback-desktop`
    - `android/` (Jetpack Compose + Media3) → `vehicoule-ffi` only (zero business logic in Kotlin)
-2. **Simplicity over ceremony**:
+2. **Simplicity & Rust style**:
+   - Follow `rustfmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html) (clear ownership, minimal `unsafe` with mandatory `// SAFETY:` comments, idiomatic typed errors).
    - No trait/interface with a single implementation unless it defines a real crate or platform boundary.
    - No micro-sharding files to game line-count metrics, and no parameter-bag functions (> 8–10 parameters means a missing domain/UI state type).
    - One canonical primitive per UI concept (one token set, one route enum, one row, one section header, one empty/error state, one duration/byte formatter).
    - No speculative abstractions, no unused feature flags, no dev/smoke/benchmark code in release builds (gate behind `#[cfg(feature = "dev-tools")]` or Android `src/debug`).
 3. **GPUI upstream discipline**:
-   - Desktop consumes GPUI through `gpui-kit` on the upstream `gpui-pre` backend. Never use `gpui-fast`-only APIs so migrating to standalone `zed-industries/gpui` stays a one-line dependency swap.
+   - Desktop consumes GPUI through `gpui-kit` on the upstream `gpui-pre` backend. Never use `gpui-fast`-only APIs (even if shown in `.agents/skills/gpui-kit`) so migrating to standalone `zed-industries/gpui` stays a one-line dependency swap.
 4. **Localization from day 1**:
    - Core/domain emits typed error/event enums, never user-facing English or French prose.
    - UI uses English as the default locale with full French translations; zero hardcoded user-visible strings.
