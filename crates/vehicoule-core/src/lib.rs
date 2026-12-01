@@ -1,6 +1,6 @@
 //! Pure domain core: 3-universe MediaId/ProviderRef identities, SQLite (WAL + FTS5) library,
-//! Contract `1.1` catalog service, deterministic recording matcher, egress-backed artwork LRU
-//! cache + OkLab accent extractor, and verifiable downloads.
+//! Contract `1.1` catalog service, deterministic recording matcher, playback coordinator,
+//! scoped snapshots, egress-backed artwork LRU cache + OkLab accent extractor, and downloads.
 //!
 //! Strictly decoupled from UI, Wasm runtimes (`wasmi`), and platform players (`libmpv`/Media3).
 
@@ -13,6 +13,8 @@ pub mod gateway;
 pub mod matcher;
 pub mod model;
 pub mod palette;
+pub mod playback;
+pub mod snapshots;
 
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
 pub use catalog::{CatalogService, UnifiedSearchResults};
@@ -27,6 +29,13 @@ pub use matcher::{
 pub use model::{
     AccentSeed, BRAND_ACCENT_SEED_RGB, Collection, CollectionItem, CollectionKind, DownloadRecord,
     DownloadStatus, MediaId, MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef,
-    RefRole, Universe,
+    RefRole, RepeatMode, Universe,
 };
 pub use palette::{decode_and_extract_accent, extract_accent_from_bytes};
+pub use playback::{
+    BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackCoordinator, PlaybackSource,
+    PlaybackState, PlayheadSnapshot, StreamUrlCache,
+};
+pub use snapshots::{
+    HomeSnapshot, LibrarySnapshot, PlayerSnapshot, QueueEntry, QueueSnapshot, SnapshotHub,
+};
