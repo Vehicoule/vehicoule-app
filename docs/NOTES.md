@@ -13,6 +13,7 @@ Short, high-signal engineering notes captured during implementation so future mi
 - **Opaque `stream_token` across FFI (`docs/PLAN.md` §4.4)**: `FfiPlaybackSource::RemoteStream` carries a host-minted UUID `stream_token` (resolved via `VehicouleHost::open_playback_stream`), never a raw resolved stream URL, enforcing §4.4 structurally at the FFI boundary.
 - **Typed error enums in snapshots**: Expose `FfiPlayerError` (not `Option<String>` and not `uniffi::Error` exceptions) on `FfiPlayerSnapshot` so Exact/Compose state stays immutable and localized (`AGENTS.md` §4).
 - **Atomic `(egress, grant)` lookup**: Always fetch `(EgressClient, GrantToken)` under a single lock (`PluginRuntime::egress_and_grant_for`) so concurrent plugin reactivation cannot pair an `EgressClient` from one slot with a `GrantToken` from another.
+- **Pinned sibling `vehicoule-plugins` revision**: `VEHICOULE_PLUGINS_REV` at repo root records the canonical 40-character commit SHA shared by local sibling checkouts (`../vehicoule-plugins`) and every GitHub Actions job in `.github/workflows/ci.yml` (verified mechanically in `lint-and-security`), preventing silent contract/trust drift when `vehicoule-plugins/main` advances.
 
 ## LGPL `libmpv 0.42` (`vehicoule-playback-desktop`)
 

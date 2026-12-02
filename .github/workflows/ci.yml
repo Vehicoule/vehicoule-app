@@ -19,6 +19,8 @@ concurrency:
 env:
   RUST_BACKTRACE: "1"
   CARGO_TERM_COLOR: always
+  # Must match `VEHICOULE_PLUGINS_REV` at repository root (verified in `lint-and-security`).
+  VEHICOULE_PLUGINS_REV: "27ee36bd27667d50c0db5f7a0fbeaf7f88a90bba"
 
 jobs:
   lint-and-security:
@@ -37,7 +39,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
-          ref: main
+          ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
           persist-credentials: false
 
@@ -83,6 +85,15 @@ jobs:
         working-directory: vehicoule-app
         run: cargo deny check advisories licenses bans sources
 
+      - name: Verify sibling vehicoule-plugins pin
+        working-directory: vehicoule-app
+        run: |
+          set -euo pipefail
+          pinned="$(tr -d '[:space:]' < VEHICOULE_PLUGINS_REV)"
+          test "$pinned" = "$VEHICOULE_PLUGINS_REV"
+          actual="$(git -C ../vehicoule-plugins rev-parse HEAD)"
+          test "$actual" = "$pinned"
+
       - name: Lint shell scripts
         working-directory: vehicoule-app
         run: |
@@ -106,7 +117,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
-          ref: main
+          ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
           persist-credentials: false
 
@@ -167,7 +178,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
-          ref: main
+          ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
           persist-credentials: false
 
@@ -212,7 +223,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
-          ref: main
+          ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
           persist-credentials: false
 
@@ -306,7 +317,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
-          ref: main
+          ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
           persist-credentials: false
 
