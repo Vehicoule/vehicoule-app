@@ -1,0 +1,69 @@
+# Supply-chain, license hygiene, and crate-boundary enforcement (docs/PLAN.md §4).
+# Verified in CI via `cargo deny check advisories licenses bans sources`.
+
+[graph]
+all-features = false
+
+[advisories]
+# Warn on yanked crates; fail on RustSec security vulnerabilities (default).
+yanked = "warn"
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (via sibling vehicoule-trust -> ed25519-dalek 2.x) is only affected by the AVX-512 bug when compiled with nightly; Vehicoule builds exclusively on pinned stable Rust (1.100.0). Remove once vehicoule-trust upgrades to ed25519-dalek 3 / curve25519-dalek >=5.0.1." },
+]
+
+[licenses]
+# Strict allowlist of permissive & weak-copyleft licenses actually used by our
+# workspace dependency tree. Explicitly NO GPL or AGPL licenses.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Do not require license headers on internal/unpublished workspace crates.
+ignore = true
+
+# First-party sibling contract crate (`../vehicoule-plugins/crates/vehicoule-contract`)
+# currently omits a `license` field in Cargo.toml; clarify it as Apache-2.0 until
+# upstream adds `license` metadata.
+[[licenses.clarify]]
+crate = "vehicoule-contract"
+expression = "Apache-2.0"
+license-files = []
+
+[bans]
+# Allow multiple versions of transitive crates to avoid churn on minor bumps.
+multiple-versions = "allow"
+wildcards = "deny"
+# Permit internal/sibling path dependencies without registry versions while still
+# denying `*` wildcards on crates.io dependencies.
+allow-wildcard-paths = true
+highlight = "all"
+
+# Mechanical enforcement of §4 Egress & DAG boundaries:
+# - Direct HTTP client crates are forbidden workspace-wide.
+# - `reqwest` is restricted exclusively to `vehicoule-egress`.
+# - `wasmi` is restricted exclusively to `vehicoule-plugins-host`.
+deny = [
+    { crate = "ureq", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "attohttpc", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "isahc", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "surf", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "curl", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "curl-sys", reason = "All network egress must go through vehicoule-egress (docs/PLAN.md §4)." },
+    { crate = "reqwest", wrappers = ["vehicoule-egress"], reason = "Only vehicoule-egress may depend on reqwest (docs/PLAN.md §4)." },
+    { crate = "wasmi", wrappers = ["vehicoule-plugins-host"], reason = "Only vehicoule-plugins-host may embed the Wasm runtime (AGENTS.md DAG)." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

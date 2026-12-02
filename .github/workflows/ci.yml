@@ -5,77 +5,225 @@ on:
     branches: [main]
   push:
     branches: [main]
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 03:00 UTC (advisory/supply-chain freshness + egress mutation testing).
+    - cron: "0 3 * * 1"
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_BACKTRACE: "1"
+  CARGO_TERM_COLOR: always
 
 jobs:
-  rust-workspace:
-    name: Rust Workspace & Scripts
+  lint-and-security:
+    name: Workflows, Format, Supply Chain & Scripts
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout vehicoule-app
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: vehicoule-app
+          persist-credentials: false
 
       - name: Checkout sibling vehicoule-plugins
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
           ref: main
           path: vehicoule-plugins
+          persist-credentials: false
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "$tmp/actionlint.tar.gz" \
+            "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/actionlint.tar.gz" -C "$tmp" actionlint
+          mkdir -p "$HOME/.local/bin"
+          install -m 0755 "$tmp/actionlint" "$HOME/.local/bin/actionlint"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install zizmor and cargo-deny
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          components: rustfmt, clippy
+          tool: zizmor,cargo-deny
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+      - name: Lint GitHub Actions workflows (actionlint)
+        working-directory: vehicoule-app
+        run: actionlint
+
+      - name: Audit GitHub Actions security (zizmor)
+        working-directory: vehicoule-app
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: zizmor .github/workflows
+
+      - name: Install Rust toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          workspaces: vehicoule-app -> target
+          toolchain: "1.100.0"
+          components: rustfmt
 
-      - name: Check Clippy (all targets)
+      - name: Check Rust formatting
         working-directory: vehicoule-app
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo fmt --all -- --check
 
-      - name: Run workspace unit tests
+      - name: Audit supply chain, licenses, and crate boundaries (cargo-deny)
         working-directory: vehicoule-app
-        run: cargo test --workspace
+        run: cargo deny check advisories licenses bans sources
 
       - name: Lint shell scripts
         working-directory: vehicoule-app
-        run: shellcheck android/build-rust-ffi.sh
+        run: |
+          shopt -s nullglob
+          scripts=(android/build-rust-ffi.sh desktop/scripts/*.sh)
+          shellcheck "${scripts[@]}"
 
-  android:
-    name: Android FFI, Unit Tests & Debug APK
+  rust-workspace:
+    name: Rust Workspace & Live libmpv Tests
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout vehicoule-app
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: vehicoule-app
+          persist-credentials: false
 
       - name: Checkout sibling vehicoule-plugins
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
           ref: main
           path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Install libmpv2 for live playback integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv2
+
+      - name: Install Rust toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: vehicoule-app -> target
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+
+      - name: Check Clippy (all targets)
+        working-directory: vehicoule-app
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Check release build
+        working-directory: vehicoule-app
+        run: cargo check --workspace --release --locked
+
+      - name: Run workspace tests (nextest)
+        working-directory: vehicoule-app
+        run: cargo nextest run --workspace --locked
+
+      - name: Run workspace doc tests
+        working-directory: vehicoule-app
+        run: cargo test --workspace --doc --locked
+
+  cross-platform:
+    name: Cross-Platform Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: vehicoule-app
+          persist-credentials: false
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: main
+          path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Install Rust toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: vehicoule-app -> target
+
+      - name: Check workspace compilation
+        working-directory: vehicoule-app
+        run: cargo check --workspace --locked
+
+      - name: Install cargo-nextest (macOS)
+        if: runner.os == 'macOS'
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-nextest
+
+      - name: Run core/egress/plugins-host tests (macOS)
+        if: runner.os == 'macOS'
+        working-directory: vehicoule-app
+        run: cargo nextest run -p vehicoule-egress -p vehicoule-core -p vehicoule-plugins-host --locked
+
+  android:
+    name: Android FFI, Bindings Freshness, Unit Tests & APK
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: vehicoule-app
+          persist-credentials: false
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: main
+          path: vehicoule-plugins
+          persist-credentials: false
 
       - name: Set up Temurin 25
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: "25"
 
       - name: Set up Gradle 9
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           gradle-version: 9.9.2
           cache-read-only: false
@@ -89,14 +237,15 @@ jobs:
             "ndk;30.0.16248370"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain (with Android arm64 target)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust toolchain (1.100.0 with Android arm64 target)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
+          toolchain: "1.100.0"
           targets: aarch64-linux-android
 
       - name: Cache cargo-ndk
         id: cache-cargo-ndk
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/cargo-ndk
           key: ${{ runner.os }}-cargo-ndk-4.1.2
@@ -106,20 +255,77 @@ jobs:
         run: cargo install --locked cargo-ndk --version 4.1.2
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: vehicoule-app -> target
           key: android-arm64
 
       - name: Build Android native Rust library (arm64-v8a)
         working-directory: vehicoule-app
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ "${{ github.event_name }}" = "push" ]; then
-            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release
+          if [ "$EVENT_NAME" = "push" ]; then
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release --locked
           else
-            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi
+            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --locked
           fi
+
+      - name: Verify UniFFI Kotlin bindings freshness
+        working-directory: vehicoule-app
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          cargo run --locked -p vehicoule-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
+            --library android/app/src/main/jniLibs/arm64-v8a/libvehicoule_ffi.so \
+            --language kotlin \
+            --no-format \
+            --out-dir "$tmp"
+          diff -u android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt \
+            "$tmp/org/vehicoule/ffi/vehicoule_ffi.kt"
 
       - name: Run Android JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/android
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+  weekly-mutation-test:
+    name: Weekly Security Mutation Testing (egress)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: vehicoule-app
+          persist-credentials: false
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: main
+          path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Install Rust toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: vehicoule-app -> target
+          key: mutants-egress
+
+      - name: Install cargo-mutants and cargo-nextest
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-mutants,cargo-nextest
+
+      - name: Run mutation tests on vehicoule-egress
+        working-directory: vehicoule-app
+        run: cargo mutants -p vehicoule-egress --test-tool nextest --timeout 60 -- --locked
