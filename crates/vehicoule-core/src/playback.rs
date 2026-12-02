@@ -10,13 +10,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use vehicoule_contract::{CandidatesInput, ResolveInput, Stream};
+use vehicoule_contract::{CandidatesInput, ResolveInput, Stream, TrackCandidate};
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
-use crate::gateway::ProviderGateway;
-use crate::matcher::{MatchDecision, MatchTarget, rank_candidates};
+use crate::gateway::{BoxFuture, ProviderGateway};
+use crate::matcher::{
+    AudioVerificationOutcome, MatchDecision, MatchTarget, apply_audio_verification, rank_candidates,
+};
 use crate::model::{
     AccentSeed, MediaId, MediaItem, PlaybackProgress, ProviderRef, RefRole, RepeatMode,
 };
@@ -183,6 +185,45 @@ impl StreamUrlCache {
     }
 }
 
+type AudioVerifierFn = dyn Fn(&MediaItem, &TrackCandidate) -> BoxFuture<'static, AudioVerificationOutcome>
+    + Send
+    + Sync;
+
+/// Optional acoustic verification hook invoked only when the deterministic matcher returns
+/// [`MatchDecision::NeedsAudioVerification`].
+///
+/// When unset (`None`), verification resolves as [`AudioVerificationOutcome::Unavailable`],
+/// which maps via [`apply_audio_verification`] to [`MatchDecision::NeedsReview`] and surfaces
+/// [`CoreError::MatchNeedsReview`] without auto-playing an unverified candidate.
+#[derive(Clone)]
+pub struct AudioVerifier(Arc<AudioVerifierFn>);
+
+impl AudioVerifier {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&MediaItem, &TrackCandidate) -> BoxFuture<'static, AudioVerificationOutcome>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self(Arc::new(f))
+    }
+
+    pub fn verify(
+        &self,
+        item: &MediaItem,
+        candidate: &TrackCandidate,
+    ) -> BoxFuture<'static, AudioVerificationOutcome> {
+        (self.0)(item, candidate)
+    }
+}
+
+impl std::fmt::Debug for AudioVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AudioVerifier(..)")
+    }
+}
+
 /// Configuration for [`PlaybackCoordinator`].
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
@@ -190,6 +231,9 @@ pub struct CoordinatorConfig {
     /// Authorized local directories (downloads + watched folders). Local files outside these
     /// roots (or when this list is empty) are refused fail-closed before reaching the backend.
     pub allowed_local_roots: Vec<PathBuf>,
+    /// Optional verifier for [`MatchDecision::NeedsAudioVerification`]. Defaults to `None`
+    /// (`AudioVerificationOutcome::Unavailable`, which surfaces [`CoreError::MatchNeedsReview`]).
+    pub audio_verifier: Option<AudioVerifier>,
 }
 
 impl Default for CoordinatorConfig {
@@ -197,6 +241,7 @@ impl Default for CoordinatorConfig {
         Self {
             pre_resolve_debounce: DEFAULT_PRE_RESOLVE_DEBOUNCE,
             allowed_local_roots: Vec::new(),
+            audio_verifier: None,
         }
     }
 }
@@ -1013,26 +1058,13 @@ impl CoordinatorActor {
         let cancel = CallCancel::new();
         self.active_load_cancel = Some(cancel.clone());
 
-        let store = self.store.clone();
-        let gateway = self.gateway.clone();
-        let stream_cache = self.stream_cache.clone();
-        let persist_tx = self.persist_tx.clone();
-        let allowed_roots = self.config.allowed_local_roots.clone();
+        let ctx = self.resolve_context();
         let done_tx = load_done_tx.clone();
 
         self.active_load_task = Some(tokio::spawn(async move {
             let media_id = item.id.clone();
             let duration_ms = item.duration_ms;
-            let result = resolve_item(
-                &store,
-                &gateway,
-                &stream_cache,
-                &persist_tx,
-                &allowed_roots,
-                &item,
-                cancel,
-            )
-            .await;
+            let result = resolve_item(&ctx, &item, cancel).await;
             let _ = done_tx
                 .send(LoadCompletion {
                     generation,
@@ -1042,6 +1074,17 @@ impl CoordinatorActor {
                 })
                 .await;
         }));
+    }
+
+    fn resolve_context(&self) -> ResolveContext {
+        ResolveContext {
+            store: self.store.clone(),
+            gateway: self.gateway.clone(),
+            stream_cache: self.stream_cache.clone(),
+            persist_tx: self.persist_tx.clone(),
+            allowed_local_roots: self.config.allowed_local_roots.clone(),
+            audio_verifier: self.config.audio_verifier.clone(),
+        }
     }
 
     fn cancel_active_load(&mut self) {
@@ -1075,11 +1118,7 @@ impl CoordinatorActor {
         self.pre_resolve_cancel = Some(cancel.clone());
 
         let debounce = self.config.pre_resolve_debounce;
-        let store = self.store.clone();
-        let gateway = self.gateway.clone();
-        let stream_cache = self.stream_cache.clone();
-        let persist_tx = self.persist_tx.clone();
-        let allowed_roots = self.config.allowed_local_roots.clone();
+        let ctx = self.resolve_context();
         let done_tx = pre_done_tx.clone();
 
         self.pre_resolve_task = Some(tokio::spawn(async move {
@@ -1090,18 +1129,7 @@ impl CoordinatorActor {
             if cancel.is_cancelled() {
                 return;
             }
-            if resolve_item(
-                &store,
-                &gateway,
-                &stream_cache,
-                &persist_tx,
-                &allowed_roots,
-                &next_item,
-                cancel,
-            )
-            .await
-            .is_ok()
-            {
+            if resolve_item(&ctx, &next_item, cancel).await.is_ok() {
                 let _ = done_tx.try_send((pre_gen, next_item.id));
             }
         }));
@@ -1272,20 +1300,25 @@ fn resolve_authorized_local_path(
     }
 }
 
+struct ResolveContext {
+    store: LibraryStore,
+    gateway: Arc<dyn ProviderGateway>,
+    stream_cache: StreamUrlCache,
+    persist_tx: mpsc::Sender<PersistOp>,
+    allowed_local_roots: Vec<PathBuf>,
+    audio_verifier: Option<AudioVerifier>,
+}
+
 async fn resolve_item(
-    store: &LibraryStore,
-    gateway: &Arc<dyn ProviderGateway>,
-    stream_cache: &StreamUrlCache,
-    persist_tx: &mpsc::Sender<PersistOp>,
-    allowed_local_roots: &[PathBuf],
+    ctx: &ResolveContext,
     item: &MediaItem,
     cancel: CallCancel,
 ) -> Result<ResolvedTarget, CoreError> {
     // 1. Load attached provider refs + completed offline downloads and probe local files off the
     // async worker thread. Uses `downloads` directly as single source of truth for offline files.
-    let store_clone = store.clone();
+    let store_clone = ctx.store.clone();
     let media_id = item.id.clone();
-    let roots = allowed_local_roots.to_vec();
+    let roots = ctx.allowed_local_roots.clone();
     let (refs, local_match) = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
         let refs = store_clone.refs_for_media(&media_id)?;
         let downloads = store_clone.completed_downloads_for_media(&media_id)?;
@@ -1319,7 +1352,7 @@ async fn resolve_item(
     }
 
     // 3. Direct Playback ref fast path (zero matching when catalog plugin also resolves streams).
-    let active = gateway.active_providers();
+    let active = ctx.gateway.active_providers();
     let active_playback = |pid: &str| {
         active
             .iter()
@@ -1330,8 +1363,8 @@ async fn resolve_item(
         .find(|r| r.role == RefRole::Playback && active_playback(&r.plugin_id))
     {
         return resolve_with_cache(
-            gateway,
-            stream_cache,
+            &ctx.gateway,
+            &ctx.stream_cache,
             &pb_ref.plugin_id,
             &pb_ref.provider_item_id,
             cancel,
@@ -1354,7 +1387,8 @@ async fn resolve_item(
         .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
         .map(|r| r.provider_item_id.as_str());
 
-    let cand_out = gateway
+    let cand_out = ctx
+        .gateway
         .candidates(
             &provider.id,
             CandidatesInput {
@@ -1379,26 +1413,59 @@ async fn resolve_item(
         explicit: Some(item.explicit),
     };
     let outcome = rank_candidates(&target, &cand_out.candidates, pinned_override);
-    let MatchDecision::AutoAccept {
-        candidate_index, ..
-    } = outcome.decision
-    else {
-        return Err(CoreError::NoMatch);
+    let final_decision = match &outcome.decision {
+        MatchDecision::NeedsAudioVerification {
+            candidate_index, ..
+        } => {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Egress(EgressError::Cancelled));
+            }
+            let verdict = match &ctx.audio_verifier {
+                Some(verifier) => {
+                    let cand = &cand_out.candidates[*candidate_index];
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(CoreError::Egress(EgressError::Cancelled)),
+                        verdict = verifier.verify(item, cand) => verdict,
+                    }
+                }
+                None => AudioVerificationOutcome::Unavailable,
+            };
+            apply_audio_verification(&outcome, verdict)
+        }
+        other => other.clone(),
     };
-    let chosen_id = cand_out.candidates[candidate_index].provider_id.clone();
+
+    let chosen_id = match final_decision {
+        MatchDecision::AutoAccept {
+            candidate_index, ..
+        } => cand_out.candidates[candidate_index].provider_id.clone(),
+        MatchDecision::NeedsReview { .. } | MatchDecision::NeedsAudioVerification { .. } => {
+            return Err(CoreError::MatchNeedsReview);
+        }
+        MatchDecision::NoMatch => return Err(CoreError::NoMatch),
+    };
 
     // Persist matched Playback ref asynchronously so future plays skip matching.
-    let _ = persist_tx.try_send(PersistOp::AttachPlaybackRef(ProviderRef {
-        media_id: item.id.clone(),
-        plugin_id: provider.id.clone(),
-        role: RefRole::Playback,
-        provider_item_id: chosen_id.clone(),
-        pinned_by_user: false,
-        extra_json: None,
-        updated_at_ms: now_epoch_ms(),
-    }));
+    let _ = ctx
+        .persist_tx
+        .try_send(PersistOp::AttachPlaybackRef(ProviderRef {
+            media_id: item.id.clone(),
+            plugin_id: provider.id.clone(),
+            role: RefRole::Playback,
+            provider_item_id: chosen_id.clone(),
+            pinned_by_user: false,
+            extra_json: None,
+            updated_at_ms: now_epoch_ms(),
+        }));
 
-    resolve_with_cache(gateway, stream_cache, &provider.id, &chosen_id, cancel).await
+    resolve_with_cache(
+        &ctx.gateway,
+        &ctx.stream_cache,
+        &provider.id,
+        &chosen_id,
+        cancel,
+    )
+    .await
 }
 
 async fn resolve_with_cache(
@@ -1671,6 +1738,7 @@ mod tests {
         resolve_calls: Mutex<Vec<String>>,
         candidate_calls: AtomicUsize,
         blocked_resolves: Mutex<HashMap<String, ResolveGate>>,
+        custom_candidates: Mutex<Option<Vec<TrackCandidate>>>,
     }
 
     impl MockGateway {
@@ -1681,7 +1749,12 @@ mod tests {
                 resolve_calls: Mutex::new(Vec::new()),
                 candidate_calls: AtomicUsize::new(0),
                 blocked_resolves: Mutex::new(HashMap::new()),
+                custom_candidates: Mutex::new(None),
             }
+        }
+
+        fn set_candidates(&self, candidates: Vec<TrackCandidate>) {
+            *self.custom_candidates.lock().unwrap() = Some(candidates);
         }
 
         fn block_resolve(
@@ -1761,9 +1834,10 @@ mod tests {
             _: CallCancel,
         ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
             self.candidate_calls.fetch_add(1, Ordering::SeqCst);
+            let custom = self.custom_candidates.lock().unwrap().clone();
             Box::pin(async move {
-                Ok(CandidatesOutput {
-                    candidates: vec![TrackCandidate {
+                let candidates = custom.unwrap_or_else(|| {
+                    vec![TrackCandidate {
                         provider_id: format!("matched-{}", input.title),
                         title: input.title,
                         artists: input.artists,
@@ -1772,8 +1846,9 @@ mod tests {
                         isrc: input.isrc,
                         artwork_url: None,
                         edition_hints: EditionHints::default(),
-                    }],
-                })
+                    }]
+                });
+                Ok(CandidatesOutput { candidates })
             })
         }
 
@@ -3067,6 +3142,273 @@ mod tests {
             .expect("track B history present");
         assert_eq!(hist_b.0.played_ms, 5_000);
         assert!(!hist_b.0.completed);
+
+        coord.shutdown().await;
+    }
+
+    fn verification_required_candidate(provider_id: &str, item: &MediaItem) -> TrackCandidate {
+        let mut hints = EditionHints::default();
+        hints.labels.push("requires_audio_verification".into());
+        TrackCandidate {
+            provider_id: provider_id.into(),
+            title: item.title.clone(),
+            artists: item.artists.clone(),
+            album: item.album.clone(),
+            duration_ms: item.duration_ms,
+            isrc: item.isrc.clone(),
+            artwork_url: None,
+            edition_hints: hints,
+        }
+    }
+
+    fn safe_candidate(provider_id: &str, item: &MediaItem) -> TrackCandidate {
+        TrackCandidate {
+            provider_id: provider_id.into(),
+            title: item.title.clone(),
+            artists: item.artists.clone(),
+            album: item.album.clone(),
+            duration_ms: item.duration_ms,
+            isrc: item.isrc.clone(),
+            artwork_url: None,
+            edition_hints: EditionHints::default(),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matcher_needs_audio_verification_matched_plays_and_attaches_ref() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let backend = Arc::new(FakeBackend::new());
+        let gateway = Arc::new(MockGateway::new());
+
+        let track = make_track(&store, "Midnight City", None);
+        gateway.set_candidates(vec![verification_required_candidate("verif-ok", &track)]);
+
+        let seen_ids = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_ids);
+        let cfg = CoordinatorConfig {
+            audio_verifier: Some(AudioVerifier::new(move |_item, cand| {
+                seen_clone.lock().unwrap().push(cand.provider_id.clone());
+                Box::pin(async { AudioVerificationOutcome::Matched })
+            })),
+            ..CoordinatorConfig::default()
+        };
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub.clone(),
+            cfg,
+        );
+        let mut player_rx = hub.subscribe_player();
+        coord.set_queue(vec![track.clone()], 0).await.unwrap();
+
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        coord.flush_persistence().await;
+
+        assert_eq!(*seen_ids.lock().unwrap(), vec!["verif-ok".to_string()]);
+        assert_eq!(*gateway.resolve_calls.lock().unwrap(), vec!["verif-ok"]);
+        assert_eq!(*backend.load_count_watch().borrow(), 1);
+        let refs = store.refs_for_media(&track.id).unwrap();
+        assert!(
+            refs.iter()
+                .any(|r| r.role == RefRole::Playback && r.provider_item_id == "verif-ok")
+        );
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matcher_needs_audio_verification_rejected_uses_safe_fallback_only() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let backend = Arc::new(FakeBackend::new());
+        let gateway = Arc::new(MockGateway::new());
+
+        let track = make_track(&store, "Genesis", None);
+        // Top candidate requires verification (higher score via ISRC), second is a safe auto-accept fallback.
+        let mut risky = verification_required_candidate("risky-vid", &track);
+        risky.isrc = Some("FRZ010700010".into());
+        let mut item_with_isrc = track.clone();
+        item_with_isrc.isrc = Some("FRZ010700010".into());
+        store.upsert_media_item(&item_with_isrc).unwrap();
+        let mut fallback = safe_candidate("safe-fallback", &item_with_isrc);
+        fallback.isrc = None;
+        gateway.set_candidates(vec![risky, fallback]);
+
+        let cfg = CoordinatorConfig {
+            audio_verifier: Some(AudioVerifier::new(|_, _| {
+                Box::pin(async { AudioVerificationOutcome::Rejected })
+            })),
+            ..CoordinatorConfig::default()
+        };
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub.clone(),
+            cfg,
+        );
+        let mut player_rx = hub.subscribe_player();
+        coord
+            .set_queue(vec![item_with_isrc.clone()], 0)
+            .await
+            .unwrap();
+
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        coord.flush_persistence().await;
+
+        assert_eq!(
+            *gateway.resolve_calls.lock().unwrap(),
+            vec!["safe-fallback"]
+        );
+        assert_eq!(*backend.load_count_watch().borrow(), 1);
+        let refs = store.refs_for_media(&item_with_isrc.id).unwrap();
+        assert!(
+            refs.iter()
+                .any(|r| r.role == RefRole::Playback && r.provider_item_id == "safe-fallback")
+        );
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matcher_needs_audio_verification_rejected_without_fallback_returns_no_match() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let backend = Arc::new(FakeBackend::new());
+        let gateway = Arc::new(MockGateway::new());
+
+        let track = make_track(&store, "Strobe", None);
+        gateway.set_candidates(vec![verification_required_candidate("risky-only", &track)]);
+
+        let cfg = CoordinatorConfig {
+            audio_verifier: Some(AudioVerifier::new(|_, _| {
+                Box::pin(async { AudioVerificationOutcome::Rejected })
+            })),
+            ..CoordinatorConfig::default()
+        };
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub.clone(),
+            cfg,
+        );
+        let mut player_rx = hub.subscribe_player();
+        coord.set_queue(vec![track.clone()], 0).await.unwrap();
+
+        let snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+        assert!(matches!(snap.last_error, Some(CoreError::NoMatch)));
+        coord.flush_persistence().await;
+
+        assert!(gateway.resolve_calls.lock().unwrap().is_empty());
+        assert_eq!(*backend.load_count_watch().borrow(), 0);
+        assert!(store.refs_for_media(&track.id).unwrap().is_empty());
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matcher_needs_audio_verification_unavailable_surfaces_needs_review_and_never_plays() {
+        for explicit_verifier in [false, true] {
+            let store = LibraryStore::open_in_memory().unwrap();
+            let hub = SnapshotHub::new();
+            let backend = Arc::new(FakeBackend::new());
+            let gateway = Arc::new(MockGateway::new());
+
+            let track = make_track(&store, "Intro", None);
+            gateway.set_candidates(vec![verification_required_candidate("unverified", &track)]);
+
+            let cfg = CoordinatorConfig {
+                audio_verifier: explicit_verifier.then(|| {
+                    AudioVerifier::new(|_, _| {
+                        Box::pin(async { AudioVerificationOutcome::Unavailable })
+                    })
+                }),
+                ..CoordinatorConfig::default()
+            };
+
+            let coord = PlaybackCoordinator::spawn(
+                store.clone(),
+                gateway.clone(),
+                backend.clone(),
+                hub.clone(),
+                cfg,
+            );
+            let mut player_rx = hub.subscribe_player();
+            coord.set_queue(vec![track.clone()], 0).await.unwrap();
+
+            let snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+            assert!(
+                matches!(snap.last_error, Some(CoreError::MatchNeedsReview)),
+                "explicit_verifier={explicit_verifier}: expected MatchNeedsReview, got {:?}",
+                snap.last_error
+            );
+            coord.flush_persistence().await;
+
+            assert!(gateway.resolve_calls.lock().unwrap().is_empty());
+            assert_eq!(*backend.load_count_watch().borrow(), 0);
+            assert!(store.refs_for_media(&track.id).unwrap().is_empty());
+
+            coord.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn matcher_direct_needs_review_surfaces_match_needs_review_without_playback() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let backend = Arc::new(FakeBackend::new());
+        let gateway = Arc::new(MockGateway::new());
+
+        let mut track = make_track(&store, "Midnight City", None);
+        track.duration_ms = Some(243_000);
+        store.upsert_media_item(&track).unwrap();
+        // Ambiguous score in [0.56, 0.78): partial title + artist match, missing duration/album.
+        let mut review_cand = safe_candidate("ambiguous-vid", &track);
+        review_cand.title = "Midnight City Extended Cut".into();
+        review_cand.duration_ms = Some(218_000);
+        review_cand.album = None;
+        let outcome = rank_candidates(
+            &MatchTarget {
+                title: track.title.clone(),
+                artists: track.artists.clone(),
+                album: track.album.clone(),
+                duration_ms: track.duration_ms,
+                isrc: track.isrc.clone(),
+                explicit: Some(track.explicit),
+            },
+            std::slice::from_ref(&review_cand),
+            None,
+        );
+        assert!(
+            matches!(outcome.decision, MatchDecision::NeedsReview { .. }),
+            "fixture must produce NeedsReview, got {:?}",
+            outcome.decision
+        );
+        gateway.set_candidates(vec![review_cand]);
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub.clone(),
+            CoordinatorConfig::default(),
+        );
+        let mut player_rx = hub.subscribe_player();
+        coord.set_queue(vec![track.clone()], 0).await.unwrap();
+
+        let snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+        assert!(matches!(snap.last_error, Some(CoreError::MatchNeedsReview)));
+        coord.flush_persistence().await;
+
+        assert!(gateway.resolve_calls.lock().unwrap().is_empty());
+        assert_eq!(*backend.load_count_watch().borrow(), 0);
+        assert!(store.refs_for_media(&track.id).unwrap().is_empty());
 
         coord.shutdown().await;
     }

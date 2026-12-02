@@ -57,6 +57,8 @@ pub enum FfiError {
     NoActiveProvider,
     #[error("no matching playback candidate")]
     NoMatch,
+    #[error("matching playback candidate requires user review")]
+    MatchNeedsReview,
     #[error("playback error: {detail}")]
     Playback { detail: String },
     #[error("io error: {detail}")]
@@ -119,6 +121,7 @@ impl From<CoreError> for FfiError {
             },
             CoreError::NoActiveProvider => Self::NoActiveProvider,
             CoreError::NoMatch => Self::NoMatch,
+            CoreError::MatchNeedsReview => Self::MatchNeedsReview,
             CoreError::Playback(detail) => Self::Playback { detail },
             CoreError::DownloadCancelled => Self::Cancelled,
             CoreError::Revoked => Self::Revoked,
@@ -742,6 +745,7 @@ impl From<LibrarySnapshot> for FfiLibrarySnapshot {
 pub enum FfiPlayerError {
     NoActiveProvider,
     NoMatch,
+    MatchNeedsReview,
     Revoked,
     Offline,
     UpstreamTimeout,
@@ -758,6 +762,7 @@ impl From<CoreError> for FfiPlayerError {
         match err {
             CoreError::NoActiveProvider => Self::NoActiveProvider,
             CoreError::NoMatch => Self::NoMatch,
+            CoreError::MatchNeedsReview => Self::MatchNeedsReview,
             CoreError::Revoked => Self::Revoked,
             CoreError::Egress(EgressError::Revoked) => Self::Revoked,
             CoreError::Egress(EgressError::Offline(_)) => Self::Offline,
