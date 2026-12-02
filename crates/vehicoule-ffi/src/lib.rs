@@ -290,14 +290,24 @@ impl VehicouleHost {
                 detail: format!("invalid unix timestamp: {e}"),
             }
         })?;
-        let prepared = self.plugins.prepare_verified_plugin(
+        let verified = self.plugins.verify_catalog(
             anchor_json.as_bytes(),
             &[keys_json.as_bytes()],
             index_json.as_bytes(),
             now,
-            &plugin_id,
-            &wasm_bytes,
         )?;
+        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
+        // any active plugin evicted by revocations or delistings in this verified catalog —
+        // even if activating `plugin_id` itself subsequently fails. Skip if a newer concurrent
+        // revision already re-installed a live slot for that plugin ID.
+        for evicted_id in &verified.evicted_plugins {
+            if self.plugins.grant_for(evicted_id).is_none() {
+                self.invalidate_plugin_state(evicted_id);
+            }
+        }
+        let prepared =
+            self.plugins
+                .prepare_from_verified(&verified.index, &plugin_id, &wasm_bytes)?;
         // Evict stale stream URLs, tokens, and active playback for the previous activation
         // BEFORE committing the replacement slot so grant-retirement errors cannot race into
         // an auto-retry on the new slot.
@@ -1054,12 +1064,24 @@ mod tests {
             assert!(matches!(missing, FfiError::NotFound { .. }));
         }
 
-        // Verify TrustState file was persisted atomically and reloads cleanly across restart.
-        let trust_files: Vec<_> = std::fs::read_dir(data_dir.join("trust"))
+        // Verify TrustState file was persisted atomically (zero leftover `.tmp`) and reloads cleanly.
+        let trust_files: Vec<String> = std::fs::read_dir(data_dir.join("trust"))
             .unwrap()
             .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(trust_files.len(), 1);
+        assert!(
+            !trust_files.iter().any(|n| n.ends_with(".tmp")),
+            "no temporary trust files may remain: {trust_files:?}"
+        );
+        assert_eq!(
+            trust_files
+                .iter()
+                .filter(|n| n.ends_with(".trust.json"))
+                .count(),
+            1,
+            "expected exactly one persisted trust state file: {trust_files:?}"
+        );
 
         let reopened = VehicouleHost::open(
             data_dir.to_string_lossy().to_string(),

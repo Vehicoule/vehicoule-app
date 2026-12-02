@@ -22,11 +22,18 @@ pub(crate) struct CommitCheck<'a> {
     pub entry: &'a PluginEntry,
 }
 
+#[derive(Default)]
+struct TrustStoreInner {
+    states: HashMap<(String, String), TrustState>,
+    anchors: HashMap<(String, String), Vec<u8>>,
+}
+
 /// Serializes catalog trust verification and crash-safe [`TrustState`] persistence per
-/// `(repository, channel)` so concurrent activations can never race or roll back revisions.
+/// `(repository, channel)` so concurrent activations (in-process or across processes sharing
+/// `trust_dir`) can never race or roll back revisions.
 pub struct TrustStateStore {
     trust_dir: Option<PathBuf>,
-    states: Mutex<HashMap<(String, String), TrustState>>,
+    inner: Mutex<TrustStoreInner>,
 }
 
 impl TrustStateStore {
@@ -34,12 +41,13 @@ impl TrustStateStore {
     pub fn new(trust_dir: Option<PathBuf>) -> Self {
         Self {
             trust_dir,
-            states: Mutex::new(HashMap::new()),
+            inner: Mutex::new(TrustStoreInner::default()),
         }
     }
 
     /// Verifies `index_bytes` against `anchor_bytes` + `keys_docs` at `now`, atomically
-    /// advances and persists [`TrustState`] under a single mutex, and returns [`VerifiedIndex`].
+    /// advances and persists [`TrustState`] under a single mutex (and cross-process file lock
+    /// when backed by `trust_dir`), and returns [`VerifiedIndex`].
     pub fn verify_catalog(
         &self,
         anchor_bytes: &[u8],
@@ -47,25 +55,65 @@ impl TrustStateStore {
         index_bytes: &[u8],
         now: OffsetDateTime,
     ) -> Result<VerifiedIndex, HostError> {
+        let (verified, ()) =
+            self.verify_catalog_with_hook(anchor_bytes, keys_docs, index_bytes, now, |_, _, _| ())?;
+        Ok(verified)
+    }
+
+    /// Verifies `index_bytes`, persists monotonic [`TrustState`] under both the in-process mutex
+    /// and cross-process file lock, and runs `on_verified` while still holding the lock (maintaining
+    /// strict lock order `trust.inner` -> `runtime.slots`).
+    pub(crate) fn verify_catalog_with_hook<R>(
+        &self,
+        anchor_bytes: &[u8],
+        keys_docs: &[&[u8]],
+        index_bytes: &[u8],
+        now: OffsetDateTime,
+        mut on_verified: impl FnMut(&str, &str, &TrustState) -> R,
+    ) -> Result<(VerifiedIndex, R), HostError> {
         let parsed = parse_index_document(index_bytes).map_err(trust_err)?;
         let repository = parsed.signed.repository.clone();
         let channel = parsed.signed.channel.clone();
         let key = (repository.clone(), channel.clone());
 
-        let mut states = self
-            .states
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        let current = match states.get(&key) {
-            Some(existing) => existing.clone(),
-            None => load_or_init_state(
-                self.trust_dir.as_deref(),
-                anchor_bytes,
-                &repository,
-                &channel,
-            )?,
+        let state_path = self
+            .trust_dir
+            .as_deref()
+            .map(|dir| trust_state_path(dir, &repository, &channel));
+        let _file_lock = match (self.trust_dir.as_deref(), state_path.as_deref()) {
+            (Some(dir), Some(path)) => Some(acquire_trust_file_lock(dir, path)?),
+            _ => None,
         };
+
+        let prev_mem = inner.states.get(&key).cloned();
+        let on_disk = match state_path.as_deref() {
+            Some(path) => load_saved_state(path, anchor_bytes, &channel)?,
+            None => None,
+        };
+        let (current, disk_advanced) = match (prev_mem, on_disk) {
+            (Some(mem), Some(disk)) => {
+                let advanced = is_newer_trust_state(&disk, &mem);
+                (newest_trust_state(mem, disk), advanced)
+            }
+            (Some(mem), None) => (mem, false),
+            (None, Some(disk)) => (disk, true),
+            (None, None) => (
+                TrustState::from_anchor(anchor_bytes, &channel).map_err(trust_err)?,
+                false,
+            ),
+        };
+        // If another host advanced disk state, sync memory and enforce revocations even if
+        // `index_bytes` below fails as a stale rollback.
+        if disk_advanced {
+            let _ = on_verified(&repository, &channel, &current);
+            inner.anchors.insert(key.clone(), anchor_bytes.to_vec());
+            inner.states.insert(key.clone(), current.clone());
+        }
 
         let (next_state, verified) =
             verify_catalog(&current, keys_docs, index_bytes, now).map_err(trust_err)?;
@@ -86,30 +134,56 @@ impl TrustStateStore {
             });
         }
 
-        if let Some(dir) = self.trust_dir.as_deref() {
-            let path = trust_state_path(dir, &repository, &channel);
-            persist_atomic(dir, &path, &next_state)?;
+        if let (Some(dir), Some(path)) = (self.trust_dir.as_deref(), state_path.as_deref()) {
+            persist_atomic(dir, path, &next_state)?;
         }
 
-        states.insert(key, next_state);
-        Ok(verified)
+        let hook_out = on_verified(&repository, &channel, &next_state);
+        inner.anchors.insert(key.clone(), anchor_bytes.to_vec());
+        inner.states.insert(key, next_state);
+        Ok((verified, hook_out))
     }
 
-    /// Atomically verifies under the trust-state lock that `(repository, channel)` has not
-    /// moved past `verified_revision` and still authorizes `(plugin_id, version, sha256)`,
-    /// then runs `on_authorized` while holding the lock (maintaining lock order
-    /// `trust.states` -> `runtime.slots`).
+    /// Atomically verifies under the trust-state lock (and cross-process file lock when persisted)
+    /// that `(repository, channel)` has not moved past `verified_revision` and still authorizes
+    /// `(plugin_id, version, sha256)`, then runs `on_authorized` while holding the lock
+    /// (maintaining lock order `trust.inner` -> `runtime.slots`).
     pub(crate) fn run_if_still_authorized<R>(
         &self,
         check: CommitCheck<'_>,
         on_authorized: impl FnOnce() -> R,
     ) -> Result<R, HostError> {
-        let states = self
-            .states
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = (check.repository.to_string(), check.channel.to_string());
-        let Some(current) = states.get(&key) else {
+        let state_path = self
+            .trust_dir
+            .as_deref()
+            .map(|dir| trust_state_path(dir, check.repository, check.channel));
+        let _file_lock = match (self.trust_dir.as_deref(), state_path.as_deref()) {
+            (Some(dir), Some(path)) => Some(acquire_trust_file_lock(dir, path)?),
+            _ => None,
+        };
+
+        let on_disk = match (state_path.as_deref(), inner.anchors.get(&key)) {
+            (Some(path), Some(anchor)) => load_saved_state(path, anchor, check.channel)?,
+            _ => None,
+        };
+        let Some(current) = (match (inner.states.get(&key).cloned(), on_disk) {
+            (Some(mem), Some(disk)) => {
+                let newest = newest_trust_state(mem, disk);
+                inner.states.insert(key.clone(), newest.clone());
+                Some(newest)
+            }
+            (Some(mem), None) => Some(mem),
+            (None, Some(disk)) => {
+                inner.states.insert(key.clone(), disk.clone());
+                Some(disk)
+            }
+            (None, None) => None,
+        }) else {
             return Err(HostError::Trust {
                 code: vehicoule_trust::code::CORRUPT_STATE.into(),
                 detail: format!(
@@ -143,9 +217,10 @@ impl TrustStateStore {
     /// Returns the currently loaded [`TrustState`] for `(repository, channel)`, if any.
     #[cfg(test)]
     pub(crate) fn state_for(&self, repository: &str, channel: &str) -> Option<TrustState> {
-        self.states
+        self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .states
             .get(&(repository.to_string(), channel.to_string()))
             .cloned()
     }
@@ -166,31 +241,57 @@ fn trust_err(err: VerifyError) -> HostError {
     }
 }
 
-fn load_or_init_state(
-    trust_dir: Option<&Path>,
+fn is_newer_trust_state(candidate: &TrustState, baseline: &TrustState) -> bool {
+    (
+        candidate.root.version,
+        candidate.index_revision,
+        candidate.clock_floor.as_deref(),
+    ) > (
+        baseline.root.version,
+        baseline.index_revision,
+        baseline.clock_floor.as_deref(),
+    )
+}
+
+fn newest_trust_state(a: TrustState, b: TrustState) -> TrustState {
+    if is_newer_trust_state(&b, &a) { b } else { a }
+}
+
+fn acquire_trust_file_lock(dir: &Path, state_path: &Path) -> Result<std::fs::File, HostError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| HostError::Io(format!("failed to create trust dir: {e}")))?;
+    let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| HostError::Io(format!("failed to open trust lock file: {e}")))?;
+    file.lock()
+        .map_err(|e| HostError::Io(format!("failed to lock trust state file: {e}")))?;
+    Ok(file)
+}
+
+fn load_saved_state(
+    path: &Path,
     anchor_bytes: &[u8],
-    repository: &str,
     channel: &str,
-) -> Result<TrustState, HostError> {
-    if let Some(dir) = trust_dir {
-        let path = trust_state_path(dir, repository, channel);
-        match std::fs::read(&path) {
-            Ok(saved) => {
-                if let Ok(restored) = TrustState::restore(&saved, anchor_bytes, channel) {
-                    return Ok(restored);
-                }
-                // Per `vehicoule-trust::TrustState::restore`, `corrupt_state` resets to anchor.
+) -> Result<Option<TrustState>, HostError> {
+    match std::fs::read(path) {
+        Ok(saved) => {
+            if let Ok(restored) = TrustState::restore(&saved, anchor_bytes, channel) {
+                return Ok(Some(restored));
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(HostError::Io(format!(
-                    "failed to read TrustState at {}: {err}",
-                    path.display()
-                )));
-            }
+            // Per `vehicoule-trust::TrustState::restore`, `corrupt_state` resets to anchor.
+            Ok(None)
         }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HostError::Io(format!(
+            "failed to read TrustState at {}: {err}",
+            path.display()
+        ))),
     }
-    TrustState::from_anchor(anchor_bytes, channel).map_err(trust_err)
 }
 
 fn persist_atomic(dir: &Path, path: &Path, state: &TrustState) -> Result<(), HostError> {

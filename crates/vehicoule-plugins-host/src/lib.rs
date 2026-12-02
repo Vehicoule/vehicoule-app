@@ -8,7 +8,7 @@ pub mod trust;
 
 pub use kernel::{DenyAllTransport, EgressTransport, HttpTransport};
 pub use preflight::{Limits, preflight};
-pub use runtime::{PluginRuntime, PreparedPlugin, host_error_to_contract};
+pub use runtime::{CatalogVerification, PluginRuntime, PreparedPlugin, host_error_to_contract};
 pub use trust::TrustStateStore;
 
 use thiserror::Error;
@@ -412,11 +412,23 @@ mod tests {
             .expect("restore persisted trust state");
         assert_eq!(restored.index_revision, 2);
 
-        let entries: Vec<_> = std::fs::read_dir(&trust_dir.0)
+        let entries: Vec<String> = std::fs::read_dir(&trust_dir.0)
             .unwrap()
             .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries.len(), 1, "no temporary trust files may remain");
+        assert!(
+            !entries.iter().any(|n| n.ends_with(".tmp")),
+            "no temporary trust files may remain: {entries:?}"
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|n| n.ends_with(".trust.json"))
+                .count(),
+            1,
+            "expected exactly one persisted trust state file: {entries:?}"
+        );
 
         // Fresh runtime reloading from disk must also reject rev 1 rollback.
         let reloaded = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.0.clone()));
@@ -494,15 +506,16 @@ mod tests {
 
         let runtime = PluginRuntime::new(Limits::default());
         // Thread A prepares rev 1 while unlocked.
-        let stale_prepared = runtime
-            .prepare_verified_plugin(
+        let verified_rev1 = runtime
+            .verify_catalog(
                 keys_json.as_bytes(),
                 &[keys_json.as_bytes()],
                 index_rev1.as_bytes(),
                 now,
-                "org.vehicoule.lrclib",
-                &lrclib_wasm,
             )
+            .expect("verify rev 1");
+        let stale_prepared = runtime
+            .prepare_from_verified(&verified_rev1.index, "org.vehicoule.lrclib", &lrclib_wasm)
             .expect("prepare rev 1");
 
         // Thread B verifies and commits rev 2 first.
@@ -537,5 +550,332 @@ mod tests {
         let p1 = trust::trust_state_path(&dir, "org.vehicoule", "v1.0");
         let p2 = trust::trust_state_path(&dir, "org_vehicoule", "v1_0");
         assert_ne!(p1, p2);
+    }
+
+    struct TestCatalogFixture {
+        entry: vehicoule_trust::PluginEntry,
+        wasm: Vec<u8>,
+        keys_json: String,
+        keys_digest: String,
+        cat_kf: vehicoule_trust::KeyFile,
+    }
+
+    impl TestCatalogFixture {
+        fn new() -> Self {
+            use vehicoule_trust::{
+                KEYS_DOMAIN_PREFIX, KeyFile, KeysPayload, Role, key_entry, parse_index_document,
+                payload_digest, sign_document,
+            };
+
+            let catalog = plugins_repo().join("catalog");
+            let real_index =
+                parse_index_document(&std::fs::read(catalog.join("index.json")).unwrap()).unwrap();
+            let entry = real_index
+                .signed
+                .plugins
+                .into_iter()
+                .find(|p| p.id == "org.vehicoule.lrclib")
+                .expect("lrclib entry in catalog");
+            let wasm = std::fs::read(catalog.join(&entry.url)).unwrap();
+
+            let (root_sk, _) = KeyFile::generate();
+            let (cat_sk, cat_kf) = KeyFile::generate();
+            let keys_payload = KeysPayload {
+                doc_type: "keys".into(),
+                schema_version: 1,
+                repository: "vehicoule-test".into(),
+                version: 1,
+                expires: "2031-01-01T00:00:00Z".into(),
+                keys: vec![
+                    key_entry(&root_sk, Role::Root, Some("root-1")),
+                    key_entry(&cat_sk, Role::Catalog, Some("cat-1")),
+                ],
+                revoked_key_ids: vec![],
+            };
+            let keys_json = sign_document(KEYS_DOMAIN_PREFIX, &keys_payload, &[&root_sk]).unwrap();
+            let keys_digest = payload_digest(KEYS_DOMAIN_PREFIX, &keys_payload).unwrap();
+            Self {
+                entry,
+                wasm,
+                keys_json,
+                keys_digest,
+                cat_kf,
+            }
+        }
+
+        fn sign_index(
+            &self,
+            revision: u64,
+            generated_at: &str,
+            plugins: Vec<vehicoule_trust::PluginEntry>,
+            revoked: Vec<vehicoule_trust::Revocation>,
+        ) -> String {
+            use vehicoule_trust::{INDEX_DOMAIN_PREFIX, IndexPayload, sign_document};
+
+            let cat_sk = self.cat_kf.signing_key().unwrap();
+            let payload = IndexPayload {
+                doc_type: "index".into(),
+                schema_version: 1,
+                repository: "vehicoule-test".into(),
+                channel: "team".into(),
+                revision,
+                generated_at: generated_at.into(),
+                expires: "2030-01-20T00:00:00Z".into(),
+                keys_version: 1,
+                keys_digest: self.keys_digest.clone(),
+                plugins,
+                revoked,
+            };
+            sign_document(INDEX_DOMAIN_PREFIX, &payload, &[&cat_sk]).unwrap()
+        }
+    }
+
+    #[test]
+    fn revoking_active_plugin_immediately_deactivates_and_retires_grant() {
+        use vehicoule_trust::Revocation;
+
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        let idx2 = fx.sign_index(
+            2,
+            "2030-01-02T00:00:00Z",
+            vec![],
+            vec![Revocation {
+                id: fx.entry.id.clone(),
+                versions: vec![fx.entry.version.clone()],
+                reason: "security-advisory".into(),
+                revoked_at: "2030-01-02T00:00:00Z".into(),
+            }],
+        );
+
+        let runtime = PluginRuntime::new(Limits::default());
+        runtime
+            .verify_and_activate(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx1.as_bytes(),
+                now,
+                &fx.entry.id,
+                &fx.wasm,
+            )
+            .expect("activate rev 1");
+        let live_grant = runtime.grant_for(&fx.entry.id).expect("live grant");
+        assert!(!live_grant.is_revoked());
+
+        let verified = runtime
+            .verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx2.as_bytes(),
+                now,
+            )
+            .expect("verify rev 2 revocation");
+        assert_eq!(verified.evicted_plugins, vec![fx.entry.id.clone()]);
+        assert!(
+            live_grant.is_revoked(),
+            "active grant must be retired immediately upon revocation"
+        );
+        assert!(
+            runtime.grant_for(&fx.entry.id).is_none(),
+            "revoked plugin slot must be removed"
+        );
+    }
+
+    #[test]
+    fn delisting_active_plugin_immediately_deactivates_and_retires_grant() {
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        let idx2 = fx.sign_index(2, "2030-01-02T00:00:00Z", vec![], vec![]);
+
+        let runtime = PluginRuntime::new(Limits::default());
+        runtime
+            .verify_and_activate(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx1.as_bytes(),
+                now,
+                &fx.entry.id,
+                &fx.wasm,
+            )
+            .expect("activate rev 1");
+        let live_grant = runtime.grant_for(&fx.entry.id).expect("live grant");
+
+        let verified = runtime
+            .verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx2.as_bytes(),
+                now,
+            )
+            .expect("verify rev 2 delisting");
+        assert_eq!(verified.evicted_plugins, vec![fx.entry.id.clone()]);
+        assert!(live_grant.is_revoked());
+        assert!(runtime.grant_for(&fx.entry.id).is_none());
+    }
+
+    #[test]
+    fn same_version_digest_mismatch_evicts_active_plugin() {
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        let mut altered = fx.entry.clone();
+        altered.sha256 = "0".repeat(64);
+        let idx2 = fx.sign_index(2, "2030-01-02T00:00:00Z", vec![altered], vec![]);
+
+        let runtime = PluginRuntime::new(Limits::default());
+        runtime
+            .verify_and_activate(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx1.as_bytes(),
+                now,
+                &fx.entry.id,
+                &fx.wasm,
+            )
+            .expect("activate rev 1");
+        let live_grant = runtime.grant_for(&fx.entry.id).expect("live grant");
+
+        let verified = runtime
+            .verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx2.as_bytes(),
+                now,
+            )
+            .expect("verify rev 2 digest mismatch");
+        assert_eq!(verified.evicted_plugins, vec![fx.entry.id.clone()]);
+        assert!(live_grant.is_revoked());
+        assert!(runtime.grant_for(&fx.entry.id).is_none());
+    }
+
+    #[test]
+    fn non_revoked_update_keeps_active_plugin_alive_until_user_updates() {
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        let mut newer = fx.entry.clone();
+        newer.version = "0.9.9".into();
+        newer.url = format!("dist/{}-{}.wasm", newer.id, newer.version);
+        let idx2 = fx.sign_index(2, "2030-01-02T00:00:00Z", vec![newer], vec![]);
+
+        let runtime = PluginRuntime::new(Limits::default());
+        runtime
+            .verify_and_activate(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx1.as_bytes(),
+                now,
+                &fx.entry.id,
+                &fx.wasm,
+            )
+            .expect("activate rev 1");
+        let live_grant = runtime.grant_for(&fx.entry.id).expect("live grant");
+
+        let verified = runtime
+            .verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx2.as_bytes(),
+                now,
+            )
+            .expect("verify rev 2 non-revoked update");
+        assert!(verified.evicted_plugins.is_empty());
+        assert!(
+            !live_grant.is_revoked(),
+            "non-revoked older version must remain active pending user update consent"
+        );
+    }
+
+    #[test]
+    fn two_hosts_sharing_trust_dir_never_roll_back_or_commit_stale_slot() {
+        use std::sync::Barrier;
+
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 =
+            Arc::new(fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]));
+        let idx2 =
+            Arc::new(fx.sign_index(2, "2030-01-02T00:00:00Z", vec![fx.entry.clone()], vec![]));
+        let anchor = Arc::new(fx.keys_json);
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let temp_dir = TempDirGuard(
+            std::env::temp_dir().join(format!("vehicoule-shared-trust-{}", uuid::Uuid::new_v4())),
+        );
+        let host_a = Arc::new(PluginRuntime::with_trust_dir(
+            Limits::default(),
+            Some(temp_dir.0.clone()),
+        ));
+        let host_b = Arc::new(PluginRuntime::with_trust_dir(
+            Limits::default(),
+            Some(temp_dir.0.clone()),
+        ));
+
+        // Host A prepares rev 1 before Host B advances shared disk state to rev 2.
+        let verified_a = host_a
+            .verify_catalog(
+                anchor.as_bytes(),
+                &[anchor.as_bytes()],
+                idx1.as_bytes(),
+                now,
+            )
+            .expect("host A rev 1");
+        let stale_a = host_a
+            .prepare_from_verified(&verified_a.index, &fx.entry.id, &fx.wasm)
+            .expect("prepare rev 1");
+
+        // Race concurrent verifications across two independent hosts sharing `trust_dir`.
+        let barrier = Arc::new(Barrier::new(2));
+        let t_a = {
+            let b = Arc::clone(&barrier);
+            let h = Arc::clone(&host_a);
+            let a = Arc::clone(&anchor);
+            let i1 = Arc::clone(&idx1);
+            std::thread::spawn(move || {
+                b.wait();
+                h.verify_catalog(a.as_bytes(), &[a.as_bytes()], i1.as_bytes(), now)
+            })
+        };
+        let t_b = {
+            let b = Arc::clone(&barrier);
+            let h = Arc::clone(&host_b);
+            let a = Arc::clone(&anchor);
+            let i2 = Arc::clone(&idx2);
+            std::thread::spawn(move || {
+                b.wait();
+                h.verify_catalog(a.as_bytes(), &[a.as_bytes()], i2.as_bytes(), now)
+            })
+        };
+        let _ = t_a.join().unwrap();
+        t_b.join().unwrap().expect("host B rev 2 must succeed");
+
+        // Cross-host commit check on Host A must reload rev 2 from disk and reject rev 1 commit.
+        let commit_err = host_a.commit_prepared_plugin(stale_a).unwrap_err();
+        assert!(
+            matches!(commit_err, HostError::Trust { ref code, .. } if code == "rollback"),
+            "host A must reject stale rev 1 commit after host B advanced disk to rev 2, got: {commit_err:?}"
+        );
+
+        // Host A attempting rev 1 again must also be rejected as rollback.
+        let verify_err = host_a
+            .verify_catalog(
+                anchor.as_bytes(),
+                &[anchor.as_bytes()],
+                idx1.as_bytes(),
+                now,
+            )
+            .err()
+            .expect("rev 1 must be rejected as rollback");
+        assert!(
+            matches!(verify_err, HostError::Trust { ref code, .. } if code == "rollback"),
+            "expected rollback, got: {verify_err:?}"
+        );
     }
 }
