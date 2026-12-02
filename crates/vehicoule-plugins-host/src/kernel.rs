@@ -5,9 +5,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::Method;
 use serde_json::Value;
-use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, GrantToken};
+use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, GrantToken, Method};
 use wasmi::{Caller, Config, Engine, Linker, Module, Store, TypedFunc};
 
 use crate::HostError;
