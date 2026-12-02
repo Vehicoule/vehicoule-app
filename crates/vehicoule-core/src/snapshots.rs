@@ -1,5 +1,5 @@
 //! Scoped view snapshots published on independent `tokio::sync::watch` channels so
-//! Desktop GPUI views and Android Compose screens never suffer root-wide invalidation
+//! Desktop and Android views never suffer root-wide invalidation
 //! (`docs/PLAN.md` §5).
 
 use std::sync::Arc;
