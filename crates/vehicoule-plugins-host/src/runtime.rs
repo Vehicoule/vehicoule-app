@@ -14,7 +14,7 @@ use vehicoule_contract::{
     CONTRACT_MINOR, ContractError, ErrorCode, InvokeResponse, Manifest, PluginFailureSubcode,
 };
 use vehicoule_egress::{CallCancel, EgressClient, GrantToken, HostAllowlist};
-use vehicoule_trust::{PluginEntry, VerifiedIndex};
+use vehicoule_trust::{InstallStatus, PluginEntry, TrustState, VerifiedIndex};
 use wasmi::{Engine, Module};
 
 use crate::HostError;
@@ -35,6 +35,8 @@ struct WireInvokeRequest<'a, P: Serialize> {
 /// Active verified plugin slot. Shares ONE `EgressClient` across foreground & background lanes
 /// while isolating per-call cancellation from slot-level grant revocation (`PLAN.md` §4).
 struct PluginSlot {
+    repository: String,
+    channel: String,
     entry: PluginEntry,
     negotiated_contract: String,
     module: Module,
@@ -42,6 +44,14 @@ struct PluginSlot {
     grant: GrantToken,
     instance: Mutex<Option<PluginInstance>>,
     limits: Limits,
+}
+
+/// Result of verifying a signed catalog and immediately enforcing any revocations or delistings
+/// against currently active plugin slots.
+pub struct CatalogVerification {
+    pub index: VerifiedIndex,
+    /// Plugin IDs whose live slots were evicted and grants retired during verification.
+    pub evicted_plugins: Vec<String>,
 }
 
 /// Verified, preflighted, and manifest-bootstrapped plugin ready to be committed atomically
@@ -92,33 +102,42 @@ impl PluginRuntime {
         &self.trust
     }
 
-    /// Verifies a signed catalog via `vehicoule-trust` and atomically advances/persists
-    /// [`TrustStateStore`] under a mutex before returning [`VerifiedIndex`].
+    /// Verifies a signed catalog via `vehicoule-trust`, atomically advances/persists
+    /// [`TrustStateStore`] under a mutex, and immediately deactivates (and retires grants for)
+    /// any currently active plugin from the same `(repository, channel)` that was revoked,
+    /// delisted, or hash-invalidated.
     pub fn verify_catalog(
         &self,
         anchor_bytes: &[u8],
         keys_docs: &[&[u8]],
         index_bytes: &[u8],
         now: OffsetDateTime,
-    ) -> Result<VerifiedIndex, HostError> {
-        self.trust
-            .verify_catalog(anchor_bytes, keys_docs, index_bytes, now)
+    ) -> Result<CatalogVerification, HostError> {
+        let (index, evicted_plugins) = self.trust.verify_catalog_with_hook(
+            anchor_bytes,
+            keys_docs,
+            index_bytes,
+            now,
+            |repository, channel, next_state| {
+                self.evict_unauthorized_slots(repository, channel, next_state)
+            },
+        )?;
+        Ok(CatalogVerification {
+            index,
+            evicted_plugins,
+        })
     }
 
-    /// Verifies the signed catalog (advancing and persisting monotonic `TrustState`),
-    /// runs digest/preflight checks, parses Wasm, and bootstraps `manifest` without yet
-    /// replacing any live plugin slot. Call [`Self::commit_prepared_plugin`] to install.
-    pub fn prepare_verified_plugin(
+    /// Runs digest/preflight checks, parses Wasm, and bootstraps `manifest` for `plugin_id`
+    /// from an already-verified [`VerifiedIndex`] without yet replacing any live plugin slot.
+    /// Call [`Self::commit_prepared_plugin`] to install.
+    pub fn prepare_from_verified(
         &self,
-        anchor_bytes: &[u8],
-        keys_docs: &[&[u8]],
-        index_bytes: &[u8],
-        now: OffsetDateTime,
+        verified: &VerifiedIndex,
         plugin_id: &str,
         wasm_bytes: &[u8],
     ) -> Result<PreparedPlugin, HostError> {
-        let verified = self.verify_catalog(anchor_bytes, keys_docs, index_bytes, now)?;
-        let (manifest, slot) = self.build_verified_slot(&verified, plugin_id, wasm_bytes)?;
+        let (manifest, slot) = self.build_verified_slot(verified, plugin_id, wasm_bytes)?;
         let payload = verified.payload();
         Ok(PreparedPlugin {
             repository: payload.repository.clone(),
@@ -127,6 +146,33 @@ impl PluginRuntime {
             manifest,
             slot,
         })
+    }
+
+    fn evict_unauthorized_slots(
+        &self,
+        repository: &str,
+        channel: &str,
+        state: &TrustState,
+    ) -> Vec<String> {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let to_evict: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| {
+                slot.repository == repository
+                    && slot.channel == channel
+                    && slot_must_be_evicted(state, &slot.entry)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &to_evict {
+            if let Some(slot) = slots.remove(id) {
+                slot.grant.retire();
+            }
+        }
+        to_evict
     }
 
     /// Commits a [`PreparedPlugin`] into the live slot table iff the channel's monotonic
@@ -161,8 +207,11 @@ impl PluginRuntime {
         Ok(manifest)
     }
 
-    /// Atomically verifies the signed catalog (advancing and persisting monotonic `TrustState`)
-    /// and activates `plugin_id` from the verified index, refusing stale slot overwrites.
+    /// Atomically verifies the signed catalog (advancing/persisting monotonic `TrustState` and
+    /// evicting any revoked/delisted active slots) and activates `plugin_id` from the verified
+    /// index, refusing stale slot overwrites. Callers with downstream caches/streams should use
+    /// [`Self::verify_catalog`] + [`Self::prepare_from_verified`] + [`Self::commit_prepared_plugin`]
+    /// to invalidate evicted plugins' downstream state as well.
     pub fn verify_and_activate(
         &self,
         anchor_bytes: &[u8],
@@ -172,14 +221,8 @@ impl PluginRuntime {
         plugin_id: &str,
         wasm_bytes: &[u8],
     ) -> Result<Manifest, HostError> {
-        let prepared = self.prepare_verified_plugin(
-            anchor_bytes,
-            keys_docs,
-            index_bytes,
-            now,
-            plugin_id,
-            wasm_bytes,
-        )?;
+        let verified = self.verify_catalog(anchor_bytes, keys_docs, index_bytes, now)?;
+        let prepared = self.prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
         self.commit_prepared_plugin(prepared)
     }
 
@@ -242,7 +285,10 @@ impl PluginRuntime {
         )?;
         verify_manifest_matches_entry(&manifest, &entry)?;
 
+        let payload = index.payload();
         let slot = Arc::new(PluginSlot {
+            repository: payload.repository.clone(),
+            channel: payload.channel.clone(),
             entry,
             negotiated_contract,
             module,
@@ -464,6 +510,23 @@ fn verify_manifest_matches_entry(
         )));
     }
     Ok(())
+}
+
+fn slot_must_be_evicted(state: &TrustState, entry: &PluginEntry) -> bool {
+    match state.install_status(&entry.id, &entry.version, &entry.sha256) {
+        InstallStatus::Allowed => false,
+        InstallStatus::Revoked { .. } => true,
+        InstallStatus::NotListed => {
+            // Keep a non-revoked older version active while awaiting user update consent
+            // ONLY when the plugin ID is still listed in `authorized` at a newer/different version.
+            // Delisted plugins (ID absent from `authorized`) or same-version digest mismatches
+            // are evicted immediately.
+            !state
+                .authorized
+                .iter()
+                .any(|a| a.id == entry.id && a.version != entry.version)
+        }
+    }
 }
 
 /// Converts a `HostError` into a canonical `CONTRACT.md` §2 [`ContractError`].

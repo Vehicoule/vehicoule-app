@@ -662,6 +662,10 @@ impl CoordinatorActor {
                 if self.current_index.is_none() && !self.queue.is_empty() {
                     self.rebuild_shuffle_order(Some(0));
                     self.start_load_index(0, false, load_done_tx);
+                } else if self.state == PlaybackState::Idle
+                    && let Some(idx) = self.current_index
+                {
+                    self.start_load_index(idx, false, load_done_tx);
                 } else if let Err(err) = self.backend.play() {
                     self.set_error(err);
                 }
@@ -679,6 +683,10 @@ impl CoordinatorActor {
                     if let Err(err) = self.backend.pause() {
                         self.set_error(err);
                     }
+                } else if self.state == PlaybackState::Idle
+                    && let Some(idx) = self.current_index
+                {
+                    self.start_load_index(idx, false, load_done_tx);
                 } else if self.current_index.is_some() {
                     if let Err(err) = self.backend.play() {
                         self.set_error(err);
@@ -868,7 +876,9 @@ impl CoordinatorActor {
         }
         match event {
             BackendEvent::StateChanged(new_state) => {
-                if self.current_index.is_none() && new_state != PlaybackState::Idle {
+                if (self.current_index.is_none() || self.state == PlaybackState::Idle)
+                    && new_state != PlaybackState::Idle
+                {
                     return;
                 }
                 let entered_playing =
@@ -881,6 +891,10 @@ impl CoordinatorActor {
                 self.publish_player();
             }
             BackendEvent::Ended => {
+                // Ignore a late backend `Ended` event after Stop or ClearQueue.
+                if self.state == PlaybackState::Idle || self.current_index.is_none() {
+                    return;
+                }
                 self.flush_current_progress(true, true);
                 self.cancel_pre_resolve();
                 if self.repeat_mode == RepeatMode::One
@@ -2624,6 +2638,60 @@ mod tests {
             gateway.resolve_calls.lock().unwrap().len(),
             1,
             "late error after Stop must not re-resolve or restart playback"
+        );
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn late_backend_ended_after_stop_does_not_restart_playback() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = make_track(&store, "Track One", Some("vid-end-1"));
+        let t2 = make_track(&store, "Track Two", Some("vid-end-2"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store,
+            gateway.clone(),
+            backend.clone(),
+            hub.clone(),
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+        coord.set_queue(vec![t1, t2], 0).await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        coord.set_repeat_mode(RepeatMode::One).await.unwrap();
+        wait_watch(&mut player_rx, |s| s.repeat_mode == RepeatMode::One).await;
+
+        coord.stop().await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+        let resolves_before = gateway.resolve_calls.lock().unwrap().len();
+        let loads_before = backend.loaded_urls.lock().unwrap().len();
+
+        // Queued pre-stop StateChanged + Ended events arriving after Stop must neither flip
+        // state back to Playing nor repeat/advance playback.
+        let _ = backend
+            .events_tx
+            .send(BackendEvent::StateChanged(PlaybackState::Playing));
+        backend.emit_ended();
+        // Flush actor loop with a state-change barrier so queued events are fully processed.
+        coord.set_volume(0.8).await.unwrap();
+        wait_watch(&mut player_rx, |s| (s.volume - 0.8).abs() < 1e-6).await;
+
+        assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
+        assert_eq!(
+            gateway.resolve_calls.lock().unwrap().len(),
+            resolves_before,
+            "late Ended after Stop must not trigger resolution"
+        );
+        assert_eq!(
+            backend.loaded_urls.lock().unwrap().len(),
+            loads_before,
+            "late Ended after Stop must not load audio"
         );
         coord.shutdown().await;
     }
