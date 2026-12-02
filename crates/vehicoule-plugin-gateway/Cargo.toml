@@ -1,0 +1,13 @@
+[package]
+name = "vehicoule-plugin-gateway"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+tokio.workspace = true
+vehicoule-core.workspace = true
+vehicoule-egress.workspace = true
+vehicoule-plugins-host.workspace = true

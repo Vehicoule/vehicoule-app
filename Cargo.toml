@@ -4,6 +4,7 @@ members = [
     "crates/vehicoule-egress",
     "crates/vehicoule-plugins-host",
     "crates/vehicoule-core",
+    "crates/vehicoule-plugin-gateway",
     "crates/vehicoule-playback-desktop",
     "crates/vehicoule-ffi",
     "desktop",
@@ -19,6 +20,7 @@ publish = false
 vehicoule-egress = { path = "crates/vehicoule-egress" }
 vehicoule-plugins-host = { path = "crates/vehicoule-plugins-host" }
 vehicoule-core = { path = "crates/vehicoule-core" }
+vehicoule-plugin-gateway = { path = "crates/vehicoule-plugin-gateway" }
 vehicoule-playback-desktop = { path = "crates/vehicoule-playback-desktop" }
 
 # Shared contract & TUF-lite trust verifier from the sibling plugins repository.

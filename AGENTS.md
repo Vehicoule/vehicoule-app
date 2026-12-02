@@ -15,8 +15,9 @@
    - `vehicoule-plugins-host` → `vehicoule-egress` (+ `vehicoule-contract`, `vehicoule-trust` from `../vehicoule-plugins`)
    - `vehicoule-core` → `vehicoule-egress` (+ `vehicoule-contract`). Pure domain; zero UI, zero Wasm engine, zero platform player.
    - `vehicoule-playback-desktop` → `vehicoule-egress`, `vehicoule-core`
-   - `vehicoule-ffi` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-egress`
-   - `desktop/` (Expo Exact `Contract` + Rust `DataSource`) → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-playback-desktop`
+   - `vehicoule-plugin-gateway` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-egress`
+   - `vehicoule-ffi` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-egress`
+   - `desktop/` (`vehicoule-desktop` host lib + `desktop/app/` Expo Exact) → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-playback-desktop`
    - `android/` (Expo Exact Android or Jetpack Compose fallback + Media3) → `vehicoule-core` / `vehicoule-ffi` (zero business logic in Kotlin)
 2. **Simplicity & Rust style**:
    - Follow `rustfmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html) (clear ownership, minimal `unsafe` with mandatory `// SAFETY:` comments, idiomatic typed errors).

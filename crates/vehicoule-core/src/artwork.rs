@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
@@ -164,20 +165,48 @@ impl ArtworkCache {
         let cache_dir = self.cache_dir.clone();
         let key_for_io = key.clone();
         let body = resp.body;
-        let (final_path, accent) = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
-            // Validate & extract OkLab accent before caching so corrupt HTTP 200 bodies
-            // are never persisted.
-            let accent = decode_and_extract_accent(&body)?;
-            let final_path = cache_dir.join(&key_for_io);
-            let tmp_path = cache_dir.join(format!("{key_for_io}.{}.tmp", now_nanos()));
-            std::fs::write(&tmp_path, &body)?;
-            std::fs::rename(&tmp_path, &final_path)?;
-            write_accent_sidecar_atomic(&final_path, accent)?;
-            Ok((final_path, accent))
+        let (final_path, accent) = tokio::task::spawn_blocking(move || {
+            write_artwork_files_atomic(&cache_dir, &key_for_io, &body)
         })
         .await
         .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
 
+        self.insert_cached_entry(key, final_path.clone(), bytes_len, accent);
+
+        Ok(CachedArtwork {
+            path: final_path,
+            accent,
+            bytes_len,
+        })
+    }
+
+    /// Synchronous cache-hit lookup without performing any network request.
+    pub fn get_cached(&self, url_or_key: &str) -> Option<CachedArtwork> {
+        let key = url_cache_key(url_or_key);
+        self.touch_hit(&key)
+    }
+
+    /// Validates, extracts the OkLab accent, and stores local/embedded image bytes into the
+    /// bounded disk LRU cache under `key_seed`.
+    pub fn store_bytes(&self, key_seed: &str, body: &[u8]) -> Result<CachedArtwork, CoreError> {
+        let key = url_cache_key(key_seed);
+        let bytes_len = body.len() as u64;
+        if bytes_len > self.max_bytes || body.len() > self.max_response_bytes {
+            return Err(CoreError::Egress(EgressError::ResponseTooLarge {
+                limit: self.max_response_bytes,
+            }));
+        }
+        let (final_path, accent) = write_artwork_files_atomic(&self.cache_dir, &key, body)?;
+        self.insert_cached_entry(key, final_path.clone(), bytes_len, accent);
+
+        Ok(CachedArtwork {
+            path: final_path,
+            accent,
+            bytes_len,
+        })
+    }
+
+    fn insert_cached_entry(&self, key: String, path: PathBuf, bytes_len: u64, accent: AccentSeed) {
         {
             let mut st = self
                 .state
@@ -188,7 +217,7 @@ impl ArtworkCache {
             if let Some(prev) = st.entries.insert(
                 key.clone(),
                 CacheEntry {
-                    path: final_path.clone(),
+                    path,
                     bytes_len,
                     last_used_seq: seq,
                     accent,
@@ -199,12 +228,6 @@ impl ArtworkCache {
             st.total_bytes = st.total_bytes.saturating_add(bytes_len);
         }
         self.evict_if_needed(Some(&key));
-
-        Ok(CachedArtwork {
-            path: final_path,
-            accent,
-            bytes_len,
-        })
     }
 
     /// Returns total cached bytes currently tracked in the LRU cache.
@@ -276,10 +299,28 @@ fn accent_sidecar_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn write_artwork_files_atomic(
+    cache_dir: &Path,
+    key: &str,
+    body: &[u8],
+) -> Result<(PathBuf, AccentSeed), CoreError> {
+    // Validate & extract OkLab accent before caching so corrupt bodies are never persisted.
+    let accent = decode_and_extract_accent(body)?;
+    let final_path = cache_dir.join(key);
+    let tmp_path = cache_dir.join(format!("{key}.{}.tmp", unique_tmp_nonce()));
+    std::fs::write(&tmp_path, body)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    write_accent_sidecar_atomic(&final_path, accent)?;
+    Ok((final_path, accent))
+}
+
 fn write_accent_sidecar_atomic(path: &Path, accent: AccentSeed) -> Result<(), CoreError> {
     let sidecar = accent_sidecar_path(path);
     let mut tmp = sidecar.as_os_str().to_os_string();
-    tmp.push(format!(".{}.tmp", now_nanos()));
+    tmp.push(format!(".{}.tmp", unique_tmp_nonce()));
     let tmp_path = PathBuf::from(tmp);
     let payload = [
         accent.rgb[0],
@@ -288,7 +329,10 @@ fn write_accent_sidecar_atomic(path: &Path, accent: AccentSeed) -> Result<(), Co
         u8::from(accent.is_fallback),
     ];
     std::fs::write(&tmp_path, payload)?;
-    std::fs::rename(&tmp_path, &sidecar)?;
+    if let Err(err) = std::fs::rename(&tmp_path, &sidecar) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -301,6 +345,12 @@ fn read_accent_sidecar(path: &Path) -> Option<AccentSeed> {
         rgb: [bytes[0], bytes[1], bytes[2]],
         is_fallback: bytes[3] != 0,
     })
+}
+
+fn unique_tmp_nonce() -> String {
+    static NEXT_NONCE: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{}-{}", std::process::id(), now_nanos(), seq)
 }
 
 fn now_nanos() -> u128 {
@@ -460,6 +510,29 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err2, CoreError::Egress(EgressError::Cancelled)));
         assert_eq!(cache.total_bytes(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_bytes_caches_locally_evicts_lru_and_rejects_corrupt_bytes() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-art-local-{}", unique_tmp_nonce()));
+        let img1 = png_bytes([220, 40, 60]);
+        let img2 = png_bytes([40, 140, 220]);
+        let cache = ArtworkCache::new(&dir, (img1.len() + 32) as u64).unwrap();
+
+        assert!(cache.get_cached("local://a").is_none());
+        assert!(cache.store_bytes("local://bad", b"not-an-image").is_err());
+        assert_eq!(cache.total_bytes(), 0);
+
+        let first = cache.store_bytes("local://a", &img1).unwrap();
+        assert!(!first.accent.is_fallback);
+        assert_eq!(cache.get_cached("local://a").unwrap().path, first.path);
+
+        let second = cache.store_bytes("local://b", &img2).unwrap();
+        assert!(second.path.exists());
+        assert!(!first.path.exists(), "LRU entry should have been evicted");
+        assert!(cache.get_cached("local://a").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
