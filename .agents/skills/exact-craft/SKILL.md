@@ -1,44 +1,68 @@
 ---
 name: exact-craft
-description: "Vehicoule Expo Exact engineering & UI craft guide. Read before creating or modifying Exact Contract UI, Rust DataSource bridges, or macOS/Android/Linux/Windows Exact hosts so you preserve native macOS 27 blur/titlebar chrome, Android Material 3 ergonomics, M1 Rust core seams, and clean architecture without bloat."
+description: "Vehicoule Expo Exact engineering & UI craft guide. Read before creating or modifying Exact Contract UI, Rust DataSource bridges, or macOS/Android/Linux/Windows Exact hosts so you build authentic native macOS 27 AppKit/Liquid Glass and Android Material 3 apps backed by our M1 Rust core without webapp CSS slop."
 ---
 
 # Vehicoule Expo Exact Craft
 
-Read this alongside `AGENTS.md`, `docs/PLAN.md`, `docs/DESIGN.md`, and `docs/NOTES.md` before writing or editing any Exact UI (`Contract`) or Rust `DataSource` bridge code.
+Read this alongside `AGENTS.md`, `docs/PLAN.md`, `docs/DESIGN.md`, and `docs/NOTES.md` before writing or editing any Exact UI (`Contract`), `app.forma`, or Rust `DataSource` bridge code.
 
-## 1. Architecture & Anti-Bloat Discipline
+Before designing a new screen or control, inspect Exact's own references in `../exact`:
+- `../exact/docs/start-here.md` (primary agent guide)
+- `../exact/apps/ui-gallery/app.contract` (native macOS 27 `navigationSplit` sidebar + SF Symbols `symbol:sf/...` + `header`)
+- `../exact/apps/shelf/app.contract` ("write the semantics, ship the platform" — `header`, `input type="search"`, `role="tablist"`, `list`, native buttons)
+- `../exact/docs/recipes/{settings-window,mini-player,list-rows,forma}.md`
+- `bun ../exact/scripts/exact.mjs contract vocab <name>` (fast single-symbol lookup — never read `contract-grammar.md` front-to-back)
 
-Vehicoule's UI is a **thin declarative `Contract` presentation layer** backed directly by our **Rust M1 engine** (`vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-playback-desktop`, and Media3 `VehicouleDataSource` on Android) through `exact_runner::DataSource` — **zero JavaScript / zero Hermes in native builds**.
+## 1. Golden Rule: Native Platform Controls First (Zero Webapp Slop)
 
-1. **Structural simplicity over artificial LoC golfing**: keep files readable, idiomatic, and cleanly structured. Never compress code into unreadable shorthand just to hit a line count, and never build parallel theme/widget engines next to Exact's built-in platform controls and `forma` tokens.
-2. **Pinned Exact checkout**: `expo/exact` is pre-1.0 with daily upstream changes. Always build against a pinned checkout/commit (`../exact`), never vendor its 20k-file tree into `vehicoule-app`.
-3. **One canonical primitive per UI concept**: reuse a single shared `Contract` component for track rows, section headers, album/artist cards, empty/loading/error states, and `mmss` / byte formatters. Explore and Library share the exact same Album / Artist / Playlist detail views.
-4. **Zero throwaway scaffolding**: never write procedural fake-artwork generators or multi-hundred-line diagnostic screens; preview with real local audio/artwork or signed plugin data from `vehicoule-core`.
-5. **Fast local loop, full gates once per PR**:
-   - During active UI iteration, use fast targeted builds (`bun host/apple/build.mjs ...`, live reload, or Exact's agent driver `tree`/`screenshot`/`tap`/`type`).
-   - Run full workspace `--release`, `clippy -D warnings`, `cargo test --workspace`, `shellcheck`, Android tests, and the 3-axis `code-review` once when the slice is visually signed off and ready to open a PR.
+Vehicoule's UI is a **thin declarative `Contract` presentation layer** backed directly by our **Rust M1 engine** (`vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-playback-desktop`, and Media3 `VehicouleDataSource` on Android) through `exact_runner::DataSource` — **zero JavaScript / zero Hermes in native builds**.
 
-## 2. Verified `expo/exact` Technical Invariants
+**Never fight Exact by hand-rolling CSS boxes and `appearance="none"` widgets when Exact projects real native controls:**
 
-Every item below was verified directly in `expo/exact` source code and live macOS 27 / Android ARM64 builds:
+| Anti-Pattern (REJECTED — Webapp Slop) | Required Native Exact Pattern |
+|---|---|
+| Muddy grey `10 px` outer frame wrapping floating white cards | **Edge-to-edge native split layout**: flush `.sidebar` frosted glass on the left, full-bleed center canvas, and flush integrated right inspector separated by crisp `1px` `-exact-separator` hairlines. |
+| Opaque white pill + thick colored left vertical bar in the sidebar | **Native translucent macOS sidebar selection** (subtle tinted selection over `.sidebar` blur) + SF Symbols (`symbol:sf/...` on Apple, role symbols elsewhere). |
+| Rectangular `<input>` with a permanent blue focus ring (even on Settings) | Native pill **`input type="search"`** placed inside the route's **`header`** toolbar (only on browsable views, never auto-focused on launch). |
+| Hand-rolled `row` + `button appearance="none"` segmented tabs (`Music\|Video`, `System\|Light\|Dark`) | Native **`role="radiogroup"`** / **`role="tablist"`** (`NSSegmentedControl` on macOS, M3 segmented buttons on Android). |
+| Settings rendered as a main-window tab under the search bar | Native macOS **Settings window (`⌘,`)** via `link href="/settings" aria-keyshortcuts="Meta+,"` (`../exact/docs/recipes/settings-window.md`). |
+| Right player rail with 40% dead white void between title and seek bar | **Option B Integrated Inspector**: compact Now Playing upper deck (artwork + title/artist/like + seek + transport + volume) + **immediately filled lower deck** (`Up Next` queue \| `Lyrics` via native segmented toggle). When collapsed → **floating Liquid Glass mini-player capsule (`backgroundMaterial="glass"`)** at the bottom over scrolling content. |
+| Stuffing 100 `data:image/...;base64,...` strings into JSON snapshots (bloating RAM to ~90 MB) | Write cached artwork via `vehicoule-core::ArtworkCache` into Exact's **`app:/cache/artwork/`** directory and render `<image src="app:/cache/artwork/...">` (ImageIO decodes straight from disk, zero UI networking, ~35–50 MB RAM). |
+| `syncingTransport` magic-delay timers | Clean snapshot-driven state & `PlayheadData` decoupled at 4 Hz only while actively playing. |
+
+## 2. Architecture & Anti-Bloat Discipline
+
+1. **Workspace split for Linux CI**: keep pure Rust desktop host orchestration in `desktop/` (`vehicoule-desktop`, root Cargo workspace member tested in Linux CI without `../exact`), and place the Expo Exact app in `desktop/app/` (excluded from the root workspace, pinned to `../exact` commit `11d1dd287352d7efd422e6569af4fef314a0fadf`).
+2. **One canonical primitive per UI concept**: one track row component, one section header, one album/artist card, one empty/loading/error state, one `mm:ss` / byte formatter. Explore and Library share the exact same Album / Artist / Playlist detail views.
+3. **Zero throwaway scaffolding**: never write procedural fake-artwork generators or diagnostic bloat; preview with real local audio/artwork or signed plugin data from `../vehicoule-plugins/catalog/`.
+4. **Fast local loop, full gates once per PR**:
+   - During visual iteration, use fast targeted builds (`./desktop/scripts/exact-mac.sh build` / `run` / `agent`) and inspect real macOS Light & Dark screenshots over a non-white wallpaper before plumbing more screens.
+   - Run full workspace `--release`, `clippy -D warnings`, `cargo test --workspace`, `shellcheck`, Android tests, and 3-axis `code-review` once the visual slice is signed off.
+
+## 3. Verified `expo/exact` Technical Invariants
+
+Every item below was verified directly in `../exact` (`11d1dd28`) and live macOS 27 / Android ARM64 builds:
 
 | Area | Pitfall | Required Pattern |
 |---|---|---|
-| **macOS Borderless Titlebar** | Without `display_override`, AppKit renders a separate grey title bar above the shell. | Set `"display_override": ["window-controls-overlay"]` in `app.json` (`host/apple` inserts `.fullSizeContentView` + `titlebarAppearsTransparent = true` and exposes `env(titlebar-area-*)`). |
-| **macOS Behind-Window Blur vs Liquid Glass** | In `MaterialMac.swift`, `"ultra-thin"` and `"glass"` use `.withinWindow` (blurs children inside the window, not the desktop behind it). | Use `backgroundMaterial="sidebar"` on the root shell row for real macOS `.behindWindow` frosted glass (`NSVisualEffectView(.sidebar)`), and use `"glass"` / `"glass-clear"` (`NSGlassEffectView`) + `-exact-glass-tint` for elevated Liquid Glass chrome/popovers over content. |
-| **Floating Container Margins & Contrast** | `height="100%"` on children inside a padded flex row overflows the bottom padding; `-exact-background` can blend softly into `.sidebar` blur. | Use `height="100vh" box-sizing="border-box" align-items="stretch" padding=10 gap=10` on the root row, `box-sizing="border-box"` + `min-width=0` on children, and crisp `#FFFFFF` (Light) / `#18191D` (Dark) / `#0B0C0E` (Black OLED) on floating containers with a `1px` hairline border. |
-| **Contract Syntax Gotchas** | Quoting numeric CSS values fails lowerer (`[lower-attr-value]`). | Write numeric attributes unquoted: `font-weight=600`, `font-size=14`, `border-radius=16`, `padding=12`. Use `font-variant-numeric="tabular-nums"` for durations and timestamps. |
-| **Rust `DataSource` & `rusqlite` Seam** | `exact` links `rusqlite 0.41.1` (`libsqlite3-sys 0.39.1`), which conflicts if `vehicoule-core` pins an older `rusqlite`. Bake scripts invoke `DataSource` at compile time. | Keep workspace `rusqlite` aligned (`0.41.1`). Implement `DataSource` on a lightweight handle backed by a lazy `OnceLock` engine (`Tokio` runtime + `LibraryStore` + `PluginRuntime` + `PlaybackCoordinator` + `MpvPlaybackBackend` / Android Media3 bridge). Never open audio devices in `Default::default()`. |
-| **4 Hz Decoupled Playhead** | Pulling full library snapshots on every tick causes unnecessary churn. | Keep playhead in its own tiny `Playhead` shape polled only while playing (`task playheadClock when playhead.playing` → `every(250, bumpTick)` reading `PlaybackCoordinator::playhead_watch()` in microseconds). |
-| **Nix Toolchain Shim** | `exact` invokes `cargo +<pinned>` and `rustup target list`. | Inside `nix develop --profile .nix/dev`, provide a lightweight PATH shim forwarding `cargo +<pin>` / `rustc +<pin>` to Nix's pinned Rust toolchain without installing global `rustup`. Keep `pkgs.apple-sdk_27` in `flake.nix` `buildInputs` and `pkgs.bun` in `packages`. |
-| **Android Material 3 & Mini-Player** | Hand-rolling raw bars breaks Android system insets, Monet colors, and predictive back. | Use `routes` + `header` (M3 TopAppBar) + `row role="tablist"` (M3 NavigationBar with Monet `Palette.kt`) + `navigationTabAccessory="mini-player"` for the floating mini-player, `buttonStyle="filled"\|"tinted"\|"bordered"\|"glass"`, `role="radiogroup"` segmented buttons, native `EditText` (`input`), and cross-platform `symbol:<role>` / `app.forma` icon tokens. Enforce `>= 48 dp` touch targets. |
+| **macOS Window Chrome & Blur** | Without `display_override` (or native split chrome), AppKit draws a legacy grey titlebar; `"ultra-thin"` / `"glass"` use `.withinWindow`. | Use `"display_override": ["window-controls-overlay"]` in `app.json` (or `navigationSplit`), `backgroundMaterial="sidebar"` for real `.behindWindow` `NSVisualEffectView(.sidebar)` blur on the sidebar, and `backgroundMaterial="glass"` / `buttonStyle="glass"` (`NSGlassEffectView` Liquid Glass) for floating mini-player capsules and elevated toolbar pills. |
+| **Container Layout Defaults** | `nav`, `main`, `aside`, and `box` default to `display: block`; `<button>` centers text by default; scroll headers clip top rows without proper insets. | Add `display="flex" flex-direction="column"` explicitly when using flex alignment; put `text-align="left" align-items="flex-start"` on row labels inside clickable buttons; give `list`/`scroll` clean top/bottom clearance so rows never clip under toolbars or behind the collapsed Liquid Glass mini-player. |
+| **Contract Compiler Rules** | Non-root `persist`, quoted numbers, dynamic `t(var)`, `attr: val` in `style`, or `color` on `buttonStyle="plain"` children fail compilation. | Keep the root component **first** in `app.contract`; write numeric attributes unquoted (`font-weight=600`, `border-radius=12`); write borders as `border-width=1 border-color="..."`; pass **literal keys only** to `t("key")` (dispatching from typed Rust error codes in a Contract helper `fn`); use `font-variant-numeric="tabular-nums"` for timestamps. |
+| **`app.forma` & Dynamic Accents** | `contrast` is a reserved system trait; `under scheme=dark` needs `color-scheme="dark"`. | Use `when contrast=more:` for high contrast, space-separated multi-axis guards (`when a=1 b=2:`), and emit WCAG-clamped **`light-dark(#LIGHT, #DARK)`** pairs directly from `vehicoule-core` so Light/Dark switches instantly without polling. |
+| **Artwork (`app:/cache/`)** | `RasterInput.swift` refuses `file://`, §4 forbids `https://` in `<image>`, and base64 lists bloat memory. | Store cached artwork in Exact's `app:/cache/artwork/` dir and bind `<image src="app:/cache/artwork/<hash>.jpg">`. |
+| **Rust `DataSource` & Bake Safety** | Exact's `bake` instantiates `DataSource::default()` at compile time; `rusqlite` must stay aligned (`0.41.1`). | Back `DataSource` with a lazy `OnceLock` engine (`Tokio` + `LibraryStore` + `PluginRuntime` + `PluginRuntimeGateway` + `PlaybackCoordinator` + `MpvPlaybackBackend`). Never open audio devices, SQLite, or threads inside `Default::default()`. |
+| **Nix SDK 27 Shim** | `exact` invokes `cargo +<pin>`, `rustup`, `swift`, and `xcrun`. | Inside `nix develop --profile .nix/dev`, generate ephemeral PATH shims under `desktop/app/.exact/nix-shim/` forwarding `cargo`/`rustc`/`rustup` to Nix's pinned Rust `1.100.0` and `swift`/`xcrun` to `/Applications/Xcode.app/Contents/Developer`. Verify `otool -l <bin> \| grep -A5 LC_BUILD_VERSION` reports `sdk 27.x / minos 14.0`. |
+| **Android Material 3** | Hand-rolling bars breaks insets, Monet, and predictive back. | Use `routes` + `header` (M3 TopAppBar) + `row role="tablist"` (M3 NavigationBar with Monet `Palette.kt`) + floating mini-player directly above the tablist, `buttonStyle="filled"\|"tinted"\|"bordered"`, `role="radiogroup"`, native `EditText`, and `>= 48 dp` touch targets. |
 
-## 3. Mandatory Live Visual Verification
+## 4. Mandatory Live Visual Verification
 
 Before opening any UI PR:
-1. Launch the built app live on macOS (over a non-white wallpaper) and/or the Android emulator (`vehicoule_api37`) — or run Exact's agent driver (`tree` + `screenshot`).
-2. Verify:
-   - macOS: zero titlebar strip, modern SDK 27 traffic lights, `.behindWindow` frosted glass visible on the sidebar, uniform `10 px` outer margins on floating containers, crisp Light/Dark/OLED contrast, working drag, and `tabular-nums` timestamps.
-   - Android: clean Material 3 TopAppBar / NavigationBar / Monet palette / floating mini-player / edge-to-edge insets, zero text truncation or clipped touch targets.
-   - Real M1 wiring: real SQLite FTS5 search, real `libmpv` / Media3 playback, and live 4 Hz playhead ticks without blocking UI interactions.
+1. Build and launch the real `.app` live on macOS over a **non-white wallpaper** (and capture via `exact.mjs agent macos --chrome platform --size 1240x780` + live window screenshots in **Light**, **Dark**, **Black OLED**, **Expanded Inspector**, **Collapsed Liquid Glass Mini-Player**, and **Native `⌘,` Settings Window**).
+2. Inspect every screenshot with `read_file` and verify:
+   - Zero outer grey frame / zero floating card boxes; crisp edge-to-edge macOS 27 split layout.
+   - Real `.behindWindow` frosted glass on the sidebar with native translucent selection (no opaque white pill / no vertical accent bar).
+   - Native search pill (no permanent blue focus ring on launch), clean Liquid Glass pills (`buttonStyle="glass"` / `backgroundMaterial="glass"`), zero clipped top rows.
+   - Zero dead white void in the right inspector (Now Playing upper deck + live Up Next/Lyrics lower deck), and smooth collapse to the floating Liquid Glass mini-player capsule.
+   - Resident `phys_footprint` stays lean (`< 55 MB` target with real artwork via `app:/cache/`), `otool -l` confirms `sdk 27.x / minos 14.0`, and real `vehicoule-core` FTS5 + `libmpv 0.42` + 4 Hz playhead work live.
+3. Get explicit user visual sign-off before opening/merging the PR or starting the next slice.
