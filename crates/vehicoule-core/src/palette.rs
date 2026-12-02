@@ -196,67 +196,65 @@ fn relative_luminance(rgb: [u8; 3]) -> f32 {
         + 0.0722 * srgb_u8_to_linear(rgb[2])
 }
 
-fn clamp_for_light_surface(rgb: [u8; 3], min_contrast: f32) -> [u8; 3] {
-    if wcag_contrast_ratio(rgb, LIGHT_SURFACE_RGB) >= min_contrast {
+fn clamp_for_surface(rgb: [u8; 3], surface: [u8; 3], min_contrast: f32, darken: bool) -> [u8; 3] {
+    if wcag_contrast_ratio(rgb, surface) >= min_contrast {
         return rgb;
     }
     let (l0, a, b) = srgb_to_oklab(rgb[0], rgb[1], rgb[2]);
-    let mut lo = 0.05_f32;
-    let mut hi = l0.clamp(0.05, 0.95);
-    let mut best = oklab_to_srgb(lo, a * 0.5, b * 0.5);
+    let (mut lo, mut hi, fallback_l) = if darken {
+        (0.05_f32, l0.clamp(0.05, 0.95), 0.05_f32)
+    } else {
+        (l0.clamp(0.05, 0.96), 0.96_f32, 0.96_f32)
+    };
+    let mut best = oklab_to_srgb(fallback_l, a * 0.5, b * 0.5);
     for _ in 0..18 {
         let mid = (lo + hi) * 0.5;
         let cand = oklab_to_srgb(mid, a, b);
-        if wcag_contrast_ratio(cand, LIGHT_SURFACE_RGB) >= min_contrast {
+        if wcag_contrast_ratio(cand, surface) >= min_contrast {
             best = cand;
-            lo = mid;
-        } else {
+            if darken {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        } else if darken {
             hi = mid;
+        } else {
+            lo = mid;
         }
     }
     best
+}
+
+fn clamp_for_light_surface(rgb: [u8; 3], min_contrast: f32) -> [u8; 3] {
+    clamp_for_surface(rgb, LIGHT_SURFACE_RGB, min_contrast, true)
 }
 
 fn clamp_for_dark_surface(rgb: [u8; 3], min_contrast: f32) -> [u8; 3] {
-    if wcag_contrast_ratio(rgb, DARK_SURFACE_RGB) >= min_contrast {
-        return rgb;
-    }
-    let (l0, a, b) = srgb_to_oklab(rgb[0], rgb[1], rgb[2]);
-    let mut lo = l0.clamp(0.05, 0.96);
-    let mut hi = 0.96_f32;
-    let mut best = oklab_to_srgb(hi, a * 0.5, b * 0.5);
-    for _ in 0..18 {
-        let mid = (lo + hi) * 0.5;
-        let cand = oklab_to_srgb(mid, a, b);
-        if wcag_contrast_ratio(cand, DARK_SURFACE_RGB) >= min_contrast {
-            best = cand;
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    best
+    clamp_for_surface(rgb, DARK_SURFACE_RGB, min_contrast, false)
 }
 
-fn ensure_on_play_contrast(rgb: [u8; 3], prefer_white_on_light: bool) -> ([u8; 3], [u8; 3]) {
+fn ensure_on_play_contrast(rgb: [u8; 3], on_light_surface: bool) -> ([u8; 3], [u8; 3]) {
+    // Prefer crisp white ink whenever it meets >= 4.5:1 (always true for HC Light).
     if wcag_contrast_ratio(rgb, WHITE_INK_RGB) >= ON_PLAY_CONTRAST_MIN {
         return (rgb, WHITE_INK_RGB);
     }
-    if !prefer_white_on_light && wcag_contrast_ratio(rgb, OLED_INK_DARK_RGB) >= ON_PLAY_CONTRAST_MIN
-    {
+    // Otherwise use dark OLED ink when it meets >= 4.5:1, preserving the distinction
+    // between Standard (>= 3.0:1) and High Contrast (>= 4.5:1) accents.
+    if wcag_contrast_ratio(rgb, OLED_INK_DARK_RGB) >= ON_PLAY_CONTRAST_MIN {
         return (rgb, OLED_INK_DARK_RGB);
     }
-    if prefer_white_on_light {
-        let darker = clamp_for_light_surface(rgb, ON_PLAY_CONTRAST_MIN);
-        return (darker, WHITE_INK_RGB);
-    }
-    let lighter = clamp_for_dark_surface(rgb, ON_PLAY_CONTRAST_MIN);
-    if wcag_contrast_ratio(lighter, OLED_INK_DARK_RGB) >= ON_PLAY_CONTRAST_MIN {
-        (lighter, OLED_INK_DARK_RGB)
-    } else {
+    // Tiny mid-luminance crossover zone (~0.183..0.188): nudge away from the host surface
+    // so both surface contrast and on_play >= 4.5:1 hold simultaneously.
+    if on_light_surface {
         (
             clamp_for_light_surface(rgb, ON_PLAY_CONTRAST_MIN),
             WHITE_INK_RGB,
+        )
+    } else {
+        (
+            clamp_for_surface(rgb, OLED_INK_DARK_RGB, ON_PLAY_CONTRAST_MIN, false),
+            OLED_INK_DARK_RGB,
         )
     }
 }
@@ -403,45 +401,59 @@ mod tests {
         for seed in seeds {
             let pal = AccentPalette::from_seed(seed);
             assert!(
-                wcag_contrast_ratio(pal.light, LIGHT_SURFACE_RGB) >= STANDARD_CONTRAST_MIN - 0.05,
+                wcag_contrast_ratio(pal.light, LIGHT_SURFACE_RGB) >= STANDARD_CONTRAST_MIN,
                 "light accent {:?} failed contrast for seed {:?}",
                 pal.light,
                 seed.rgb
             );
             assert!(
-                wcag_contrast_ratio(pal.dark, DARK_SURFACE_RGB) >= STANDARD_CONTRAST_MIN - 0.05,
+                wcag_contrast_ratio(pal.dark, DARK_SURFACE_RGB) >= STANDARD_CONTRAST_MIN,
                 "dark accent {:?} failed contrast for seed {:?}",
                 pal.dark,
                 seed.rgb
             );
             assert!(
+                wcag_contrast_ratio(pal.dark, OLED_INK_DARK_RGB) >= STANDARD_CONTRAST_MIN,
+                "dark accent {:?} failed OLED contrast for seed {:?}",
+                pal.dark,
+                seed.rgb
+            );
+            assert!(
                 wcag_contrast_ratio(pal.high_contrast_light, LIGHT_SURFACE_RGB)
-                    >= HIGH_CONTRAST_MIN - 0.05,
+                    >= HIGH_CONTRAST_MIN,
                 "HC light accent {:?} failed contrast for seed {:?}",
                 pal.high_contrast_light,
                 seed.rgb
             );
             assert!(
-                wcag_contrast_ratio(pal.high_contrast_dark, DARK_SURFACE_RGB)
-                    >= HIGH_CONTRAST_MIN - 0.05,
+                wcag_contrast_ratio(pal.high_contrast_dark, DARK_SURFACE_RGB) >= HIGH_CONTRAST_MIN,
                 "HC dark accent {:?} failed contrast for seed {:?}",
                 pal.high_contrast_dark,
                 seed.rgb
             );
             assert!(
-                wcag_contrast_ratio(pal.light, pal.on_play_light) >= ON_PLAY_CONTRAST_MIN - 0.05
+                wcag_contrast_ratio(pal.high_contrast_dark, OLED_INK_DARK_RGB) >= HIGH_CONTRAST_MIN,
+                "HC dark accent {:?} failed OLED contrast for seed {:?}",
+                pal.high_contrast_dark,
+                seed.rgb
             );
-            assert!(wcag_contrast_ratio(pal.dark, pal.on_play_dark) >= ON_PLAY_CONTRAST_MIN - 0.05);
+            assert!(wcag_contrast_ratio(pal.light, pal.on_play_light) >= ON_PLAY_CONTRAST_MIN);
+            assert!(wcag_contrast_ratio(pal.dark, pal.on_play_dark) >= ON_PLAY_CONTRAST_MIN);
             assert!(
                 wcag_contrast_ratio(pal.high_contrast_light, pal.on_play_hc_light)
-                    >= ON_PLAY_CONTRAST_MIN - 0.05
+                    >= ON_PLAY_CONTRAST_MIN
             );
             assert!(
                 wcag_contrast_ratio(pal.high_contrast_dark, pal.on_play_hc_dark)
-                    >= ON_PLAY_CONTRAST_MIN - 0.05
+                    >= ON_PLAY_CONTRAST_MIN
             );
             assert!(pal.light_dark_css(false).starts_with("light-dark(#"));
             assert!(pal.on_play_light_dark_css(true).starts_with("light-dark(#"));
         }
+
+        // Standard Light preserves brighter >= 3.0:1 accents distinctly from High Contrast >= 4.5:1.
+        let brand = AccentPalette::from_seed(AccentSeed::brand_fallback());
+        assert_ne!(brand.light, brand.high_contrast_light);
+        assert_eq!(brand.on_play_hc_light, WHITE_INK_RGB);
     }
 }

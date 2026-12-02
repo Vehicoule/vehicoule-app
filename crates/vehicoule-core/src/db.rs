@@ -432,41 +432,20 @@ impl LibraryStore {
         limit: usize,
     ) -> Result<Vec<MediaItem>, CoreError> {
         let conn = self.lock();
-        let mut out = Vec::new();
-        if let Some(k) = kind {
-            let mut stmt = conn.prepare(
-                "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
-                        track_number, disc_number, duration_ms, isrc, artwork_url,
-                        artwork_plugin_id, explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
-                 FROM media_items
-                 WHERE universe = ?1 AND kind = ?2
-                 ORDER BY updated_at_ms DESC, title COLLATE NOCASE ASC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(
-                params![universe.as_str(), k.as_str(), limit as i64],
-                row_to_media_item,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
-                        track_number, disc_number, duration_ms, isrc, artwork_url,
-                        artwork_plugin_id, explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
-                 FROM media_items
-                 WHERE universe = ?1
-                 ORDER BY updated_at_ms DESC, title COLLATE NOCASE ASC
-                 LIMIT ?2",
-            )?;
-            let rows =
-                stmt.query_map(params![universe.as_str(), limit as i64], row_to_media_item)?;
-            for row in rows {
-                out.push(row?);
-            }
-        }
-        Ok(out)
+        let mut stmt = conn.prepare(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url,
+                    artwork_plugin_id, explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items
+             WHERE universe = ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY updated_at_ms DESC, title COLLATE NOCASE ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![universe.as_str(), kind.map(MediaKind::as_str), limit as i64],
+            row_to_media_item,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
     /// Sets or clears the liked flag on a [`MediaItem`].
@@ -483,6 +462,32 @@ impl LibraryStore {
             params![i64::from(liked), liked_at, now_ms, media_id.as_str()],
         )?;
         Ok(updated > 0)
+    }
+
+    /// Atomically toggles `liked` for `media_id` inside a single `BEGIN IMMEDIATE` transaction.
+    /// Returns `Ok(Some(next_liked))` when updated, or `Ok(None)` if `media_id` does not exist.
+    pub fn toggle_liked(&self, media_id: &MediaId, now_ms: i64) -> Result<Option<bool>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT liked FROM media_items WHERE id = ?1",
+                params![media_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur) = current else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let next = cur == 0;
+        let liked_at = if next { Some(now_ms) } else { None };
+        tx.execute(
+            "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![i64::from(next), liked_at, now_ms, media_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(Some(next))
     }
 
     /// Lists liked items for a universe ordered by most recently liked.
@@ -1847,5 +1852,23 @@ mod tests {
             Some("local-artwork:///music/one.wav")
         );
         assert_eq!(reingested.title, "Track One (Remaster)");
+    }
+
+    #[test]
+    fn toggle_liked_updates_atomically_and_returns_none_for_missing_item() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track = sample_track("Toggle Song", "Artist", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&track).unwrap();
+
+        assert_eq!(store.toggle_liked(&track.id, 1_000).unwrap(), Some(true));
+        assert!(store.get_media_item(&track.id).unwrap().unwrap().liked);
+        assert_eq!(store.toggle_liked(&track.id, 2_000).unwrap(), Some(false));
+        assert!(!store.get_media_item(&track.id).unwrap().unwrap().liked);
+        assert_eq!(
+            store
+                .toggle_liked(&MediaId("missing-id".into()), 3_000)
+                .unwrap(),
+            None
+        );
     }
 }

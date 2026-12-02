@@ -165,19 +165,13 @@ impl ArtworkCache {
         let cache_dir = self.cache_dir.clone();
         let key_for_io = key.clone();
         let body = resp.body;
-        let (final_path, accent) = tokio::task::spawn_blocking(move || {
-            write_artwork_files_atomic(&cache_dir, &key_for_io, &body)
+        let staged = tokio::task::spawn_blocking(move || {
+            stage_artwork_tmp_files(&cache_dir, &key_for_io, &body)
         })
         .await
         .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
 
-        self.insert_cached_entry(key, final_path.clone(), bytes_len, accent);
-
-        Ok(CachedArtwork {
-            path: final_path,
-            accent,
-            bytes_len,
-        })
+        self.commit_staged_artwork(key, bytes_len, staged)
     }
 
     /// Synchronous cache-hit lookup without performing any network request.
@@ -196,38 +190,56 @@ impl ArtworkCache {
                 limit: self.max_response_bytes,
             }));
         }
-        let (final_path, accent) = write_artwork_files_atomic(&self.cache_dir, &key, body)?;
-        self.insert_cached_entry(key, final_path.clone(), bytes_len, accent);
+        let staged = stage_artwork_tmp_files(&self.cache_dir, &key, body)?;
+        self.commit_staged_artwork(key, bytes_len, staged)
+    }
+
+    /// Atomically publishes staged image + accent sidecar files and updates/evicts LRU state
+    /// under a single `self.state` lock so concurrent writes and evictions cannot interleave.
+    fn commit_staged_artwork(
+        &self,
+        key: String,
+        bytes_len: u64,
+        staged: StagedArtwork,
+    ) -> Result<CachedArtwork, CoreError> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let final_path = self.cache_dir.join(&key);
+        let sidecar_path = accent_sidecar_path(&final_path);
+
+        if let Err(err) = std::fs::rename(&staged.image_tmp, &final_path) {
+            let _ = std::fs::remove_file(&staged.image_tmp);
+            let _ = std::fs::remove_file(&staged.sidecar_tmp);
+            return Err(err.into());
+        }
+        if let Err(err) = std::fs::rename(&staged.sidecar_tmp, &sidecar_path) {
+            let _ = std::fs::remove_file(&staged.sidecar_tmp);
+            return Err(err.into());
+        }
+
+        st.seq += 1;
+        let seq = st.seq;
+        if let Some(prev) = st.entries.insert(
+            key.clone(),
+            CacheEntry {
+                path: final_path.clone(),
+                bytes_len,
+                last_used_seq: seq,
+                accent: staged.accent,
+            },
+        ) {
+            st.total_bytes = st.total_bytes.saturating_sub(prev.bytes_len);
+        }
+        st.total_bytes = st.total_bytes.saturating_add(bytes_len);
+        evict_if_needed_locked(&mut st, self.max_bytes, Some(&key));
 
         Ok(CachedArtwork {
             path: final_path,
-            accent,
+            accent: staged.accent,
             bytes_len,
         })
-    }
-
-    fn insert_cached_entry(&self, key: String, path: PathBuf, bytes_len: u64, accent: AccentSeed) {
-        {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.seq += 1;
-            let seq = st.seq;
-            if let Some(prev) = st.entries.insert(
-                key.clone(),
-                CacheEntry {
-                    path,
-                    bytes_len,
-                    last_used_seq: seq,
-                    accent,
-                },
-            ) {
-                st.total_bytes = st.total_bytes.saturating_sub(prev.bytes_len);
-            }
-            st.total_bytes = st.total_bytes.saturating_add(bytes_len);
-        }
-        self.evict_if_needed(Some(&key));
     }
 
     /// Returns total cached bytes currently tracked in the LRU cache.
@@ -268,21 +280,31 @@ impl ArtworkCache {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        while st.total_bytes > self.max_bytes && !st.entries.is_empty() {
-            let Some(oldest_key) = st
-                .entries
-                .iter()
-                .filter(|(k, _)| keep_key != Some(k.as_str()))
-                .min_by_key(|(_, e)| e.last_used_seq)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(removed) = st.entries.remove(&oldest_key) {
-                st.total_bytes = st.total_bytes.saturating_sub(removed.bytes_len);
-                let _ = std::fs::remove_file(&removed.path);
-                let _ = std::fs::remove_file(accent_sidecar_path(&removed.path));
-            }
+        evict_if_needed_locked(&mut st, self.max_bytes, keep_key);
+    }
+}
+
+struct StagedArtwork {
+    image_tmp: PathBuf,
+    sidecar_tmp: PathBuf,
+    accent: AccentSeed,
+}
+
+fn evict_if_needed_locked(st: &mut LruState, max_bytes: u64, keep_key: Option<&str>) {
+    while st.total_bytes > max_bytes && !st.entries.is_empty() {
+        let Some(oldest_key) = st
+            .entries
+            .iter()
+            .filter(|(k, _)| keep_key != Some(k.as_str()))
+            .min_by_key(|(_, e)| e.last_used_seq)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        if let Some(removed) = st.entries.remove(&oldest_key) {
+            st.total_bytes = st.total_bytes.saturating_sub(removed.bytes_len);
+            let _ = std::fs::remove_file(&removed.path);
+            let _ = std::fs::remove_file(accent_sidecar_path(&removed.path));
         }
     }
 }
@@ -299,41 +321,32 @@ fn accent_sidecar_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn write_artwork_files_atomic(
+fn stage_artwork_tmp_files(
     cache_dir: &Path,
     key: &str,
     body: &[u8],
-) -> Result<(PathBuf, AccentSeed), CoreError> {
-    // Validate & extract OkLab accent before caching so corrupt bodies are never persisted.
+) -> Result<StagedArtwork, CoreError> {
+    // Validate & extract OkLab accent before touching disk so corrupt bodies are never persisted.
     let accent = decode_and_extract_accent(body)?;
-    let final_path = cache_dir.join(key);
-    let tmp_path = cache_dir.join(format!("{key}.{}.tmp", unique_tmp_nonce()));
-    std::fs::write(&tmp_path, body)?;
-    if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    write_accent_sidecar_atomic(&final_path, accent)?;
-    Ok((final_path, accent))
-}
-
-fn write_accent_sidecar_atomic(path: &Path, accent: AccentSeed) -> Result<(), CoreError> {
-    let sidecar = accent_sidecar_path(path);
-    let mut tmp = sidecar.as_os_str().to_os_string();
-    tmp.push(format!(".{}.tmp", unique_tmp_nonce()));
-    let tmp_path = PathBuf::from(tmp);
+    let nonce = unique_tmp_nonce();
+    let image_tmp = cache_dir.join(format!("{key}.{nonce}.tmp"));
+    let sidecar_tmp = cache_dir.join(format!("{key}.accent.{nonce}.tmp"));
     let payload = [
         accent.rgb[0],
         accent.rgb[1],
         accent.rgb[2],
         u8::from(accent.is_fallback),
     ];
-    std::fs::write(&tmp_path, payload)?;
-    if let Err(err) = std::fs::rename(&tmp_path, &sidecar) {
-        let _ = std::fs::remove_file(&tmp_path);
+    std::fs::write(&image_tmp, body)?;
+    if let Err(err) = std::fs::write(&sidecar_tmp, payload) {
+        let _ = std::fs::remove_file(&image_tmp);
         return Err(err.into());
     }
-    Ok(())
+    Ok(StagedArtwork {
+        image_tmp,
+        sidecar_tmp,
+        accent,
+    })
 }
 
 fn read_accent_sidecar(path: &Path) -> Option<AccentSeed> {
@@ -516,10 +529,19 @@ mod tests {
 
     #[test]
     fn store_bytes_caches_locally_evicts_lru_and_rejects_corrupt_bytes() {
-        let dir = std::env::temp_dir().join(format!("vehicoule-art-local-{}", unique_tmp_nonce()));
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("vehicoule-art-local-{}", unique_tmp_nonce())),
+        );
         let img1 = png_bytes([220, 40, 60]);
         let img2 = png_bytes([40, 140, 220]);
-        let cache = ArtworkCache::new(&dir, (img1.len() + 32) as u64).unwrap();
+        let cache = ArtworkCache::new(&dir.0, (img1.len() + 32) as u64).unwrap();
 
         assert!(cache.get_cached("local://a").is_none());
         assert!(cache.store_bytes("local://bad", b"not-an-image").is_err());
@@ -533,7 +555,5 @@ mod tests {
         assert!(second.path.exists());
         assert!(!first.path.exists(), "LRU entry should have been evicted");
         assert!(cache.get_cached("local://a").is_none());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

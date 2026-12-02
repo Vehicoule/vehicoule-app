@@ -161,7 +161,7 @@ impl ProviderGateway for PluginRuntimeGateway {
 }
 
 /// Maps plugin host runtime errors into typed domain [`CoreError`] variants.
-pub fn map_host_error(err: HostError) -> CoreError {
+fn map_host_error(err: HostError) -> CoreError {
     match err {
         HostError::Revoked => CoreError::Revoked,
         HostError::Cancelled => CoreError::Egress(EgressError::Cancelled),

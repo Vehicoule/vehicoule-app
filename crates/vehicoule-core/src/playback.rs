@@ -277,7 +277,7 @@ enum PlaybackCommand {
     SetCurrentAccent(AccentSeed),
     #[cfg(test)]
     FlushPersistence(oneshot::Sender<()>),
-    Shutdown,
+    Shutdown(oneshot::Sender<()>),
 }
 
 enum PersistOp {
@@ -499,7 +499,15 @@ impl PlaybackCoordinator {
     }
 
     pub async fn shutdown(&self) {
-        let _ = self.tx.send(PlaybackCommand::Shutdown).await;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(PlaybackCommand::Shutdown(ack_tx))
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
     }
 
     async fn send(&self, cmd: PlaybackCommand) -> Result<(), CoreError> {
@@ -553,17 +561,17 @@ impl CoordinatorActor {
 
         self.publish_all();
 
-        loop {
+        let shutdown_ack = loop {
             tokio::select! {
                 biased;
                 cmd = rx.recv() => {
-                    let Some(cmd) = cmd else { break };
-                    if matches!(cmd, PlaybackCommand::Shutdown) {
+                    let Some(cmd) = cmd else { break None };
+                    if let PlaybackCommand::Shutdown(ack) = cmd {
                         self.cancel_active_load();
                         self.cancel_pre_resolve();
                         self.loaded_track = None;
                         let _ = self.backend.stop();
-                        break;
+                        break Some(ack);
                     }
                     self.handle_command(cmd, &load_done_tx, &pre_done_tx);
                 }
@@ -574,13 +582,21 @@ impl CoordinatorActor {
                     match evt {
                         Ok(event) => self.handle_backend_event(event, &load_done_tx, &pre_done_tx),
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(broadcast::error::RecvError::Closed) => break,
+                        Err(broadcast::error::RecvError::Closed) => break None,
                     }
                 }
                 Some((pre_gen, resolved_media_id)) = pre_done_rx.recv() => {
                     self.handle_pre_resolve_completion(pre_gen, resolved_media_id);
                 }
             }
+        };
+
+        // Drop the actor (and its `Arc<dyn PlaybackBackend>`) on a blocking thread so native
+        // backend teardown (e.g. `mpv_terminate_destroy`) finishes cleanly while Tokio workers
+        // remain alive, before acknowledging shutdown to the caller.
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+        if let Some(ack) = shutdown_ack {
+            let _ = ack.send(());
         }
     }
 
@@ -876,7 +892,7 @@ impl CoordinatorActor {
             PlaybackCommand::FlushPersistence(ack) => {
                 let _ = self.persist_tx.try_send(PersistOp::Fence(ack));
             }
-            PlaybackCommand::Shutdown => {}
+            PlaybackCommand::Shutdown(_) => {}
         }
     }
 

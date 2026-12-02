@@ -34,8 +34,9 @@ pub struct DesktopConfig {
     /// Authorized local directories (downloads + watched folders). Local files outside these
     /// roots are refused fail-closed before reaching `libmpv`.
     pub allowed_local_roots: Vec<PathBuf>,
-    /// Uses `libmpv` `ao=null` headless audio output (for automated tests only).
-    pub mpv_audio_null: bool,
+    /// Uses `libmpv` `ao=null` headless audio output (unit tests only).
+    #[cfg(test)]
+    pub(crate) mpv_audio_null: bool,
 }
 
 impl DesktopConfig {
@@ -46,9 +47,19 @@ impl DesktopConfig {
             artwork_cache_dir: artwork_cache_dir.into(),
             artwork_max_bytes: DESKTOP_ARTWORK_CACHE_BYTES.max(DEFAULT_MAX_ARTWORK_BYTES as u64),
             allowed_local_roots: Vec::new(),
+            #[cfg(test)]
             mpv_audio_null: false,
         }
     }
+}
+
+/// Metadata attached when ingesting a local audio file via [`DesktopHost::ingest_local_audio`].
+#[derive(Debug, Clone, Default)]
+pub struct LocalAudioMetadata {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 /// Snapshot of the active player enriched with fresh SQLite `liked` status and WCAG accent CSS.
@@ -65,14 +76,15 @@ pub struct DesktopPlayerState {
 /// Local-first desktop engine wiring SQLite, `wasmi` plugins, `ArtworkCache`,
 /// and hardened LGPL `libmpv 0.42` playback.
 pub struct DesktopHost {
-    tokio: tokio::runtime::Runtime,
     store: LibraryStore,
-    plugins: Arc<PluginRuntime>,
     gateway: Arc<PluginRuntimeGateway>,
     artwork: Arc<ArtworkCache>,
     snapshots: SnapshotHub,
     playback: PlaybackCoordinator,
     playhead_rx: watch::Receiver<PlayheadSnapshot>,
+    // Declared last so `playback` (and `MpvPlaybackBackend`) and `gateway` always drop
+    // before the Tokio runtime shuts down.
+    tokio: tokio::runtime::Runtime,
 }
 
 impl DesktopHost {
@@ -104,11 +116,14 @@ impl DesktopHost {
         )?);
         let snapshots = SnapshotHub::new();
 
+        #[cfg(test)]
+        let audio_null = config.mpv_audio_null;
+        #[cfg(not(test))]
+        let audio_null = false;
+
         let backend = Arc::new(MpvPlaybackBackend::new(
             tokio.handle().clone(),
-            MpvConfig {
-                audio_null: config.mpv_audio_null,
-            },
+            MpvConfig { audio_null },
         )?);
 
         let coord_cfg = CoordinatorConfig {
@@ -128,14 +143,13 @@ impl DesktopHost {
         let playhead_rx = playback.playhead_watch();
 
         let host = Self {
-            tokio,
             store,
-            plugins,
             gateway,
             artwork,
             snapshots,
             playback,
             playhead_rx,
+            tokio,
         };
         let _ = host.refresh_home(Universe::Music);
         Ok(host)
@@ -153,10 +167,6 @@ impl DesktopHost {
         &self.artwork
     }
 
-    pub fn plugins(&self) -> &Arc<PluginRuntime> {
-        &self.plugins
-    }
-
     pub fn active_providers(&self) -> Vec<ProviderDescriptor> {
         self.gateway.active_providers()
     }
@@ -168,7 +178,7 @@ impl DesktopHost {
 
     /// Returns the current player state with fresh SQLite `liked` status and WCAG accent CSS.
     pub fn player_state(&self, high_contrast: bool) -> DesktopPlayerState {
-        let snapshot = self.snapshots.player_snapshot();
+        let mut snapshot = self.snapshots.player_snapshot();
         let playhead = self.playhead_snapshot();
 
         // Always read mutable `liked` from SQLite, never from a stale queue clone (`docs/NOTES.md`).
@@ -185,18 +195,15 @@ impl DesktopHost {
             .and_then(|item| item.artwork_url.as_deref())
             .and_then(|url| self.artwork.get_cached(url));
 
-        let artwork_app_uri = cached_art.as_ref().and_then(|cached| {
-            cached
-                .path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| format!("app:/cache/artwork/{n}"))
-        });
+        let artwork_app_uri = cached_art.as_ref().and_then(cached_artwork_app_uri);
 
+        // Derive accent strictly from the active track's cached artwork (falling back to brand
+        // `#5B7CFA` when uncached or low-chroma) so track transitions never leak a prior accent.
         let effective_accent = cached_art
             .as_ref()
             .map(|cached| cached.accent)
-            .unwrap_or(snapshot.accent);
+            .unwrap_or_else(AccentSeed::brand_fallback);
+        snapshot.accent = effective_accent;
 
         let palette = AccentPalette::from_seed(effective_accent);
         DesktopPlayerState {
@@ -225,8 +232,7 @@ impl DesktopHost {
     /// Returns the `app:/cache/artwork/<sha256>` URI if `url_or_key` is already cached on disk.
     pub fn artwork_uri_for(&self, url_or_key: &str) -> Option<String> {
         let cached = self.artwork.get_cached(url_or_key)?;
-        let file_name = cached.path.file_name()?.to_str()?;
-        Some(format!("app:/cache/artwork/{file_name}"))
+        cached_artwork_app_uri(&cached)
     }
 
     /// Stores validated local artwork bytes into the disk LRU cache (`app:/cache/artwork/`)
@@ -237,28 +243,15 @@ impl DesktopHost {
         bytes: &[u8],
     ) -> Result<(String, AccentSeed), CoreError> {
         let cached = self.artwork.store_bytes(key_seed, bytes)?;
-        let file_name = cached
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
+        let uri = cached_artwork_app_uri(&cached)
             .ok_or_else(|| CoreError::Io("invalid cached artwork filename".into()))?;
-        Ok((format!("app:/cache/artwork/{file_name}"), cached.accent))
+        Ok((uri, cached.accent))
     }
 
     /// Replaces the playback queue and starts playing at `start_index`.
     pub fn play_queue(&self, items: Vec<MediaItem>, start_index: usize) -> Result<(), CoreError> {
-        let start_accent = items
-            .get(start_index)
-            .and_then(|item| item.artwork_url.as_deref())
-            .and_then(|url| self.artwork.get_cached(url))
-            .map(|cached| cached.accent)
-            .unwrap_or_else(AccentSeed::brand_fallback);
-
-        self.tokio.block_on(async {
-            self.playback.set_current_accent(start_accent).await?;
-            self.playback.set_queue(items, start_index).await?;
-            Ok(())
-        })
+        self.tokio
+            .block_on(self.playback.set_queue(items, start_index))
     }
 
     pub fn toggle_play_pause(&self) -> Result<(), CoreError> {
@@ -293,14 +286,11 @@ impl DesktopHost {
         self.tokio.block_on(self.playback.toggle_shuffle())
     }
 
-    /// Toggles `liked` for `media_id` in SQLite.
+    /// Atomically toggles `liked` for `media_id` in SQLite.
     pub fn toggle_like(&self, media_id: &MediaId) -> Result<bool, CoreError> {
-        let Some(existing) = self.store.get_media_item(media_id)? else {
-            return Err(CoreError::NotFound(media_id.0.clone()));
-        };
-        let next_liked = !existing.liked;
-        self.store.set_liked(media_id, next_liked, now_ms())?;
-        Ok(next_liked)
+        self.store
+            .toggle_liked(media_id, now_ms())?
+            .ok_or_else(|| CoreError::NotFound(media_id.0.clone()))
     }
 
     /// Lists media items in `universe` from SQLite, most recently updated first.
@@ -317,10 +307,7 @@ impl DesktopHost {
     pub fn ingest_local_audio(
         &self,
         audio_path: &Path,
-        title: &str,
-        artists: Vec<String>,
-        album: Option<String>,
-        duration_ms: Option<u64>,
+        metadata: LocalAudioMetadata,
         artwork_bytes: Option<&[u8]>,
     ) -> Result<MediaItem, CoreError> {
         let canonical = std::fs::canonicalize(audio_path)?;
@@ -339,14 +326,14 @@ impl DesktopHost {
             id: MediaId::new(),
             universe: Universe::Music,
             kind: MediaKind::Track,
-            title: title.to_string(),
+            title: metadata.title,
             subtitle: None,
-            artists,
-            album,
+            artists: metadata.artists,
+            album: metadata.album,
             album_id: None,
             track_number: None,
             disc_number: None,
-            duration_ms,
+            duration_ms: metadata.duration_ms,
             isrc: None,
             artwork_url: artwork_key,
             artwork_plugin_id: None,
@@ -366,6 +353,11 @@ impl Drop for DesktopHost {
     fn drop(&mut self) {
         self.tokio.block_on(self.playback.shutdown());
     }
+}
+
+fn cached_artwork_app_uri(cached: &vehicoule_core::CachedArtwork) -> Option<String> {
+    let file_name = cached.path.file_name()?.to_str()?;
+    Some(format!("app:/cache/artwork/{file_name}"))
 }
 
 fn now_ms() -> i64 {
@@ -465,10 +457,12 @@ mod tests {
         let track = host
             .ingest_local_audio(
                 &wav,
-                "Midnight Drive",
-                vec!["Kavinsky".into()],
-                Some("OutRun".into()),
-                Some(500),
+                LocalAudioMetadata {
+                    title: "Midnight Drive".into(),
+                    artists: vec!["Kavinsky".into()],
+                    album: Some("OutRun".into()),
+                    duration_ms: Some(500),
+                },
                 Some(TEST_PNG_RED_1X1),
             )
             .unwrap();
@@ -520,6 +514,43 @@ mod tests {
         assert!(host.toggle_like(&track.id).unwrap());
         let after_like = host.player_state(false);
         assert!(after_like.current_liked);
+
+        // Switching to a track without artwork resets dynamic accent cleanly to `#5B7CFA` fallback.
+        let wav2 = media_dir.join("plain.wav");
+        write_test_wav(&wav2);
+        let plain_track = host
+            .ingest_local_audio(
+                &wav2,
+                LocalAudioMetadata {
+                    title: "Plain Track".into(),
+                    artists: vec!["Local".into()],
+                    ..LocalAudioMetadata::default()
+                },
+                None,
+            )
+            .unwrap();
+        host.play_queue(vec![track, plain_track.clone()], 1)
+            .unwrap();
+        host.tokio.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if rx
+                        .borrow()
+                        .current_item
+                        .as_ref()
+                        .is_some_and(|i| i.id == plain_track.id)
+                    {
+                        break;
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("timed out waiting for second track");
+        });
+        let plain_state = host.player_state(false);
+        assert!(plain_state.artwork_app_uri.is_none());
+        assert!(plain_state.snapshot.accent.is_fallback);
     }
 
     #[test]
@@ -539,10 +570,11 @@ mod tests {
         let track = host
             .ingest_local_audio(
                 &wav,
-                "Blocked Track",
-                vec!["Local".into()],
-                None,
-                None,
+                LocalAudioMetadata {
+                    title: "Blocked Track".into(),
+                    artists: vec!["Local".into()],
+                    ..LocalAudioMetadata::default()
+                },
                 None,
             )
             .unwrap();
@@ -563,6 +595,10 @@ mod tests {
             .expect("expected fail-closed playback error for unauthorized local path");
         });
 
-        assert!(rx.borrow().last_error.is_some());
+        let err = rx.borrow().last_error.clone();
+        assert!(
+            matches!(err, Some(CoreError::Playback(ref msg)) if msg.contains("authorized")),
+            "expected authorized-root playback denial, got: {err:?}"
+        );
     }
 }
