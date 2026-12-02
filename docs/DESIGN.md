@@ -29,8 +29,8 @@ Vehicoule uses a **Neutral Expressive** visual identity (inspired by modern Goog
 - Strictly enforce **≥ 48 dp touch targets** on every interactive control.
 - Avoid stacking competing custom primitives alongside M3 components; one implementation per concept.
 
-### Desktop — GPUI (Custom Neutral Expressive Tokens)
-- Custom lightweight `ThemeTokens` struct mirroring the exact semantic surface, blur/translucency, accent, spacing, radius, and typography roles above — **no mobile bloat**. Keep `gpui_kit::component::Theme` strictly neutral (updated only on theme/contrast mode changes) and apply dynamic OkLab accent only through explicit surgical tokens.
+### Desktop — GPUI (Neutral Expressive over `gpui-kit`)
+- **One theme source of truth**: configure `gpui_kit::component::Theme` (`cx.theme()`) neutrally on theme/contrast mode changes (never injecting dynamic OkLab accents, and keeping `colors.background` translucent on macOS `Blurred` at `~0.72–0.78` Light / `~0.62–0.68` Dark for soft frosted glass, `1.0` opaque in Black OLED / High Contrast). Keep Vehicoule's own theme global minimal (floating container surface + 4 WCAG-clamped surgical OkLab `AccentTokens` + `on_play`) — **no parallel theme engine and no mobile bloat**.
 - **Unified backdrop + full-height floating containers**:
   - The blurred window backdrop carries the borderless left sidebar (`~196 px` expanded ↔ `~56–60 px` icon rail; traffic lights + drag region at top-left, neutral `Music ▾` universe dropdown, `Home / Explore / Library`, optional collapsible `Playlists`, bottom-anchored `Downloads` and `Settings`).
   - **No separate full-width top titlebar strip above the containers**: both floating containers (`radius 16`, uniform `8–10 px` outer window margin, `1px` subtle hairline border) span the full window height. Empty regions in the top `44 px` of the sidebar, center header, and right panel act as native window drag areas (`WindowControlArea::Drag`).

@@ -267,6 +267,12 @@
       ) desktopNativeLibs);
 
       mkVehicouleShell = { androidSdk }: pkgs.mkShell {
+        # Link macOS desktop builds against SDK 27.0 (while keeping minos 14.0) so macOS 26/27
+        # renders modern native window chrome, traffic lights, and concentric corner radii.
+        buildInputs = [
+          pkgs.apple-sdk_27
+        ];
+
         packages = [
           rust
           pkgs.cargo-ndk

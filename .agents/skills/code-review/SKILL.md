@@ -41,6 +41,7 @@ Always include:
 - `AGENTS.md` (crate DAG, Rust style, GPUI upstream discipline, localization, anti-slop rules, security invariants)
 - `docs/NOTES.md` (field invariants and Concurrency, Seams & End-to-End checklist)
 - `docs/DESIGN.md` (when the diff touches `desktop/` or `android/` UI)
+- `.agents/skills/gpui-desktop-craft/SKILL.md` (when the diff touches `desktop/` — single `cx.theme()`, calibrated translucent `Root` background, native drag `app_owns_titlebar_drag: false`, macOS SDK 27, WCAG-clamped dynamic accents, no silent `NullBackend` in prod)
 
 On top of the repository standards, the **Standards** axis carries this **smell baseline** (Fowler, _Refactoring_, ch. 3):
 
