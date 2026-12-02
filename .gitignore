@@ -6,6 +6,16 @@
 /target/
 **/target/
 
+# Expo Exact local state & generated toolchain/cargo shims
+/desktop/app/.exact/
+/desktop/app/.cargo/config.toml
+/desktop/app/rust-toolchain.toml
+/desktop/app/app.contract.d.ts
+/desktop/app/dist/
+/desktop/app/dist.*
+/desktop/app/dist-windows/
+/desktop/app/node_modules/
+
 # Android / Gradle build artifacts
 /android/.gradle/
 /android/**/build/
