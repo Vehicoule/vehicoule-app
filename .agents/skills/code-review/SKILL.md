@@ -38,10 +38,10 @@ Locate the originating spec in this order:
 
 Always include:
 
-- `AGENTS.md` (crate DAG, Rust style, GPUI upstream discipline, localization, anti-slop rules, security invariants)
+- `AGENTS.md` (crate DAG, Rust style, Expo Exact architecture discipline, localization, anti-slop rules, security invariants)
 - `docs/NOTES.md` (field invariants and Concurrency, Seams & End-to-End checklist)
 - `docs/DESIGN.md` (when the diff touches `desktop/` or `android/` UI)
-- `.agents/skills/gpui-desktop-craft/SKILL.md` (when the diff touches `desktop/` — single `cx.theme()`, calibrated translucent `Root` background, native drag `app_owns_titlebar_drag: false`, macOS SDK 27, WCAG-clamped dynamic accents, no silent `NullBackend` in prod)
+- `.agents/skills/exact-craft/SKILL.md` (when the diff touches `desktop/` or Exact UI — borderless `window-controls-overlay`, `.behindWindow` `backgroundMaterial="sidebar"`, `rusqlite 0.41.1` alignment, valid `Contract` attributes, WCAG-clamped dynamic accents, no silent `NullBackend` in prod, structural clarity without artificial LoC code-golfing)
 
 On top of the repository standards, the **Standards** axis carries this **smell baseline** (Fowler, _Refactoring_, ch. 3):
 
@@ -73,7 +73,7 @@ Launch all active read-only `research` sub-agents in parallel and aggregate thei
   1. **Parallel invocations**: what breaks if this path runs twice concurrently with the same key or two different keys sharing a derived resource (filename, temp path, row, channel)?
   2. **Cancellation vs. in-flight completion**: if Stop/Cancel/Clear/Route-change/Search-change/Drop arrives right after an async task finishes computing or queuing a result, can the stale result still mutate state, overwrite a newer view, or trigger side effects (missing generation counter bump on cancel)?
   3. **Non-atomic read-modify-write**: are file, SQLite (`BEGIN IMMEDIATE`), or shared-memory state transitions guarded by a single lock/transaction so an older write cannot roll back or steal ownership from a newer one?
-  4. **Replace/delete invalidation gaps**: when a resource/plugin/item/image is replaced, deleted, or evicted, are all derived caches, tokens, GPU textures (`drop_image`), handles, and subscriptions cleaned up?
+  4. **Replace/delete invalidation gaps**: when a resource/plugin/item/image is replaced, deleted, or evicted, are all derived caches, tokens, decoded image/artwork caches, handles, and subscriptions cleaned up?
   5. **Producer/consumer seams**: for every persisted state, table, event, or snapshot written by this diff, verify the real downstream consumer reads that exact field/table/variant end-to-end (no orphaned tables, duplicate error representations, missing borderless window drag regions, or un-wired offline/fallback paths).
 
 ### 5. Aggregate

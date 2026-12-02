@@ -1,5 +1,5 @@
 {
-  description = "Vehicoule dev environment (Rust core + GPUI desktop + Android Jetpack Compose)";
+  description = "Vehicoule dev environment (Rust core + Expo Exact desktop + Android)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -283,6 +283,7 @@
           (pkgs.gradle_9.override { java = jdk; })
           androidSdk
           pkgs.git
+          pkgs.bun
           pkgs.shellcheck
           pkgs.ktfmt
         ];

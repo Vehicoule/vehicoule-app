@@ -31,11 +31,10 @@ A local-first, zero-backend media application with **three equally important uni
 | **Core & Data** | **Rust** (`vehicoule-core`, SQLite via `rusqlite`) | One shared core across Desktop, Android, and future iOS; zero GC pauses; shares types directly with `../vehicoule-plugins`. |
 | **Plugin Runtime** | **`wasmi 2.0.4`** (pure Rust interpreter + fuel metering) | Measured on `org.vehicoule.ytm-0.3.8.wasm` (304 KiB): **2.26 ms** load, **1.77 ms** `candidates`, **0.41 ms** `resolve` (**40× faster** than JVM Endive). Zero JIT / zero RWX pages (works on hardened Android & iOS). |
 | **Network Egress** | **`vehicoule-egress`** (Rust HTTP/1.1 + custom DNS pinning) | Single egress client shared by plugins, desktop `libmpv`, Android Media3 stream bridge, downloads, and artwork. |
-| **Desktop UI** | **GPUI** (`gpui-kit` on upstream `gpui-pre`, zero `gpui-fast`-only APIs) | Measured on macOS 120 Hz: **10 MB** stripped binary, **90 ms** first frame, **61 MB** idle RAM, **122 MB** scrolling 5k tracks + audio at **120.0 Hz** (`p95 = 8.37 ms`), **1.3 s** incremental rebuild. |
-| **Desktop Playback** | **LGPL `libmpv` 0.42** via direct C ABI + `mpv_stream_cb` | Event-driven `mpv_observe_property`, zero FFM/JVM churn; software `RenderImage` sustains 60 fps 720p60 at 169 MB, with zero-copy `gpui::surface(CVPixelBuffer)` / `PaintNativeView` for 1080p60/4K60 in Video phase. |
-| **Android UI** | **Jetpack Compose** (curated modern M3 Expressive subset) | Native Android ergonomics, gestures, and polish; thin dumb UI over UniFFI (`uniffi 0.33`). |
-| **Android Playback & Readers** | **Media3** (`MediaSessionService`) + **`libass-android`** + **Readium** | Proven Media3 + ASS subtitles on Android; consumes revocable streams from `vehicoule-ffi`. |
-| **Dev Environment** | **Nix** (`flake.nix` + `flake.lock`) | Reproducible Rust (host + `wasm32` + Android targets), Android SDK `37.1` + NDK, Temurin 25 (Gradle only), LGPL `libmpv`, `ffmpeg`. |
+| **UI Framework** | **Expo Exact** (`Contract` + Rust `DataSource`, pinned `../exact`, zero JS/Hermes) | Measured on macOS 27.2 (`sdk 27.2`, AppKit native): **33 MB** `phys_footprint`, **~80 LoC** full 3-column shell with native `NSVisualEffectView(.sidebar)`, `NSGlassEffectView` Liquid Glass, `NSTextField`, and **28 s** warm `.app` rebuild wired live to `vehicoule-core` + `libmpv 0.42`. Android ARM64 R8 APK compiles with `vehicoule-core` over hardware `RenderNode` Material 3 (Jetpack Compose kept as fallback option if needed). |
+| **Desktop Playback** | **LGPL `libmpv` 0.42** via direct C ABI + `mpv_stream_cb` | Event-driven `mpv_observe_property`, zero FFM/JVM churn; native `NSView`/Metal or `wgpu` `Surface` (`exact-gpu`) for 1080p60/4K60 in Video phase. |
+| **Android Playback & Readers** | **Media3** (`MediaSessionService`, `VehicouleDataSource`) + **`libass-android`** + **Readium** | Proven Media3 + ASS subtitles on Android; consumes revocable streams from `vehicoule-core` / `vehicoule-ffi`. |
+| **Dev Environment** | **Nix** (`flake.nix` + `flake.lock`) | Reproducible Rust (host + `wasm32` + Android targets), `bun`, `apple-sdk_27`, Android SDK + NDK, Temurin 25 (Gradle only), LGPL `libmpv`, `ffmpeg`. |
 
 ## 4. Security Invariants (Never Weaken)
 
@@ -54,8 +53,8 @@ vehicoule/
 │   ├── vehicoule-core/             # MediaId, SQLite library, matcher, playback actor, artwork/palette, downloads, backup
 │   ├── vehicoule-playback-desktop/ # libmpv LGPL C bridge, mpv_stream_cb, OS media controls
 │   └── vehicoule-ffi/              # Thin UniFFI facade (commands, scoped snapshots, EgressStreamHandle)
-├── desktop/                        # GPUI desktop application (Neutral Expressive tokens aligned with docs/DESIGN.md)
-└── android/                        # Jetpack Compose (Neutral Expressive + curated M3E) + Media3 + SAF
+├── desktop/                        # Expo Exact app (`Contract` UI + Rust `DataSource` over `vehicoule-core` & `libmpv`)
+└── android/                        # Android shell (Expo Exact Android or Jetpack Compose fallback) + Media3 + SAF
 ```
 
 Key architectural rules:
@@ -65,8 +64,8 @@ Key architectural rules:
 - **Artwork cache & dynamic accent in `vehicoule-core`**: artwork is fetched exclusively through `vehicoule-egress` into a bounded disk LRU cache, and the dynamic accent seed is computed once in Rust (OkLab on a tiny downscaled thumbnail, fallback to brand seed on low-chroma art) so Desktop and Android always render identical palettes with zero direct UI networking.
 - **Decoupled playhead clock**: playback position ticks (`position_ms`, `buffered_ms`, `duration_ms`) flow over a dedicated `watch`/atomic channel, never through root screen snapshots.
 - **One actor, no blocking I/O**: `PlaybackCoordinator` never blocks its command loop on SQLite commits, and talks to `libmpv` / Media3 behind a minimal `PlaybackBackend` boundary.
-- **No root-wide invalidation**: desktop GPUI views and Android Compose screens subscribe only to scoped view snapshots (`HomeSnapshot`, `LibrarySnapshot`, `PlayerSnapshot`, `QueueSnapshot`).
-- **Desktop & Android shells stay separate**: they share `vehicoule-core` and `docs/DESIGN.md` tokens/semantics, never a contorted cross-platform mega-shell.
+- **No root-wide invalidation**: UI views subscribe only to scoped view snapshots (`HomeSnapshot`, `LibrarySnapshot`, `PlayerSnapshot`, `QueueSnapshot`) and a separate 4 Hz playhead resource.
+- **Platform-idiomatic ergonomics**: Desktop and Android share `vehicoule-core`, `docs/DESIGN.md` tokens, and declarative `Contract` views (using platform-native AppKit controls on macOS and Material 3 `RenderNode`/Compose ergonomics on Android, never a lowest-common-denominator compromise).
 
 ## 6. Milestones & Fresh-Session Handoff
 
@@ -76,7 +75,7 @@ Each milestone is designed to be executed cleanly in a **fresh agent session**. 
 |---|---|---|
 | **M0 — Workspace, Contracts & Android FFI Proof** | **Done** | Fresh repo + Nix devShell (`.nix/dev`); `vehicoule-trust` & Contract `1.1` (`catalog`) + pure-Rust `vehicoule-conformance` + YTM `0.4.0` (`catalogHome/Album/Artist/Playlist` + square artwork) in `../vehicoule-plugins`; `vehicoule-egress` (7 tests) + `vehicoule-plugins-host` (`wasmi 2.0.4`, 3 tests) + `vehicoule-ffi` (UniFFI `0.33`, 1 test) + Android `VehicouleDataSource` (4 JVM tests, `:app:assembleDebug` OK, `libvehicoule_ffi.so` = 5.74 MiB stripped). |
 | **M1 — Rust Engine (`core` + `playback-desktop` + `ffi`)** | **Done** | `vehicoule-core` (bundled SQLite WAL+FTS5 3-universe schema, `MediaId`/`ProviderRef`, Contract `1.1` catalog & unified search with zero-matching fast path, pure deterministic matcher benchmarked at 288/293 = 98.29% auto-accept & 0.00% false-accept, `PlaybackCoordinator` actor with early debounced pre-resolve + `StreamUrlCache` + decoupled `PlayheadSnapshot` watch channel, provider-agnostic `egress`-backed disk LRU `ArtworkCache` + OkLab dynamic accent with `#5B7CFA` fallback, resumable/verifiable `DownloadManager`, atomic JSON backup/restore, 4 scoped `SnapshotHub` channels — 28 unit tests + 306-track benchmark); `vehicoule-playback-desktop` (runtime-loaded LGPL `libmpv 0.42` + hardened `vehicoule://` `mpv_stream_cb` over `EgressRangeStream` & allowlisted local files — 8 tests incl. live `libmpv 0.42`); `vehicoule-ffi` wired over `vehicoule-core` + `PlatformPlayerBridge` callback interface (UniFFI `0.33`, 4 tests, regenerated `vehicoule_ffi.kt`, Android `:app:testDebugUnitTest :app:assembleDebug` OK). OS media controls (`macOS Now Playing` / `MPRIS`) deferred to M2. |
-| **M2 — Desktop GPUI Music v1** | **Next** | Incremental visual slices (~300–600 LoC/PR, explicit visual sign-off per slice): **Plumbing** (`gpui-pre`, `cx.theme()` + surgical `AccentTokens`, Google Sans Flex, Tokio↔GPUI `ScopedStore`) → **Spatial Shell & Right Player** → **1–2 screens per PR** (Home/Library/Album, Explore, Downloads, Settings) → macOS Now Playing / MPRIS, LGPL `.app` packaging. |
-| **M3 — Android Jetpack Compose Music v1** | Pending | Neutral Expressive + curated M3E pass + **visual sign-off on 3 reference screens** → full Music v1 screens, Media3 `MediaSessionService`, SAF local import. |
-| **M4 — Video** | Pending | `libmpv` hardware surface (`gpui::surface` / `PaintNativeView`) on Desktop + Media3/`libass-android` on Android; Video plugins. |
-| **M5 — Books** | Pending | Readium on Android + Desktop EPUB/PDF/CBZ reader; Books plugins; "Read with music". |
+| **M2 — Desktop Music v1 (Expo Exact)** | **Next** | Incremental visual slices with explicit visual sign-off per slice: **Spatial Shell & Right Player** (pinned `../exact`, Rust `DataSource` wired to `vehicoule-core` + `vehicoule-plugins-host` + `libmpv 0.42`, native macOS 27 `.sidebar` frosted glass / `window-controls-overlay`, collapsible 300px↔64px Right Player) → **1–2 screens per PR** (Home/Library/Album, Explore, Downloads, Settings/Plugins + EN/FR `t()`) → macOS Now Playing / MPRIS, LGPL `.app` packaging. |
+| **M3 — Android Music v1** | Pending | Unified Expo Exact Android (M3 `RenderNode` + native Media3 `VehicouleDataSource` module) or Jetpack Compose fallback if Exact M3 coverage proves insufficient → full Music v1 screens, Media3 `MediaSessionService`, SAF local import. |
+| **M4 — Video** | Pending | `libmpv` native `NSView`/Metal or `exact-gpu` `Surface` on Desktop + Media3/`libass-android` on Android; Video plugins. |
+| **M5 — Books** | Pending | Readium on Android + Desktop EPUB/PDF/CBZ reader (`@exact/reading`); Books plugins; "Read with music". |
