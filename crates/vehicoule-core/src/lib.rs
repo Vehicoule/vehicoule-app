@@ -23,7 +23,7 @@ pub use catalog::{CatalogService, UnifiedSearchResults};
 pub use db::{BackupDocument, BackupImportStats, LibraryStore};
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;
-pub use gateway::{BoxFuture, ProviderDescriptor, ProviderGateway};
+pub use gateway::{BoxFuture, OfflineProviderGateway, ProviderDescriptor, ProviderGateway};
 pub use matcher::{
     AudioVerificationOutcome, MatchDecision, MatchOutcome, MatchTarget, ScoredCandidate,
     apply_audio_verification, rank_candidates,

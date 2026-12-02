@@ -7,7 +7,10 @@ use std::sync::{Arc, LazyLock};
 use gpui_kit::{App, FontFeatures, SharedString};
 
 pub const GOOGLE_SANS_FLEX: &str = "Google Sans Flex";
+#[cfg(target_os = "macos")]
 pub const SYSTEM_SANS_FALLBACK: &str = ".SystemUIFont";
+#[cfg(not(target_os = "macos"))]
+pub const SYSTEM_SANS_FALLBACK: &str = "sans-serif";
 const FONT_FILE: &str = "GoogleSansFlex.ttf";
 
 /// Lookup cascade: `<exe_dir>/../Resources/fonts/` → `<CARGO_MANIFEST_DIR>/assets/fonts/`.
@@ -27,10 +30,14 @@ pub fn candidate_font_paths() -> Vec<PathBuf> {
 }
 
 /// Loads `GoogleSansFlex.ttf` via lookup cascade, falling back gracefully to system sans-serif.
-///
-/// On macOS, registers the variable TTF at process scope via CoreText rather than GPUI's
-/// `memory_source` so CoreText enumerates all named `wght` instances (`400/500/600/700`).
+/// On macOS, registers at CoreText process scope so all named `wght` instances (`400..700`) load.
 pub fn load_app_fonts(cx: &App) -> SharedString {
+    let has_family = |cx: &App| {
+        cx.text_system()
+            .all_font_names()
+            .iter()
+            .any(|n| n == GOOGLE_SANS_FLEX)
+    };
     for path in candidate_font_paths() {
         if !path.is_file() {
             continue;
@@ -38,17 +45,13 @@ pub fn load_app_fonts(cx: &App) -> SharedString {
         #[cfg(target_os = "macos")]
         {
             register_coretext_process_font(&path);
-            if cx
-                .text_system()
-                .all_font_names()
-                .iter()
-                .any(|name| name == GOOGLE_SANS_FLEX)
-            {
+            if has_family(cx) {
                 return SharedString::from(GOOGLE_SANS_FLEX);
             }
         }
         if let Ok(bytes) = std::fs::read(&path)
             && cx.text_system().add_fonts(vec![Cow::Owned(bytes)]).is_ok()
+            && has_family(cx)
         {
             return SharedString::from(GOOGLE_SANS_FLEX);
         }
@@ -71,24 +74,26 @@ fn register_coretext_process_font(path: &std::path::Path) {
 
     const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
 
+    // SAFETY: Standard Apple CoreFoundation C ABI symbols (`Boolean` = `u8`).
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFURLCreateFromFileSystemRepresentation(
             allocator: *const c_void,
             buffer: *const u8,
             buf_len: isize,
-            is_directory: bool,
+            is_directory: u8,
         ) -> *const c_void;
         fn CFRelease(cf: *const c_void);
     }
 
+    // SAFETY: Standard Apple CoreText C ABI symbol (`Boolean` = `u8`).
     #[link(name = "CoreText", kind = "framework")]
     unsafe extern "C" {
         fn CTFontManagerRegisterFontsForURL(
             font_url: *const c_void,
             scope: u32,
             error: *mut *const c_void,
-        ) -> bool;
+        ) -> u8;
     }
 
     let bytes = path.as_os_str().as_bytes();
@@ -98,7 +103,7 @@ fn register_coretext_process_font(path: &std::path::Path) {
             ptr::null(),
             bytes.as_ptr(),
             bytes.len() as isize,
-            false,
+            0,
         )
     };
     if url.is_null() {

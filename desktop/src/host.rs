@@ -3,32 +3,49 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, AppContext, AsyncApp, Context, Entity, Global, Task, WeakEntity};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{broadcast, watch};
 use vehicoule_core::{
-    ArtworkCache, BackendEvent, BoxFuture, CoordinatorConfig, CoreError, HomeSnapshot,
-    LibrarySnapshot, LibraryStore, PlaybackBackend, PlaybackCoordinator, PlaybackSource,
-    PlayerSnapshot, PlayheadSnapshot, ProviderDescriptor, ProviderGateway, QueueSnapshot,
-    SnapshotHub, contract as c,
+    ArtworkCache, BackendEvent, CoordinatorConfig, CoreError, HomeSnapshot, LibrarySnapshot,
+    LibraryStore, OfflineProviderGateway, PlaybackBackend, PlaybackCoordinator, PlaybackSource,
+    PlayerSnapshot, PlayheadSnapshot, QueueSnapshot, SnapshotHub,
 };
-use vehicoule_egress::{CallCancel, EgressClient, GrantToken};
 use vehicoule_playback_desktop::{MpvConfig, MpvPlaybackBackend};
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
-/// Desktop application host stored as a GPUI [`Global`] (`coordinator` drops before `runtime`).
+/// Desktop application host stored as a GPUI [`Global`].
+/// [`Drop`] shuts down `coordinator` before tearing down `runtime` so `libmpv` never
+/// tears down from a Tokio worker thread or against a closed runtime.
 pub struct DesktopHost {
-    _plugins: Arc<PluginRuntime>,
+    plugins: Arc<PluginRuntime>,
     library: LibraryStore,
     artwork: Arc<ArtworkCache>,
     snapshots: SnapshotHub,
-    coordinator: PlaybackCoordinator,
-    using_mpv: bool,
-    runtime: Runtime,
+    coordinator: Option<PlaybackCoordinator>,
+    runtime: Option<Runtime>,
 }
 
 impl Global for DesktopHost {}
+
+impl Drop for DesktopHost {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.as_ref()
+            && let Some(coord) = self.coordinator.as_ref()
+        {
+            let _ = rt.block_on(async {
+                tokio::time::timeout(Duration::from_millis(500), coord.shutdown()).await
+            });
+        }
+        // Drop coordinator (releasing `MpvPlaybackBackend`) while runtime is still alive.
+        drop(self.coordinator.take());
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_millis(250));
+        }
+    }
+}
 
 impl DesktopHost {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -63,35 +80,34 @@ impl DesktopHost {
             .enable_all()
             .build()
             .map_err(|e| CoreError::Io(format!("tokio runtime init failed: {e}")))?;
-        let (backend, using_mpv): (Arc<dyn PlaybackBackend>, bool) = if try_mpv {
-            MpvPlaybackBackend::new(runtime.handle().clone(), MpvConfig::default()).map_or_else(
-                |_| (Arc::new(NullBackend::new()) as _, false),
-                |m| (Arc::new(m) as _, true),
-            )
+        let backend: Arc<dyn PlaybackBackend> = if try_mpv {
+            match MpvPlaybackBackend::new(runtime.handle().clone(), MpvConfig::default()) {
+                Ok(mpv) => Arc::new(mpv),
+                Err(_) => Arc::new(NullBackend::new()),
+            }
         } else {
-            (Arc::new(NullBackend::new()), false)
+            Arc::new(NullBackend::new())
         };
         let artwork = Arc::new(ArtworkCache::new(artwork_dir, 64 * 1024 * 1024)?);
-        let _plugins = Arc::new(PluginRuntime::with_trust_dir(Limits::default(), trust_dir));
+        let plugins = Arc::new(PluginRuntime::with_trust_dir(Limits::default(), trust_dir));
         let snapshots = SnapshotHub::new();
         let coordinator = {
-            let _g = runtime.enter();
+            let _guard = runtime.enter();
             PlaybackCoordinator::spawn(
                 library.clone(),
-                Arc::new(OfflineGateway),
+                Arc::new(OfflineProviderGateway),
                 backend,
                 snapshots.clone(),
                 CoordinatorConfig::default(),
             )
         };
         Ok(Self {
-            _plugins,
+            plugins,
             library,
             artwork,
             snapshots,
-            coordinator,
-            using_mpv,
-            runtime,
+            coordinator: Some(coordinator),
+            runtime: Some(runtime),
         })
     }
 
@@ -101,19 +117,21 @@ impl DesktopHost {
     pub fn artwork(&self) -> &Arc<ArtworkCache> {
         &self.artwork
     }
+    pub fn plugins(&self) -> &Arc<PluginRuntime> {
+        &self.plugins
+    }
     pub fn snapshots(&self) -> &SnapshotHub {
         &self.snapshots
     }
     pub fn coordinator(&self) -> &PlaybackCoordinator {
-        &self.coordinator
-    }
-    pub fn using_mpv(&self) -> bool {
-        self.using_mpv
+        self.coordinator.as_ref().expect("host live until Drop")
     }
 
     /// Spawns a command on Tokio without ever blocking GPUI's foreground thread.
     pub fn spawn_command<F: Future<Output = ()> + Send + 'static>(&self, fut: F) {
-        self.runtime.spawn(fut);
+        if let Some(rt) = self.runtime.as_ref() {
+            rt.spawn(fut);
+        }
     }
 
     /// Creates the 5 leaf GPUI store entities bound to independent `watch` channels.
@@ -123,7 +141,7 @@ impl DesktopHost {
             library: cx.new(|cx| LibraryStoreView::new(self.snapshots.subscribe_library(), cx)),
             player: cx.new(|cx| PlayerStore::new(self.snapshots.subscribe_player(), cx)),
             queue: cx.new(|cx| QueueStore::new(self.snapshots.subscribe_queue(), cx)),
-            playhead: cx.new(|cx| PlayheadStore::new(self.coordinator.playhead_watch(), cx)),
+            playhead: cx.new(|cx| PlayheadStore::new(self.coordinator().playhead_watch(), cx)),
         }
     }
 }
@@ -153,6 +171,7 @@ impl<T: Clone + Send + Sync + 'static> ScopedStore<T> {
         });
         Self { snapshot, _task }
     }
+
     pub fn snapshot(&self) -> &T {
         &self.snapshot
     }
@@ -194,6 +213,7 @@ struct NullBackend {
     events: broadcast::Sender<BackendEvent>,
     playhead: watch::Sender<PlayheadSnapshot>,
 }
+
 impl NullBackend {
     fn new() -> Self {
         Self {
@@ -202,6 +222,7 @@ impl NullBackend {
         }
     }
 }
+
 impl PlaybackBackend for NullBackend {
     fn load(&self, _: PlaybackSource) -> Result<(), CoreError> {
         Ok(())
@@ -217,9 +238,7 @@ impl PlaybackBackend for NullBackend {
         Ok(())
     }
     fn seek(&self, ms: u64) -> Result<(), CoreError> {
-        let mut next = *self.playhead.borrow();
-        next.position_ms = ms;
-        self.playhead.send_replace(next);
+        self.playhead.send_modify(|p| p.position_ms = ms);
         Ok(())
     }
     fn set_volume(&self, _: f32) -> Result<(), CoreError> {
@@ -230,33 +249,5 @@ impl PlaybackBackend for NullBackend {
     }
     fn playhead_watch(&self) -> watch::Receiver<PlayheadSnapshot> {
         self.playhead.subscribe()
-    }
-}
-
-struct OfflineGateway;
-macro_rules! offline_rpc {
-    ($($f:ident($i:ty) -> $o:ty;)*) => {$(
-        fn $f<'a>(&'a self, _: &'a str, _: $i, _: CallCancel) -> BoxFuture<'a, Result<$o, CoreError>> {
-            Box::pin(async { Err(CoreError::NoActiveProvider) })
-        }
-    )*};
-}
-impl ProviderGateway for OfflineGateway {
-    fn active_providers(&self) -> Vec<ProviderDescriptor> {
-        Vec::new()
-    }
-    offline_rpc! {
-        search(c::SearchInput) -> c::SearchOutput;
-        catalog_home(c::CatalogHomeInput) -> c::CatalogHomeOutput;
-        catalog_album(c::CatalogAlbumInput) -> c::CatalogAlbumOutput;
-        catalog_artist(c::CatalogArtistInput) -> c::CatalogArtistOutput;
-        catalog_playlist(c::CatalogPlaylistInput) -> c::CatalogPlaylistOutput;
-        candidates(c::CandidatesInput) -> c::CandidatesOutput;
-        resolve(c::ResolveInput) -> c::ResolveOutput;
-        lyrics(c::LyricsInput) -> c::LyricsOutput;
-        lyrics_search(c::LyricsSearchInput) -> c::LyricsSearchOutput;
-    }
-    fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
-        None
     }
 }

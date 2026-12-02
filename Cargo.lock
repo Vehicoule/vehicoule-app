@@ -8206,7 +8206,6 @@ dependencies = [
  "gpui-kit",
  "tokio",
  "vehicoule-core",
- "vehicoule-egress",
  "vehicoule-playback-desktop",
  "vehicoule-plugins-host",
 ]

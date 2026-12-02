@@ -12,9 +12,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            let mode = ThemeMode::System.resolve(cx.window_appearance());
             let tokens = ThemeTokens::new(
-                mode,
+                ThemeMode::System,
+                cx.window_appearance(),
                 ContrastMode::Standard,
                 load_app_fonts(cx),
                 AccentSeed::brand_fallback(),

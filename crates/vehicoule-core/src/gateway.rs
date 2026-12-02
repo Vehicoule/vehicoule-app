@@ -110,3 +110,37 @@ pub trait ProviderGateway: Send + Sync {
 
     fn egress_for(&self, plugin_id: &str) -> Option<(EgressClient, GrantToken)>;
 }
+
+/// Fail-closed [`ProviderGateway`] with zero active remote plugins (offline / pre-plugin boot).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OfflineProviderGateway;
+
+macro_rules! offline_gateway_methods {
+    ($($name:ident($in:ty) -> $out:ty;)*) => {$(
+        fn $name<'a>(&'a self, _: &'a str, _: $in, _: CallCancel) -> BoxFuture<'a, Result<$out, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+    )*};
+}
+
+impl ProviderGateway for OfflineProviderGateway {
+    fn active_providers(&self) -> Vec<ProviderDescriptor> {
+        Vec::new()
+    }
+
+    offline_gateway_methods! {
+        search(SearchInput) -> SearchOutput;
+        catalog_home(CatalogHomeInput) -> CatalogHomeOutput;
+        catalog_album(CatalogAlbumInput) -> CatalogAlbumOutput;
+        catalog_artist(CatalogArtistInput) -> CatalogArtistOutput;
+        catalog_playlist(CatalogPlaylistInput) -> CatalogPlaylistOutput;
+        candidates(CandidatesInput) -> CandidatesOutput;
+        resolve(ResolveInput) -> ResolveOutput;
+        lyrics(LyricsInput) -> LyricsOutput;
+        lyrics_search(LyricsSearchInput) -> LyricsSearchOutput;
+    }
+
+    fn egress_for(&self, _plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
+        None
+    }
+}

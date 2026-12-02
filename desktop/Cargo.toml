@@ -8,7 +8,6 @@ license.workspace = true
 gpui-kit.workspace = true
 tokio.workspace = true
 vehicoule-core.workspace = true
-vehicoule-egress.workspace = true
 vehicoule-playback-desktop.workspace = true
 vehicoule-plugins-host.workspace = true
 

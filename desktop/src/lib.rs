@@ -9,10 +9,9 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, Styled,
     Subscription, Window, WindowControlArea, div, px,
 };
-use vehicoule_core::AccentSeed;
 
 use crate::fonts::tabular_numerals;
-use crate::theme::{ThemeMode, ThemeTokens};
+use crate::theme::ThemeTokens;
 
 /// Minimal diagnostic boot view proving native macOS blur, traffic-light drag strip,
 /// Google Sans Flex variable weights (`400/500/600/700`), and `tnum` numerals.
@@ -23,16 +22,7 @@ pub struct BootProofView {
 impl BootProofView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _appearance_sub = cx.observe_window_appearance(window, |_, window, cx| {
-            let cur = cx.global::<ThemeTokens>().clone();
-            let resolved = ThemeMode::System.resolve(window.appearance());
-            if resolved != cur.mode {
-                ThemeTokens::new(
-                    resolved,
-                    cur.contrast,
-                    cur.font_family,
-                    AccentSeed::brand_fallback(),
-                )
-                .apply_neutral_theme(cx);
+            if ThemeTokens::sync_appearance(window.appearance(), cx) {
                 cx.notify();
             }
         });

@@ -1,21 +1,32 @@
-//! Headless GPUI plumbing test verifying scoped store isolation and neutral theming.
+//! Headless GPUI plumbing tests verifying scoped store isolation and neutral theming.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::Theme;
 use gpui_kit::{
     AppContext, Bounds, Context, Entity, IntoElement, ParentElement, Render, StyleRefinement,
-    Styled, Subscription, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+    Styled, Subscription, TestAppContext, Window, WindowAppearance, WindowBounds, WindowOptions,
+    div, px, size,
 };
 use vehicoule_core::{AccentSeed, HomeSnapshot, PlayheadSnapshot};
 use vehicoule_desktop::fonts::load_app_fonts;
 use vehicoule_desktop::host::{DesktopHost, ScopedStore};
 use vehicoule_desktop::theme::{ContrastMode, ThemeMode, ThemeTokens};
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 struct TempDir(PathBuf);
+impl TempDir {
+    fn new() -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vehicoule-gpui-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -52,13 +63,7 @@ impl Render for SplitRoot {
 #[gpui_kit::test]
 fn playhead_updates_do_not_rerender_sibling_home_view(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let temp = TempDir(
-        std::env::temp_dir().join(format!("vehicoule-gpui-{}-{nanos}", std::process::id())),
-    );
-    std::fs::create_dir_all(&temp.0).unwrap();
+    let temp = TempDir::new();
     cx.update(gpui_kit::init);
 
     let (home_renders, home_notifies, playhead_renders) = (
@@ -68,19 +73,24 @@ fn playhead_updates_do_not_rerender_sibling_home_view(cx: &mut TestAppContext) {
     );
 
     let (handle, stores, _obs) = cx.update(|cx| {
-        let mut tokens = ThemeTokens::new(
-            ThemeMode::Dark,
+        let tokens = ThemeTokens::new(
+            ThemeMode::System,
+            WindowAppearance::Dark,
             ContrastMode::Standard,
             load_app_fonts(cx),
             AccentSeed::brand_fallback(),
         );
         tokens.apply_neutral_theme(cx);
         let neutral_primary = Theme::global(cx).colors.primary;
-        tokens.set_accent(AccentSeed {
+        let custom = AccentSeed {
             rgb: [0xE0, 0x4F, 0x3A],
             is_fallback: false,
-        });
+        };
+        cx.global_mut::<ThemeTokens>().set_accent(custom);
         assert_eq!(Theme::global(cx).colors.primary, neutral_primary);
+        assert!(ThemeTokens::sync_appearance(WindowAppearance::Light, cx));
+        assert_eq!(cx.global::<ThemeTokens>().mode, ThemeMode::Light);
+        assert_eq!(cx.global::<ThemeTokens>().accent_seed, custom);
 
         let host = DesktopHost::open_headless(&temp.0).unwrap();
         let stores = host.create_stores(cx);
