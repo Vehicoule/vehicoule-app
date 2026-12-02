@@ -6,14 +6,14 @@ Vehicoule uses a **Neutral Expressive** visual identity (inspired by modern Goog
 
 - **Typography**: **Google Sans Flex** on both platforms, with a small, crisp scale (Display / Title / Section / Body / Label / Caption), proper optical sizing, and tabular numerals (`tnum`) for durations and timestamps.
 - **Neutral Expressive Color & Dynamic Accent**:
-  - **Calm, near-neutral surfaces** (dark, light, and pure black OLED) with minimal surface chroma so content never looks muddy and feels at home on macOS, Windows, Linux, and Android alike.
-  - **Surgical dynamic accent** computed once in `vehicoule-core` (OkLab on a downscaled thumbnail, falling back to the Vehicoule brand seed on low-chroma art; Android also supports Wallpaper / fixed Brand seed). Accent lives in a subtle atmospheric halo (Player / Album header), primary Play/Pause, active nav indicator, and progress bar — never painting whole backgrounds.
+  - **Calm, near-neutral surfaces** (dark, light, and pure black OLED) with minimal surface chroma so content never looks muddy and feels at home on macOS, Windows, Linux, and Android alike. Never wash dark Album or Queue lists in muddy colored gradients.
+  - **Surgical dynamic accent** computed once in `vehicoule-core` (OkLab on a downscaled thumbnail, falling back to the Vehicoule brand seed on low-chroma art; Android also supports Wallpaper / fixed Brand seed). Accent lives strictly in primary Play/Pause, progress bar/ring, subtle active indicator, and a tightly restrained header glow — never painting whole backgrounds, universe switchers, or generic controls.
   - Modes: System / Light / Dark / Black (OLED). Contrast: Standard / High (WCAG AA 4.5:1 text, 3:1 icons).
 - **Floating Chrome & Surface/Blur Tokens**:
   - Define 3 semantic surface tokens (`chrome`, `floating`, `scrim`) with consistent opacity, hairline `1px` border, and optional blur radius, plus a clean opaque/high-contrast fallback on every platform:
-    - **Desktop (GPUI)**: shared semi-translucent `floating`/`chrome` tokens for Windows & Linux; evaluate native `WindowBackgroundAppearance::Blurred` vs. custom neutral translucent surfaces on macOS during M2 visual sign-off.
+    - **Desktop (GPUI)**: native `WindowBackgroundAppearance::Blurred` as the macOS window backdrop, with shared semi-translucent `floating`/`chrome` tokens on Windows & Linux and opaque fallback in Black OLED / High Contrast.
     - **Android (Compose)**: native progressive `Modifier.blur(BlurRadiusSpec.verticalGradient(...))` for soft list-edge fades and artwork halos; backdrop glass blur (e.g. `Haze`) on floating dock/bars with clean fallback for API < 31 and High Contrast / reduced transparency.
-  - Never put unreadable text or clutter directly over content artwork; keep imagery sharp and clean.
+  - Never put unreadable text or clutter directly over content artwork; keep imagery sharp and clean. No SaaS promo banners (e.g., full-width pastel-gradient "Your pick" hero cards) and no heavy dashboard-style progress cards.
 - **Artwork Shapes (Semantic)**:
   - Albums: rounded square (`radius 12–16`).
   - Artists: circle.
@@ -30,13 +30,20 @@ Vehicoule uses a **Neutral Expressive** visual identity (inspired by modern Goog
 - Avoid stacking competing custom primitives alongside M3 components; one implementation per concept.
 
 ### Desktop — GPUI (Custom Neutral Expressive Tokens)
-- Custom lightweight `ThemeTokens` struct mirroring the exact semantic surface, blur/translucency, accent, spacing, radius, and typography roles above — **no mobile bloat**.
-- Native integrated titlebar (`TitlebarOptions`, native traffic lights on macOS), crisp desktop density, clear hover states, right-click context menus, first-class keyboard shortcuts (`⌘F`, space, arrows, `⌘,`).
-- Fluid 3-zone layout (compact rail/sidebar · main canvas · floating player bar + expandable queue & lyrics drawer).
+- Custom lightweight `ThemeTokens` struct mirroring the exact semantic surface, blur/translucency, accent, spacing, radius, and typography roles above — **no mobile bloat**. Keep `gpui_kit::component::Theme` strictly neutral (updated only on theme/contrast mode changes) and apply dynamic OkLab accent only through explicit surgical tokens.
+- **Unified backdrop + full-height floating containers**:
+  - The blurred window backdrop carries the borderless left sidebar (`~196 px` expanded ↔ `~56–60 px` icon rail; traffic lights + drag region at top-left, neutral `Music ▾` universe dropdown, `Home / Explore / Library`, optional collapsible `Playlists`, bottom-anchored `Downloads` and `Settings`).
+  - **No separate full-width top titlebar strip above the containers**: both floating containers (`radius 16`, uniform `8–10 px` outer window margin, `1px` subtle hairline border) span the full window height. Empty regions in the top `44 px` of the sidebar, center header, and right panel act as native window drag areas (`WindowControlArea::Drag`).
+  - **Center workspace container**: sticky top header inside the container holds `← →` navigation + unified search (`⌘F`). Library overview uses compact 2×2 shortcut tiles (*Liked tracks*, *Offline & local*, *Top 50*, *History*), *Playlists* (`+` create), *Albums*, and *Artists*.
+  - **Right full-height collapsible Player container** (zero bottom player bar, zero cramped titlebar mini-pill, zero duplicate panel toggle icons):
+    - **Expanded (`~300–320 px`)**: `Player | Queue | Lyrics` tabs + focus expand (`⤢`) + collapse (`>`), with balanced vertical rhythm.
+    - **Collapsed (`~64 px` vertical Player rail)**: expand (`<`), mini artwork with progress ring, vertical title/artist, compact `Prev / Play / Next`, Like, Lyrics, and Volume button with vertical popover slider — keeping 100% of playback controls 1 click away.
+    - **Hidden (`0 px`)**: optional when idle, on narrow windows (`< 840 px`), or in Video (M4) / Books (M5).
+- Crisp desktop density, clear hover states, right-click context menus, first-class keyboard shortcuts (`⌘F`, space, arrows, `⌘,`).
 
 ## 3. Craft & Discipline Rules
 
-1. **Visual sign-off gate**: build the token layer + 3 reference screens (**Home**, **Album Detail**, **Player**) and validate them visually with the user before building other screens.
+1. **Incremental visual sign-off**: build UI in small slices (**Plumbing** → **Shell & Player** → **1–2 screens at a time**, ~300–600 LoC per PR) and get explicit visual sign-off on each slice before starting the next. Never generate procedural fake-artwork circles/shapes; preview with real local media or signed plugin data.
 2. **No duplicated screens**: Explore and Library reuse the exact same Album / Artist / Playlist detail view.
 3. **Destructive actions**: reversible actions offer Undo; irreversible actions require confirmation; never silently wipe user data.
 4. **States**: every screen handles loading (skeletons), empty, offline, and error states with one shared component per state.
