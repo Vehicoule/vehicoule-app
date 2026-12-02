@@ -221,6 +221,13 @@ impl ResourceIdentity {
     }
 }
 
+struct RedirectRequest {
+    url: Url,
+    method: Method,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
 /// Single HTTP/1.1 policy-enforcing egress client.
 #[derive(Clone)]
 pub struct EgressClient {
@@ -294,22 +301,16 @@ impl EgressClient {
         grant: &GrantToken,
         cancel: &CallCancel,
     ) -> Result<EgressResponse, EgressError> {
-        let mut current_url = self.validate_hop_url(&req.url)?;
-        let mut method = req.method;
-        let mut headers = validate_request_headers(&req.headers)?;
-        let mut body = req.body;
+        let mut redirect_req = RedirectRequest {
+            url: self.validate_hop_url(&req.url)?,
+            method: req.method,
+            headers: validate_request_headers(&req.headers)?,
+            body: req.body,
+        };
         let deadline = Instant::now() + req.timeout;
 
         let (resp, final_url) = self
-            .send_with_redirects(
-                &mut current_url,
-                &mut method,
-                &mut headers,
-                &mut body,
-                deadline,
-                grant,
-                cancel,
-            )
+            .send_with_redirects(&mut redirect_req, deadline, grant, cancel)
             .await?;
 
         let status = resp.status().as_u16();
@@ -346,22 +347,16 @@ impl EgressClient {
         grant: GrantToken,
         cancel: CallCancel,
     ) -> Result<EgressRangeStream, EgressError> {
-        let mut current_url = self.validate_hop_url(url)?;
-        let mut method = Method::GET;
-        let mut headers = vec![("range".to_string(), format!("bytes={offset}-"))];
-        let mut body = Vec::new();
+        let mut redirect_req = RedirectRequest {
+            url: self.validate_hop_url(url)?,
+            method: Method::GET,
+            headers: vec![("range".to_string(), format!("bytes={offset}-"))],
+            body: Vec::new(),
+        };
         let deadline = Instant::now() + timeout;
 
         let (resp, final_url) = self
-            .send_with_redirects(
-                &mut current_url,
-                &mut method,
-                &mut headers,
-                &mut body,
-                deadline,
-                &grant,
-                &cancel,
-            )
+            .send_with_redirects(&mut redirect_req, deadline, &grant, &cancel)
             .await?;
 
         let status = resp.status().as_u16();
@@ -396,13 +391,9 @@ impl EgressClient {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_with_redirects(
         &self,
-        current_url: &mut Url,
-        method: &mut Method,
-        headers: &mut Vec<(String, String)>,
-        body: &mut Vec<u8>,
+        req: &mut RedirectRequest,
         deadline: Instant,
         grant: &GrantToken,
         cancel: &CallCancel,
@@ -418,8 +409,8 @@ impl EgressClient {
                 .checked_duration_since(Instant::now())
                 .ok_or(EgressError::DeadlineExceeded)?;
 
-            let mut builder = self.http.request(method.clone(), current_url.clone());
-            for (k, v) in headers.iter() {
+            let mut builder = self.http.request(req.method.clone(), req.url.clone());
+            for (k, v) in &req.headers {
                 let hn = HeaderName::from_bytes(k.as_bytes())
                     .map_err(|_| EgressError::PolicyDenied(format!("invalid header name: {k}")))?;
                 let hv = HeaderValue::from_str(v).map_err(|_| {
@@ -427,8 +418,8 @@ impl EgressClient {
                 })?;
                 builder = builder.header(hn, hv);
             }
-            if !body.is_empty() {
-                builder = builder.body(body.clone());
+            if !req.body.is_empty() {
+                builder = builder.body(req.body.clone());
             }
 
             let send_fut = builder.send();
@@ -457,35 +448,36 @@ impl EgressClient {
                     .ok_or_else(|| {
                         EgressError::PolicyDenied("redirect missing Location header".into())
                     })?;
-                let next_url = current_url
+                let next_url = req
+                    .url
                     .join(loc)
                     .map_err(|e| EgressError::PolicyDenied(format!("invalid redirect url: {e}")))?;
                 let next_url = self.validate_hop_url(next_url.as_str())?;
-                let cross_origin = !same_origin(current_url, &next_url);
+                let cross_origin = !same_origin(&req.url, &next_url);
 
                 // Refuse cross-origin 307/308 body replay (`docs/PLAN.md` §4 / `CONTRACT.md` §2).
-                if cross_origin && matches!(status, 307 | 308) && !body.is_empty() {
+                if cross_origin && matches!(status, 307 | 308) && !req.body.is_empty() {
                     return Err(EgressError::PolicyDenied(
                         "cross-origin 307/308 body replay refused".into(),
                     ));
                 }
                 if cross_origin {
-                    strip_cross_origin_headers(headers);
+                    strip_cross_origin_headers(&mut req.headers);
                 }
                 if status == 303
                     || (matches!(status, 301 | 302)
-                        && *method != Method::GET
-                        && *method != Method::HEAD)
+                        && req.method != Method::GET
+                        && req.method != Method::HEAD)
                 {
-                    *method = Method::GET;
-                    body.clear();
-                    headers.retain(|(k, _)| k != "content-type");
+                    req.method = Method::GET;
+                    req.body.clear();
+                    req.headers.retain(|(k, _)| k != "content-type");
                 }
-                *current_url = next_url;
+                req.url = next_url;
                 continue;
             }
 
-            return Ok((resp, current_url.clone()));
+            return Ok((resp, req.url.clone()));
         }
         Err(EgressError::TooManyRedirects)
     }

@@ -679,6 +679,7 @@ mod tests {
         // Server accepts the Range request, sends headers, then stalls before sending body bytes.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
@@ -686,6 +687,7 @@ mod tests {
                 let _ = sock.read(&mut req_buf).await;
                 let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-99/100\r\nContent-Length: 100\r\n\r\n";
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = stalled_tx.send(());
                 let _ = release_rx.await;
             }
         });
@@ -727,8 +729,15 @@ mod tests {
         .await
         .unwrap();
 
+        tokio::time::timeout(Duration::from_secs(2), stalled_rx)
+            .await
+            .expect("mock server must stall after sending headers")
+            .unwrap();
+
+        let (read_entered_tx, read_entered_rx) = tokio::sync::oneshot::channel::<()>();
         let read_task = tokio::task::spawn_blocking(move || {
             let mut out = [0x77u8; 16];
+            let _ = read_entered_tx.send(());
             // SAFETY: Valid cookie and writable buffer.
             let n = unsafe {
                 read_fn(
@@ -740,7 +749,29 @@ mod tests {
             (n, out)
         });
 
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(Duration::from_secs(2), read_entered_rx)
+            .await
+            .expect("blocking reader task must start")
+            .unwrap();
+        // Wait until `mpv_read_cb` has acquired the stream mutex and entered the blocked read.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // SAFETY: `cookie_addr` points to a live `StreamCookie` until `close_fn` below.
+                let locked_by_reader = matches!(
+                    unsafe { &*(cookie_addr as *const StreamCookie) }
+                        .stream
+                        .try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                );
+                if locked_by_reader {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read_cb must acquire stream lock and block on stalled body");
+
         // Invoke cancel_fn from another thread while read_cb is blocked on network I/O.
         // SAFETY: `cancel_fn` is lock-free and safe to call concurrently with `read_fn`.
         unsafe { cancel_fn(cookie_addr as *mut c_void) };
