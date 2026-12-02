@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,6 +16,7 @@ use crate::model::{DownloadRecord, DownloadStatus, MediaId};
 
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+const CORRUPTED_FINAL_FILE_ERROR_CODE: &str = "corrupted_final_file";
 
 /// Input parameters for starting or resuming a download.
 #[derive(Debug, Clone)]
@@ -60,11 +61,206 @@ impl DownloadManager {
     pub fn new(store: LibraryStore, downloads_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
         let dir = downloads_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
-        Ok(Self {
+        let manager = Self {
             store,
             downloads_dir: dir,
             active: Mutex::new(HashMap::new()),
-        })
+        };
+        manager.recover_interrupted_finalizations()?;
+        Ok(manager)
+    }
+
+    /// Scans incomplete download records and recovers any whose `.part` file was already atomically
+    /// renamed to its final path before a crash/kill prevented committing `Completed` to SQLite.
+    ///
+    /// Integrity is verified before promoting a record to [`DownloadStatus::Completed`]; truncated,
+    /// corrupted, symlinked, or untrusted final files are removed and marked [`DownloadStatus::Failed`].
+    /// Calling this method repeatedly is idempotent. Returns the number of recovered downloads.
+    pub fn recover_interrupted_finalizations(&self) -> Result<usize, CoreError> {
+        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
+        let records = self.store.list_incomplete_downloads()?;
+        let mut recovered = 0usize;
+        for record in &records {
+            if self.is_active(&record.id) {
+                continue;
+            }
+            if self.try_recover_record(record, &canonical_dir)?.is_some() {
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
+    fn recover_interrupted_for_media(
+        &self,
+        media_id: &MediaId,
+        owned_download_id: Option<&str>,
+    ) -> Result<Option<DownloadRecord>, CoreError> {
+        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
+        let records = self.store.downloads_for_media(media_id)?;
+        let mut recovered_owned = None;
+        for record in &records {
+            if Some(record.id.as_str()) != owned_download_id && self.is_active(&record.id) {
+                continue;
+            }
+            if let Some(updated) = self.try_recover_record(record, &canonical_dir)?
+                && Some(updated.id.as_str()) == owned_download_id
+            {
+                recovered_owned = Some(updated);
+            }
+        }
+        Ok(recovered_owned)
+    }
+
+    fn is_active(&self, download_id: &str) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.contains_key(download_id)
+    }
+
+    fn validated_paths_in_dir(
+        &self,
+        canonical_dir: &Path,
+        raw_local_path: &str,
+    ) -> Option<(PathBuf, PathBuf)> {
+        if raw_local_path.is_empty()
+            || raw_local_path.ends_with('/')
+            || raw_local_path.ends_with('\\')
+            || raw_local_path.ends_with("/.")
+            || raw_local_path.ends_with("\\.")
+            || raw_local_path.ends_with("/..")
+            || raw_local_path.ends_with("\\..")
+        {
+            return None;
+        }
+        let raw = Path::new(raw_local_path);
+        let Component::Normal(file_name) = raw.components().next_back()? else {
+            return None;
+        };
+        if raw.file_name() != Some(file_name) {
+            return None;
+        }
+        let parent = raw.parent()?;
+        let parent_matches = if parent == self.downloads_dir || parent == canonical_dir {
+            true
+        } else if parent
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            false
+        } else {
+            std::fs::canonicalize(parent).ok().as_deref() == Some(canonical_dir)
+        };
+        if !parent_matches {
+            return None;
+        }
+
+        let final_path = canonical_dir.join(file_name);
+        let mut part_name = file_name.to_os_string();
+        part_name.push(".part");
+        let part_path = canonical_dir.join(part_name);
+        Some((final_path, part_path))
+    }
+
+    fn try_recover_record(
+        &self,
+        record: &DownloadRecord,
+        canonical_dir: &Path,
+    ) -> Result<Option<DownloadRecord>, CoreError> {
+        if matches!(
+            record.status,
+            DownloadStatus::Completed | DownloadStatus::Cancelled
+        ) {
+            return Ok(None);
+        }
+
+        let Some((final_path, part_path)) =
+            self.validated_paths_in_dir(canonical_dir, &record.local_path)
+        else {
+            return Ok(None);
+        };
+
+        // If `.part` still exists, the atomic rename has not completed.
+        match std::fs::symlink_metadata(&part_path) {
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(CoreError::from(err)),
+        }
+
+        // Inspect `final_path` via `symlink_metadata` so symlinks are never followed.
+        let meta = match std::fs::symlink_metadata(&final_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(CoreError::from(err)),
+        };
+
+        if !meta.file_type().is_file() {
+            if meta.file_type().is_symlink() {
+                let _ = std::fs::remove_file(&final_path);
+            }
+            self.mark_corrupted_final(record)?;
+            return Ok(None);
+        }
+
+        let len = meta.len();
+        let size_ok = if len == 0 {
+            false
+        } else if let Some(expected) = record.total_bytes {
+            len == expected
+        } else if record.downloaded_bytes > 0 {
+            len == record.downloaded_bytes
+        } else {
+            record.sha256.is_some()
+        };
+
+        if !size_ok {
+            let _ = std::fs::remove_file(&final_path);
+            self.mark_corrupted_final(record)?;
+            return Ok(None);
+        }
+
+        let (computed_sha, streamed_len) = match sha256_file_streaming(&final_path) {
+            Ok(pair) => pair,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(err) => return Err(CoreError::from(err)),
+        };
+
+        let hash_ok = match &record.sha256 {
+            Some(expected_sha) => computed_sha.eq_ignore_ascii_case(expected_sha),
+            None => true,
+        };
+
+        if streamed_len != len || !hash_ok {
+            let _ = std::fs::remove_file(&final_path);
+            self.mark_corrupted_final(record)?;
+            return Ok(None);
+        }
+
+        let mut updated = record.clone();
+        updated.status = DownloadStatus::Completed;
+        updated.downloaded_bytes = len;
+        updated.sha256 = Some(computed_sha);
+        updated.error_code = None;
+        updated.updated_at_ms = now_epoch_ms();
+        self.store.upsert_download(&updated)?;
+        Ok(Some(updated))
+    }
+
+    fn mark_corrupted_final(&self, record: &DownloadRecord) -> Result<(), CoreError> {
+        let mut failed = record.clone();
+        failed.status = DownloadStatus::Failed;
+        failed.error_code = Some(CORRUPTED_FINAL_FILE_ERROR_CODE.to_string());
+        failed.downloaded_bytes = 0;
+        failed.sha256 = None;
+        failed.updated_at_ms = now_epoch_ms();
+        self.store.upsert_download(&failed)?;
+        Ok(())
     }
 
     pub(crate) fn paths_for(&self, download_id: &str, file_name: &str) -> (PathBuf, PathBuf) {
@@ -130,6 +326,13 @@ impl DownloadManager {
             active: &self.active,
             download_id: params.download_id.clone(),
         };
+
+        if let Some(recovered) =
+            self.recover_interrupted_for_media(&params.media_id, Some(&params.download_id))?
+            && Path::new(&recovered.local_path).file_name() == final_path.file_name()
+        {
+            return Ok(recovered);
+        }
 
         self.run_download(&params, &final_path, &part_path, egress, grant, cancel)
             .await
@@ -273,10 +476,18 @@ impl DownloadManager {
             return Err(self.record_egress_failure(&mut record, part_path, EgressError::Cancelled));
         }
 
+        // Persist integrity metadata before atomic rename so a crash between `rename` and the
+        // `Completed` commit can be verified and recovered offline without re-downloading.
+        let digest = hex::encode(hasher.finalize());
+        record.sha256 = Some(digest);
+        record.updated_at_ms = now_epoch_ms();
+        self.store.upsert_download(&record)?;
+
         if let Err(io_err) = std::fs::rename(part_path, final_path) {
             return Err(self.record_io_failure(&mut record, part_path, io_err));
         }
-        record.sha256 = Some(hex::encode(hasher.finalize()));
+        let _ = File::open(&self.downloads_dir).and_then(|dir| dir.sync_all());
+
         record.status = DownloadStatus::Completed;
         record.error_code = None;
         record.updated_at_ms = now_epoch_ms();
@@ -325,6 +536,7 @@ impl DownloadManager {
         if delete_part {
             let _ = std::fs::remove_file(part_path);
             record.downloaded_bytes = 0;
+            record.sha256 = None;
         }
         record.status = status;
         record.error_code = Some(code.to_string());
@@ -341,12 +553,35 @@ impl DownloadManager {
     ) -> CoreError {
         let _ = std::fs::remove_file(part_path);
         record.downloaded_bytes = 0;
+        record.sha256 = None;
         record.status = DownloadStatus::Failed;
         record.error_code = Some("io_error".to_string());
         record.updated_at_ms = now_epoch_ms();
         let _ = self.store.upsert_download(record);
         CoreError::from(io_err)
     }
+}
+
+fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut file = File::open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "target is not a regular file",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_read = total_read.saturating_add(n as u64);
+    }
+    Ok((hex::encode(hasher.finalize()), total_read))
 }
 
 fn open_part_and_hash_prefix(
@@ -898,5 +1133,649 @@ mod tests {
         let expected_sha = hex::encode(Sha256::digest(&payload));
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
+    }
+
+    struct OfflineEmptyGateway;
+
+    impl crate::gateway::ProviderGateway for OfflineEmptyGateway {
+        fn active_providers(&self) -> Vec<crate::gateway::ProviderDescriptor> {
+            Vec::new()
+        }
+
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::SearchInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::SearchOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_home<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogHomeInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogHomeOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogAlbumInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogAlbumOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogArtistInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogArtistOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<
+            'a,
+            Result<vehicoule_contract::CatalogPlaylistOutput, CoreError>,
+        > {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn candidates<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CandidatesInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CandidatesOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::ResolveInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::ResolveOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::LyricsInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::LyricsOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::LyricsSearchInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::LyricsSearchOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+            None
+        }
+    }
+
+    struct OfflineRecordingBackend {
+        loaded_local_files: Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
+        events_tx: tokio::sync::broadcast::Sender<crate::playback::BackendEvent>,
+        playhead_tx: tokio::sync::watch::Sender<crate::playback::PlayheadSnapshot>,
+    }
+
+    impl OfflineRecordingBackend {
+        fn new() -> Self {
+            let (events_tx, _) = tokio::sync::broadcast::channel(16);
+            let (playhead_tx, _) =
+                tokio::sync::watch::channel(crate::playback::PlayheadSnapshot::default());
+            Self {
+                loaded_local_files: Mutex::new(Vec::new()),
+                events_tx,
+                playhead_tx,
+            }
+        }
+    }
+
+    impl crate::playback::PlaybackBackend for OfflineRecordingBackend {
+        fn load(&self, source: crate::playback::PlaybackSource) -> Result<(), CoreError> {
+            if let crate::playback::PlaybackSource::LocalFile { path, allowed_root } = source {
+                self.loaded_local_files
+                    .lock()
+                    .unwrap()
+                    .push((path, allowed_root));
+            }
+            let _ = self
+                .events_tx
+                .send(crate::playback::BackendEvent::StateChanged(
+                    crate::playback::PlaybackState::Playing,
+                ));
+            Ok(())
+        }
+
+        fn play(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn seek(&self, _position_ms: u64) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn set_volume(&self, _volume: f32) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn subscribe_events(
+            &self,
+        ) -> tokio::sync::broadcast::Receiver<crate::playback::BackendEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn playhead_watch(
+            &self,
+        ) -> tokio::sync::watch::Receiver<crate::playback::PlayheadSnapshot> {
+            self.playhead_tx.subscribe()
+        }
+    }
+
+    async fn wait_player_state<F>(
+        rx: &mut tokio::sync::watch::Receiver<crate::snapshots::PlayerSnapshot>,
+        mut pred: F,
+    ) -> crate::snapshots::PlayerSnapshot
+    where
+        F: FnMut(&crate::snapshots::PlayerSnapshot) -> bool,
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                {
+                    let cur = rx.borrow();
+                    if pred(&cur) {
+                        return cur.clone();
+                    }
+                }
+                rx.changed().await.expect("player watch channel open");
+            }
+        })
+        .await
+        .expect("timed out waiting for player snapshot")
+    }
+
+    #[tokio::test]
+    async fn crash_after_rename_recovers_on_reopen_and_plays_offline_without_providers() {
+        let root = TempDirGuard::new("vehicoule-dl-crash-recover");
+        let db_path = root.path().join("library.sqlite");
+        let downloads_dir = root.path().join("downloads");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+
+        let payload = b"CRASH-SAFE-FINALIZED-OFFLINE-OPUS-BYTES-0123456789".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        // Phase 1: simulate a process crash right after `rename(part_path, final_path)` while
+        // SQLite holds the pre-rename `Downloading` row with persisted `sha256` and byte count.
+        let (media_id, final_path) = {
+            let store = LibraryStore::open(&db_path).unwrap();
+            let media_id = insert_dummy_track(&store);
+            let mgr = DownloadManager::new(store.clone(), &downloads_dir).unwrap();
+            let (final_path, part_path) = mgr.paths_for("dl-crash-1", "album-track.opus");
+
+            std::fs::write(&part_path, &payload).unwrap();
+            store
+                .upsert_download(&DownloadRecord {
+                    id: "dl-crash-1".into(),
+                    media_id: media_id.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-crash-1".into(),
+                    source_url: "https://example.invalid/album-track.opus".into(),
+                    local_path: final_path.to_string_lossy().to_string(),
+                    total_bytes: Some(payload.len() as u64),
+                    downloaded_bytes: payload.len() as u64,
+                    etag: Some("\"etag-crash\"".into()),
+                    last_modified: None,
+                    sha256: Some(expected_sha.clone()),
+                    status: DownloadStatus::Downloading,
+                    error_code: None,
+                    updated_at_ms: 100,
+                })
+                .unwrap();
+
+            std::fs::rename(&part_path, &final_path).unwrap();
+            // Simulated crash before the `Completed` SQLite upsert.
+            assert!(!part_path.exists());
+            assert!(final_path.exists());
+            (media_id, final_path)
+        };
+
+        // Phase 2: reopen store & DownloadManager with zero network/providers.
+        let reopened_store = LibraryStore::open(&db_path).unwrap();
+        let _reopened_mgr = DownloadManager::new(reopened_store.clone(), &downloads_dir).unwrap();
+
+        let recovered = reopened_store.get_download("dl-crash-1").unwrap().unwrap();
+        assert_eq!(recovered.status, DownloadStatus::Completed);
+        assert_eq!(recovered.downloaded_bytes, payload.len() as u64);
+        assert_eq!(recovered.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(recovered.error_code, None);
+
+        // Phase 3: verify offline playback resolves and plays the recovered local file without any provider.
+        let item = reopened_store.get_media_item(&media_id).unwrap().unwrap();
+        let backend = Arc::new(OfflineRecordingBackend::new());
+        let hub = crate::snapshots::SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+        let coord = crate::playback::PlaybackCoordinator::spawn(
+            reopened_store,
+            Arc::new(OfflineEmptyGateway),
+            backend.clone(),
+            hub,
+            crate::playback::CoordinatorConfig {
+                allowed_local_roots: vec![downloads_dir.clone()],
+                ..crate::playback::CoordinatorConfig::default()
+            },
+        );
+
+        coord.set_queue(vec![item], 0).await.unwrap();
+        wait_player_state(&mut player_rx, |s| {
+            s.state == crate::playback::PlaybackState::Playing
+        })
+        .await;
+
+        let loaded = backend.loaded_local_files.lock().unwrap().clone();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].0, std::fs::canonicalize(&final_path).unwrap());
+        assert_eq!(loaded[0].1.as_deref(), Some(downloads_dir.as_path()));
+        coord.shutdown().await;
+    }
+
+    #[test]
+    fn legacy_m1_record_without_sha256_recovers_and_backfills_digest() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-legacy-m1");
+        std::fs::create_dir_all(dir.path()).unwrap();
+
+        let payload = b"LEGACY-M1-AUDIO-PAYLOAD-WITHOUT-PRE-PERSISTED-SHA".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+
+        let initial_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let (final_path, _part_path) = initial_mgr.paths_for("dl-legacy-1", "legacy.opus");
+        std::fs::write(&final_path, &payload).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-legacy-1".into(),
+                media_id: media_id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-legacy".into(),
+                source_url: "https://example.invalid/legacy.opus".into(),
+                local_path: final_path.to_string_lossy().to_string(),
+                total_bytes: Some(payload.len() as u64),
+                downloaded_bytes: 0,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 42,
+            })
+            .unwrap();
+
+        let _reopened = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let recovered = store.get_download("dl-legacy-1").unwrap().unwrap();
+        assert_eq!(recovered.status, DownloadStatus::Completed);
+        assert_eq!(recovered.downloaded_bytes, payload.len() as u64);
+        assert_eq!(recovered.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(recovered.error_code, None);
+        assert_eq!(
+            store
+                .completed_downloads_for_media(&media_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn recovery_is_idempotent_across_repeated_invocations() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-idempotent");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+
+        let payload = b"IDEMPOTENT-RECOVERY-PAYLOAD-BYTES".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let (final_path, _) = mgr.paths_for("dl-idem", "idem.opus");
+        std::fs::write(&final_path, &payload).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-idem".into(),
+                media_id,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-idem".into(),
+                source_url: "https://example.invalid/idem.opus".into(),
+                local_path: final_path.to_string_lossy().to_string(),
+                total_bytes: Some(payload.len() as u64),
+                downloaded_bytes: payload.len() as u64,
+                etag: None,
+                last_modified: None,
+                sha256: Some(expected_sha.clone()),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 10,
+            })
+            .unwrap();
+
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 1);
+        let after_first = store.get_download("dl-idem").unwrap().unwrap();
+        assert_eq!(after_first.status, DownloadStatus::Completed);
+        assert_eq!(after_first.sha256.as_deref(), Some(expected_sha.as_str()));
+
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+        let after_repeat = store.get_download("dl-idem").unwrap().unwrap();
+        assert_eq!(after_repeat, after_first);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn truncated_corrupted_and_untrusted_final_files_are_excluded_and_removed() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-dl-corrupted");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+
+        let valid_payload = b"EXPECTED-FULL-AUDIO-PAYLOAD-1234567890".to_vec();
+        let valid_sha = hex::encode(Sha256::digest(&valid_payload));
+
+        // 1. Truncated final file (`len < total_bytes`).
+        let media_trunc = insert_dummy_track(&store);
+        let (trunc_path, _) = mgr.paths_for("dl-trunc", "trunc.opus");
+        std::fs::write(&trunc_path, &valid_payload[..10]).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-trunc".into(),
+                media_id: media_trunc.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-trunc".into(),
+                source_url: "https://example.invalid/trunc.opus".into(),
+                local_path: trunc_path.to_string_lossy().to_string(),
+                total_bytes: Some(valid_payload.len() as u64),
+                downloaded_bytes: valid_payload.len() as u64,
+                etag: None,
+                last_modified: None,
+                sha256: Some(valid_sha.clone()),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        // 2. Same-size byte-corrupted final file (`sha256` mismatch).
+        let media_corrupt = insert_dummy_track(&store);
+        let (corrupt_path, _) = mgr.paths_for("dl-corrupt", "corrupt.opus");
+        let mut flipped = valid_payload.clone();
+        flipped[0] ^= 0xFF;
+        std::fs::write(&corrupt_path, &flipped).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-corrupt".into(),
+                media_id: media_corrupt.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-corrupt".into(),
+                source_url: "https://example.invalid/corrupt.opus".into(),
+                local_path: corrupt_path.to_string_lossy().to_string(),
+                total_bytes: Some(valid_payload.len() as u64),
+                downloaded_bytes: valid_payload.len() as u64,
+                etag: None,
+                last_modified: None,
+                sha256: Some(valid_sha),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        // 3. Zero-progress legacy record with stray final file (no size and no sha256).
+        let media_stray = insert_dummy_track(&store);
+        let (stray_path, _) = mgr.paths_for("dl-stray", "stray.opus");
+        std::fs::write(&stray_path, b"stray-untrusted-bytes").unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-stray".into(),
+                media_id: media_stray.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-stray".into(),
+                source_url: "https://example.invalid/stray.opus".into(),
+                local_path: stray_path.to_string_lossy().to_string(),
+                total_bytes: None,
+                downloaded_bytes: 0,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+        // Repeated recovery remains idempotent after cleanup.
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+
+        for (dl_id, path, media_id) in [
+            ("dl-trunc", &trunc_path, &media_trunc),
+            ("dl-corrupt", &corrupt_path, &media_corrupt),
+            ("dl-stray", &stray_path, &media_stray),
+        ] {
+            assert!(!path.exists(), "bad file {dl_id} must be removed");
+            let rec = store.get_download(dl_id).unwrap().unwrap();
+            assert_eq!(rec.status, DownloadStatus::Failed);
+            assert_eq!(
+                rec.error_code.as_deref(),
+                Some(CORRUPTED_FINAL_FILE_ERROR_CODE)
+            );
+            assert_eq!(rec.downloaded_bytes, 0);
+            assert_eq!(rec.sha256, None);
+            assert!(
+                store
+                    .completed_downloads_for_media(media_id)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // Verify offline playback rejects the corrupted/truncated items instead of playing them.
+        for media_id in [media_trunc, media_corrupt] {
+            let item = store.get_media_item(&media_id).unwrap().unwrap();
+            let backend = Arc::new(OfflineRecordingBackend::new());
+            let hub = crate::snapshots::SnapshotHub::new();
+            let mut player_rx = hub.subscribe_player();
+            let coord = crate::playback::PlaybackCoordinator::spawn(
+                store.clone(),
+                Arc::new(OfflineEmptyGateway),
+                backend.clone(),
+                hub,
+                crate::playback::CoordinatorConfig {
+                    allowed_local_roots: vec![dir.path().to_path_buf()],
+                    ..crate::playback::CoordinatorConfig::default()
+                },
+            );
+            coord.set_queue(vec![item], 0).await.unwrap();
+            let err_snap = wait_player_state(&mut player_rx, |s| {
+                s.state == crate::playback::PlaybackState::Error
+            })
+            .await;
+            assert!(matches!(
+                err_snap.last_error,
+                Some(CoreError::NoActiveProvider)
+            ));
+            assert!(backend.loaded_local_files.lock().unwrap().is_empty());
+            coord.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_symlinks_and_path_traversal_outside_downloads_dir() {
+        let root = TempDirGuard::new("vehicoule-dl-escape-recover");
+        let downloads_dir = root.path().join("downloads");
+        let outside_dir = root.path().join("outside");
+        std::fs::create_dir_all(&downloads_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("secret.opus");
+        let secret_bytes = b"OUTSIDE-SECRET-FILE-MUST-NOT-BE-TOUCHED".to_vec();
+        let secret_sha = hex::encode(Sha256::digest(&secret_bytes));
+        std::fs::write(&outside_file, &secret_bytes).unwrap();
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mgr = DownloadManager::new(store.clone(), &downloads_dir).unwrap();
+
+        // 1. Path traversal attempting to escape `downloads_dir`.
+        let media_trav = insert_dummy_track(&store);
+        let traversal_path = downloads_dir.join("..").join("outside").join("secret.opus");
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-trav".into(),
+                media_id: media_trav,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-trav".into(),
+                source_url: "https://example.invalid/secret.opus".into(),
+                local_path: traversal_path.to_string_lossy().to_string(),
+                total_bytes: Some(secret_bytes.len() as u64),
+                downloaded_bytes: secret_bytes.len() as u64,
+                etag: None,
+                last_modified: None,
+                sha256: Some(secret_sha.clone()),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        // 2. Symlink inside `downloads_dir` pointing outside.
+        #[cfg(unix)]
+        let symlink_path = {
+            let media_sym = insert_dummy_track(&store);
+            let (sym_path, _) = mgr.paths_for("dl-sym", "link.opus");
+            std::os::unix::fs::symlink(&outside_file, &sym_path).unwrap();
+            store
+                .upsert_download(&DownloadRecord {
+                    id: "dl-sym".into(),
+                    media_id: media_sym,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-sym".into(),
+                    source_url: "https://example.invalid/link.opus".into(),
+                    local_path: sym_path.to_string_lossy().to_string(),
+                    total_bytes: Some(secret_bytes.len() as u64),
+                    downloaded_bytes: secret_bytes.len() as u64,
+                    etag: None,
+                    last_modified: None,
+                    sha256: Some(secret_sha),
+                    status: DownloadStatus::Downloading,
+                    error_code: None,
+                    updated_at_ms: 1,
+                })
+                .unwrap();
+            sym_path
+        };
+
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+        assert_eq!(
+            store.get_download("dl-trav").unwrap().unwrap().status,
+            DownloadStatus::Downloading
+        );
+        #[cfg(unix)]
+        {
+            assert!(
+                std::fs::symlink_metadata(&symlink_path).is_err(),
+                "symlink entry inside downloads_dir should be removed"
+            );
+            let sym_rec = store.get_download("dl-sym").unwrap().unwrap();
+            assert_eq!(sym_rec.status, DownloadStatus::Failed);
+            assert_eq!(
+                sym_rec.error_code.as_deref(),
+                Some(CORRUPTED_FINAL_FILE_ERROR_CODE)
+            );
+        }
+        // Outside target must remain completely untouched.
+        assert_eq!(std::fs::read(&outside_file).unwrap(), secret_bytes);
+    }
+
+    #[tokio::test]
+    async fn download_stream_recovers_interrupted_finalization_without_network() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-resume-recover");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+
+        let payload = b"ALREADY-RENAMED-BEFORE-SQLITE-COMMIT".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let (final_path, _) = mgr.paths_for("dl-resume-recover", "track.opus");
+        std::fs::write(&final_path, &payload).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-resume-recover".into(),
+                media_id: media_id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-rr".into(),
+                source_url: "http://127.0.0.1:1/unreachable.opus".into(),
+                local_path: final_path.to_string_lossy().to_string(),
+                total_bytes: Some(payload.len() as u64),
+                downloaded_bytes: payload.len() as u64,
+                etag: None,
+                last_modified: None,
+                sha256: Some(expected_sha.clone()),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let rec = mgr
+            .download_stream(
+                DownloadParams {
+                    download_id: "dl-resume-recover".into(),
+                    media_id,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-rr".into(),
+                    source_url: "http://127.0.0.1:1/unreachable.opus".into(),
+                    file_name: "track.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .expect("should recover already-renamed file without touching network");
+
+        assert_eq!(rec.status, DownloadStatus::Completed);
+        assert_eq!(rec.downloaded_bytes, payload.len() as u64);
+        assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
     }
 }

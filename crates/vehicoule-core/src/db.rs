@@ -717,6 +717,39 @@ impl LibraryStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
+    /// Lists all download records for `media_id` ordered by most recently updated.
+    pub fn downloads_for_media(
+        &self,
+        media_id: &MediaId,
+    ) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                    total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                    error_code, updated_at_ms
+             FROM downloads
+             WHERE media_id = ?1
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![media_id.as_str()], row_to_download)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Lists all download records whose status is not [`DownloadStatus::Completed`].
+    pub fn list_incomplete_downloads(&self) -> Result<Vec<DownloadRecord>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, media_id, plugin_id, provider_item_id, source_url, local_path,
+                    total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+                    error_code, updated_at_ms
+             FROM downloads
+             WHERE status != ?1
+             ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map(params![DownloadStatus::Completed.as_str()], row_to_download)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
     /// Lists downloads ordered by most recently updated.
     pub fn list_downloads(
         &self,
