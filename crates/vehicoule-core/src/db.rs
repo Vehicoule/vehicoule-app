@@ -326,6 +326,48 @@ impl LibraryStore {
         Ok(persisted)
     }
 
+    /// Atomically ingests a local-file-backed [`MediaItem`] inside a single `BEGIN IMMEDIATE`
+    /// SQLite transaction: looks up any existing `MediaId` by `("local", RefRole::LocalFile,
+    /// canonical_path)`, preserves likes and existing identity, upserts metadata, and attaches
+    /// `RefRole::LocalFile` without ever rebinding an existing ref to a different `MediaId`.
+    pub fn ingest_local_file_item(
+        &self,
+        canonical_path: &str,
+        mut item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(prev) =
+            find_by_provider_ref_conn(&tx, "local", RefRole::LocalFile, canonical_path)?
+        {
+            item.id = prev.id;
+            item.created_at_ms = prev.created_at_ms;
+            item.liked = item.liked || prev.liked;
+            item.liked_at_ms = item.liked_at_ms.or(prev.liked_at_ms);
+        }
+
+        upsert_media_item_conn(&tx, &item)?;
+        let now_ms = item.updated_at_ms;
+        attach_provider_ref_conn(
+            &tx,
+            &ProviderRef {
+                media_id: item.id.clone(),
+                plugin_id: "local".into(),
+                role: RefRole::LocalFile,
+                provider_item_id: canonical_path.to_string(),
+                pinned_by_user: true,
+                extra_json: None,
+                updated_at_ms: now_ms,
+            },
+            false,
+        )?;
+
+        let persisted = get_media_item_conn(&tx, &item.id)?.unwrap_or(item);
+        tx.commit()?;
+        Ok(persisted)
+    }
+
     /// Pins a user-chosen playback override for `media_id` and `plugin_id`.
     pub fn set_playback_override(
         &self,
@@ -382,6 +424,30 @@ impl LibraryStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
+    /// Lists media items in `universe` (optionally filtered by `kind`), most recently updated first.
+    pub fn list_media_items(
+        &self,
+        universe: Universe,
+        kind: Option<MediaKind>,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url,
+                    artwork_plugin_id, explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items
+             WHERE universe = ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY updated_at_ms DESC, title COLLATE NOCASE ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![universe.as_str(), kind.map(MediaKind::as_str), limit as i64],
+            row_to_media_item,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
     /// Sets or clears the liked flag on a [`MediaItem`].
     pub fn set_liked(
         &self,
@@ -396,6 +462,32 @@ impl LibraryStore {
             params![i64::from(liked), liked_at, now_ms, media_id.as_str()],
         )?;
         Ok(updated > 0)
+    }
+
+    /// Atomically toggles `liked` for `media_id` inside a single `BEGIN IMMEDIATE` transaction.
+    /// Returns `Ok(Some(next_liked))` when updated, or `Ok(None)` if `media_id` does not exist.
+    pub fn toggle_liked(&self, media_id: &MediaId, now_ms: i64) -> Result<Option<bool>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT liked FROM media_items WHERE id = ?1",
+                params![media_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(cur) = current else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let next = cur == 0;
+        let liked_at = if next { Some(now_ms) } else { None };
+        tx.execute(
+            "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
+            params![i64::from(next), liked_at, now_ms, media_id.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(Some(next))
     }
 
     /// Lists liked items for a universe ordered by most recently liked.
@@ -1695,6 +1787,88 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "FTS5 DELETE trigger should remove deleted item"
+        );
+    }
+
+    #[test]
+    fn list_media_items_filters_by_universe_kind_order_and_limit() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut older = sample_track("Older Track", "Artist A", Universe::Music, MediaKind::Track);
+        older.updated_at_ms = 1_000;
+        let mut newer = sample_track("Newer Track", "Artist B", Universe::Music, MediaKind::Track);
+        newer.updated_at_ms = 2_000;
+        let mut album = sample_track("Album Item", "Artist C", Universe::Music, MediaKind::Album);
+        album.updated_at_ms = 3_000;
+        let mut video = sample_track("Movie Item", "Director", Universe::Video, MediaKind::Movie);
+        video.updated_at_ms = 4_000;
+
+        for item in [&older, &newer, &album, &video] {
+            store.upsert_media_item(item).unwrap();
+        }
+
+        let all_music = store.list_media_items(Universe::Music, None, 10).unwrap();
+        assert_eq!(all_music.len(), 3);
+        assert_eq!(all_music[0].id, album.id);
+        assert_eq!(all_music[1].id, newer.id);
+        assert_eq!(all_music[2].id, older.id);
+
+        let only_tracks = store
+            .list_media_items(Universe::Music, Some(MediaKind::Track), 1)
+            .unwrap();
+        assert_eq!(only_tracks.len(), 1);
+        assert_eq!(only_tracks[0].id, newer.id);
+
+        let videos = store.list_media_items(Universe::Video, None, 10).unwrap();
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].id, video.id);
+    }
+
+    #[test]
+    fn ingest_local_file_item_preserves_identity_likes_and_artwork_on_reingest() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut first = sample_track("Track One", "Artist", Universe::Music, MediaKind::Track);
+        first.artwork_url = Some("local-artwork:///music/one.wav".into());
+        let saved = store
+            .ingest_local_file_item("/music/one.wav", first)
+            .unwrap();
+        store.set_liked(&saved.id, true, 5_000).unwrap();
+
+        let mut second = sample_track(
+            "Track One (Remaster)",
+            "Artist",
+            Universe::Music,
+            MediaKind::Track,
+        );
+        second.artwork_url = None;
+        second.updated_at_ms = 6_000;
+        let reingested = store
+            .ingest_local_file_item("/music/one.wav", second)
+            .unwrap();
+
+        assert_eq!(reingested.id, saved.id);
+        assert!(reingested.liked);
+        assert_eq!(
+            reingested.artwork_url.as_deref(),
+            Some("local-artwork:///music/one.wav")
+        );
+        assert_eq!(reingested.title, "Track One (Remaster)");
+    }
+
+    #[test]
+    fn toggle_liked_updates_atomically_and_returns_none_for_missing_item() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track = sample_track("Toggle Song", "Artist", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&track).unwrap();
+
+        assert_eq!(store.toggle_liked(&track.id, 1_000).unwrap(), Some(true));
+        assert!(store.get_media_item(&track.id).unwrap().unwrap().liked);
+        assert_eq!(store.toggle_liked(&track.id, 2_000).unwrap(), Some(false));
+        assert!(!store.get_media_item(&track.id).unwrap().unwrap().liked);
+        assert_eq!(
+            store
+                .toggle_liked(&MediaId("missing-id".into()), 3_000)
+                .unwrap(),
+            None
         );
     }
 }

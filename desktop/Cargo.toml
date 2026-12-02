@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tokio.workspace = true
 vehicoule-core.workspace = true
 vehicoule-playback-desktop.workspace = true
+vehicoule-plugin-gateway.workspace = true
 vehicoule-plugins-host.workspace = true

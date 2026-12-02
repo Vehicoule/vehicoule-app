@@ -33,7 +33,10 @@ pub use model::{
     DownloadStatus, MediaId, MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef,
     RefRole, RepeatMode, Universe,
 };
-pub use palette::{decode_and_extract_accent, extract_accent_from_bytes};
+pub use palette::{
+    AccentPalette, decode_and_extract_accent, extract_accent_from_bytes, rgb_to_hex,
+    wcag_contrast_ratio,
+};
 pub use playback::{
     AudioVerifier, BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackCoordinator,
     PlaybackSource, PlaybackState, PlayheadSnapshot, StreamUrlCache,

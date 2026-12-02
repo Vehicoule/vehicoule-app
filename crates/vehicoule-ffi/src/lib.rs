@@ -4,7 +4,6 @@
 //! [`EgressStreamHandle`] byte streams to Android (Jetpack Compose + Media3) and future iOS.
 
 mod bridge;
-mod gateway;
 mod types;
 
 use std::path::{Path, PathBuf};
@@ -32,7 +31,7 @@ pub use types::{
 };
 
 use bridge::FfiPlaybackBackend;
-use gateway::PluginRuntimeGateway;
+use vehicoule_plugin_gateway::PluginRuntimeGateway;
 
 const DEFAULT_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 

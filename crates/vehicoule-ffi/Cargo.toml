@@ -26,4 +26,5 @@ uniffi.workspace = true
 uuid.workspace = true
 vehicoule-core.workspace = true
 vehicoule-egress.workspace = true
+vehicoule-plugin-gateway.workspace = true
 vehicoule-plugins-host.workspace = true

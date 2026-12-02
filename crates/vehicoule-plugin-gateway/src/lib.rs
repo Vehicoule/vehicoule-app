@@ -1,5 +1,8 @@
-//! `ProviderGateway` implementation bridging `vehicoule-core` to `vehicoule-plugins-host`
-//! without ever blocking Tokio async worker threads during Wasm execution.
+//! Shared [`ProviderGateway`] bridge over `vehicoule-plugins-host`'s in-process
+//! `wasmi` [`PluginRuntime`], used by both `vehicoule-ffi` and `vehicoule-desktop`.
+//!
+//! All Wasm invocations execute on `tokio::task::spawn_blocking` so Tokio async
+//! worker threads are never blocked during plugin execution.
 
 use std::sync::Arc;
 
@@ -157,6 +160,7 @@ impl ProviderGateway for PluginRuntimeGateway {
     }
 }
 
+/// Maps plugin host runtime errors into typed domain [`CoreError`] variants.
 fn map_host_error(err: HostError) -> CoreError {
     match err {
         HostError::Revoked => CoreError::Revoked,
@@ -169,5 +173,46 @@ fn map_host_error(err: HostError) -> CoreError {
         }
         HostError::Timeout => CoreError::Egress(EgressError::DeadlineExceeded),
         other => CoreError::Provider(host_error_to_contract(&other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_host_errors_to_typed_core_errors() {
+        assert!(matches!(
+            map_host_error(HostError::Revoked),
+            CoreError::Revoked
+        ));
+        assert!(matches!(
+            map_host_error(HostError::Cancelled),
+            CoreError::Egress(EgressError::Cancelled)
+        ));
+        assert!(matches!(
+            map_host_error(HostError::NotInstalled("missing".into())),
+            CoreError::NoActiveProvider
+        ));
+        assert!(matches!(
+            map_host_error(HostError::Timeout),
+            CoreError::Egress(EgressError::DeadlineExceeded)
+        ));
+        assert!(matches!(
+            map_host_error(HostError::Offline("offline".into())),
+            CoreError::Egress(EgressError::Offline(_))
+        ));
+    }
+
+    #[test]
+    fn empty_runtime_reports_zero_active_providers() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let plugins = Arc::new(PluginRuntime::new(vehicoule_plugins_host::Limits::default()));
+        let gateway = PluginRuntimeGateway::new(plugins, rt.handle().clone());
+        assert!(gateway.active_providers().is_empty());
+        assert!(gateway.egress_for("org.vehicoule.ytm").is_none());
     }
 }
