@@ -3,6 +3,7 @@ name = "vehicoule-playback-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 libloading.workspace = true
