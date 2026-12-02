@@ -260,8 +260,17 @@ enum ResolvedTarget {
     },
 }
 
+struct LoadedTrack {
+    media_id: MediaId,
+    duration_ms: Option<u64>,
+    started_at_ms: i64,
+    history_recorded: bool,
+}
+
 struct LoadCompletion {
     generation: u64,
+    media_id: MediaId,
+    duration_ms: Option<u64>,
     result: Result<ResolvedTarget, CoreError>,
 }
 
@@ -293,6 +302,7 @@ impl PlaybackCoordinator {
             store,
             gateway,
             backend: backend.clone(),
+            backend_events: backend.subscribe_events(),
             snapshots: snapshots.clone(),
             stream_cache: stream_cache.clone(),
             persist_tx,
@@ -300,14 +310,13 @@ impl PlaybackCoordinator {
             queue: Vec::new(),
             shuffle_order: Vec::new(),
             current_index: None,
+            loaded_track: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             volume: 1.0,
             accent: AccentSeed::brand_fallback(),
             last_error: None,
-            current_started_at_ms: None,
-            history_recorded_for_load: false,
             active_remote: None,
             retried_current_stream: false,
             load_gen: 0,
@@ -460,6 +469,7 @@ struct CoordinatorActor {
     store: LibraryStore,
     gateway: Arc<dyn ProviderGateway>,
     backend: Arc<dyn PlaybackBackend>,
+    backend_events: broadcast::Receiver<BackendEvent>,
     snapshots: SnapshotHub,
     stream_cache: StreamUrlCache,
     persist_tx: mpsc::Sender<PersistOp>,
@@ -468,14 +478,13 @@ struct CoordinatorActor {
     queue: Vec<MediaItem>,
     shuffle_order: Vec<usize>,
     current_index: Option<usize>,
+    loaded_track: Option<LoadedTrack>,
     state: PlaybackState,
     repeat_mode: RepeatMode,
     shuffle: bool,
     volume: f32,
     accent: AccentSeed,
     last_error: Option<CoreError>,
-    current_started_at_ms: Option<i64>,
-    history_recorded_for_load: bool,
     active_remote: Option<(String, String)>,
     retried_current_stream: bool,
 
@@ -494,7 +503,6 @@ struct CoordinatorActor {
 
 impl CoordinatorActor {
     async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
-        let mut backend_events = self.backend.subscribe_events();
         let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
         let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<(u64, MediaId)>(8);
 
@@ -508,6 +516,7 @@ impl CoordinatorActor {
                     if matches!(cmd, PlaybackCommand::Shutdown) {
                         self.cancel_active_load();
                         self.cancel_pre_resolve();
+                        self.loaded_track = None;
                         let _ = self.backend.stop();
                         break;
                     }
@@ -516,7 +525,7 @@ impl CoordinatorActor {
                 Some(done) = load_done_rx.recv() => {
                     self.handle_load_completion(done);
                 }
-                evt = backend_events.recv() => {
+                evt = self.backend_events.recv() => {
                     match evt {
                         Ok(event) => self.handle_backend_event(event, &load_done_tx, &pre_done_tx),
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
@@ -559,6 +568,7 @@ impl CoordinatorActor {
                     self.cancel_active_load();
                     self.shuffle_order.clear();
                     self.current_index = None;
+                    self.loaded_track = None;
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
@@ -597,6 +607,8 @@ impl CoordinatorActor {
                 match self.current_index {
                     Some(cur) if index < cur => self.current_index = Some(cur - 1),
                     Some(cur) if index == cur => {
+                        self.flush_current_progress(false, true);
+                        self.loaded_track = None;
                         self.cancel_pre_resolve();
                         if self.queue.is_empty() {
                             self.cancel_active_load();
@@ -652,6 +664,7 @@ impl CoordinatorActor {
                 self.queue.clear();
                 self.shuffle_order.clear();
                 self.current_index = None;
+                self.loaded_track = None;
                 self.active_remote = None;
                 self.state = PlaybackState::Idle;
                 self.last_error = None;
@@ -666,7 +679,9 @@ impl CoordinatorActor {
                     && let Some(idx) = self.current_index
                 {
                     self.start_load_index(idx, false, load_done_tx);
-                } else if let Err(err) = self.backend.play() {
+                } else if !self.load_in_flight
+                    && let Err(err) = self.backend.play()
+                {
                     self.set_error(err);
                 }
             }
@@ -688,7 +703,9 @@ impl CoordinatorActor {
                 {
                     self.start_load_index(idx, false, load_done_tx);
                 } else if self.current_index.is_some() {
-                    if let Err(err) = self.backend.play() {
+                    if !self.load_in_flight
+                        && let Err(err) = self.backend.play()
+                    {
                         self.set_error(err);
                     }
                 } else if !self.queue.is_empty() {
@@ -700,6 +717,7 @@ impl CoordinatorActor {
                 self.flush_current_progress(false, true);
                 self.cancel_active_load();
                 self.cancel_pre_resolve();
+                self.loaded_track = None;
                 self.active_remote = None;
                 self.state = PlaybackState::Idle;
                 let _ = self.backend.stop();
@@ -712,6 +730,7 @@ impl CoordinatorActor {
                     self.start_load_index(next_idx, false, load_done_tx);
                 } else {
                     self.cancel_active_load();
+                    self.loaded_track = None;
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
@@ -720,17 +739,18 @@ impl CoordinatorActor {
             }
             PlaybackCommand::Previous => {
                 let pos = self.backend.playhead_watch().borrow().position_ms;
-                if pos > 3_000 {
+                if self.loaded_track.is_some() && pos > 3_000 {
                     // Restart current track without discarding pre-resolved next track.
                     self.flush_current_progress(false, false);
                     let _ = self.backend.seek(0);
                     return;
                 }
-                self.flush_current_progress(false, true);
-                self.cancel_pre_resolve();
                 if let Some(prev_idx) = self.prev_queue_index() {
+                    self.flush_current_progress(false, true);
+                    self.cancel_pre_resolve();
                     self.start_load_index(prev_idx, false, load_done_tx);
-                } else {
+                } else if self.loaded_track.is_some() {
+                    self.flush_current_progress(false, false);
                     let _ = self.backend.seek(0);
                 }
             }
@@ -742,8 +762,13 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Seek(position_ms) => {
+                if self.load_in_flight {
+                    return;
+                }
                 if let Err(err) = self.backend.seek(position_ms) {
                     self.set_error(err);
+                } else {
+                    self.flush_current_progress(false, false);
                 }
             }
             PlaybackCommand::SetVolume(vol) => {
@@ -786,7 +811,9 @@ impl CoordinatorActor {
                     .as_ref()
                     .is_some_and(|(pid, _)| pid == &plugin_id)
                 {
+                    self.flush_current_progress(false, true);
                     self.cancel_active_load();
+                    self.loaded_track = None;
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
@@ -834,12 +861,14 @@ impl CoordinatorActor {
                     .unwrap_or(0)
                     > self.load_started_plugin_epoch
                 {
+                    self.loaded_track = None;
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
                     self.publish_player();
                     return;
                 }
                 let Some((egress, grant)) = self.gateway.egress_for(&plugin_id) else {
+                    self.loaded_track = None;
                     self.set_error(CoreError::NoActiveProvider);
                     return;
                 };
@@ -854,14 +883,36 @@ impl CoordinatorActor {
                 }
             }
             Err(err) => {
+                self.loaded_track = None;
                 self.set_error(err);
                 return;
             }
         };
 
+        // Discard any backend events queued for the previous track while this load was in flight
+        // before handing the new source to the backend.
+        self.drain_backend_events();
+
         if let Err(err) = self.backend.load(source) {
+            self.loaded_track = None;
+            self.active_remote = None;
             self.set_error(err);
+            return;
         }
+
+        self.loaded_track = Some(LoadedTrack {
+            media_id: done.media_id,
+            duration_ms: done.duration_ms,
+            started_at_ms: now_epoch_ms(),
+            history_recorded: false,
+        });
+    }
+
+    fn drain_backend_events(&mut self) {
+        while !matches!(
+            self.backend_events.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+        ) {}
     }
 
     fn handle_backend_event(
@@ -876,7 +927,9 @@ impl CoordinatorActor {
         }
         match event {
             BackendEvent::StateChanged(new_state) => {
-                if (self.current_index.is_none() || self.state == PlaybackState::Idle)
+                if (self.current_index.is_none()
+                    || self.loaded_track.is_none()
+                    || self.state == PlaybackState::Idle)
                     && new_state != PlaybackState::Idle
                 {
                     return;
@@ -891,11 +944,16 @@ impl CoordinatorActor {
                 self.publish_player();
             }
             BackendEvent::Ended => {
-                // Ignore a late backend `Ended` event after Stop or ClearQueue.
-                if self.state == PlaybackState::Idle || self.current_index.is_none() {
+                // Ignore a late backend `Ended` event after Stop or ClearQueue, or when no
+                // track is confirmed loaded.
+                if self.state == PlaybackState::Idle
+                    || self.current_index.is_none()
+                    || self.loaded_track.is_none()
+                {
                     return;
                 }
                 self.flush_current_progress(true, true);
+                self.loaded_track = None;
                 self.cancel_pre_resolve();
                 if self.repeat_mode == RepeatMode::One
                     && let Some(cur) = self.current_index
@@ -921,6 +979,7 @@ impl CoordinatorActor {
                     self.start_load_index(cur, true, load_done_tx);
                     return;
                 }
+                self.loaded_track = None;
                 self.set_error(err);
             }
         }
@@ -939,12 +998,11 @@ impl CoordinatorActor {
         let generation = self.load_gen;
         self.load_in_flight = true;
         self.load_started_plugin_epoch = self.plugin_epoch;
+        self.loaded_track = None;
         self.active_remote = None;
         self.current_index = Some(index);
         self.state = PlaybackState::Loading;
         self.last_error = None;
-        self.current_started_at_ms = Some(now_epoch_ms());
-        self.history_recorded_for_load = false;
         self.retried_current_stream = is_retry;
         self.publish_all();
 
@@ -963,6 +1021,8 @@ impl CoordinatorActor {
         let done_tx = load_done_tx.clone();
 
         self.active_load_task = Some(tokio::spawn(async move {
+            let media_id = item.id.clone();
+            let duration_ms = item.duration_ms;
             let result = resolve_item(
                 &store,
                 &gateway,
@@ -973,7 +1033,14 @@ impl CoordinatorActor {
                 cancel,
             )
             .await;
-            let _ = done_tx.send(LoadCompletion { generation, result }).await;
+            let _ = done_tx
+                .send(LoadCompletion {
+                    generation,
+                    media_id,
+                    duration_ms,
+                    result,
+                })
+                .await;
         }));
     }
 
@@ -1124,10 +1191,7 @@ impl CoordinatorActor {
     }
 
     fn flush_current_progress(&mut self, completed: bool, record_history: bool) {
-        let Some(cur_idx) = self.current_index else {
-            return;
-        };
-        let Some(item) = self.queue.get(cur_idx) else {
+        let Some(loaded) = self.loaded_track.as_mut() else {
             return;
         };
         let ph = *self.backend.playhead_watch().borrow();
@@ -1135,21 +1199,17 @@ impl CoordinatorActor {
         let _ = self
             .persist_tx
             .try_send(PersistOp::Progress(PlaybackProgress {
-                media_id: item.id.clone(),
+                media_id: loaded.media_id.clone(),
                 position_ms: ph.position_ms,
-                duration_ms: ph.duration_ms.or(item.duration_ms),
+                duration_ms: ph.duration_ms.or(loaded.duration_ms),
                 completed,
                 updated_at_ms: now_ms,
             }));
-        if record_history
-            && !self.history_recorded_for_load
-            && let Some(started_at_ms) = self.current_started_at_ms
-            && (ph.position_ms > 0 || completed)
-        {
-            self.history_recorded_for_load = true;
+        if record_history && !loaded.history_recorded && (ph.position_ms > 0 || completed) {
+            loaded.history_recorded = true;
             let _ = self.persist_tx.try_send(PersistOp::History {
-                media_id: item.id.clone(),
-                started_at_ms,
+                media_id: loaded.media_id.clone(),
+                started_at_ms: loaded.started_at_ms,
                 played_ms: ph.position_ms,
                 completed,
             });
@@ -1603,11 +1663,14 @@ mod tests {
         }
     }
 
+    type ResolveGate = (watch::Sender<bool>, Arc<tokio::sync::Notify>);
+
     struct MockGateway {
         egress: EgressClient,
         grant: GrantToken,
         resolve_calls: Mutex<Vec<String>>,
         candidate_calls: AtomicUsize,
+        blocked_resolves: Mutex<HashMap<String, ResolveGate>>,
     }
 
     impl MockGateway {
@@ -1617,7 +1680,21 @@ mod tests {
                 grant: GrantToken::new(),
                 resolve_calls: Mutex::new(Vec::new()),
                 candidate_calls: AtomicUsize::new(0),
+                blocked_resolves: Mutex::new(HashMap::new()),
             }
+        }
+
+        fn block_resolve(
+            &self,
+            provider_id: &str,
+        ) -> (watch::Receiver<bool>, Arc<tokio::sync::Notify>) {
+            let (started_tx, started_rx) = watch::channel(false);
+            let release = Arc::new(tokio::sync::Notify::new());
+            self.blocked_resolves
+                .lock()
+                .unwrap()
+                .insert(provider_id.into(), (started_tx, release.clone()));
+            (started_rx, release)
         }
     }
 
@@ -1704,13 +1781,28 @@ mod tests {
             &'a self,
             _: &'a str,
             input: ResolveInput,
-            _: CallCancel,
+            cancel: CallCancel,
         ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
             self.resolve_calls
                 .lock()
                 .unwrap()
                 .push(input.provider_id.clone());
+            let gate = self
+                .blocked_resolves
+                .lock()
+                .unwrap()
+                .get(&input.provider_id)
+                .map(|(tx, notify)| (tx.clone(), notify.clone()));
             Box::pin(async move {
+                if let Some((started_tx, release)) = gate {
+                    let _ = started_tx.send(true);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Err(CoreError::Egress(EgressError::Cancelled));
+                        }
+                        _ = release.notified() => {}
+                    }
+                }
                 Ok(ResolveOutput {
                     provider_id: input.provider_id.clone(),
                     streams: vec![Stream {
@@ -2207,6 +2299,7 @@ mod tests {
             store,
             gateway,
             backend: backend.clone(),
+            backend_events: backend.subscribe_events(),
             snapshots: hub.clone(),
             stream_cache: StreamUrlCache::new(),
             persist_tx,
@@ -2214,14 +2307,13 @@ mod tests {
             queue: Vec::new(),
             shuffle_order: Vec::new(),
             current_index: None,
+            loaded_track: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             volume: 1.0,
             accent: AccentSeed::brand_fallback(),
             last_error: None,
-            current_started_at_ms: None,
-            history_recorded_for_load: false,
             active_remote: None,
             retried_current_stream: false,
             load_gen: 0,
@@ -2538,6 +2630,7 @@ mod tests {
             store,
             gateway,
             backend: backend.clone(),
+            backend_events: backend.subscribe_events(),
             snapshots: hub.clone(),
             stream_cache: StreamUrlCache::new(),
             persist_tx,
@@ -2545,14 +2638,13 @@ mod tests {
             queue: Vec::new(),
             shuffle_order: Vec::new(),
             current_index: None,
+            loaded_track: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             volume: 1.0,
             accent: AccentSeed::brand_fallback(),
             last_error: None,
-            current_started_at_ms: None,
-            history_recorded_for_load: false,
             active_remote: None,
             retried_current_stream: false,
             load_gen: 0,
@@ -2693,6 +2785,289 @@ mod tests {
             loads_before,
             "late Ended after Stop must not load audio"
         );
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stalled_switch_then_stop_attributes_progress_and_history_only_to_loaded_track() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track_a = make_track(&store, "Track A", Some("vid-stalled-a"));
+        let track_b = make_track(&store, "Track B", Some("vid-stalled-b"));
+
+        let gateway = Arc::new(MockGateway::new());
+        let (mut b_started_rx, _b_release) = gateway.block_resolve("vid-stalled-b");
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+
+        coord
+            .set_queue(vec![track_a.clone(), track_b.clone()], 0)
+            .await
+            .unwrap();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+        })
+        .await;
+
+        // Track A advances to 42 s, then we switch to track B whose resolution is blocked.
+        backend.emit_playhead(42_000);
+        coord.next().await.unwrap();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Loading
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+        })
+        .await;
+        wait_watch(&mut b_started_rx, |&started| started).await;
+
+        // Playhead still reflects A's 42 s when Stop arrives before B confirms load.
+        assert_eq!(coord.playhead_watch().borrow().position_ms, 42_000);
+        coord.stop().await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+        coord.flush_persistence().await;
+
+        let progress = store.recent_progress(Universe::Music, 10).unwrap();
+        assert_eq!(
+            progress.len(),
+            1,
+            "only confirmed track A may have progress"
+        );
+        assert_eq!(progress[0].0.id, track_a.id);
+        assert_eq!(progress[0].1.position_ms, 42_000);
+        assert!(!progress[0].1.completed);
+        assert!(
+            progress.iter().all(|(item, _)| item.id != track_b.id),
+            "unloaded track B must have zero progress rows"
+        );
+
+        let history = store.recent_history(Universe::Music, 10).unwrap();
+        assert_eq!(history.len(), 1, "only confirmed track A may have history");
+        assert_eq!(history[0].0.media_id, track_a.id);
+        assert_eq!(history[0].0.played_ms, 42_000);
+        assert!(!history[0].0.completed);
+        assert!(
+            history
+                .iter()
+                .all(|(entry, _)| entry.media_id != track_b.id),
+            "unloaded track B must have zero history rows"
+        );
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn rapid_skips_before_confirmation_skip_stalled_track_progress_and_history() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track_a = make_track(&store, "Track A", Some("vid-skip-a"));
+        let track_b = make_track(&store, "Track B", Some("vid-skip-b"));
+        let track_c = make_track(&store, "Track C", Some("vid-skip-c"));
+
+        let gateway = Arc::new(MockGateway::new());
+        let (mut b_started_rx, _b_release) = gateway.block_resolve("vid-skip-b");
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+
+        coord
+            .set_queue(vec![track_a.clone(), track_b.clone(), track_c.clone()], 0)
+            .await
+            .unwrap();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+        })
+        .await;
+
+        // Play A to 15 s -> skip to stalled B -> immediately skip to C.
+        backend.emit_playhead(15_000);
+        coord.next().await.unwrap();
+        wait_watch(&mut b_started_rx, |&started| started).await;
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Loading
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+        })
+        .await;
+
+        coord.next().await.unwrap();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_c.id)
+        })
+        .await;
+
+        // Play C to 20 s -> Stop.
+        backend.emit_playhead(20_000);
+        coord.stop().await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+        coord.flush_persistence().await;
+
+        let progress = store.recent_progress(Universe::Music, 10).unwrap();
+        assert_eq!(progress.len(), 2, "only A and C may have progress rows");
+        let prog_a = progress
+            .iter()
+            .find(|(item, _)| item.id == track_a.id)
+            .expect("track A progress present");
+        let prog_c = progress
+            .iter()
+            .find(|(item, _)| item.id == track_c.id)
+            .expect("track C progress present");
+        assert_eq!(prog_a.1.position_ms, 15_000);
+        assert_eq!(prog_c.1.position_ms, 20_000);
+        assert!(
+            progress.iter().all(|(item, _)| item.id != track_b.id),
+            "skipped unloaded track B must have zero progress rows"
+        );
+
+        let history = store.recent_history(Universe::Music, 10).unwrap();
+        assert_eq!(history.len(), 2, "only A and C may have history rows");
+        let hist_a: Vec<_> = history
+            .iter()
+            .filter(|(e, _)| e.media_id == track_a.id)
+            .collect();
+        let hist_b: Vec<_> = history
+            .iter()
+            .filter(|(e, _)| e.media_id == track_b.id)
+            .collect();
+        let hist_c: Vec<_> = history
+            .iter()
+            .filter(|(e, _)| e.media_id == track_c.id)
+            .collect();
+        assert_eq!(hist_a.len(), 1);
+        assert_eq!(hist_a[0].0.played_ms, 15_000);
+        assert!(hist_b.is_empty(), "track B must have zero history rows");
+        assert_eq!(hist_c.len(), 1);
+        assert_eq!(hist_c[0].0.played_ms, 20_000);
+
+        coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ended_track_marks_completed_without_attributing_elapsed_position_to_unloaded_next() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track_a = make_track(&store, "Track A", Some("vid-eof-a"));
+        let track_b = make_track(&store, "Track B", Some("vid-eof-b"));
+
+        let gateway = Arc::new(MockGateway::new());
+        let (mut b_started_rx, b_release) = gateway.block_resolve("vid-eof-b");
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store.clone(),
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+
+        coord
+            .set_queue(vec![track_a.clone(), track_b.clone()], 0)
+            .await
+            .unwrap();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+        })
+        .await;
+
+        // Track A plays to completion and auto-advances to track B (which is blocked resolving).
+        backend.emit_playhead(180_000);
+        backend.emit_ended();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Loading
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+        })
+        .await;
+        wait_watch(&mut b_started_rx, |&started| started).await;
+
+        // While B is still resolving and playhead still holds A's 180 s, neither Pause nor a
+        // duplicate Ended event may attribute A's position to B.
+        coord.pause().await.unwrap();
+        backend.emit_ended();
+        coord.flush_persistence().await;
+
+        let progress_before_b = store.recent_progress(Universe::Music, 10).unwrap();
+        assert_eq!(progress_before_b.len(), 1);
+        assert_eq!(progress_before_b[0].0.id, track_a.id);
+        assert_eq!(progress_before_b[0].1.position_ms, 180_000);
+        assert!(progress_before_b[0].1.completed);
+        assert!(
+            progress_before_b
+                .iter()
+                .all(|(item, _)| item.id != track_b.id),
+            "track B must not inherit A's elapsed position before B confirms load"
+        );
+
+        let history_before_b = store.recent_history(Universe::Music, 10).unwrap();
+        assert_eq!(history_before_b.len(), 1);
+        assert_eq!(history_before_b[0].0.media_id, track_a.id);
+        assert_eq!(history_before_b[0].0.played_ms, 180_000);
+        assert!(history_before_b[0].0.completed);
+
+        // Once B confirms load (draining any stale pre-load Ended), B records only its own time.
+        backend.emit_playhead(0);
+        b_release.notify_waiters();
+        wait_watch(&mut player_rx, |s| {
+            s.state == PlaybackState::Playing
+                && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+        })
+        .await;
+
+        backend.emit_playhead(5_000);
+        coord.stop().await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
+        coord.flush_persistence().await;
+
+        let progress_after_b = store.recent_progress(Universe::Music, 10).unwrap();
+        assert_eq!(progress_after_b.len(), 2);
+        let prog_a = progress_after_b
+            .iter()
+            .find(|(item, _)| item.id == track_a.id)
+            .expect("track A progress present");
+        let prog_b = progress_after_b
+            .iter()
+            .find(|(item, _)| item.id == track_b.id)
+            .expect("track B progress present");
+        assert_eq!(prog_a.1.position_ms, 180_000);
+        assert!(prog_a.1.completed);
+        assert_eq!(prog_b.1.position_ms, 5_000);
+        assert!(!prog_b.1.completed);
+
+        let history_after_b = store.recent_history(Universe::Music, 10).unwrap();
+        assert_eq!(history_after_b.len(), 2);
+        let hist_b = history_after_b
+            .iter()
+            .find(|(e, _)| e.media_id == track_b.id)
+            .expect("track B history present");
+        assert_eq!(hist_b.0.played_ms, 5_000);
+        assert!(!hist_b.0.completed);
+
         coord.shutdown().await;
     }
 }
