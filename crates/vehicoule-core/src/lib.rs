@@ -35,8 +35,8 @@ pub use model::{
 };
 pub use palette::{decode_and_extract_accent, extract_accent_from_bytes};
 pub use playback::{
-    BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackCoordinator, PlaybackSource,
-    PlaybackState, PlayheadSnapshot, StreamUrlCache,
+    AudioVerifier, BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackCoordinator,
+    PlaybackSource, PlaybackState, PlayheadSnapshot, StreamUrlCache,
 };
 pub use snapshots::{
     HomeSnapshot, LibrarySnapshot, PlayerSnapshot, QueueEntry, QueueSnapshot, SnapshotHub,

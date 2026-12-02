@@ -5146,6 +5146,12 @@ sealed class FfiException: kotlin.Exception() {
             get() = ""
     }
     
+    class MatchNeedsReview(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+    
     class Playback(
         
         val `detail`: kotlin.String
@@ -5233,10 +5239,11 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 )
             20 -> FfiException.NoActiveProvider()
             21 -> FfiException.NoMatch()
-            22 -> FfiException.Playback(
+            22 -> FfiException.MatchNeedsReview()
+            23 -> FfiException.Playback(
                 FfiConverterString.read(buf),
                 )
-            23 -> FfiException.Io(
+            24 -> FfiException.Io(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
@@ -5342,6 +5349,10 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 4UL
             )
             is FfiException.NoMatch -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.MatchNeedsReview -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -5460,13 +5471,17 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 buf.putInt(21)
                 Unit
             }
-            is FfiException.Playback -> {
+            is FfiException.MatchNeedsReview -> {
                 buf.putInt(22)
+                Unit
+            }
+            is FfiException.Playback -> {
+                buf.putInt(23)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
             is FfiException.Io -> {
-                buf.putInt(23)
+                buf.putInt(24)
                 FfiConverterString.write(value.`detail`, buf)
                 Unit
             }
@@ -5670,6 +5685,9 @@ sealed class FfiPlayerError {
     object NoMatch : FfiPlayerError()
     
     
+    object MatchNeedsReview : FfiPlayerError()
+    
+    
     object Revoked : FfiPlayerError()
     
     
@@ -5721,17 +5739,18 @@ public object FfiConverterTypeFfiPlayerError : FfiConverterRustBuffer<FfiPlayerE
         return when(buf.getInt()) {
             1 -> FfiPlayerError.NoActiveProvider
             2 -> FfiPlayerError.NoMatch
-            3 -> FfiPlayerError.Revoked
-            4 -> FfiPlayerError.Offline
-            5 -> FfiPlayerError.UpstreamTimeout
-            6 -> FfiPlayerError.PolicyDenied
-            7 -> FfiPlayerError.HttpStatus(
+            3 -> FfiPlayerError.MatchNeedsReview
+            4 -> FfiPlayerError.Revoked
+            5 -> FfiPlayerError.Offline
+            6 -> FfiPlayerError.UpstreamTimeout
+            7 -> FfiPlayerError.PolicyDenied
+            8 -> FfiPlayerError.HttpStatus(
                 FfiConverterUShort.read(buf),
                 )
-            8 -> FfiPlayerError.Playback
-            9 -> FfiPlayerError.Storage
-            10 -> FfiPlayerError.Io
-            11 -> FfiPlayerError.Plugin
+            9 -> FfiPlayerError.Playback
+            10 -> FfiPlayerError.Storage
+            11 -> FfiPlayerError.Io
+            12 -> FfiPlayerError.Plugin
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
     }
@@ -5744,6 +5763,12 @@ public object FfiConverterTypeFfiPlayerError : FfiConverterRustBuffer<FfiPlayerE
             )
         }
         is FfiPlayerError.NoMatch -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+            )
+        }
+        is FfiPlayerError.MatchNeedsReview -> {
             // Add the size for the Int that specifies the variant plus the size needed for all fields
             (
                 4UL
@@ -5816,41 +5841,45 @@ public object FfiConverterTypeFfiPlayerError : FfiConverterRustBuffer<FfiPlayerE
                 buf.putInt(2)
                 Unit
             }
-            is FfiPlayerError.Revoked -> {
+            is FfiPlayerError.MatchNeedsReview -> {
                 buf.putInt(3)
                 Unit
             }
-            is FfiPlayerError.Offline -> {
+            is FfiPlayerError.Revoked -> {
                 buf.putInt(4)
                 Unit
             }
-            is FfiPlayerError.UpstreamTimeout -> {
+            is FfiPlayerError.Offline -> {
                 buf.putInt(5)
                 Unit
             }
-            is FfiPlayerError.PolicyDenied -> {
+            is FfiPlayerError.UpstreamTimeout -> {
                 buf.putInt(6)
                 Unit
             }
-            is FfiPlayerError.HttpStatus -> {
+            is FfiPlayerError.PolicyDenied -> {
                 buf.putInt(7)
+                Unit
+            }
+            is FfiPlayerError.HttpStatus -> {
+                buf.putInt(8)
                 FfiConverterUShort.write(value.`status`, buf)
                 Unit
             }
             is FfiPlayerError.Playback -> {
-                buf.putInt(8)
-                Unit
-            }
-            is FfiPlayerError.Storage -> {
                 buf.putInt(9)
                 Unit
             }
-            is FfiPlayerError.Io -> {
+            is FfiPlayerError.Storage -> {
                 buf.putInt(10)
                 Unit
             }
-            is FfiPlayerError.Plugin -> {
+            is FfiPlayerError.Io -> {
                 buf.putInt(11)
+                Unit
+            }
+            is FfiPlayerError.Plugin -> {
+                buf.putInt(12)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
