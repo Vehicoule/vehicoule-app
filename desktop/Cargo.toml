@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gpui-kit.workspace = true
+tokio.workspace = true
 vehicoule-core.workspace = true
+vehicoule-egress.workspace = true
 vehicoule-playback-desktop.workspace = true
 vehicoule-plugins-host.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
