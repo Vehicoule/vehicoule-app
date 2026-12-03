@@ -4,6 +4,7 @@ Local-first, zero-backend media application for **Music**, **Video**, and **Book
 
 - Architecture, security invariants, and milestone roadmap: [docs/PLAN.md](docs/PLAN.md)
 - Visual design language (Neutral Expressive): [docs/DESIGN.md](docs/DESIGN.md)
+- Technical field notes and concurrency invariants: [docs/NOTES.md](docs/NOTES.md)
 - Engineering rules, crate DAG, and PR/CI workflow: [AGENTS.md](AGENTS.md)
 - Signed Wasm plugins, Contract v1.1, and `vehicoule-trust`: [Vehicoule/vehicoule-plugins](https://github.com/Vehicoule/vehicoule-plugins)
 
