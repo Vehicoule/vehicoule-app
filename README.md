@@ -16,6 +16,6 @@ nix develop --profile .nix/dev --command bash -lc '
   cargo check --workspace &&
   cargo clippy --workspace --all-targets -- -D warnings &&
   cargo test --workspace &&
-  cd android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+  cd apps/android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
 '
 ```

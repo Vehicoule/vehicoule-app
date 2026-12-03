@@ -6,8 +6,8 @@ members = [
     "crates/vehicoule-core",
     "crates/vehicoule-plugin-gateway",
     "crates/vehicoule-playback-desktop",
+    "crates/vehicoule-desktop",
     "crates/vehicoule-ffi",
-    "desktop",
 ]
 
 [workspace.package]

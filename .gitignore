@@ -7,10 +7,10 @@
 **/target/
 
 # Android / Gradle build artifacts
-/android/.gradle/
-/android/**/build/
-/android/app/src/main/jniLibs/
-/android/local.properties
+/apps/android/.gradle/
+/apps/android/**/build/
+/apps/android/app/src/main/jniLibs/
+/apps/android/local.properties
 *.apk
 *.aab
 *.hprof

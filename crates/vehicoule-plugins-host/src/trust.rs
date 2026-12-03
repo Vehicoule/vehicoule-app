@@ -1,5 +1,5 @@
 //! Serialized, monotonic, crash-safe TUF-lite [`TrustState`] persistence shared by
-//! Desktop (`desktop/`) and Mobile (`vehicoule-ffi`).
+//! Desktop (`vehicoule-desktop`) and Mobile (`vehicoule-ffi`).
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
