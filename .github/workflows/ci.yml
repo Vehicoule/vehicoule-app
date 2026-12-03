@@ -145,7 +145,7 @@ jobs:
             ${{ steps.libmpv2-apt-key.outputs.restore-key }}
 
       - name: Install libmpv2 for live playback integration tests
-        timeout-minutes: 5
+        timeout-minutes: 4
         working-directory: vehicoule-app
         run: .github/scripts/apt-libmpv2.sh install "$RUNNER_TEMP/libmpv2-apt-cache"
 

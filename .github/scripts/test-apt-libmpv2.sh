@@ -18,13 +18,17 @@ setup_case() {
 https://azure.archive.ubuntu.com/ubuntu/	priority:1
 EOF
 
-  # Stub timeout: parses --foreground and -k <grace>, records budget, and execs target command.
+  # Stub timeout: rejects `--foreground` (must signal process group), parses -k <grace>,
+  # records budget, and execs target command.
   cat > "${case_dir}/bin/timeout" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 while [ $# -gt 0 ]; do
   case "$1" in
-    --foreground) shift ;;
+    --foreground)
+      echo "unexpected --foreground flag on timeout" >&2
+      exit 98
+      ;;
     -k|--kill-after) shift 2 ;;
     -k*) shift ;;
     *) break ;;

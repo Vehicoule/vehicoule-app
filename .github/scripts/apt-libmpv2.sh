@@ -35,7 +35,9 @@ run_privileged() {
 run_bounded() {
   local budget="$1"
   shift
-  run_privileged timeout --foreground -k "${KILL_AFTER_SECS}s" "${budget}s" "$@"
+  # Omit `--foreground` so GNU `timeout` creates a process group and terminates
+  # child processes (`apt-get` HTTP helpers / `dpkg`) on expiry.
+  run_privileged timeout -k "${KILL_AFTER_SECS}s" "${budget}s" "$@"
 }
 
 log_info() {
