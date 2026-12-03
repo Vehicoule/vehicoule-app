@@ -23,8 +23,57 @@ env:
   VEHICOULE_PLUGINS_REV: "27ee36bd27667d50c0db5f7a0fbeaf7f88a90bba"
 
 jobs:
+  classify:
+    name: Classify Changed Files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+      reason: ${{ steps.classify.outputs.reason }}
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify diff
+        id: classify
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 .github/scripts/ci_fast_path.py classify
+
+  docs-check:
+    name: Docs & Skills Verification
+    needs: [classify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install lychee
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: lychee
+
+      - name: Verify local Markdown links (lychee)
+        run: lychee --offline --no-progress --root-dir "$PWD" README.md AGENTS.md docs .agents/skills/*/SKILL.md
+
+      - name: Verify skill YAML front matter and metadata
+        run: python3 .github/scripts/ci_fast_path.py check-skills
+
   lint-and-security:
     name: Workflows, Format, Supply Chain & Scripts
+    needs: [classify]
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -104,10 +153,14 @@ jobs:
 
       - name: Test CI helper scripts
         working-directory: vehicoule-app
-        run: .github/scripts/test-apt-libmpv2.sh
+        run: |
+          .github/scripts/test-apt-libmpv2.sh
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
   rust-workspace:
     name: Rust Workspace & Live libmpv Tests
+    needs: [classify]
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -185,6 +238,8 @@ jobs:
 
   cross-platform:
     name: Cross-Platform Check (${{ matrix.os }})
+    needs: [classify]
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:
@@ -235,6 +290,8 @@ jobs:
 
   android:
     name: Android FFI, Bindings Freshness, Unit Tests & APK
+    needs: [classify]
+    if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
     timeout-minutes: 35
     permissions:
@@ -329,7 +386,8 @@ jobs:
 
   weekly-mutation-test:
     name: Weekly Security Mutation Testing (egress)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [classify]
+    if: needs.classify.outputs.mode != 'docs' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -368,3 +426,36 @@ jobs:
       - name: Run mutation tests on vehicoule-egress
         working-directory: vehicoule-app
         run: cargo mutants -p vehicoule-egress --test-tool nextest --timeout 60 -- --locked
+
+  ci:
+    name: CI
+    needs:
+      - classify
+      - docs-check
+      - lint-and-security
+      - rust-workspace
+      - cross-platform
+      - android
+      - weekly-mutation-test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify final CI status
+        env:
+          CLASSIFY_MODE: ${{ needs.classify.outputs.mode }}
+          RESULT_CLASSIFY: ${{ needs.classify.result }}
+          RESULT_DOCS_CHECK: ${{ needs.docs-check.result }}
+          RESULT_LINT: ${{ needs.lint-and-security.result }}
+          RESULT_RUST: ${{ needs.rust-workspace.result }}
+          RESULT_CROSS_PLATFORM: ${{ needs.cross-platform.result }}
+          RESULT_ANDROID: ${{ needs.android.result }}
+          RESULT_MUTATION: ${{ needs.weekly-mutation-test.result }}
+        run: python3 .github/scripts/ci_fast_path.py gate
