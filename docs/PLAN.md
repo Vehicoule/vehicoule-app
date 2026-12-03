@@ -53,9 +53,11 @@ vehicoule/
 │   ├── vehicoule-core/             # MediaId, SQLite library, matcher, playback actor, artwork/palette, downloads, backup
 │   ├── vehicoule-plugin-gateway/   # Shared ProviderGateway bridge over PluginRuntime (used by FFI & desktop)
 │   ├── vehicoule-playback-desktop/ # libmpv LGPL C bridge, mpv_stream_cb, OS media controls
+│   ├── vehicoule-desktop/          # Platform-agnostic pure-Rust desktop host lib (`DesktopHost`)
 │   └── vehicoule-ffi/              # Thin UniFFI facade (commands, scoped snapshots, EgressStreamHandle)
-├── desktop/                        # Pure-Rust desktop host lib (`vehicoule-desktop`) + native OS shells embedding `nsh`
-└── android/                        # Native Android shell embedding `nsh` + Media3 + SAF
+├── apps/
+│   └── android/                    # Native Android shell embedding `nsh` + Media3 + SAF (flat `apps/<platform>/` for macos, linux, windows, ios, web as code lands)
+└── ui/                             # Shared `nsh` screens, tokens, localization, assets (created when M2 Slice 1 adds `nsh` code)
 ```
 
 Key architectural rules:

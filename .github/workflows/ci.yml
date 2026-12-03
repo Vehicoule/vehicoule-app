@@ -147,8 +147,10 @@ jobs:
       - name: Lint shell scripts
         working-directory: vehicoule-app
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          scripts=(android/build-rust-ffi.sh desktop/scripts/*.sh .github/scripts/*.sh)
+          scripts=(apps/*/*.sh .github/scripts/*.sh)
+          test "${#scripts[@]}" -gt 0
           shellcheck "${scripts[@]}"
 
       - name: Test CI helper scripts
@@ -361,9 +363,9 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
-            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --release --locked
+            cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p vehicoule-ffi --release --locked
           else
-            cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p vehicoule-ffi --locked
+            cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p vehicoule-ffi --locked
           fi
 
       - name: Verify UniFFI Kotlin bindings freshness
@@ -373,15 +375,15 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           cargo run --locked -p vehicoule-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
-            --library android/app/src/main/jniLibs/arm64-v8a/libvehicoule_ffi.so \
+            --library apps/android/app/src/main/jniLibs/arm64-v8a/libvehicoule_ffi.so \
             --language kotlin \
             --no-format \
             --out-dir "$tmp"
-          diff -u android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt \
+          diff -u apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt \
             "$tmp/org/vehicoule/ffi/vehicoule_ffi.kt"
 
       - name: Run Android JVM unit tests and assemble debug APK
-        working-directory: vehicoule-app/android
+        working-directory: vehicoule-app/apps/android
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
   weekly-mutation-test:

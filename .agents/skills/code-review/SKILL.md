@@ -20,7 +20,7 @@ Pin the fixed point (`origin/main` by default, or the ref supplied by the caller
 Always exclude generated lockfiles and FFI bindings from the reviewed diff:
 
 ```bash
-git diff <fixed-point>...HEAD -- ':!Cargo.lock' ':!android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt'
+git diff <fixed-point>...HEAD -- ':!Cargo.lock' ':!apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt'
 ```
 
 Also capture the commit list via `git log <fixed-point>..HEAD --oneline`.
@@ -40,7 +40,7 @@ Always include:
 
 - `AGENTS.md` (crate DAG, Rust style, native shell + `nsh` UI architecture boundary, localization, anti-slop rules, security invariants)
 - `docs/NOTES.md` (field invariants and Concurrency, Seams & End-to-End checklist)
-- `docs/DESIGN.md` (when the diff touches `desktop/`, `android/`, or `nsh` UI)
+- `docs/DESIGN.md` (when the diff touches `apps/`, `ui/`, or `nsh` UI)
 
 On top of the repository standards, the **Standards** axis carries this **smell baseline** (Fowler, _Refactoring_, ch. 3):
 

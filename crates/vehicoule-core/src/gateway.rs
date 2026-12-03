@@ -1,6 +1,6 @@
 //! Crate boundary decoupling `vehicoule-core` from `vehicoule-plugins-host` (`wasmi`).
 //!
-//! `vehicoule-core` never depends on a Wasm runtime; host crates (`vehicoule-ffi`, `desktop/`)
+//! `vehicoule-core` never depends on a Wasm runtime; host crates (`vehicoule-ffi`, `vehicoule-desktop`)
 //! implement [`ProviderGateway`] over `PluginRuntime`.
 
 use std::future::Future;

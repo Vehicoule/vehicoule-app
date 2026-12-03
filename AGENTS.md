@@ -16,9 +16,9 @@
    - `vehicoule-core` → `vehicoule-egress` (+ `vehicoule-contract`). Pure domain; zero UI, zero Wasm engine, zero platform player.
    - `vehicoule-playback-desktop` → `vehicoule-egress`, `vehicoule-core`
    - `vehicoule-plugin-gateway` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-egress`
+   - `vehicoule-desktop` (`crates/vehicoule-desktop`) → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-playback-desktop` (platform-agnostic pure-Rust desktop host lib; zero JVM, zero OS chrome)
    - `vehicoule-ffi` → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-egress`
-   - `desktop/` (`vehicoule-desktop` host lib + native OS shells embedding `nsh`) → `vehicoule-core`, `vehicoule-plugins-host`, `vehicoule-plugin-gateway`, `vehicoule-playback-desktop` (zero JVM on desktop)
-   - `android/` (native Android shell embedding `nsh` + Media3) → `vehicoule-core` / `vehicoule-ffi` (zero business logic in Kotlin)
+   - `apps/<platform>/` (thin native OS shells embedding shared `ui/` `nsh` content; created only when a target has code — currently `apps/android/` with Media3 + UniFFI, zero business logic in Kotlin; future desktop shells consume `vehicoule-desktop` with zero JVM on desktop)
 2. **Simplicity & Rust style**:
    - Follow `rustfmt`, `cargo clippy --workspace --all-targets -- -D warnings`, and the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html) (clear ownership, minimal `unsafe` with mandatory `// SAFETY:` comments, idiomatic typed errors).
    - Prioritize **structural simplicity and readability** over artificial line-count golfing (never compress code into unreadable shorthand just to hit a number).
@@ -42,6 +42,6 @@
    - Focused deterministic tests: one invariant per test, zero fixed sleeps (use `Notify`/channels with timeouts and RAII temp-dir cleanup), plus at least one end-to-end integration test per cross-module seam (e.g., download → offline playback, plugin replace → cache eviction, rapid navigation → stale async response discarded).
    - PR review: run parallel **Standards + Spec + Concurrency & Seams** review (`.agents/skills/code-review/SKILL.md`) before merging, excluding generated files (`Cargo.lock`, `vehicoule_ffi.kt`) from the reviewed diff.
    - Milestone-end audit: before starting the next milestone, run an independent read-only cross-model audit on the consolidated milestone diff.
-   - Local gates: `cargo check --workspace`, `cargo check --workspace --release`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `shellcheck android/build-rust-ffi.sh`, and `cd android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` all pass inside `nix develop --profile .nix/dev`.
+   - Local gates: `cargo check --workspace`, `cargo check --workspace --release`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `shellcheck apps/android/build-rust-ffi.sh`, and `cd apps/android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon` all pass inside `nix develop --profile .nix/dev`.
    - Remote gates: every required GitHub Actions CI check, CodeQL scan, and code-quality rule on the PR must be green and the PR must be cleanly mergeable into `main` before the work is considered done.
    - Security invariants in `docs/PLAN.md` §4 are never weakened.
