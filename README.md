@@ -1,6 +1,6 @@
 # Vehicoule
 
-Local-first, zero-backend media application for **Music**, **Video**, and **Books**, built on a shared Rust core (`vehicoule-core` + `vehicoule-egress` + `wasmi` plugin host), **Expo Exact** (`Contract` + Rust `DataSource` over native AppKit / Wayland / DX11 / Android `RenderNode`), **LGPL `libmpv`** on Desktop, and **Media3** on Android.
+Local-first, zero-backend media application for **Music**, **Video**, and **Books**, built on a shared Rust core (`vehicoule-core` + `vehicoule-egress` + `wasmi` plugin host), a **native shell per OS** paired with **`nsh`** (`longbridge/nsh`) for shared content across **desktop, mobile, and web** (zero JVM on desktop), **LGPL `libmpv`** on Desktop, and **Media3** on Android.
 
 - Architecture, security invariants, and milestone roadmap: [docs/PLAN.md](docs/PLAN.md)
 - Visual design language (Neutral Expressive): [docs/DESIGN.md](docs/DESIGN.md)
