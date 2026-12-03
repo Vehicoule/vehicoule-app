@@ -12,6 +12,7 @@ Core principle: **each OS draws its own native shell (window chrome, toolbar, me
   - **Surgical dynamic accent** computed once in `vehicoule-core` (OkLab on a downscaled thumbnail, falling back to `#5B7CFA` on low-chroma art), WCAG-clamped to `>= 3.0:1` (Standard) / `>= 4.5:1` (High Contrast) against both Light and Dark/OLED surfaces, with play-button ink guaranteed `>= 4.5:1` (preferring crisp `#FFFFFF` ink on Light).
   - Accent lives **strictly** in primary Play/Pause, active progress track, and subtle active-track emphasis — never painting whole backgrounds, universe switchers, sidebar cards, or generic controls.
   - Modes: `System` / `Light` / `Dark` / `Black (OLED)`. Contrast: `Standard` / `High`.
+- **Iconography**: Keep one canonical set of app glyphs shared by native shells and `nsh`, such as Home, Explore, and Library. Host-native formats can be generated from the same artwork; do not maintain a second set by hand. Keep system-provided symbols and controls for OS chrome. Pick and verify the license of the icon source when the first slice needs it; do not adopt an entire widget kit just for icons.
 - **Clean Imagery & Content First**:
   - Never put unreadable text or clutter directly over content artwork; keep imagery sharp and clean. No SaaS promo banners and no heavy dashboard-style stat cards.
 - **Artwork Shapes (Semantic)**:
@@ -35,7 +36,7 @@ Core principle: **each OS draws its own native shell (window chrome, toolbar, me
 ## 3. Craft & Discipline Rules
 
 1. **Visual sign-off before plumbing breadth**: build UI in focused visual slices (**Native Shell & Player** → **1–2 screens at a time**) and get explicit user visual sign-off on real Light & Dark screenshots before expanding. Never generate procedural fake-artwork shapes; preview with real local media or signed plugin data.
-2. **Official platform controls inside native shells**: never hand-roll OS chrome (window bars, toolbars, system menus, native controls) when the OS provides them.
+2. **Native widgets where behavior matters**: use official controls for OS chrome and prefer native widgets for interactions that depend on platform behavior, such as system menus, file pickers, shortcuts, and focus. Apply shared app colors and glyphs where the platform allows it. Keep ordinary content controls and screens in `nsh`; do not maintain native copies of them.
 3. **No duplicated screens**: Explore and Library reuse the exact same Album / Artist / Playlist detail view.
 4. **Destructive actions**: reversible actions offer Undo; irreversible actions require confirmation; never silently wipe user data.
 5. **States**: every screen handles loading (skeletons), empty, offline, and error states with one shared component per state.
