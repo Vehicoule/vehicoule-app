@@ -155,26 +155,6 @@ impl AccentPalette {
             on_play_hc_dark,
         }
     }
-
-    /// Formats the accent as a CSS `light-dark(#LIGHT, #DARK)` pair for Exact.
-    pub fn light_dark_css(&self, high_contrast: bool) -> String {
-        let (l, d) = if high_contrast {
-            (self.high_contrast_light, self.high_contrast_dark)
-        } else {
-            (self.light, self.dark)
-        };
-        format!("light-dark({}, {})", rgb_to_hex(l), rgb_to_hex(d))
-    }
-
-    /// Formats the foreground ink on the accent Play/Pause button as `light-dark(#LIGHT, #DARK)`.
-    pub fn on_play_light_dark_css(&self, high_contrast: bool) -> String {
-        let (l, d) = if high_contrast {
-            (self.on_play_hc_light, self.on_play_hc_dark)
-        } else {
-            (self.on_play_light, self.on_play_dark)
-        };
-        format!("light-dark({}, {})", rgb_to_hex(l), rgb_to_hex(d))
-    }
 }
 
 /// Formats `[r, g, b]` as `#RRGGBB`.
@@ -447,8 +427,6 @@ mod tests {
                 wcag_contrast_ratio(pal.high_contrast_dark, pal.on_play_hc_dark)
                     >= ON_PLAY_CONTRAST_MIN
             );
-            assert!(pal.light_dark_css(false).starts_with("light-dark(#"));
-            assert!(pal.on_play_light_dark_css(true).starts_with("light-dark(#"));
         }
 
         // Standard Light preserves brighter >= 3.0:1 accents distinctly from High Contrast >= 4.5:1.

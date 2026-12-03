@@ -28,13 +28,13 @@ A local-first, zero-backend media application with **three equally important uni
 
 | Layer | Technology | Rationale / Measured Baseline |
 |---|---|---|
-| **Core & Data** | **Rust** (`vehicoule-core`, SQLite via `rusqlite`) | One shared core across Desktop, Mobile, and Web; zero GC pauses; shares types directly with `../vehicoule-plugins`. |
+| **Core & Data** | **Rust** (`vehicoule-core`, SQLite via `rusqlite`) | One shared native core across Desktop and Mobile (Android & future iOS); zero GC pauses; shares types directly with `../vehicoule-plugins`. |
 | **Plugin Runtime** | **`wasmi 2.0.4`** (pure Rust interpreter + fuel metering) | Measured on `org.vehicoule.ytm-0.3.8.wasm` (304 KiB): **2.26 ms** load, **1.77 ms** `candidates`, **0.41 ms** `resolve` (**40× faster** than JVM Endive). Zero JIT / zero RWX pages (works on hardened Android & iOS). |
 | **Network Egress** | **`vehicoule-egress`** (Rust HTTP/1.1 + custom DNS pinning) | Single egress client shared by plugins, desktop `libmpv`, Android Media3 stream bridge, downloads, and artwork. |
 | **UI Architecture** | **Native shell per OS + `nsh`** (`longbridge/nsh`) for **Desktop, Mobile, and Web** (zero JVM on desktop) | Real native shell per OS (AppKit/SwiftUI on macOS, GTK4/libadwaita on Linux, native Windows shell, native Android/iOS shells) for windowing, toolbars, menus, and OS controls, embedding **`nsh`** for the shared custom central content across desktop, mobile, and real-DOM web. Measured on 5,000-track library with local artwork: **109.4 FPS @ 120 Hz** (`11.8%` CPU, `153 MiB` peak RAM) on macOS, **in-process GTK4/Wayland widget** on Linux (`14%` CPU, `71 MiB` PSS), and **118.6 FPS @ 120 Hz** (`116 MiB` PSS) on physical Android. |
 | **Desktop Playback** | **LGPL `libmpv` 0.42** via direct C ABI + `mpv_stream_cb` | Event-driven `mpv_observe_property`, zero FFM/JVM churn; native video surface integration for 1080p60/4K60 in Video phase. |
 | **Android Playback & Readers** | **Media3** (`MediaSessionService`, `VehicouleDataSource`) + **`libass-android`** + **Readium** | Proven Media3 + ASS subtitles on Android; consumes revocable streams from `vehicoule-core` / `vehicoule-ffi`. |
-| **Dev Environment** | **Nix** (`flake.nix` + `flake.lock`) | Reproducible Rust (host + `wasm32` + Android targets), `bun`, `apple-sdk_27`, Android SDK + NDK, Temurin 25 (Gradle only), LGPL `libmpv`, `ffmpeg`. |
+| **Dev Environment** | **Nix** (`flake.nix` + `flake.lock`) | Reproducible Rust (host + `wasm32` + Android targets), `bun` (TSX / `nsh` tooling), `apple-sdk_27`, Android SDK + NDK, Temurin 25 (Gradle only), LGPL `libmpv`, `ffmpeg`. |
 
 ## 4. Security Invariants (Never Weaken)
 

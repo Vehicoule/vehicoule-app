@@ -22,6 +22,9 @@ Short, high-signal engineering notes captured during implementation so future mi
   - Top-level `protocol_whitelist` does not exist in `0.42` (`-5` / `MPV_ERROR_OPTION_NOT_FOUND`). Set `stream-lavf-o=protocol_whitelist=vehicoule` and `demuxer-lavf-o=protocol_whitelist=vehicoule` (alongside `access-references=no`, `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, `cover-art-auto=no`, `config=no`, `load-scripts=no`).
   - `osc=no` and `ytdl=no` return `-5` on our stripped LGPL build (no Lua/OSC compiled in) and must be applied as best-effort optional options.
 - **No silent `NullBackend` in production & no duplicated gateways**: `DesktopHost::open` must propagate `MpvPlaybackBackend::new` errors rather than silently muting audio via `NullBackend`; share `PluginRuntimeGateway` via `crates/vehicoule-plugin-gateway`.
+
+## macOS Toolchain (`flake.nix`)
+
 - **Link against `apple-sdk_27` in `flake.nix` (`buildInputs`, not `packages`)**: Nixpkgs' default `aarch64-darwin` shell links with `apple-sdk-14.4`, which forces macOS 26/27 AppKit into pre-Tahoe compatibility chrome. Putting `pkgs.apple-sdk_27` in `mkShell.buildInputs` sets host `SDKROOT` to SDK `27.0` while keeping `minos 14.0`.
 
 ## Concurrency, Seams & End-to-End Checklist

@@ -1,7 +1,7 @@
 //! Thin UniFFI `0.33` facade exposing `vehicoule-core` (SQLite library, Contract `1.1`
 //! catalog & search, scoped snapshots, `PlaybackCoordinator`, LRU artwork + OkLab accent,
 //! downloads), signed Wasm plugin activation (`vehicoule-plugins-host`), and revocable
-//! [`EgressStreamHandle`] byte streams to Android (Jetpack Compose + Media3) and future iOS.
+//! [`EgressStreamHandle`] byte streams to native mobile and desktop shells (Android + Media3, iOS, Desktop).
 
 mod bridge;
 mod types;
