@@ -26,6 +26,7 @@ jobs:
   lint-and-security:
     name: Workflows, Format, Supply Chain & Scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -98,12 +99,17 @@ jobs:
         working-directory: vehicoule-app
         run: |
           shopt -s nullglob
-          scripts=(android/build-rust-ffi.sh desktop/scripts/*.sh)
+          scripts=(android/build-rust-ffi.sh desktop/scripts/*.sh .github/scripts/*.sh)
           shellcheck "${scripts[@]}"
+
+      - name: Test CI helper scripts
+        working-directory: vehicoule-app
+        run: .github/scripts/test-apt-libmpv2.sh
 
   rust-workspace:
     name: Rust Workspace & Live libmpv Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
@@ -121,10 +127,26 @@ jobs:
           path: vehicoule-plugins
           persist-credentials: false
 
+      - name: Update APT package index
+        working-directory: vehicoule-app
+        run: .github/scripts/apt-libmpv2.sh update
+
+      - name: Resolve libmpv2 APT cache key
+        id: libmpv2-apt-key
+        working-directory: vehicoule-app
+        run: .github/scripts/apt-libmpv2.sh cache-key
+
+      - name: Cache libmpv2 APT archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/libmpv2-apt-cache
+          key: ${{ steps.libmpv2-apt-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.libmpv2-apt-key.outputs.restore-key }}
+
       - name: Install libmpv2 for live playback integration tests
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libmpv2
+        working-directory: vehicoule-app
+        run: .github/scripts/apt-libmpv2.sh install "$RUNNER_TEMP/libmpv2-apt-cache"
 
       - name: Install Rust toolchain (1.100.0)
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -152,6 +174,8 @@ jobs:
 
       - name: Run workspace tests (nextest)
         working-directory: vehicoule-app
+        env:
+          VEHICOULE_REQUIRE_LIVE_LIBMPV: "1"
         run: cargo nextest run --workspace --locked
 
       - name: Run workspace doc tests
@@ -161,6 +185,7 @@ jobs:
   cross-platform:
     name: Cross-Platform Check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     permissions:
       contents: read
     strategy:
@@ -210,6 +235,7 @@ jobs:
   android:
     name: Android FFI, Bindings Freshness, Unit Tests & APK
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     permissions:
       contents: read
     steps:
@@ -304,6 +330,7 @@ jobs:
     name: Weekly Security Mutation Testing (egress)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:

@@ -420,6 +420,11 @@ mod tests {
         0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
+    fn live_libmpv_required(lgpl_dir: Option<&str>, require_env: Option<&str>) -> bool {
+        lgpl_dir.is_some_and(|v| !v.is_empty())
+            || matches!(require_env, Some("1") | Some("true") | Some("TRUE"))
+    }
+
     #[test]
     fn desktop_host_e2e_local_ingest_artwork_like_and_mpv_playback() {
         let tmp = TempDir::new("e2e");
@@ -433,7 +438,17 @@ mod tests {
         let host = match DesktopHost::open(cfg) {
             Ok(h) => h,
             Err(CoreError::Playback(msg)) if msg.contains("libmpv") => {
-                // Linux CI without libmpv installed still verifies compilation and error propagation.
+                if live_libmpv_required(
+                    std::env::var("LIBMPV_LGPL_DIR").ok().as_deref(),
+                    std::env::var("VEHICOULE_REQUIRE_LIVE_LIBMPV")
+                        .ok()
+                        .as_deref(),
+                ) {
+                    panic!(
+                        "live libmpv is required (LIBMPV_LGPL_DIR or VEHICOULE_REQUIRE_LIVE_LIBMPV) but DesktopHost::open failed: {msg}"
+                    );
+                }
+                // Local builds without libmpv installed still verify compilation and error propagation.
                 return;
             }
             Err(other) => panic!("unexpected DesktopHost::open error: {other:?}"),
