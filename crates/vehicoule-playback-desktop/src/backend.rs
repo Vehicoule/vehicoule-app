@@ -653,6 +653,11 @@ mod tests {
         format!("http://{addr}/tone.wav")
     }
 
+    fn live_libmpv_required(lgpl_dir: Option<&str>, require_env: Option<&str>) -> bool {
+        lgpl_dir.is_some_and(|v| !v.is_empty())
+            || matches!(require_env, Some("1") | Some("true") | Some("TRUE"))
+    }
+
     fn init_live_mpv() -> Option<MpvPlaybackBackend> {
         match MpvPlaybackBackend::new(
             tokio::runtime::Handle::current(),
@@ -660,13 +665,29 @@ mod tests {
         ) {
             Ok(b) => Some(b),
             Err(err) => {
-                if std::env::var("LIBMPV_LGPL_DIR").is_ok() {
-                    panic!("LIBMPV_LGPL_DIR is set but libmpv failed to init: {err}");
+                if live_libmpv_required(
+                    std::env::var("LIBMPV_LGPL_DIR").ok().as_deref(),
+                    std::env::var("VEHICOULE_REQUIRE_LIVE_LIBMPV")
+                        .ok()
+                        .as_deref(),
+                ) {
+                    panic!(
+                        "live libmpv is required (LIBMPV_LGPL_DIR or VEHICOULE_REQUIRE_LIVE_LIBMPV) but libmpv failed to init: {err}"
+                    );
                 }
                 eprintln!("skipping live libmpv test (no libmpv on host): {err}");
                 None
             }
         }
+    }
+
+    #[test]
+    fn live_libmpv_required_honors_ci_and_lgpl_env_flags() {
+        assert!(!live_libmpv_required(None, None));
+        assert!(!live_libmpv_required(Some(""), Some("0")));
+        assert!(live_libmpv_required(Some("/nix/store/libmpv/lib"), None));
+        assert!(live_libmpv_required(None, Some("1")));
+        assert!(live_libmpv_required(None, Some("true")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
