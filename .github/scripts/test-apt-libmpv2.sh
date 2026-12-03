@@ -14,20 +14,22 @@ setup_case() {
   local case_dir="${TMP_ROOT}/${name}"
   mkdir -p "${case_dir}/bin" "${case_dir}/archives" "${case_dir}/cache" "${case_dir}/etc"
 
-  cat > "${case_dir}/etc/ubuntu.sources" <<'EOF'
-Types: deb
-URIs: http://azure.archive.ubuntu.com/ubuntu/
-Suites: noble
-Components: main universe
+  cat > "${case_dir}/etc/apt-mirrors.txt" <<'EOF'
+https://azure.archive.ubuntu.com/ubuntu/	priority:1
 EOF
 
-  # Stub timeout: passes through to target command while recording the requested budget.
+  # Stub timeout: parses --foreground and -k <grace>, records budget, and execs target command.
   cat > "${case_dir}/bin/timeout" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [ "${1:-}" = "--foreground" ]; then
-  shift
-fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --foreground) shift ;;
+    -k|--kill-after) shift 2 ;;
+    -k*) shift ;;
+    *) break ;;
+  esac
+done
 budget="$1"
 shift
 printf 'timeout:%s:%s\n' "$budget" "$*" >> "${TEST_LOG}"
@@ -49,18 +51,21 @@ exit 0
 EOF
   chmod +x "${case_dir}/bin/chown"
 
-  # Default stub ldconfig returning libmpv.so.2
+  # Stub ldconfig emitting >100 KB of output to exercise SIGPIPE safety under `set -o pipefail`.
   cat > "${case_dir}/bin/ldconfig" <<'EOF'
 #!/usr/bin/env bash
-if [ "${FAKE_LDCONFIG_MISSING:-0}" = "1" ]; then
-  echo "	libc.so.6 (libc6,x86-64) => /lib/x86_64-linux-gnu/libc.so.6"
-else
+if [ "${FAKE_LDCONFIG_MISSING:-0}" != "1" ]; then
   echo "	libmpv.so.2 (libc6,x86-64) => /lib/x86_64-linux-gnu/libmpv.so.2"
 fi
+i=0
+while [ "$i" -lt 2000 ]; do
+  echo "	libdummy${i}.so.0 (libc6,x86-64) => /lib/x86_64-linux-gnu/libdummy${i}.so.0"
+  i=$((i + 1))
+done
 EOF
   chmod +x "${case_dir}/bin/ldconfig"
 
-  # Stub apt-get with controllable behavior via env vars.
+  # Stub apt-get with controllable behavior via env vars, including prose lines in --print-uris.
   cat > "${case_dir}/bin/apt-get" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -68,7 +73,10 @@ printf 'apt-get:%s\n' "$*" >> "${TEST_LOG}"
 
 case " $* " in
   *" --print-uris "*)
-    echo "'http://azure.archive.ubuntu.com/ubuntu/pool/universe/m/mpv/libmpv2_0.37.0-1_amd64.deb' libmpv2_0.37.0-1_amd64.deb 12345 SHA256:abcd"
+    mirror="${FAKE_URI_MIRROR:-http://azure.archive.ubuntu.com}"
+    echo "Reading package lists..."
+    echo "8 upgraded, 91 newly installed, 0 to remove and 50 not upgraded."
+    echo "'${mirror}/ubuntu/pool/universe/m/mpv/libmpv2_0.37.0-1_amd64.deb' libmpv2_0.37.0-1_amd64.deb 12345 SHA256:abcd"
     exit 0
     ;;
   *" update "*)
@@ -114,11 +122,12 @@ run_case_env() {
   shift
   env \
     PATH="${case_dir}/bin:${PATH}" \
+    GITHUB_OUTPUT="" \
     TEST_LOG="${case_dir}/calls.log" \
     TEST_STATE="${case_dir}" \
     APT_LIBMPV2_SUDO="" \
     APT_LIBMPV2_ARCHIVES_DIR="${case_dir}/archives" \
-    APT_LIBMPV2_SOURCES_FILES="${case_dir}/etc/ubuntu.sources" \
+    APT_LIBMPV2_SOURCES_FILES="${case_dir}/etc/apt-mirrors.txt" \
     "$@"
 }
 
@@ -126,12 +135,17 @@ test_cache_hit_and_install() {
   local d
   d="$(setup_case cache_hit)"
   printf 'cached-deb' > "${d}/cache/libmpv2_0.37.0-1_amd64.deb"
+  printf 'unrelated-deb' > "${d}/archives/unrelated_1.0_amd64.deb"
 
   run_case_env "$d" "$TARGET" install "${d}/cache"
 
   test -f "${d}/archives/libmpv2_0.37.0-1_amd64.deb"
   test -f "${d}/cache/libmpv2_0.37.0-1_amd64.deb"
-  grep -q 'timeout:90s:' "${d}/calls.log"
+  if [ -f "${d}/cache/unrelated_1.0_amd64.deb" ]; then
+    echo "unexpected unrelated archive persisted into cache" >&2
+    return 1
+  fi
+  grep -q 'timeout:45s:' "${d}/calls.log"
   grep -q -- '--no-download' "${d}/calls.log"
   echo "PASS: test_cache_hit_and_install"
 }
@@ -142,8 +156,8 @@ test_attempt1_timeout_falls_back_from_azure_mirror() {
 
   run_case_env "$d" FAKE_DOWNLOAD_FAIL_ONCE=1 "$TARGET" install "${d}/cache"
 
-  grep -q 'http://archive.ubuntu.com/ubuntu/' "${d}/etc/ubuntu.sources"
-  if grep -q 'azure.archive.ubuntu.com' "${d}/etc/ubuntu.sources"; then
+  grep -q 'http://archive.ubuntu.com/ubuntu/' "${d}/etc/apt-mirrors.txt"
+  if grep -q 'azure.archive.ubuntu.com' "${d}/etc/apt-mirrors.txt"; then
     echo "expected azure.archive.ubuntu.com to be replaced" >&2
     return 1
   fi
@@ -187,21 +201,23 @@ test_update_falls_back_from_azure_mirror() {
 
   run_case_env "$d" FAKE_UPDATE_FAIL_ONCE=1 "$TARGET" update
 
-  grep -q 'http://archive.ubuntu.com/ubuntu/' "${d}/etc/ubuntu.sources"
+  grep -q 'http://archive.ubuntu.com/ubuntu/' "${d}/etc/apt-mirrors.txt"
   test "$(cat "${d}/update_count")" = "2"
   echo "PASS: test_update_falls_back_from_azure_mirror"
 }
 
-test_cache_key_deterministic() {
+test_cache_key_deterministic_across_mirrors() {
   local d out1 out2
   d="$(setup_case cache_key)"
 
-  out1="$(run_case_env "$d" "$TARGET" cache-key)"
-  out2="$(run_case_env "$d" "$TARGET" cache-key)"
+  run_case_env "$d" FAKE_URI_MIRROR="http://azure.archive.ubuntu.com" GITHUB_OUTPUT="${d}/out1" "$TARGET" cache-key >/dev/null
+  run_case_env "$d" FAKE_URI_MIRROR="http://archive.ubuntu.com" GITHUB_OUTPUT="${d}/out2" "$TARGET" cache-key >/dev/null
+  out1="$(cat "${d}/out1")"
+  out2="$(cat "${d}/out2")"
   test "$out1" = "$out2"
   printf '%s\n' "$out1" | grep -q '^key=libmpv2-apt-'
   printf '%s\n' "$out1" | grep -q '^restore-key=libmpv2-apt-'
-  echo "PASS: test_cache_key_deterministic"
+  echo "PASS: test_cache_key_deterministic_across_mirrors"
 }
 
 test_cache_hit_and_install
@@ -209,4 +225,4 @@ test_attempt1_timeout_falls_back_from_azure_mirror
 test_hard_ceiling_exceeded_fails_clearly
 test_missing_libmpv_so_fails_clearly
 test_update_falls_back_from_azure_mirror
-test_cache_key_deterministic
+test_cache_key_deterministic_across_mirrors

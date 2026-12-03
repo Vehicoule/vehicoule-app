@@ -4,13 +4,14 @@ set -euo pipefail
 # Bounded APT setup for libmpv2 on Ubuntu CI runners.
 # Subcommands:
 #   update                 - Bounded `apt-get update` with Azure mirror fallback.
-#   cache-key              - Compute deterministic cache key from resolved libmpv2 URIs.
+#   cache-key              - Compute deterministic cache key from resolved libmpv2 package metadata.
 #   install <cache_dir>    - Install libmpv2 under a hard 4-minute ceiling using cached .debs,
 #                            bounded network timeouts, retry/mirror fallback, and ldconfig verification.
 
 readonly HARD_LIMIT_SECS="${APT_LIBMPV2_MAX_SECONDS:-240}"
 readonly UPDATE_ATTEMPT_SECS="${APT_LIBMPV2_UPDATE_ATTEMPT_SECONDS:-45}"
-readonly ATTEMPT1_DOWNLOAD_SECS="${APT_LIBMPV2_ATTEMPT1_SECONDS:-90}"
+readonly ATTEMPT1_DOWNLOAD_SECS="${APT_LIBMPV2_ATTEMPT1_SECONDS:-45}"
+readonly KILL_AFTER_SECS="${APT_LIBMPV2_KILL_AFTER_SECONDS:-10}"
 readonly ARCHIVES_DIR="${APT_LIBMPV2_ARCHIVES_DIR:-/var/cache/apt/archives}"
 readonly FALLBACK_MIRROR="${APT_LIBMPV2_FALLBACK_MIRROR:-archive.ubuntu.com}"
 readonly SUDO_CMD="${APT_LIBMPV2_SUDO-sudo}"
@@ -20,6 +21,7 @@ readonly APT_NET_OPTS=(
   -o Acquire::http::Timeout=15
   -o Acquire::https::Timeout=15
   -o Acquire::Retries=2
+  -o DPkg::Lock::Timeout=30
 )
 
 run_privileged() {
@@ -28,6 +30,12 @@ run_privileged() {
   else
     "$@"
   fi
+}
+
+run_bounded() {
+  local budget="$1"
+  shift
+  run_privileged timeout --foreground -k "${KILL_AFTER_SECS}s" "${budget}s" "$@"
 }
 
 log_info() {
@@ -44,7 +52,12 @@ source_files() {
     # shellcheck disable=SC2086
     printf '%s\n' $APT_LIBMPV2_SOURCES_FILES
   else
-    printf '%s\n' /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list
+    # Ubuntu 24.04/26.04 GitHub runners configure the Azure mirror in /etc/apt/apt-mirrors.txt
+    # (referenced via mirror+file: in ubuntu.sources) as well as DEB822/legacy source files.
+    printf '%s\n' \
+      /etc/apt/apt-mirrors.txt \
+      /etc/apt/sources.list.d/ubuntu.sources \
+      /etc/apt/sources.list
   fi
 }
 
@@ -54,9 +67,9 @@ switch_from_azure_mirror() {
   while IFS= read -r file; do
     [ -f "$file" ] || continue
     if grep -q 'azure\.archive\.ubuntu\.com' "$file"; then
-      run_privileged sed -i.bak "s|azure\\.archive\\.ubuntu\\.com|${FALLBACK_MIRROR}|g" "$file"
+      run_privileged sed -i.bak -E "s|https?://azure\\.archive\\.ubuntu\\.com|http://${FALLBACK_MIRROR}|g" "$file"
       run_privileged rm -f "${file}.bak"
-      log_info "Switched APT mirror in $file from azure.archive.ubuntu.com to $FALLBACK_MIRROR"
+      log_info "Switched APT mirror in $file from azure.archive.ubuntu.com to http://${FALLBACK_MIRROR}"
       switched=0
     fi
   done < <(source_files)
@@ -79,8 +92,7 @@ cmd_update() {
   start_ts="$(date +%s)"
 
   log_info "Running bounded apt-get update (attempt 1, timeout=${UPDATE_ATTEMPT_SECS}s)"
-  if run_privileged timeout --foreground "${UPDATE_ATTEMPT_SECS}s" \
-    apt-get "${APT_NET_OPTS[@]}" update; then
+  if run_bounded "${UPDATE_ATTEMPT_SECS}" apt-get "${APT_NET_OPTS[@]}" update; then
     elapsed=$(( $(date +%s) - start_ts ))
     log_info "apt-get update succeeded in ${elapsed}s"
     return 0
@@ -97,8 +109,7 @@ cmd_update() {
     log_info "Retrying apt-get update (attempt 2, timeout=${UPDATE_ATTEMPT_SECS}s)"
   fi
 
-  if run_privileged timeout --foreground "${UPDATE_ATTEMPT_SECS}s" \
-    apt-get "${APT_NET_OPTS[@]}" update; then
+  if run_bounded "${UPDATE_ATTEMPT_SECS}" apt-get "${APT_NET_OPTS[@]}" update; then
     elapsed=$(( $(date +%s) - start_ts ))
     log_info "apt-get update succeeded on retry in ${elapsed}s"
     return 0
@@ -120,9 +131,11 @@ cmd_cache_key() {
   local arch
   arch="$(dpkg --print-architecture)"
 
+  # Hash only URI lines (`^'`) package filename, size, and digest (columns 2..4), excluding
+  # mirror URLs and APT header prose so mirror fallback or unrelated upgradable counts keep the key.
   local uris hash prefix key
-  uris="$(apt-get --print-uris -y --no-install-recommends install libmpv2)"
-  hash="$(printf '%s\n' "$uris" | LC_ALL=C sort | sha256sum | awk '{print $1}')"
+  uris="$(apt-get -qq --print-uris -y --no-install-recommends install libmpv2)"
+  hash="$(printf '%s\n' "$uris" | awk "/^'/ && NF >= 4 { print \$2, \$3, \$4 }" | LC_ALL=C sort | sha256sum | awk '{print $1}')"
   prefix="libmpv2-apt-${os_id}-${arch}-"
   key="${prefix}${hash}"
 
@@ -145,12 +158,14 @@ cmd_install() {
 
   mkdir -p "$cache_dir"
 
-  # Capture exact required .deb filenames before staging cache so only needed files are staged.
+  # Capture exact required .deb filenames (URI lines only) before staging cache.
+  local uri_output
+  uri_output="$(apt-get -qq --print-uris -y --no-install-recommends install libmpv2)"
   local required_debs=()
   local deb_name
   while IFS= read -r deb_name; do
     [ -n "$deb_name" ] && required_debs+=("$deb_name")
-  done < <(apt-get --print-uris -y --no-install-recommends install libmpv2 | awk 'NF >= 2 {print $2}')
+  done < <(printf '%s\n' "$uri_output" | awk "/^'/ && NF >= 2 { print \$2 }")
 
   local staged=0
   if [ "${#required_debs[@]}" -gt 0 ]; then
@@ -174,7 +189,7 @@ cmd_install() {
   fi
 
   log_info "Downloading libmpv2 packages (attempt 1, timeout=${budget}s, ceiling=${HARD_LIMIT_SECS}s)"
-  if run_privileged timeout --foreground "${budget}s" \
+  if run_bounded "${budget}" \
     env DEBIAN_FRONTEND=noninteractive \
     apt-get "${APT_NET_OPTS[@]}" -o APT::Keep-Downloaded-Packages=true \
     install -y -d --no-install-recommends libmpv2; then
@@ -195,10 +210,12 @@ cmd_install() {
         upd_budget="$UPDATE_ATTEMPT_SECS"
       fi
       log_info "Refreshing package index on ${FALLBACK_MIRROR} (timeout=${upd_budget}s)"
-      if ! run_privileged timeout --foreground "${upd_budget}s" \
-        apt-get "${APT_NET_OPTS[@]}" update; then
+      if run_bounded "${upd_budget}" apt-get "${APT_NET_OPTS[@]}" update; then
+        :
+      else
+        rc=$?
         elapsed=$(( $(date +%s) - start_ts ))
-        log_err "Fallback apt-get update on ${FALLBACK_MIRROR} failed after ${elapsed}s"
+        log_err "Fallback apt-get update on ${FALLBACK_MIRROR} failed (exit=${rc}) after ${elapsed}s"
         return 1
       fi
     fi
@@ -209,10 +226,12 @@ cmd_install() {
     fi
 
     log_info "Retrying libmpv2 package download (attempt 2, timeout=${rem}s)"
-    if ! run_privileged timeout --foreground "${rem}s" \
+    if run_bounded "${rem}" \
       env DEBIAN_FRONTEND=noninteractive \
       apt-get "${APT_NET_OPTS[@]}" -o APT::Keep-Downloaded-Packages=true \
       install -y -d --no-install-recommends libmpv2; then
+      :
+    else
       rc=$?
       elapsed=$(( $(date +%s) - start_ts ))
       log_err "libmpv2 download failed on retry (exit=${rc}, elapsed=${elapsed}s, ceiling=${HARD_LIMIT_SECS}s)"
@@ -220,16 +239,21 @@ cmd_install() {
     fi
   fi
 
-  # Persist only current downloaded archives into the runner-owned cache dir.
+  # Persist only required .deb archives into the runner-owned cache directory.
   rm -f "${cache_dir}"/*.deb
-  shopt -s nullglob
-  local archive_debs=("${ARCHIVES_DIR}"/*.deb)
-  shopt -u nullglob
-  if [ "${#archive_debs[@]}" -gt 0 ]; then
-    run_privileged cp -f "${archive_debs[@]}" "${cache_dir}/"
+  local saved=0
+  if [ "${#required_debs[@]}" -gt 0 ]; then
+    for deb_name in "${required_debs[@]}"; do
+      if [ -f "${ARCHIVES_DIR}/${deb_name}" ]; then
+        run_privileged cp -f "${ARCHIVES_DIR}/${deb_name}" "${cache_dir}/"
+        saved=$((saved + 1))
+      fi
+    done
+  fi
+  if [ "$saved" -gt 0 ]; then
     run_privileged chown "$(id -u):$(id -g)" "${cache_dir}"/*.deb
     chmod 0644 "${cache_dir}"/*.deb
-    log_info "Saved ${#archive_debs[@]} .deb archives to ${cache_dir}"
+    log_info "Saved ${saved} .deb archives to ${cache_dir}"
   fi
 
   # Phase 2: Local installation from downloaded archives within the same hard ceiling.
@@ -239,16 +263,19 @@ cmd_install() {
   fi
 
   log_info "Unpacking and configuring libmpv2 locally (timeout=${rem}s)"
-  if ! run_privileged timeout --foreground "${rem}s" \
+  if run_bounded "${rem}" \
     env DEBIAN_FRONTEND=noninteractive \
     apt-get install -y --no-download --no-install-recommends libmpv2; then
+    :
+  else
     rc=$?
     elapsed=$(( $(date +%s) - start_ts ))
     log_err "libmpv2 local installation failed (exit=${rc}, elapsed=${elapsed}s, ceiling=${HARD_LIMIT_SECS}s)"
     return 1
   fi
 
-  if ! ldconfig -p | grep -q 'libmpv\.so\.2'; then
+  # Drain full ldconfig output (no `grep -q`) to avoid SIGPIPE under `set -o pipefail`.
+  if ! ldconfig -p | grep -E 'libmpv\.so\.2' >/dev/null; then
     log_err "libmpv.so.2 was not found in ldconfig cache after installation"
     return 1
   fi

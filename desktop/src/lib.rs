@@ -425,18 +425,9 @@ mod tests {
             || matches!(require_env, Some("1") | Some("true") | Some("TRUE"))
     }
 
-    #[test]
-    fn desktop_host_e2e_local_ingest_artwork_like_and_mpv_playback() {
-        let tmp = TempDir::new("e2e");
-        let media_dir = tmp.0.join("media");
-        fs::create_dir_all(&media_dir).unwrap();
-
-        let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
-        cfg.allowed_local_roots = vec![media_dir.clone()];
-        cfg.mpv_audio_null = true;
-
-        let host = match DesktopHost::open(cfg) {
-            Ok(h) => h,
+    fn open_test_desktop_host(cfg: DesktopConfig) -> Option<DesktopHost> {
+        match DesktopHost::open(cfg) {
+            Ok(h) => Some(h),
             Err(CoreError::Playback(msg)) if msg.contains("libmpv") => {
                 if live_libmpv_required(
                     std::env::var("LIBMPV_LGPL_DIR").ok().as_deref(),
@@ -449,9 +440,33 @@ mod tests {
                     );
                 }
                 // Local builds without libmpv installed still verify compilation and error propagation.
-                return;
+                None
             }
             Err(other) => panic!("unexpected DesktopHost::open error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_libmpv_required_honors_ci_and_lgpl_env_flags() {
+        assert!(!live_libmpv_required(None, None));
+        assert!(!live_libmpv_required(Some(""), Some("0")));
+        assert!(live_libmpv_required(Some("/nix/store/libmpv/lib"), None));
+        assert!(live_libmpv_required(None, Some("1")));
+        assert!(live_libmpv_required(None, Some("true")));
+    }
+
+    #[test]
+    fn desktop_host_e2e_local_ingest_artwork_like_and_mpv_playback() {
+        let tmp = TempDir::new("e2e");
+        let media_dir = tmp.0.join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+
+        let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
+        cfg.allowed_local_roots = vec![media_dir.clone()];
+        cfg.mpv_audio_null = true;
+
+        let Some(host) = open_test_desktop_host(cfg) else {
+            return;
         };
 
         let wav = media_dir.join("sample.wav");
@@ -562,10 +577,8 @@ mod tests {
         let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
         cfg.mpv_audio_null = true; // allowed_local_roots intentionally empty
 
-        let host = match DesktopHost::open(cfg) {
-            Ok(h) => h,
-            Err(CoreError::Playback(msg)) if msg.contains("libmpv") => return,
-            Err(other) => panic!("unexpected DesktopHost::open error: {other:?}"),
+        let Some(host) = open_test_desktop_host(cfg) else {
+            return;
         };
 
         let wav = tmp.0.join("outside.wav");
