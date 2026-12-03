@@ -38,10 +38,9 @@ Locate the originating spec in this order:
 
 Always include:
 
-- `AGENTS.md` (crate DAG, Rust style, Expo Exact architecture discipline, localization, anti-slop rules, security invariants)
+- `AGENTS.md` (crate DAG, Rust style, native shell + `nsh` UI architecture boundary, localization, anti-slop rules, security invariants)
 - `docs/NOTES.md` (field invariants and Concurrency, Seams & End-to-End checklist)
-- `docs/DESIGN.md` (when the diff touches `desktop/` or `android/` UI)
-- `.agents/skills/exact-craft/SKILL.md` (when the diff touches `desktop/` or Exact UI — borderless `window-controls-overlay`, `.behindWindow` `backgroundMaterial="sidebar"`, `rusqlite 0.41.1` alignment, valid `Contract` attributes, WCAG-clamped dynamic accents, no silent `NullBackend` in prod, structural clarity without artificial LoC code-golfing)
+- `docs/DESIGN.md` (when the diff touches `desktop/`, `android/`, or `nsh` UI)
 
 On top of the repository standards, the **Standards** axis carries this **smell baseline** (Fowler, _Refactoring_, ch. 3):
 

@@ -1,8 +1,7 @@
 //! Pure-Rust desktop host library orchestrating `vehicoule-core`, `vehicoule-plugins-host`,
 //! `vehicoule-plugin-gateway`, and LGPL `vehicoule-playback-desktop` (`libmpv 0.42`).
 //!
-//! Remains a root Cargo workspace member tested in Linux CI without `../exact`, and is
-//! consumed by `desktop/app/`'s Expo Exact `DataSource` on Desktop targets.
+//! Consumed by native Desktop shells and the shared `nsh` content layer.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,7 +26,7 @@ pub const DESKTOP_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 pub struct DesktopConfig {
     /// Directory holding `library.db` (SQLite WAL+FTS5) and `trust/` (TUF-lite `TrustStateStore`).
     pub data_dir: PathBuf,
-    /// Directory backing `ArtworkCache` (mapped by Exact to `app:/cache/artwork/`).
+    /// Directory backing `ArtworkCache` on local disk.
     pub artwork_cache_dir: PathBuf,
     /// Maximum disk budget for the LRU artwork cache.
     pub artwork_max_bytes: u64,
@@ -62,15 +61,14 @@ pub struct LocalAudioMetadata {
     pub duration_ms: Option<u64>,
 }
 
-/// Snapshot of the active player enriched with fresh SQLite `liked` status and WCAG accent CSS.
+/// Snapshot of the active player enriched with fresh SQLite `liked` status and WCAG accent palette.
 #[derive(Debug, Clone)]
 pub struct DesktopPlayerState {
     pub snapshot: PlayerSnapshot,
     pub playhead: PlayheadSnapshot,
     pub current_liked: bool,
-    pub artwork_app_uri: Option<String>,
-    pub accent_css: String,
-    pub on_play_css: String,
+    pub artwork_path: Option<PathBuf>,
+    pub accent_palette: AccentPalette,
 }
 
 /// Local-first desktop engine wiring SQLite, `wasmi` plugins, `ArtworkCache`,
@@ -176,8 +174,8 @@ impl DesktopHost {
         *self.playhead_rx.borrow()
     }
 
-    /// Returns the current player state with fresh SQLite `liked` status and WCAG accent CSS.
-    pub fn player_state(&self, high_contrast: bool) -> DesktopPlayerState {
+    /// Returns the current player state with fresh SQLite `liked` status and WCAG accent palette.
+    pub fn player_state(&self) -> DesktopPlayerState {
         let mut snapshot = self.snapshots.player_snapshot();
         let playhead = self.playhead_snapshot();
 
@@ -195,7 +193,7 @@ impl DesktopHost {
             .and_then(|item| item.artwork_url.as_deref())
             .and_then(|url| self.artwork.get_cached(url));
 
-        let artwork_app_uri = cached_art.as_ref().and_then(cached_artwork_app_uri);
+        let artwork_path = cached_art.as_ref().map(|cached| cached.path.clone());
 
         // Derive accent strictly from the active track's cached artwork (falling back to brand
         // `#5B7CFA` when uncached or low-chroma) so track transitions never leak a prior accent.
@@ -205,14 +203,12 @@ impl DesktopHost {
             .unwrap_or_else(AccentSeed::brand_fallback);
         snapshot.accent = effective_accent;
 
-        let palette = AccentPalette::from_seed(effective_accent);
         DesktopPlayerState {
             snapshot,
             playhead,
             current_liked,
-            artwork_app_uri,
-            accent_css: palette.light_dark_css(high_contrast),
-            on_play_css: palette.on_play_light_dark_css(high_contrast),
+            artwork_path,
+            accent_palette: AccentPalette::from_seed(effective_accent),
         }
     }
 
@@ -229,23 +225,20 @@ impl DesktopHost {
         )
     }
 
-    /// Returns the `app:/cache/artwork/<sha256>` URI if `url_or_key` is already cached on disk.
-    pub fn artwork_uri_for(&self, url_or_key: &str) -> Option<String> {
-        let cached = self.artwork.get_cached(url_or_key)?;
-        cached_artwork_app_uri(&cached)
+    /// Returns the cached local artwork file path if `url_or_key` is already cached on disk.
+    pub fn artwork_path_for(&self, url_or_key: &str) -> Option<PathBuf> {
+        Some(self.artwork.get_cached(url_or_key)?.path)
     }
 
-    /// Stores validated local artwork bytes into the disk LRU cache (`app:/cache/artwork/`)
-    /// and returns `(app_uri, extracted_oklab_accent)`.
+    /// Stores validated local artwork bytes into the disk LRU cache and returns
+    /// `(cached_path, extracted_oklab_accent)`.
     pub fn cache_local_artwork(
         &self,
         key_seed: &str,
         bytes: &[u8],
-    ) -> Result<(String, AccentSeed), CoreError> {
+    ) -> Result<(PathBuf, AccentSeed), CoreError> {
         let cached = self.artwork.store_bytes(key_seed, bytes)?;
-        let uri = cached_artwork_app_uri(&cached)
-            .ok_or_else(|| CoreError::Io("invalid cached artwork filename".into()))?;
-        Ok((uri, cached.accent))
+        Ok((cached.path, cached.accent))
     }
 
     /// Replaces the playback queue and starts playing at `start_index`.
@@ -353,11 +346,6 @@ impl Drop for DesktopHost {
     fn drop(&mut self) {
         self.tokio.block_on(self.playback.shutdown());
     }
-}
-
-fn cached_artwork_app_uri(cached: &vehicoule_core::CachedArtwork) -> Option<String> {
-    let file_name = cached.path.file_name()?.to_str()?;
-    Some(format!("app:/cache/artwork/{file_name}"))
 }
 
 fn now_ms() -> i64 {
@@ -495,7 +483,7 @@ mod tests {
             .expect("timed out waiting for libmpv playback");
         });
 
-        let state = host.player_state(false);
+        let state = host.player_state();
         assert!(state.snapshot.last_error.is_none());
         assert_eq!(
             state.snapshot.current_item.as_ref().map(|i| &i.id),
@@ -503,16 +491,16 @@ mod tests {
         );
         assert!(
             state
-                .artwork_app_uri
+                .artwork_path
                 .as_deref()
-                .is_some_and(|u| u.starts_with("app:/cache/artwork/"))
+                .is_some_and(|p| p.starts_with(tmp.0.join("artwork")) && p.exists())
         );
         assert!(!state.snapshot.accent.is_fallback);
         assert!(!state.current_liked);
 
         // Like updates SQLite and is read fresh in player_state without replacing the queue.
         assert!(host.toggle_like(&track.id).unwrap());
-        let after_like = host.player_state(false);
+        let after_like = host.player_state();
         assert!(after_like.current_liked);
 
         // Switching to a track without artwork resets dynamic accent cleanly to `#5B7CFA` fallback.
@@ -548,8 +536,8 @@ mod tests {
             .await
             .expect("timed out waiting for second track");
         });
-        let plain_state = host.player_state(false);
-        assert!(plain_state.artwork_app_uri.is_none());
+        let plain_state = host.player_state();
+        assert!(plain_state.artwork_path.is_none());
         assert!(plain_state.snapshot.accent.is_fallback);
     }
 

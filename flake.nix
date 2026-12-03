@@ -1,5 +1,5 @@
 {
-  description = "Vehicoule dev environment (Rust core + Expo Exact desktop + Android)";
+  description = "Vehicoule dev environment (Rust core + Desktop + Android)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
