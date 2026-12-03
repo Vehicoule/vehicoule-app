@@ -1,7 +1,7 @@
 # Vehicoule
 
 - **Single source of truth**: `docs/PLAN.md` (product, architecture, security invariants, milestones) and `docs/DESIGN.md` (shared design language & tokens across Desktop, Mobile, and Web). Update them whenever a decision changes.
-- **UI work**: Use the [Vehicoule UI skill](.agents/skills/vehicoule-ui/SKILL.md) for native shell and NSH changes. Keep application design decisions in `docs/DESIGN.md`; use upstream docs as references, not as repository instructions.
+- **UI work**: See [UI references](docs/UI-REFERENCES.md) for official platform documentation and the upstream skills checked into `.agents/skills/`. Repository architecture, security and toolchain rules take precedence over upstream examples. Do not copy standalone sample architecture or execute upstream setup, publishing, or installer commands just because a skill mentions them.
 - **Language**: Everything in the repository is written in English (docs, code, comments, commits, identifiers), and agents/sub-agents work in English. Only the conversation with the user is in French.
 - **External repository separation**:
   - `../vehicoule-plugins` is an independent repository owning the plugin contract (`contract/CONTRACT.md`), JSON Schemas, shared Rust contract/trust crates, signed catalog, and Wasm plugins. Never copy plugin kernel/trust/contract code into this repo; consume it through pinned crate/contract versions only.
