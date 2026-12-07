@@ -306,18 +306,23 @@ impl DownloadManager {
     fn remove_pending_download_files(&self) -> Result<(), CoreError> {
         let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
         for path in self.store.pending_download_removals()? {
-            if let Some((final_path, part_path)) =
-                self.validated_paths_in_dir(&canonical_dir, &path)
-            {
-                for file in [final_path, part_path] {
-                    if let Err(error) = std::fs::remove_file(file)
-                        && error.kind() != ErrorKind::NotFound
-                    {
-                        return Err(error.into());
+            let result = self.store.finish_download_removal(&path, || {
+                if let Some((final_path, part_path)) =
+                    self.validated_paths_in_dir(&canonical_dir, &path)
+                {
+                    for file in [final_path, part_path] {
+                        if let Err(error) = std::fs::remove_file(file)
+                            && error.kind() != ErrorKind::NotFound
+                        {
+                            return Err(error.into());
+                        }
                     }
                 }
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("Download removal will be retried: {error}");
             }
-            self.store.finish_download_removal(&path)?;
         }
         Ok(())
     }
@@ -419,6 +424,7 @@ impl DownloadManager {
         let resume_identity = prior_record
             .filter(|record| {
                 part_len > 0
+                    && record.source_url == params.source_url
                     && record.etag.is_some()
                     && record.total_bytes.is_none_or(|total| part_len < total)
             })
@@ -479,6 +485,19 @@ impl DownloadManager {
         } else {
             0
         };
+        if (resume_from > 0 && stream.final_url != params.source_url)
+            || params
+                .expected_identity
+                .as_ref()
+                .is_some_and(|expected| !expected.matches(&stream.identity))
+        {
+            return Err(self.record_egress_failure(
+                &mut record,
+                part_path,
+                EgressError::IdentityMismatch,
+            ));
+        }
+        record.source_url.clone_from(&stream.final_url);
         record.total_bytes = stream.identity.total_len;
         record.etag = stream.identity.strong_etag.clone();
         record.last_modified = stream.identity.last_modified.clone();
@@ -956,6 +975,7 @@ mod tests {
 
         let payload = b"0123456789abcdef-vehicoule-audio".to_vec();
         let (final_path, part_path) = mgr.paths_for("dl-1", "song.opus");
+        let bad_url = serve_range(payload.clone(), "v2-different").await;
         // Pre-seed partial file + persisted ResourceIdentity in SQLite to test cross-restart resume.
         std::fs::write(&part_path, &payload[..10]).unwrap();
         store
@@ -964,7 +984,7 @@ mod tests {
                 media_id: media_id.clone(),
                 plugin_id: "org.vehicoule.ytm".into(),
                 provider_item_id: "vid1".into(),
-                source_url: "http://placeholder".into(),
+                source_url: bad_url.clone(),
                 local_path: final_path.to_string_lossy().to_string(),
                 total_bytes: Some(payload.len() as u64),
                 downloaded_bytes: 10,
@@ -978,7 +998,6 @@ mod tests {
             .unwrap();
 
         // Mismatched ETag on resume must fail with IdentityMismatch and delete `.part`.
-        let bad_url = serve_range(payload.clone(), "v2-different").await;
         let mismatch = mgr
             .download_stream(
                 DownloadParams {
@@ -1011,8 +1030,11 @@ mod tests {
 
         // Re-seed `.part` and instantiate a fresh DownloadManager to verify cross-restart resume.
         std::fs::write(&part_path, &payload[..10]).unwrap();
-        let restarted_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let url = serve_range(payload.clone(), "v1").await;
+        let mut fixture = store.get_download("dl-1").unwrap().unwrap();
+        fixture.source_url.clone_from(&url);
+        store.upsert_download(&fixture).unwrap();
+        let restarted_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let rec = restarted_mgr
             .download_stream(
                 DownloadParams {

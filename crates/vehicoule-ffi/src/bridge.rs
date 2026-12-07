@@ -119,6 +119,13 @@ impl FfiPlaybackBackend {
     }
 
     pub fn emit_loaded(&self, load_id: u64) {
+        self.playhead_tx.send_if_modified(|playhead| {
+            if playhead.load_id != load_id || load_id == 0 {
+                return false;
+            }
+            playhead.confirmed = true;
+            true
+        });
         let _ = self.event_tx.send(BackendEvent::Loaded(load_id));
     }
 
@@ -129,6 +136,14 @@ impl FfiPlaybackBackend {
     }
 
     pub fn emit_ended(&self, load_id: u64) {
+        self.playhead_tx.send_if_modified(|playhead| {
+            if playhead.load_id != load_id || load_id == 0 {
+                return false;
+            }
+            playhead.ended = true;
+            playhead.is_playing = false;
+            true
+        });
         let _ = self.event_tx.send(BackendEvent::Ended(load_id));
     }
 
@@ -138,10 +153,13 @@ impl FfiPlaybackBackend {
 
     pub fn update_playhead(&self, snap: PlayheadSnapshot) {
         self.playhead_tx.send_if_modified(|current| {
-            if snap.load_id == 0 || current.load_id != snap.load_id {
+            if snap.load_id == 0 || current.load_id != snap.load_id || current.ended {
                 return false;
             }
-            *current = snap;
+            *current = PlayheadSnapshot {
+                confirmed: current.confirmed,
+                ..snap
+            };
             true
         });
     }

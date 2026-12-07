@@ -280,11 +280,22 @@ impl LibraryStore {
             .map_err(CoreError::from)
     }
 
-    pub(crate) fn finish_download_removal(&self, local_path: &str) -> Result<(), CoreError> {
-        self.lock().execute(
-            "DELETE FROM pending_download_removals WHERE local_path = ?1",
+    pub(crate) fn finish_download_removal(
+        &self,
+        local_path: &str,
+        remove_files: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending = tx.execute(
+            "DELETE FROM pending_download_removals WHERE local_path = ?1
+             AND NOT EXISTS (SELECT 1 FROM downloads WHERE local_path = ?1)",
             params![local_path],
         )?;
+        if pending != 0 {
+            remove_files()?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -785,6 +785,7 @@ impl From<CoreError> for FfiPlayerError {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct FfiPlayerSnapshot {
     pub current_item: Option<FfiMediaItem>,
+    pub load_id: Option<u64>,
     pub state: FfiPlaybackState,
     pub repeat_mode: FfiRepeatMode,
     pub shuffle: bool,
@@ -798,6 +799,7 @@ impl From<PlayerSnapshot> for FfiPlayerSnapshot {
     fn from(s: PlayerSnapshot) -> Self {
         Self {
             current_item: s.current_item.map(Into::into),
+            load_id: s.load_id,
             state: s.state.into(),
             repeat_mode: s.repeat_mode.into(),
             shuffle: s.shuffle,
@@ -883,6 +885,7 @@ impl From<FfiPlayheadSnapshot> for PlayheadSnapshot {
             duration_ms: p.duration_ms,
             is_playing: p.is_playing,
             updated_at_ms: p.updated_at_ms,
+            ..Self::default()
         }
     }
 }

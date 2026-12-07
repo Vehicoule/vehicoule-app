@@ -665,7 +665,10 @@ impl VehicouleHost {
     }
 
     pub fn playhead_snapshot(&self) -> FfiPlayheadSnapshot {
-        self.backend.current_playhead().into()
+        self.backend
+            .current_playhead()
+            .for_load(self.snapshots.player_load_id())
+            .into()
     }
 
     // -------------------------------------------------------------------------
@@ -1202,9 +1205,10 @@ mod tests {
             ..tick
         });
 
-        let ph = host.playhead_snapshot();
+        let ph = host.backend.current_playhead();
         assert_eq!(ph.position_ms, 42_000);
         assert!(ph.is_playing);
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
         assert_eq!(host.home_snapshot().version, home_ver_before);
         assert_eq!(host.library_snapshot().version, lib_ver_before);
         assert_eq!(host.queue_snapshot().version, queue_ver_before);

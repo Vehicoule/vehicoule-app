@@ -35,6 +35,7 @@ struct CacheEntry {
     bytes_len: u64,
     last_used_seq: u64,
     accent: AccentSeed,
+    grant: Option<GrantToken>,
 }
 
 struct LruState {
@@ -102,6 +103,7 @@ impl ArtworkCache {
                     bytes_len: len,
                     last_used_seq: seq,
                     accent,
+                    grant: None,
                 },
             );
         }
@@ -133,9 +135,9 @@ impl ArtworkCache {
     ) -> Result<CachedArtwork, CoreError> {
         egress.check_url(url)?;
         check_artwork_request(grant, cancel)?;
-        let key = url_cache_key(&format!("plugin:{plugin_id}\0{url}"));
+        let key = remote_cache_key(plugin_id, url);
 
-        if let Some(hit) = self.touch_hit(&key) {
+        if let Some(hit) = self.touch_hit(&key, Some(grant)) {
             check_artwork_request(grant, cancel)?;
             return Ok(hit);
         }
@@ -175,14 +177,24 @@ impl ArtworkCache {
         .await
         .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
 
-        check_artwork_request(grant, cancel)?;
-        self.commit_staged_artwork(key, bytes_len, staged)
+        self.commit_staged_artwork(key, bytes_len, staged, Some((grant, cancel)))
     }
 
     /// Synchronous cache-hit lookup without performing any network request.
     pub fn get_cached(&self, url_or_key: &str) -> Option<CachedArtwork> {
         let key = url_cache_key(url_or_key);
-        self.touch_hit(&key)
+        self.touch_hit(&key, None)
+    }
+
+    pub fn get_cached_for_plugin(
+        &self,
+        plugin_id: &str,
+        url: &str,
+        egress: &EgressClient,
+        grant: &GrantToken,
+    ) -> Option<CachedArtwork> {
+        egress.check_url(url).ok()?;
+        self.touch_hit(&remote_cache_key(plugin_id, url), Some(grant))
     }
 
     /// Validates, extracts the OkLab accent, and stores local/embedded image bytes into the
@@ -196,7 +208,7 @@ impl ArtworkCache {
             }));
         }
         let staged = stage_artwork_tmp_files(&self.cache_dir, &key, body)?;
-        self.commit_staged_artwork(key, bytes_len, staged)
+        self.commit_staged_artwork(key, bytes_len, staged, None)
     }
 
     /// Publishes an image atomically. Clear any old derived accent before replacing its image.
@@ -205,11 +217,15 @@ impl ArtworkCache {
         key: String,
         bytes_len: u64,
         staged: StagedArtwork,
+        authorization: Option<(&GrantToken, &CallCancel)>,
     ) -> Result<CachedArtwork, CoreError> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((grant, cancel)) = authorization {
+            check_artwork_request(grant, cancel)?;
+        }
         let final_path = self.cache_dir.join(&key);
         let sidecar_path = accent_sidecar_path(&final_path);
 
@@ -230,6 +246,7 @@ impl ArtworkCache {
                 bytes_len,
                 last_used_seq: seq,
                 accent: staged.accent,
+                grant: authorization.map(|(grant, _)| grant.clone()),
             },
         ) {
             st.total_bytes = st.total_bytes.saturating_sub(prev.bytes_len);
@@ -252,7 +269,7 @@ impl ArtworkCache {
             .total_bytes
     }
 
-    fn touch_hit(&self, key: &str) -> Option<CachedArtwork> {
+    fn touch_hit(&self, key: &str, grant: Option<&GrantToken>) -> Option<CachedArtwork> {
         let mut st = self
             .state
             .lock()
@@ -260,6 +277,15 @@ impl ArtworkCache {
         st.seq += 1;
         let seq = st.seq;
         let entry = st.entries.get_mut(key)?;
+        if let Some(grant) = grant
+            && (grant.is_revoked()
+                || !entry
+                    .grant
+                    .as_ref()
+                    .is_some_and(|cached| cached.same_activation(grant)))
+        {
+            return None;
+        }
         if !entry.path.exists() {
             let len = entry.bytes_len;
             st.entries.remove(key);
@@ -331,6 +357,10 @@ fn url_cache_key(url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+fn remote_cache_key(plugin_id: &str, url: &str) -> String {
+    format!("remote-{}", url_cache_key(&format!("{plugin_id}\0{url}")))
 }
 
 fn accent_sidecar_path(path: &Path) -> PathBuf {

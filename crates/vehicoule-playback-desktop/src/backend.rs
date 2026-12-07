@@ -386,6 +386,7 @@ fn run_event_loop(
                     duration_ms: None,
                     is_playing: false,
                     updated_at_ms: now_epoch_ms(),
+                    ..PlayheadSnapshot::default()
                 };
                 playhead_tx.send_replace(playhead);
                 let _ = events_tx.send(BackendEvent::StateChanged(load_id, PlaybackState::Loading));
@@ -395,6 +396,11 @@ fn run_event_loop(
                     continue;
                 }
                 file_loaded = true;
+                paused = read_flag_property(&api, handle, c"pause").unwrap_or(paused);
+                buffering =
+                    read_flag_property(&api, handle, c"paused-for-cache").unwrap_or(buffering);
+                playhead.confirmed = true;
+                playhead_tx.send_replace(playhead);
                 let _ = events_tx.send(BackendEvent::Loaded(playhead.load_id));
                 emit_transport_state(paused, buffering, &mut playhead, &playhead_tx, &events_tx);
             }
@@ -411,6 +417,7 @@ fn run_event_loop(
                     active_entry = None;
                     file_loaded = false;
                     playhead.is_playing = false;
+                    playhead.ended = end.reason == MPV_END_FILE_REASON_EOF;
                     playhead.updated_at_ms = now_epoch_ms();
                     playhead_tx.send_replace(playhead);
                     match end.reason {
@@ -510,6 +517,20 @@ fn run_event_loop(
             _ => {}
         }
     }
+}
+
+fn read_flag_property(api: &MpvApi, handle: SendMpvHandle, name: &std::ffi::CStr) -> Option<bool> {
+    let mut flag = 0 as c_int;
+    // SAFETY: the live mpv handle accepts a c_int output slot for MPV_FORMAT_FLAG.
+    let result = unsafe {
+        (api.get_property)(
+            handle.0,
+            name.as_ptr(),
+            MPV_FORMAT_FLAG,
+            (&mut flag as *mut c_int).cast(),
+        )
+    };
+    (result >= MPV_ERROR_SUCCESS).then_some(flag != 0)
 }
 
 fn set_required_option(

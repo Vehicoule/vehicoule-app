@@ -68,6 +68,7 @@ impl Default for LibrarySnapshot {
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
     pub current_item: Option<MediaItem>,
+    pub load_id: Option<u64>,
     pub state: PlaybackState,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -81,6 +82,7 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             current_item: None,
+            load_id: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -184,6 +186,10 @@ impl SnapshotHub {
 
     pub fn player_snapshot(&self) -> PlayerSnapshot {
         self.inner.player_tx.borrow().clone()
+    }
+
+    pub fn player_load_id(&self) -> Option<u64> {
+        self.inner.player_tx.borrow().load_id
     }
 
     pub fn queue_snapshot(&self) -> QueueSnapshot {

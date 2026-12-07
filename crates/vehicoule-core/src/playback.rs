@@ -63,11 +63,26 @@ pub enum PlaybackState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlayheadSnapshot {
     pub load_id: u64,
+    pub confirmed: bool,
+    pub ended: bool,
     pub position_ms: u64,
     pub buffered_ms: u64,
     pub duration_ms: Option<u64>,
     pub is_playing: bool,
     pub updated_at_ms: i64,
+}
+
+impl PlayheadSnapshot {
+    pub fn for_load(self, load_id: Option<u64>) -> Self {
+        if load_id == Some(self.load_id) {
+            self
+        } else {
+            Self {
+                load_id: load_id.unwrap_or(0),
+                ..Self::default()
+            }
+        }
+    }
 }
 
 /// Event emitted by a [`PlaybackBackend`] back to [`PlaybackCoordinator`].
@@ -326,7 +341,7 @@ enum PersistOp {
         progress: PlaybackProgress,
         history_started_at_ms: Option<i64>,
     },
-    AttachPlaybackRef(ProviderRef),
+    AttachPlaybackRef(Box<ProviderRef>, GrantToken),
     Fence(oneshot::Sender<Result<(), CoreError>>),
 }
 
@@ -341,12 +356,14 @@ enum ResolvedTarget {
         stream: Stream,
         egress: EgressClient,
         grant: GrantToken,
+        matched_ref: Option<Box<ProviderRef>>,
     },
 }
 
 struct LoadedTrack {
     load_id: u64,
     confirmed: bool,
+    matched_ref: Option<(Box<ProviderRef>, GrantToken)>,
     media_id: MediaId,
     duration_ms: Option<u64>,
     started_at_ms: i64,
@@ -730,6 +747,7 @@ impl CoordinatorActor {
                     Some(cur) if index == cur => {
                         self.flush_current_progress(false, true).await;
                         self.loaded_track = None;
+                        self.accent = AccentSeed::brand_fallback();
                         self.cancel_pre_resolve();
                         if self.queue.is_empty() {
                             self.cancel_active_load();
@@ -786,6 +804,7 @@ impl CoordinatorActor {
                 self.shuffle_order.clear();
                 self.current_index = None;
                 self.loaded_track = None;
+                self.accent = AccentSeed::brand_fallback();
                 self.active_remote = None;
                 self.state = PlaybackState::Idle;
                 self.last_error = None;
@@ -1001,10 +1020,10 @@ impl CoordinatorActor {
         self.load_in_flight = false;
         self.active_load_task = None;
 
-        let source = match done.result {
+        let (source, matched_ref) = match done.result {
             Ok(ResolvedTarget::LocalFile { path, allowed_root }) => {
                 self.active_remote = None;
-                PlaybackSource::LocalFile { path, allowed_root }
+                (PlaybackSource::LocalFile { path, allowed_root }, None)
             }
             Ok(ResolvedTarget::Remote {
                 plugin_id,
@@ -1012,6 +1031,7 @@ impl CoordinatorActor {
                 stream,
                 egress,
                 grant,
+                matched_ref,
             }) => {
                 // Reject any completion whose plugin was invalidated/replaced while resolving.
                 if self
@@ -1024,26 +1044,35 @@ impl CoordinatorActor {
                     self.loaded_track = None;
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
                     self.publish_player();
                     return;
                 }
                 if grant.is_revoked() {
                     self.loaded_track = None;
+                    self.active_remote = None;
+                    let _ = self.backend.stop();
                     self.set_error(CoreError::Revoked);
                     return;
                 }
                 self.active_remote = Some((plugin_id.clone(), provider_id));
-                PlaybackSource::RemoteStream {
-                    plugin_id,
-                    url: stream.url,
-                    egress,
-                    grant,
-                    mime: stream.mime,
-                    content_length: stream.content_length,
-                }
+                let matched_ref = matched_ref.map(|reference| (reference, grant.clone()));
+                (
+                    PlaybackSource::RemoteStream {
+                        plugin_id,
+                        url: stream.url,
+                        egress,
+                        grant,
+                        mime: stream.mime,
+                        content_length: stream.content_length,
+                    },
+                    matched_ref,
+                )
             }
             Err(err) => {
                 self.loaded_track = None;
+                self.active_remote = None;
+                let _ = self.backend.stop();
                 self.set_error(err);
                 return;
             }
@@ -1059,6 +1088,7 @@ impl CoordinatorActor {
         self.loaded_track = Some(LoadedTrack {
             load_id: done.generation,
             confirmed: false,
+            matched_ref,
             media_id: done.media_id,
             duration_ms: done.duration_ms,
             started_at_ms: now_epoch_ms(),
@@ -1078,8 +1108,18 @@ impl CoordinatorActor {
         if self.load_in_flight || event.load_id() != track.load_id {
             return;
         }
+        let playhead = *self.backend.playhead_watch().borrow();
+        track.confirmed |= playhead.load_id == track.load_id && playhead.confirmed;
+        track.confirmed |= matches!(event, BackendEvent::Loaded(_));
+        if track.confirmed
+            && let Some((reference, grant)) = track.matched_ref.take()
+        {
+            let _ = self
+                .persist_tx
+                .try_send(PersistOp::AttachPlaybackRef(reference, grant));
+        }
         match event {
-            BackendEvent::Loaded(_) => track.confirmed = true,
+            BackendEvent::Loaded(_) => {}
             BackendEvent::StateChanged(_, new_state) => {
                 if !track.confirmed && new_state != PlaybackState::Loading {
                     return;
@@ -1184,7 +1224,6 @@ impl CoordinatorActor {
             store: self.store.clone(),
             gateway: self.gateway.clone(),
             stream_cache: self.stream_cache.clone(),
-            persist_tx: self.persist_tx.clone(),
             allowed_local_roots: self.config.allowed_local_roots.clone(),
             audio_verifier: self.config.audio_verifier.clone(),
         }
@@ -1322,13 +1361,14 @@ impl CoordinatorActor {
     }
 
     async fn flush_current_progress(&mut self, completed: bool, record_history: bool) {
-        let Some(loaded) = self.loaded_track.as_mut().filter(|track| track.confirmed) else {
+        let Some(loaded) = self.loaded_track.as_mut() else {
             return;
         };
         let ph = *self.backend.playhead_watch().borrow();
-        if ph.load_id != loaded.load_id {
+        if ph.load_id != loaded.load_id || !(loaded.confirmed || ph.confirmed) {
             return;
         }
+        let completed = completed || ph.ended;
         let history_started_at_ms =
             (record_history && !loaded.history_recorded && (ph.position_ms > 0 || completed))
                 .then_some(loaded.started_at_ms);
@@ -1367,6 +1407,11 @@ impl CoordinatorActor {
         let current_item = self.current_index.and_then(|i| self.queue.get(i)).cloned();
         self.snapshots.publish_player(PlayerSnapshot {
             current_item,
+            load_id: if self.load_in_flight {
+                Some(self.load_gen)
+            } else {
+                self.loaded_track.as_ref().map(|track| track.load_id)
+            },
             state: self.state,
             repeat_mode: self.repeat_mode,
             shuffle: self.shuffle,
@@ -1412,7 +1457,6 @@ struct ResolveContext {
     store: LibraryStore,
     gateway: Arc<dyn ProviderGateway>,
     stream_cache: StreamUrlCache,
-    persist_tx: mpsc::Sender<PersistOp>,
     allowed_local_roots: Vec<PathBuf>,
     audio_verifier: Option<AudioVerifier>,
 }
@@ -1495,6 +1539,10 @@ async fn resolve_item(
         .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
         .map(|r| r.provider_item_id.as_str());
 
+    let (_, candidate_grant) = ctx
+        .gateway
+        .egress_for(&provider.id)
+        .ok_or(CoreError::NoActiveProvider)?;
     let cand_out = ctx
         .gateway
         .candidates(
@@ -1553,7 +1601,7 @@ async fn resolve_item(
         MatchDecision::NoMatch => return Err(CoreError::NoMatch),
     };
 
-    let resolved = resolve_with_cache(
+    let mut resolved = resolve_with_cache(
         &ctx.gateway,
         &ctx.stream_cache,
         &provider.id,
@@ -1562,10 +1610,14 @@ async fn resolve_item(
     )
     .await?;
 
-    // Keep an automatically matched reference only after it has resolved a usable stream.
-    let _ = ctx
-        .persist_tx
-        .try_send(PersistOp::AttachPlaybackRef(ProviderRef {
+    if let ResolvedTarget::Remote {
+        grant, matched_ref, ..
+    } = &mut resolved
+    {
+        if candidate_grant.is_revoked() || !candidate_grant.same_activation(grant) {
+            return Err(CoreError::Revoked);
+        }
+        *matched_ref = Some(Box::new(ProviderRef {
             media_id: item.id.clone(),
             plugin_id: provider.id.clone(),
             role: RefRole::Playback,
@@ -1574,6 +1626,7 @@ async fn resolve_item(
             extra_json: None,
             updated_at_ms: now_epoch_ms(),
         }));
+    }
 
     Ok(resolved)
 }
@@ -1598,6 +1651,7 @@ async fn resolve_with_cache(
             stream: cached.stream,
             egress,
             grant,
+            matched_ref: None,
         });
     }
 
@@ -1634,6 +1688,7 @@ async fn resolve_with_cache(
         stream: best,
         egress,
         grant,
+        matched_ref: None,
     })
 }
 
@@ -1651,9 +1706,10 @@ fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistO
                             progress,
                             history_started_at_ms,
                         } => store_clone.persist_playback(&progress, history_started_at_ms),
-                        PersistOp::AttachPlaybackRef(pref) => {
+                        PersistOp::AttachPlaybackRef(pref, grant) if !grant.is_revoked() => {
                             store_clone.attach_provider_ref(&pref)
                         }
+                        PersistOp::AttachPlaybackRef(..) => Ok(()),
                         PersistOp::Fence(ack) => {
                             let _ = ack.send(first_error.take().map_or(Ok(()), Err));
                             continue;
@@ -1752,18 +1808,20 @@ mod tests {
         }
 
         fn emit_playhead(&self, position_ms: u64) {
-            let load_id = self.playhead_tx.borrow().load_id;
-            self.playhead_tx.send_replace(PlayheadSnapshot {
-                load_id,
-                position_ms,
-                buffered_ms: position_ms + 5_000,
-                duration_ms: Some(180_000),
-                is_playing: true,
-                updated_at_ms: now_epoch_ms(),
+            self.playhead_tx.send_modify(|current| {
+                *current = PlayheadSnapshot {
+                    position_ms,
+                    buffered_ms: position_ms + 5_000,
+                    duration_ms: Some(180_000),
+                    is_playing: true,
+                    updated_at_ms: now_epoch_ms(),
+                    ..*current
+                }
             });
         }
 
         fn emit_ended(&self) {
+            self.playhead_tx.send_modify(|current| current.ended = true);
             let _ = self
                 .events_tx
                 .send(BackendEvent::Ended(self.playhead_tx.borrow().load_id));
@@ -1809,6 +1867,8 @@ mod tests {
                 return Ok(());
             }
             let _ = self.events_tx.send(BackendEvent::Loaded(load_id));
+            self.playhead_tx
+                .send_modify(|playhead| playhead.confirmed = true);
             let state = if start_paused {
                 PlaybackState::Paused
             } else {

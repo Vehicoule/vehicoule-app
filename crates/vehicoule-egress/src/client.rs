@@ -206,8 +206,8 @@ impl ResourceIdentity {
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.total_len, other.total_len)
-            && a != b
+        if let Some(expected) = self.total_len
+            && other.total_len != Some(expected)
         {
             return false;
         }
@@ -216,8 +216,8 @@ impl ResourceIdentity {
         {
             return false;
         }
-        if let (Some(a), Some(b)) = (&self.last_modified, &other.last_modified)
-            && a != b
+        if let Some(expected) = &self.last_modified
+            && other.last_modified.as_ref() != Some(expected)
         {
             return false;
         }
