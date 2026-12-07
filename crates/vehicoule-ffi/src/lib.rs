@@ -34,6 +34,11 @@ pub use types::{
 use bridge::FfiPlaybackBackend;
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
 
+const CATALOG_TRUST_ANCHOR: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../vehicoule-plugins/catalog/trust-anchor.json"
+));
+
 const DEFAULT_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
 uniffi::setup_scaffolding!();
@@ -149,6 +154,8 @@ impl Drop for EgressStreamHandle {
 pub struct VehicouleHost {
     tokio: tokio::runtime::Runtime,
     plugins: Arc<PluginRuntime>,
+    plugin_changes: Mutex<()>,
+    gateway: Arc<PluginRuntimeGateway>,
     store: LibraryStore,
     catalog: CatalogService,
     active_search: Mutex<Option<CallCancel>>,
@@ -195,7 +202,7 @@ impl VehicouleHost {
             let _enter = tokio.enter();
             PlaybackCoordinator::spawn(
                 store.clone(),
-                gateway,
+                gateway.clone(),
                 backend.clone(),
                 snapshots.clone(),
                 coord_config,
@@ -205,6 +212,8 @@ impl VehicouleHost {
         Ok(Arc::new(Self {
             tokio,
             plugins,
+            plugin_changes: Mutex::new(()),
+            gateway,
             store,
             catalog,
             active_search: Mutex::new(None),
@@ -215,6 +224,43 @@ impl VehicouleHost {
             downloads,
             ephemeral_root,
         }))
+    }
+
+    fn activate_signed_plugin(
+        &self,
+        keys_chain: &[&[u8]],
+        index_json: &[u8],
+        now: OffsetDateTime,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<PluginSummary, FfiError> {
+        let _operation = self.plugin_changes.lock().unwrap();
+        let verified = self.plugins.verify_catalog(
+            CATALOG_TRUST_ANCHOR.as_bytes(),
+            keys_chain,
+            index_json,
+            now,
+        )?;
+        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
+        // any active plugin evicted by revocations or delistings in this verified catalog
+        // even if activating `plugin_id` itself subsequently fails.
+        for evicted_id in &verified.evicted_plugins {
+            self.invalidate_plugin_state(evicted_id);
+        }
+        let prepared =
+            self.plugins
+                .prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
+        // Evict stale stream URLs, tokens, and active playback for the previous activation
+        // BEFORE committing the replacement slot so grant-retirement errors cannot race into
+        // an auto-retry on the new slot.
+        self.invalidate_plugin_state(prepared.plugin_id());
+        let manifest = self.plugins.commit_prepared_plugin(prepared)?;
+        Ok(PluginSummary {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            contract_version: manifest.contract_version,
+        })
     }
 
     fn invalidate_plugin_state(&self, plugin_id: &str) {
@@ -276,53 +322,23 @@ impl VehicouleHost {
     // Plugin lifecycle & revocable egress streams
     // -------------------------------------------------------------------------
 
-    /// Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
-    /// monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
-    /// + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
-    /// before committing the replacement slot.
-    pub fn verify_and_activate_plugin(
+    /// Activates a plugin using the build-pinned catalog root and the current clock.
+    /// The caller supplies signed artifacts from the approved installation source.
+    pub fn install_signed_plugin(
         &self,
-        anchor_json: String,
-        keys_json: String,
+        root_keys_chain: Vec<String>,
         index_json: String,
-        now_epoch_secs: i64,
         plugin_id: String,
         wasm_bytes: Vec<u8>,
     ) -> Result<PluginSummary, FfiError> {
-        let now = OffsetDateTime::from_unix_timestamp(now_epoch_secs).map_err(|e| {
-            FfiError::InvalidArgument {
-                detail: format!("invalid unix timestamp: {e}"),
-            }
-        })?;
-        let verified = self.plugins.verify_catalog(
-            anchor_json.as_bytes(),
-            &[keys_json.as_bytes()],
+        let keys_chain: Vec<_> = root_keys_chain.iter().map(|keys| keys.as_bytes()).collect();
+        self.activate_signed_plugin(
+            &keys_chain,
             index_json.as_bytes(),
-            now,
-        )?;
-        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
-        // any active plugin evicted by revocations or delistings in this verified catalog —
-        // even if activating `plugin_id` itself subsequently fails. Skip if a newer concurrent
-        // revision already re-installed a live slot for that plugin ID.
-        for evicted_id in &verified.evicted_plugins {
-            if self.plugins.grant_for(evicted_id).is_none() {
-                self.invalidate_plugin_state(evicted_id);
-            }
-        }
-        let prepared =
-            self.plugins
-                .prepare_from_verified(&verified.index, &plugin_id, &wasm_bytes)?;
-        // Evict stale stream URLs, tokens, and active playback for the previous activation
-        // BEFORE committing the replacement slot so grant-retirement errors cannot race into
-        // an auto-retry on the new slot.
-        self.invalidate_plugin_state(prepared.plugin_id());
-        let manifest = self.plugins.commit_prepared_plugin(prepared)?;
-        Ok(PluginSummary {
-            id: manifest.id,
-            name: manifest.name,
-            version: manifest.version,
-            contract_version: manifest.contract_version,
-        })
+            OffsetDateTime::now_utc(),
+            &plugin_id,
+            &wasm_bytes,
+        )
     }
 
     /// Returns the number of currently active plugins.
@@ -333,6 +349,7 @@ impl VehicouleHost {
     /// Deactivates a plugin, immediately retires its grant (aborting all active streams),
     /// invalidates its registered playback tokens, and evicts its cached stream URLs.
     pub fn deactivate_plugin(&self, plugin_id: String) {
+        let _operation = self.plugin_changes.lock().unwrap();
         self.plugins.deactivate(&plugin_id);
         self.invalidate_plugin_state(&plugin_id);
     }
@@ -865,6 +882,15 @@ impl VehicouleHost {
         Ok(record.into())
     }
 
+    /// Resolves and downloads a saved track without requiring the shell to supply a URL.
+    pub fn download_saved_track(&self, media_id: String) -> Result<FfiDownloadRecord, FfiError> {
+        let record = self.tokio.block_on(
+            self.downloads
+                .download_saved_track(MediaId(media_id), self.gateway.as_ref()),
+        )?;
+        Ok(record.into())
+    }
+
     pub fn list_downloads(
         &self,
         universe: Option<FfiUniverse>,
@@ -951,22 +977,20 @@ mod tests {
         assert_eq!(host.version(), env!("CARGO_PKG_VERSION"));
 
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
         // 2026-12-01T12:00:00Z (within catalog validity 2026-11-26..2026-12-26).
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
         let summary = host
-            .verify_and_activate_plugin(
-                anchor.clone(),
-                keys.clone(),
-                index.clone(),
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm.clone(),
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("lrclib activation");
         assert_eq!(summary.id, "org.vehicoule.lrclib");
@@ -977,13 +1001,12 @@ mod tests {
         let mut tampered = lrclib_wasm;
         tampered[0] ^= 0xff;
         let err = host
-            .verify_and_activate_plugin(
-                anchor,
-                keys,
-                index,
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                tampered,
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &tampered,
             )
             .unwrap_err();
         assert!(matches!(err, FfiError::BadSignature { .. }));
@@ -1061,12 +1084,11 @@ mod tests {
         let cache_dir = root.path().join("cache");
 
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
         {
             let host = VehicouleHost::open(
@@ -1074,13 +1096,12 @@ mod tests {
                 cache_dir.to_string_lossy().to_string(),
             )
             .expect("open persistent host");
-            host.verify_and_activate_plugin(
-                anchor.clone(),
-                keys.clone(),
-                index.clone(),
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm.clone(),
+            host.activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("activate plugin");
 
@@ -1116,13 +1137,12 @@ mod tests {
         )
         .expect("reopen persistent host");
         reopened
-            .verify_and_activate_plugin(
-                anchor,
-                keys,
-                index,
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm,
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("re-activate with persisted TrustState");
     }
@@ -1223,20 +1243,18 @@ mod tests {
 
         let host = VehicouleHost::new().expect("host init");
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
-        host.verify_and_activate_plugin(
-            anchor.clone(),
-            keys.clone(),
-            index.clone(),
-            now_epoch_secs,
-            "org.vehicoule.lrclib".into(),
-            lrclib_wasm.clone(),
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
         )
         .expect("initial activation");
 
@@ -1312,13 +1330,12 @@ mod tests {
         assert!(host.backend.resolve_stream_token(&token).is_some());
 
         // Re-activating / replacing the plugin must evict its cached stream URLs and tokens.
-        host.verify_and_activate_plugin(
-            anchor,
-            keys,
-            index,
-            now_epoch_secs,
-            "org.vehicoule.lrclib".into(),
-            lrclib_wasm,
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
         )
         .expect("replacement activation");
 

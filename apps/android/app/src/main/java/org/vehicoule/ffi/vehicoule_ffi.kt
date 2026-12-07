@@ -819,6 +819,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_saved_track(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_export_backup_json(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_artwork(
@@ -828,6 +830,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_library_snapshot(
     ): Int
@@ -906,8 +910,6 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_media_item(
-    ): Int
-    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_version(
     ): Int
@@ -995,6 +997,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_media(`ptr`: Long,`params`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_saved_track(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_export_backup_json(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_artwork(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`accentForMediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1004,6 +1008,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_home_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_backup_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_signed_plugin(`ptr`: Long,`rootKeysChain`: RustBuffer.ByValue,`indexJson`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`wasmBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_library_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1083,8 +1089,6 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_media_item(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_verify_and_activate_plugin(`ptr`: Long,`anchorJson`: RustBuffer.ByValue,`keysJson`: RustBuffer.ByValue,`indexJson`: RustBuffer.ByValue,`nowEpochSecs`: Long,`pluginId`: RustBuffer.ByValue,`wasmBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_version(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_init_callback_vtable_platformplayerbridge(`vtable`: UniffiVTableCallbackInterfacePlatformPlayerBridge,
@@ -1259,6 +1263,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media() and 0xFFFF) != 19434) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_saved_track() and 0xFFFF) != 61507) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_export_backup_json() and 0xFFFF) != 63083) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1272,6 +1279,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json() and 0xFFFF) != 25641) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin() and 0xFFFF) != 53903) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_library_snapshot() and 0xFFFF) != 4824) {
@@ -1389,9 +1399,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_media_item() and 0xFFFF) != 10004) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_verify_and_activate_plugin() and 0xFFFF) != 50459) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_version() and 0xFFFF) != 61669) {
@@ -2332,6 +2339,11 @@ public interface VehicouleHostInterface {
      */
     fun `downloadMedia`(`params`: FfiDownloadParams): FfiDownloadRecord
     
+    /**
+     * Resolves and downloads a saved track without requiring the shell to supply a URL.
+     */
+    fun `downloadSavedTrack`(`mediaId`: kotlin.String): FfiDownloadRecord
+    
     fun `exportBackupJson`(`nowMs`: kotlin.Long): kotlin.String
     
     /**
@@ -2345,6 +2357,12 @@ public interface VehicouleHostInterface {
     fun `homeSnapshot`(): FfiHomeSnapshot
     
     fun `importBackupJson`(`json`: kotlin.String): FfiBackupImportStats
+    
+    /**
+     * Activates a plugin using the build-pinned catalog root and the current clock.
+     * The caller supplies signed artifacts from the approved installation source.
+     */
+    fun `installSignedPlugin`(`rootKeysChain`: List<kotlin.String>, `indexJson`: kotlin.String, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary
     
     fun `librarySnapshot`(): FfiLibrarySnapshot
     
@@ -2433,14 +2451,6 @@ public interface VehicouleHostInterface {
     fun `upsertCollection`(`collection`: FfiCollection)
     
     fun `upsertMediaItem`(`item`: FfiMediaItem)
-    
-    /**
-     * Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
-     * monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
-     * + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
-     * before committing the replacement slot.
-     */
-    fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary
     
     /**
      * Returns the crate version of the native host library.
@@ -2775,6 +2785,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Resolves and downloads a saved track without requiring the shell to supply a URL.
+     */
+    @Throws(FfiException::class)override fun `downloadSavedTrack`(`mediaId`: kotlin.String): FfiDownloadRecord {
+            return FfiConverterTypeFfiDownloadRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_saved_track(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `exportBackupJson`(`nowMs`: kotlin.Long): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
@@ -2847,6 +2875,28 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`json`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Activates a plugin using the build-pinned catalog root and the current clock.
+     * The caller supplies signed artifacts from the approved installation source.
+     */
+    @Throws(FfiException::class)override fun `installSignedPlugin`(`rootKeysChain`: List<kotlin.String>, `indexJson`: kotlin.String, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary {
+            return FfiConverterTypePluginSummary.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_signed_plugin(
+        it,
+        
+        FfiConverterSequenceString.lower(`rootKeysChain`),
+        FfiConverterString.lower(`indexJson`),
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterByteArray.lower(`wasmBytes`),_status)
 }
     }
     )
@@ -3420,32 +3470,6 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
-    
-
-    
-    /**
-     * Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
-     * monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
-     * + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
-     * before committing the replacement slot.
-     */
-    @Throws(FfiException::class)override fun `verifyAndActivatePlugin`(`anchorJson`: kotlin.String, `keysJson`: kotlin.String, `indexJson`: kotlin.String, `nowEpochSecs`: kotlin.Long, `pluginId`: kotlin.String, `wasmBytes`: kotlin.ByteArray): PluginSummary {
-            return FfiConverterTypePluginSummary.lift(
-    callWithHandle {
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_verify_and_activate_plugin(
-        it,
-        
-        FfiConverterString.lower(`anchorJson`),
-        FfiConverterString.lower(`keysJson`),
-        FfiConverterString.lower(`indexJson`),
-        FfiConverterLong.lower(`nowEpochSecs`),
-        FfiConverterString.lower(`pluginId`),
-        FfiConverterByteArray.lower(`wasmBytes`),_status)
-}
-    }
-    )
-    }
     
 
     

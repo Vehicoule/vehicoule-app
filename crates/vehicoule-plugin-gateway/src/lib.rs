@@ -80,7 +80,10 @@ impl ProviderGateway for PluginRuntimeGateway {
         input: SearchInput,
         cancel: CallCancel,
     ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
-        self.invoke_async(plugin_id, "search", input, cancel)
+        match search_params(input) {
+            Ok(params) => self.invoke_async(plugin_id, "search", params, cancel),
+            Err(error) => Box::pin(async move { Err(error) }),
+        }
     }
 
     fn catalog_home<'a>(
@@ -160,6 +163,17 @@ impl ProviderGateway for PluginRuntimeGateway {
     }
 }
 
+fn search_params(input: SearchInput) -> Result<serde_json::Value, CoreError> {
+    let mut params =
+        serde_json::to_value(input).map_err(|error| CoreError::InvalidInput(error.to_string()))?;
+    // The pinned contract accepts absent optional search fields but rejects explicit null
+    // for universe and kind. Preserve the shared DTO and normalize only its wire form.
+    if let Some(fields) = params.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    Ok(params)
+}
+
 /// Maps plugin host runtime errors into typed domain [`CoreError`] variants.
 fn map_host_error(err: HostError) -> CoreError {
     match err {
@@ -179,6 +193,22 @@ fn map_host_error(err: HostError) -> CoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_params_omit_unset_filters_before_guest_deserialization() {
+        let wire = search_params(SearchInput {
+            query: "Discovery".into(),
+            universe: Some("music".into()),
+            kind: None,
+            limit: 10,
+            locale: None,
+        })
+        .unwrap();
+        assert!(wire.get("kind").is_none());
+        let decoded: SearchInput = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.universe.as_deref(), Some("music"));
+        assert_eq!(decoded.kind, None);
+    }
 
     #[test]
     fn maps_host_errors_to_typed_core_errors() {

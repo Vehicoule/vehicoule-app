@@ -8,11 +8,13 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use vehicoule_contract::ResolveInput;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken, ResourceIdentity};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
-use crate::model::{DownloadRecord, DownloadStatus, MediaId};
+use crate::gateway::ProviderGateway;
+use crate::model::{DownloadRecord, DownloadStatus, MediaId, RefRole};
 
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -325,6 +327,73 @@ impl DownloadManager {
             }
         }
         Ok(())
+    }
+
+    /// Downloads a saved track directly from its attached playback provider. The provider
+    /// resolves the URL and the same activation must still authorize the byte stream.
+    pub async fn download_saved_track(
+        &self,
+        media_id: MediaId,
+        gateway: &dyn ProviderGateway,
+    ) -> Result<DownloadRecord, CoreError> {
+        let refs = self.store.refs_for_media(&media_id)?;
+        let (reference, (egress, grant)) = refs
+            .into_iter()
+            .filter(|reference| reference.role == RefRole::Playback)
+            .find_map(|reference| {
+                let access = gateway.egress_for(&reference.plugin_id)?;
+                Some((reference, access))
+            })
+            .ok_or(CoreError::NoActiveProvider)?;
+        let streams = gateway
+            .resolve(
+                &reference.plugin_id,
+                ResolveInput {
+                    provider_id: reference.provider_item_id.clone(),
+                    preferred_client: None,
+                },
+                CallCancel::new(),
+            )
+            .await?;
+        if grant.is_revoked() {
+            return Err(CoreError::Revoked);
+        }
+        let stream = streams
+            .streams
+            .into_iter()
+            .filter(|stream| {
+                stream.is_progressive == Some(true)
+                    && stream.mime.starts_with("audio/")
+                    && !stream.url.is_empty()
+            })
+            .max_by_key(|stream| stream.bitrate.unwrap_or_default())
+            .ok_or_else(|| {
+                CoreError::Playback("provider returned no downloadable audio stream".into())
+            })?;
+        let mut digest = Sha256::new();
+        for field in [
+            &media_id.0,
+            &reference.plugin_id,
+            &reference.provider_item_id,
+        ] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+        let download_id = hex::encode(digest.finalize());
+        self.download_stream(
+            DownloadParams {
+                file_name: format!("{download_id}.audio"),
+                download_id,
+                media_id,
+                plugin_id: reference.plugin_id,
+                provider_item_id: reference.provider_item_id,
+                source_url: stream.url,
+                expected_identity: None,
+            },
+            &egress,
+            grant,
+        )
+        .await
     }
 
     /// Downloads (or resumes from `.part`) a stream strictly through `egress` with

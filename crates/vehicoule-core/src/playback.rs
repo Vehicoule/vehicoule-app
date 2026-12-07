@@ -1926,6 +1926,7 @@ mod tests {
 
     struct MockGateway {
         egress: EgressClient,
+        stream_origin: String,
         grant: GrantToken,
         resolve_calls: Mutex<Vec<String>>,
         candidate_calls: AtomicUsize,
@@ -1937,6 +1938,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 egress: EgressClient::new(HostAllowlist::parse(&["example.com"]).unwrap()).unwrap(),
+                stream_origin: "https://example.com".into(),
                 grant: GrantToken::new(),
                 resolve_calls: Mutex::new(Vec::new()),
                 candidate_calls: AtomicUsize::new(0),
@@ -2073,7 +2075,7 @@ mod tests {
                 Ok(ResolveOutput {
                     provider_id: input.provider_id.clone(),
                     streams: vec![Stream {
-                        url: format!("https://example.com/{}.opus", input.provider_id),
+                        url: format!("{}/{}.opus", self.stream_origin, input.provider_id),
                         mime: "audio/webm".into(),
                         codec: Some("opus".into()),
                         bitrate: Some(160_000),
@@ -2826,7 +2828,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        use crate::downloads::{DownloadManager, DownloadParams};
+        use crate::downloads::DownloadManager;
         use crate::model::DownloadStatus;
 
         struct TempDirGuard(PathBuf);
@@ -2841,8 +2843,10 @@ mod tests {
         );
         let downloads_dir = root.0.join("downloads");
 
-        let store = LibraryStore::open_in_memory().unwrap();
-        let track = make_track(&store, "Offline Opus", None);
+        std::fs::create_dir_all(&root.0).unwrap();
+        let database = root.0.join("library.sqlite");
+        let store = LibraryStore::open(&database).unwrap();
+        let track = make_track(&store, "Offline Opus", Some("vid-offline"));
         let mgr = DownloadManager::new(store.clone(), &downloads_dir).unwrap();
 
         let payload = b"OFFLINE-PLAYABLE-AUDIO-PAYLOAD".to_vec();
@@ -2860,25 +2864,19 @@ mod tests {
             }
         });
 
-        let egress =
+        let mut gateway = MockGateway::new();
+        gateway.egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        gateway.stream_origin = format!("http://{addr}");
         let record = mgr
-            .download_stream(
-                DownloadParams {
-                    download_id: "dl-offline-1".into(),
-                    media_id: track.id.clone(),
-                    plugin_id: "org.vehicoule.ytm".into(),
-                    provider_item_id: "vid-offline".into(),
-                    source_url: format!("http://{addr}/offline.opus"),
-                    file_name: "offline.opus".into(),
-                    expected_identity: None,
-                },
-                &egress,
-                GrantToken::new(),
-            )
+            .download_saved_track(track.id.clone(), &gateway)
             .await
             .expect("download completes");
         assert_eq!(record.status, DownloadStatus::Completed);
+        assert_eq!(*gateway.resolve_calls.lock().unwrap(), ["vid-offline"]);
+        drop(mgr);
+        drop(store);
+        let store = LibraryStore::open(&database).unwrap();
 
         // Zero active remote providers: PlaybackCoordinator must play the completed download.
         let backend = Arc::new(FakeBackend::new());

@@ -1,0 +1,169 @@
+package org.vehicoule.playback
+
+import android.net.Uri
+import android.os.Handler
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.FileDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import java.io.File
+import org.vehicoule.ffi.FfiPlaybackSource
+import org.vehicoule.ffi.FfiPlaybackState
+import org.vehicoule.ffi.FfiPlayheadSnapshot
+import org.vehicoule.ffi.PlatformPlayerBridge
+import org.vehicoule.ffi.VehicouleHostInterface
+
+/** Runs platform commands on ExoPlayer's looper. The Rust coordinator owns the queue. */
+@UnstableApi
+internal class Media3PlayerBridge(
+    private val host: VehicouleHostInterface,
+    private val player: ExoPlayer,
+) : PlatformPlayerBridge, Player.Listener {
+    private val handler = Handler(player.applicationLooper)
+    private val remoteMedia = ProgressiveMediaSource.Factory(
+        VehicouleDataSource.Factory(VehicouleDataSource.openerForPlayback(host)),
+    )
+    private val localMedia = ProgressiveMediaSource.Factory { FileDataSource() }
+    private var closed = false
+    private var currentLoad: Load? = null
+
+    private class Load(val id: ULong) {
+        var confirmed = false
+        var finished = false
+        var state: FfiPlaybackState? = null
+    }
+
+    private val tick = object : Runnable {
+        override fun run() {
+            reportPlayhead()
+            if (player.isPlaying) handler.postDelayed(this, PLAYHEAD_INTERVAL_MS)
+        }
+    }
+
+    init {
+        player.addListener(this)
+    }
+
+    override fun onLoad(loadId: ULong, source: FfiPlaybackSource, startPaused: Boolean) = dispatch {
+        val snapshot = host.playerSnapshot()
+        if (snapshot.loadId != loadId) return@dispatch
+        currentLoad = null
+        player.playWhenReady = false
+        val track = snapshot.currentItem
+        val builder = MediaItem.Builder().setMediaId(loadId.toString())
+        if (track != null) {
+            builder.setMediaMetadata(
+                MediaMetadata.Builder()
+                    .setTitle(track.title)
+                    .setArtist(track.artists.joinToString(", "))
+                    .setAlbumTitle(track.album)
+                    .build(),
+            )
+        }
+        val media = when (source) {
+            is FfiPlaybackSource.RemoteStream -> remoteMedia.createMediaSource(
+                builder.setUri(VehicouleDataSource.playbackUri(source.streamToken))
+                    .setMimeType(source.mime.substringBefore(';'))
+                    .build(),
+            )
+            is FfiPlaybackSource.LocalFile -> localMedia.createMediaSource(
+                builder.setUri(Uri.fromFile(File(source.path))).build(),
+            )
+        }
+        currentLoad = Load(loadId)
+        player.setMediaSource(media)
+        player.prepare()
+        player.playWhenReady = !startPaused
+    }
+
+    override fun onPlay() = dispatch { player.play() }
+
+    override fun onPause() = dispatch { player.pause() }
+
+    override fun onStop() = dispatch {
+        currentLoad = null
+        player.stop()
+        player.clearMediaItems()
+    }
+
+    override fun onSeek(positionMs: ULong) = dispatch {
+        player.seekTo(positionMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong())
+    }
+
+    override fun onSetVolume(volume: Float) = dispatch { player.volume = volume }
+
+    override fun onEvents(player: Player, events: Player.Events) {
+        val load = matchingLoad() ?: return
+        if (load.finished) return
+        player.playerError?.let { error ->
+            reportPlayhead()
+            load.finished = true
+            val streamError = generateSequence<Throwable>(error) { it.cause }
+                .filterIsInstance<VehicouleStreamException>().firstOrNull()
+            val detail = streamError?.ffiError?.javaClass?.simpleName ?: error.errorCodeName
+            host.reportPlaybackError(load.id, detail)
+            return
+        }
+
+        val state = when (player.playbackState) {
+            Player.STATE_BUFFERING -> FfiPlaybackState.BUFFERING
+            Player.STATE_READY -> {
+                if (!load.confirmed) {
+                    load.confirmed = true
+                    host.reportPlaybackLoaded(load.id)
+                }
+                if (player.isPlaying) FfiPlaybackState.PLAYING else FfiPlaybackState.PAUSED
+            }
+            Player.STATE_ENDED -> {
+                reportPlayhead()
+                load.finished = true
+                host.reportPlaybackEnded(load.id)
+                return
+            }
+            else -> return
+        }
+        reportPlayhead()
+        if (load.state != state) {
+            load.state = state
+            host.reportPlaybackState(load.id, state)
+        }
+        handler.removeCallbacks(tick)
+        if (player.isPlaying) handler.postDelayed(tick, PLAYHEAD_INTERVAL_MS)
+    }
+
+    fun close() {
+        reportPlayhead()
+        closed = true
+        handler.removeCallbacksAndMessages(null)
+        player.removeListener(this)
+    }
+
+    private fun dispatch(command: () -> Unit) {
+        handler.post { if (!closed) command() }
+    }
+
+    private fun matchingLoad(): Load? =
+        currentLoad?.takeIf { player.currentMediaItem?.mediaId == it.id.toString() }
+
+    private fun reportPlayhead() {
+        val load = matchingLoad()?.takeUnless { it.finished } ?: return
+        host.reportPlayhead(
+            FfiPlayheadSnapshot(
+                loadId = load.id,
+                positionMs = player.currentPosition.coerceAtLeast(0).toULong(),
+                bufferedMs = player.bufferedPosition.coerceAtLeast(0).toULong(),
+                durationMs = player.duration.takeUnless { it == C.TIME_UNSET || it < 0 }?.toULong(),
+                isPlaying = player.isPlaying,
+                updatedAtMs = System.currentTimeMillis(),
+            ),
+        )
+    }
+
+    private companion object {
+        const val PLAYHEAD_INTERVAL_MS = 500L
+    }
+}
