@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 use vehicoule_core::CoreError;
@@ -136,7 +136,23 @@ const _: fn() = || {
 impl MpvApi {
     /// Dynamically loads LGPL `libmpv` from `$LIBMPV_LGPL_DIR`, macOS `.app` `../Frameworks/`,
     /// or standard OS library paths.
+    ///
+    /// Keeps the loaded [`Library`] alive for the lifetime of the process so `dlclose(libmpv)`
+    /// never runs while FFmpeg/mpv thread-local state or audio backends are tearing down on Linux.
     pub fn load() -> Result<Arc<Self>, CoreError> {
+        static LOADED: Mutex<Option<Arc<MpvApi>>> = Mutex::new(None);
+        let mut slot = LOADED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(api) = slot.as_ref() {
+            return Ok(Arc::clone(api));
+        }
+        let api = Self::load_uncached()?;
+        *slot = Some(Arc::clone(&api));
+        Ok(api)
+    }
+
+    fn load_uncached() -> Result<Arc<Self>, CoreError> {
         let lib = open_libmpv()?;
         // SAFETY: All symbols match the exact `libmpv 0.42` C ABI (`mpv/client.h`, `stream_cb.h`),
         // and `_lib` is stored inside `MpvApi` so the resolved pointers remain valid for `Self`'s lifetime.
