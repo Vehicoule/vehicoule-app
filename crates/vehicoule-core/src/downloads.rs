@@ -452,6 +452,18 @@ impl DownloadManager {
             ));
         }
 
+        if let Some(record) = &prior_record
+            && record.status == DownloadStatus::Completed
+            && std::fs::symlink_metadata(&final_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
+            && let Some(expected_sha) = &record.sha256
+            && sha256_file_streaming(&final_path).is_ok_and(|(sha, len)| {
+                sha.eq_ignore_ascii_case(expected_sha) && len == record.downloaded_bytes
+            })
+        {
+            return Ok(record.clone());
+        }
+
         if let Some(recovered) =
             self.recover_interrupted_for_media(&params.media_id, Some(&params.download_id))?
             && Path::new(&recovered.local_path).file_name() == final_path.file_name()

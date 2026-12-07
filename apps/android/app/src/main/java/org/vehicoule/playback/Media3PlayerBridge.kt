@@ -11,6 +11,7 @@ import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import java.io.File
+import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiPlaybackSource
 import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayheadSnapshot
@@ -104,8 +105,7 @@ internal class Media3PlayerBridge(
             load.finished = true
             val streamError = generateSequence<Throwable>(error) { it.cause }
                 .filterIsInstance<VehicouleStreamException>().firstOrNull()
-            val detail = streamError?.ffiError?.javaClass?.simpleName ?: error.errorCodeName
-            host.reportPlaybackError(load.id, detail)
+            host.reportPlaybackError(load.id, streamError?.ffiError ?: FfiException.Playback(error.errorCodeName))
             return
         }
 
@@ -164,6 +164,6 @@ internal class Media3PlayerBridge(
     }
 
     private companion object {
-        const val PLAYHEAD_INTERVAL_MS = 500L
+        const val PLAYHEAD_INTERVAL_MS = 250L
     }
 }

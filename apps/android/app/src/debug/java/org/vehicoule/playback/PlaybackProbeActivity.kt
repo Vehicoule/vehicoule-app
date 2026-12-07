@@ -16,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.vehicoule.VehicouleApplication
 import org.vehicoule.ffi.FfiDownloadStatus
@@ -75,30 +76,35 @@ class PlaybackProbeActivity : ComponentActivity() {
                     it.pluginId == plugin && it.item.kind == FfiMediaKind.TRACK
                 }
                 checkNotNull(result) { "No track found. Failed providers: ${hits.failedProviders}" }
-                host.saveSearchHit(result)
-            }
-        }
-
-        val playing = CompletableDeferred<Unit>()
-        val listener = object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (isPlaying && controller.mediaMetadata.title?.toString() == track.title) {
-                    playing.complete(Unit)
+                host.saveSearchHit(result).also { track ->
+                    check(host.listDownloads(null, FfiDownloadStatus.COMPLETED).none { it.mediaId == track.id }) {
+                        "Streaming test requires a track without a completed download"
+                    }
                 }
             }
         }
-        controller.addListener(listener)
+
+        val priorLoad = host.playerSnapshot().loadId
         try {
-            withContext(Dispatchers.IO) { host.playbackSetQueue(listOf(track), 0uL) }
-            try {
-                withTimeout(60_000L) { playing.await() }
-            } catch (error: kotlinx.coroutines.TimeoutCancellationException) {
-                error("Playback did not start: ${host.playerSnapshot().lastError}")
-            }
-            Log.i(TAG, "${mode.uppercase()}_PLAYING")
-        } finally {
-            controller.removeListener(listener)
+            awaitPlayback(
+                controller,
+                condition = {
+                    val snapshot = host.playerSnapshot()
+                    controller.isPlaying &&
+                        snapshot.currentItem?.id == track.id &&
+                        snapshot.loadId != null &&
+                        snapshot.loadId != priorLoad &&
+                        controller.currentMediaItem?.mediaId == snapshot.loadId.toString()
+                },
+                action = { withContext(Dispatchers.IO) { host.playbackSetQueue(listOf(track), 0uL) } },
+            )
+        } catch (_: TimeoutCancellationException) {
+            error("Playback did not start: ${host.playerSnapshot().lastError}")
         }
+        Log.i(TAG, "${mode.uppercase()}_PLAYING")
+        awaitPlayback(controller, condition = { !controller.isPlaying }, action = { controller.pause() })
+        awaitPlayback(controller, condition = { controller.isPlaying }, action = { controller.play() })
+        Log.i(TAG, "CONTROLLER_PAUSE_RESUME")
 
         if (mode == "stream") {
             withContext(Dispatchers.IO) {
@@ -107,6 +113,26 @@ class PlaybackProbeActivity : ComponentActivity() {
                 File(dir, "media-id").writeText(track.id)
             }
             Log.i(TAG, "DOWNLOAD_COMPLETE")
+        }
+    }
+
+    private suspend fun awaitPlayback(
+        controller: MediaController,
+        condition: () -> Boolean,
+        action: suspend () -> Unit,
+    ) {
+        val changed = CompletableDeferred<Unit>()
+        val listener = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (condition()) changed.complete(Unit)
+            }
+        }
+        controller.addListener(listener)
+        try {
+            action()
+            withTimeout(60_000L) { changed.await() }
+        } finally {
+            controller.removeListener(listener)
         }
     }
 

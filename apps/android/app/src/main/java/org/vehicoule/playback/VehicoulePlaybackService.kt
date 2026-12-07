@@ -1,7 +1,5 @@
 package org.vehicoule.playback
 
-import android.app.PendingIntent
-import android.content.Intent
 import android.os.Process
 import android.util.Log
 import androidx.media3.common.AudioAttributes
@@ -12,102 +10,114 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.MoreExecutors
-import java.util.concurrent.Executors
-import org.vehicoule.MainActivity
+import com.google.common.util.concurrent.SettableFuture
 import org.vehicoule.VehicouleApplication
 import org.vehicoule.ffi.VehicouleHostInterface
 
 /** Owns playback independently of the test activity and exposes Android's system controls. */
 @UnstableApi
 class VehicoulePlaybackService : MediaSessionService() {
-    private lateinit var host: VehicouleHostInterface
+    private val app get() = application as VehicouleApplication
+    private val ready = SettableFuture.create<VehicouleHostInterface>()
     private lateinit var player: ExoPlayer
-    private lateinit var bridge: Media3PlayerBridge
+    private var bridge: Media3PlayerBridge? = null
     private var session: MediaSession? = null
-    private val transport = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
 
     override fun onCreate() {
         super.onCreate()
-        try {
-            host = (application as VehicouleApplication).host
-        } catch (error: Exception) {
-            Log.e(TAG, "Could not open the native playback host", error)
-            stopSelf()
-            return
-        } catch (error: LinkageError) {
-            Log.e(TAG, "Could not load the native playback host", error)
-            stopSelf()
-            return
-        }
         player = ExoPlayer.Builder(this)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
-        bridge = Media3PlayerBridge(host, player)
-        host.attachPlayerBridge(bridge)
-        val activity = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
-        )
         session = MediaSession.Builder(this, SessionPlayer(player))
             .setCallback(SessionCallback())
-            .setSessionActivity(activity)
             .build()
+        val openHost = app.playbackExecutor.submit<VehicouleHostInterface> { app.host }
+        openHost.addListener({
+            if (session != null) {
+                val host = try {
+                    openHost.get()
+                } catch (error: Exception) {
+                    Log.e(TAG, "Could not open the native playback host", error)
+                    ready.setException(error)
+                    stopSelf()
+                    return@addListener
+                }
+                bridge = Media3PlayerBridge(host, player).also { host.attachPlayerBridge(it) }
+                ready.set(host)
+            }
+        }, mainExecutor)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         session.takeIf { canControl(controllerInfo) }
 
     override fun onDestroy() {
-        session?.release()
-        transport.shutdownNow()
-        if (::bridge.isInitialized) {
-            bridge.close()
+        val currentSession = session
+        session = null
+        currentSession?.release()
+        val currentBridge = bridge
+        if (currentBridge != null) {
+            currentBridge.close()
+            val host = ready.get()
             host.detachPlayerBridge()
-            runCatching { host.playbackStop() }
-                .onFailure { Log.w(TAG, "Could not stop the native coordinator", it) }
+            // The application executor orders this stop after all previously submitted transport
+            // and before the next service can finish opening its host.
+            app.playbackExecutor.execute {
+                runCatching { host.playbackStop() }
+                    .onFailure { Log.w(TAG, "Could not stop the native coordinator", it) }
+            }
+        } else {
+            ready.cancel(false)
         }
-        if (::player.isInitialized) player.release()
+        player.release()
         super.onDestroy()
     }
 
     private inner class SessionPlayer(player: Player) : ForwardingSimpleBasePlayer(player) {
         override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> =
-            transport.submit {
-                if (playWhenReady) host.playbackPlay() else host.playbackPause()
-            }
+            command { if (playWhenReady) playbackPlay() else playbackPause() }
 
-        override fun handleStop(): ListenableFuture<*> = transport.submit { host.playbackStop() }
+        override fun handleStop(): ListenableFuture<*> = command { playbackStop() }
 
         override fun handleSeek(
             mediaItemIndex: Int,
             positionMs: Long,
             seekCommand: Int,
-        ): ListenableFuture<*> = transport.submit {
+        ): ListenableFuture<*> {
+            val loadId = this@VehicoulePlaybackService.player.currentMediaItem?.mediaId?.toULongOrNull()
+                ?: return Futures.immediateVoidFuture()
             val position = if (positionMs == C.TIME_UNSET) 0L else positionMs
-            host.playbackSeek(position.coerceAtLeast(0).toULong())
+            return command { playbackSeekForLoad(loadId, position.coerceAtLeast(0).toULong()) }
         }
+
+        private fun command(action: VehicouleHostInterface.() -> Unit): ListenableFuture<*> =
+            app.playbackExecutor.submit { ready.get().action() }
     }
 
-    private class SessionCallback : MediaSession.Callback {
-        override fun onConnect(
+    private inner class SessionCallback : MediaSession.Callback {
+        override fun onConnectAsync(
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
-        ): MediaSession.ConnectionResult {
-            if (!canControl(controller)) return MediaSession.ConnectionResult.reject()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
-                .setAvailablePlayerCommands(
-                    Player.Commands.Builder().addAll(
-                        Player.COMMAND_PLAY_PAUSE,
-                        Player.COMMAND_STOP,
-                        Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
-                        Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
-                        Player.COMMAND_GET_TIMELINE,
-                        Player.COMMAND_GET_METADATA,
-                        Player.COMMAND_GET_TRACKS,
-                    ).build(),
-                ).build()
+        ): ListenableFuture<MediaSession.ConnectionResult> {
+            if (!canControl(controller)) {
+                return Futures.immediateFuture(MediaSession.ConnectionResult.reject())
+            }
+            return Futures.transform(Futures.nonCancellationPropagating(ready), {
+                MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                    .setAvailablePlayerCommands(
+                        Player.Commands.Builder().addAll(
+                            Player.COMMAND_PLAY_PAUSE,
+                            Player.COMMAND_STOP,
+                            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                            Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+                            Player.COMMAND_GET_TIMELINE,
+                            Player.COMMAND_GET_METADATA,
+                        ).build(),
+                    ).build()
+            }, mainExecutor)
         }
     }
 

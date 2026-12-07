@@ -319,7 +319,10 @@ enum PlaybackCommand {
     Next,
     Previous,
     JumpTo(usize),
-    Seek(u64),
+    Seek {
+        position_ms: u64,
+        load_id: Option<u64>,
+    },
     SetVolume(f32),
     SetRepeatMode(RepeatMode),
     ToggleShuffle,
@@ -517,7 +520,19 @@ impl PlaybackCoordinator {
     }
 
     pub async fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
-        self.send(PlaybackCommand::Seek(position_ms)).await
+        self.send(PlaybackCommand::Seek {
+            position_ms,
+            load_id: None,
+        })
+        .await
+    }
+
+    pub async fn seek_for_load(&self, load_id: u64, position_ms: u64) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Seek {
+            position_ms,
+            load_id: Some(load_id),
+        })
+        .await
     }
 
     pub async fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
@@ -932,7 +947,18 @@ impl CoordinatorActor {
                     self.start_load_index(idx, false, load_done_tx);
                 }
             }
-            PlaybackCommand::Seek(position_ms) => {
+            PlaybackCommand::Seek {
+                position_ms,
+                load_id,
+            } => {
+                if let Some(load_id) = load_id
+                    && !self
+                        .loaded_track
+                        .as_ref()
+                        .is_some_and(|track| track.load_id == load_id)
+                {
+                    return;
+                }
                 if self.load_in_flight {
                     return;
                 }
@@ -2874,6 +2900,12 @@ mod tests {
             .expect("download completes");
         assert_eq!(record.status, DownloadStatus::Completed);
         assert_eq!(*gateway.resolve_calls.lock().unwrap(), ["vid-offline"]);
+        // The one-shot server is gone. Retrying must leave the completed artifact playable.
+        let again = mgr
+            .download_saved_track(track.id.clone(), &gateway)
+            .await
+            .unwrap();
+        assert_eq!(again, record);
         drop(mgr);
         drop(store);
         let store = LibraryStore::open(&database).unwrap();

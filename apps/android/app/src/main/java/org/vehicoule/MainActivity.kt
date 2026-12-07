@@ -20,11 +20,15 @@ import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.google.common.util.concurrent.MoreExecutors
+import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
 
 class VehicouleApplication : Application() {
+    internal val playbackExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
+
     val host: VehicouleHost by lazy {
         VehicouleHost.open(filesDir.absolutePath, cacheDir.absolutePath)
     }

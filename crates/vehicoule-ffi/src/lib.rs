@@ -16,7 +16,7 @@ use vehicoule_core::{
     ArtworkCache, CatalogService, Collection, CoordinatorConfig, CoreError, DownloadManager,
     DownloadParams, LibraryStore, MediaId, MediaItem, PlaybackCoordinator, SnapshotHub,
 };
-use vehicoule_egress::{CallCancel, EgressRangeStream, GrantToken, ResourceIdentity};
+use vehicoule_egress::{CallCancel, EgressError, EgressRangeStream, GrantToken, ResourceIdentity};
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
 pub use bridge::PlatformPlayerBridge;
@@ -712,9 +712,26 @@ impl VehicouleHost {
         self.backend.emit_ended(load_id);
     }
 
-    pub fn report_playback_error(&self, load_id: u64, detail: String) {
-        self.backend
-            .emit_error(load_id, CoreError::Playback(detail));
+    pub fn report_playback_error(&self, load_id: u64, error: FfiError) {
+        let egress = match error {
+            FfiError::Revoked => {
+                self.backend.emit_error(load_id, CoreError::Revoked);
+                return;
+            }
+            FfiError::Cancelled => EgressError::Cancelled,
+            FfiError::Offline { detail } => EgressError::Offline(detail),
+            FfiError::UpstreamTimeout { detail } => EgressError::UpstreamTimeout(detail),
+            FfiError::DeadlineExceeded => EgressError::DeadlineExceeded,
+            FfiError::PolicyDenied { detail } => EgressError::PolicyDenied(detail),
+            FfiError::IdentityMismatch => EgressError::IdentityMismatch,
+            FfiError::HttpStatus { status } => EgressError::HttpStatus(status),
+            other => {
+                self.backend
+                    .emit_error(load_id, CoreError::Playback(other.to_string()));
+                return;
+            }
+        };
+        self.backend.emit_error(load_id, CoreError::Egress(egress));
     }
 
     pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
@@ -802,6 +819,12 @@ impl VehicouleHost {
 
     pub fn playback_seek(&self, position_ms: u64) -> Result<(), FfiError> {
         self.tokio.block_on(self.coordinator.seek(position_ms))?;
+        Ok(())
+    }
+
+    pub fn playback_seek_for_load(&self, load_id: u64, position_ms: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.seek_for_load(load_id, position_ms))?;
         Ok(())
     }
 

@@ -41,8 +41,9 @@ enum BridgeCmd {
     Stop,
     Seek(u64),
     SetVolume(f32),
-    Shutdown,
 }
+
+type BridgeCall = (Arc<dyn PlatformPlayerBridge>, BridgeCmd);
 
 #[derive(Clone)]
 pub struct RegisteredRemoteStream {
@@ -56,8 +57,8 @@ pub struct RegisteredRemoteStream {
 /// [`PlatformPlayerBridge`] off Tokio worker threads and routing platform events back
 /// to `PlaybackCoordinator`.
 pub struct FfiPlaybackBackend {
-    bridge: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>>,
-    cmd_tx: mpsc::Sender<BridgeCmd>,
+    bridge: Mutex<Option<Arc<dyn PlatformPlayerBridge>>>,
+    cmd_tx: mpsc::Sender<Option<BridgeCall>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     streams: Mutex<HashMap<String, RegisteredRemoteStream>>,
     event_tx: broadcast::Sender<BackendEvent>,
@@ -66,18 +67,16 @@ pub struct FfiPlaybackBackend {
 
 impl FfiPlaybackBackend {
     pub fn new() -> Self {
-        let bridge: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>> = Arc::new(Mutex::new(None));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCmd>();
-        let bridge_for_thread = Arc::clone(&bridge);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let dispatcher = std::thread::Builder::new()
             .name("vehicoule-ffi-bridge".into())
-            .spawn(move || run_bridge_dispatcher(bridge_for_thread, cmd_rx))
+            .spawn(move || run_bridge_dispatcher(cmd_rx))
             .expect("spawn ffi bridge dispatcher thread");
 
         let (event_tx, _) = broadcast::channel(64);
         let (playhead_tx, _) = watch::channel(PlayheadSnapshot::default());
         Self {
-            bridge,
+            bridge: Mutex::new(None),
             cmd_tx,
             dispatcher: Mutex::new(Some(dispatcher)),
             streams: Mutex::new(HashMap::new()),
@@ -169,9 +168,18 @@ impl FfiPlaybackBackend {
     }
 
     fn dispatch(&self, cmd: BridgeCmd) -> Result<(), CoreError> {
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))
+        let bridge = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(target) = bridge.as_ref() {
+            self.cmd_tx
+                .send(Some((Arc::clone(target), cmd)))
+                .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))?;
+        } else if matches!(cmd, BridgeCmd::Load(..)) {
+            return Err(CoreError::Playback("no platform player attached".into()));
+        }
+        Ok(())
     }
 }
 
@@ -183,7 +191,7 @@ impl Default for FfiPlaybackBackend {
 
 impl Drop for FfiPlaybackBackend {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(BridgeCmd::Shutdown);
+        let _ = self.cmd_tx.send(None);
         if let Some(handle) = self
             .dispatcher
             .lock()
@@ -276,21 +284,8 @@ impl PlaybackBackend for FfiPlaybackBackend {
     }
 }
 
-fn run_bridge_dispatcher(
-    bridge_slot: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>>,
-    rx: mpsc::Receiver<BridgeCmd>,
-) {
-    while let Ok(cmd) = rx.recv() {
-        if matches!(cmd, BridgeCmd::Shutdown) {
-            break;
-        }
-        let bridge = bridge_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(bridge) = bridge else {
-            continue;
-        };
+fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
+    while let Ok(Some((bridge, cmd))) = rx.recv() {
         match cmd {
             BridgeCmd::Load(id, src, start_paused) => bridge.on_load(id, src, start_paused),
             BridgeCmd::Play => bridge.on_play(),
@@ -298,7 +293,6 @@ fn run_bridge_dispatcher(
             BridgeCmd::Stop => bridge.on_stop(),
             BridgeCmd::Seek(pos) => bridge.on_seek(pos),
             BridgeCmd::SetVolume(vol) => bridge.on_set_volume(vol),
-            BridgeCmd::Shutdown => break,
         }
     }
 }

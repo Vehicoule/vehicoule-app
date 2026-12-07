@@ -863,6 +863,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek_for_load(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_repeat_mode(
@@ -1041,6 +1043,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_seek(`ptr`: Long,`positionMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_seek_for_load(`ptr`: Long,`loadId`: Long,`positionMs`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue(`ptr`: Long,`items`: RustBuffer.ByValue,`startIndex`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_repeat_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1067,7 +1071,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_ended(`ptr`: Long,`loadId`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_error(`ptr`: Long,`loadId`: Long,`detail`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_error(`ptr`: Long,`loadId`: Long,`error`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_loaded(`ptr`: Long,`loadId`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1329,6 +1333,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek() and 0xFFFF) != 44477) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek_for_load() and 0xFFFF) != 8535) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue() and 0xFFFF) != 40535) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1368,7 +1375,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_ended() and 0xFFFF) != 63401) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_error() and 0xFFFF) != 61477) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_error() and 0xFFFF) != 53838) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_loaded() and 0xFFFF) != 1719) {
@@ -2401,6 +2408,8 @@ public interface VehicouleHostInterface {
     
     fun `playbackSeek`(`positionMs`: kotlin.ULong)
     
+    fun `playbackSeekForLoad`(`loadId`: kotlin.ULong, `positionMs`: kotlin.ULong)
+    
     fun `playbackSetQueue`(`items`: List<FfiMediaItem>, `startIndex`: kotlin.ULong)
     
     fun `playbackSetRepeatMode`(`mode`: FfiRepeatMode)
@@ -2430,7 +2439,7 @@ public interface VehicouleHostInterface {
     
     fun `reportPlaybackEnded`(`loadId`: kotlin.ULong)
     
-    fun `reportPlaybackError`(`loadId`: kotlin.ULong, `detail`: kotlin.String)
+    fun `reportPlaybackError`(`loadId`: kotlin.ULong, `error`: FfiException)
     
     fun `reportPlaybackLoaded`(`loadId`: kotlin.ULong)
     
@@ -3127,6 +3136,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    @Throws(FfiException::class)override fun `playbackSeekForLoad`(`loadId`: kotlin.ULong, `positionMs`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_seek_for_load(
+        it,
+        
+        FfiConverterULong.lower(`loadId`),
+        FfiConverterULong.lower(`positionMs`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `playbackSetQueue`(`items`: List<FfiMediaItem>, `startIndex`: kotlin.ULong)
         = 
     callWithHandle {
@@ -3307,7 +3331,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
     
 
-    override fun `reportPlaybackError`(`loadId`: kotlin.ULong, `detail`: kotlin.String)
+    override fun `reportPlaybackError`(`loadId`: kotlin.ULong, `error`: FfiException)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3315,7 +3339,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterULong.lower(`loadId`),
-        FfiConverterString.lower(`detail`),_status)
+        FfiConverterTypeFfiError.lower(`error`),_status)
 }
     }
     
