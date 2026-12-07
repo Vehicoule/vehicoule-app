@@ -2213,6 +2213,7 @@ version = "0.1.0"
 dependencies = [
  "tokio",
  "vehicoule-core",
+ "vehicoule-egress",
  "vehicoule-playback-desktop",
  "vehicoule-plugin-gateway",
  "vehicoule-plugins-host",

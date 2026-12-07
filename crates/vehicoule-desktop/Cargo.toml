@@ -11,3 +11,6 @@ vehicoule-core.workspace = true
 vehicoule-playback-desktop.workspace = true
 vehicoule-plugin-gateway.workspace = true
 vehicoule-plugins-host.workspace = true
+
+[dev-dependencies]
+vehicoule-egress = { path = "../vehicoule-egress", features = ["test-support"] }

@@ -9,12 +9,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use vehicoule_core::{
-    AccentPalette, AccentSeed, ArtworkCache, CoordinatorConfig, CoreError,
-    DEFAULT_MAX_ARTWORK_BYTES, HomeSnapshot, LibraryStore, MediaId, MediaItem, MediaKind,
-    PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot, ProviderDescriptor, ProviderGateway,
-    QueueSnapshot, RepeatMode, SnapshotHub, Universe,
+    AccentPalette, AccentSeed, ArtworkCache, CallCancel, CatalogService, CoordinatorConfig,
+    CoreError, DEFAULT_MAX_ARTWORK_BYTES, FingerprintConfig, HomeSnapshot, LibraryStore, MediaId,
+    MediaItem, MediaKind, PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot,
+    ProviderDescriptor, ProviderGateway, QueueSnapshot, RepeatMode, SnapshotHub, Universe,
+    build_acoustic_audio_verifier,
 };
-use vehicoule_playback_desktop::{MpvConfig, MpvPlaybackBackend};
+use vehicoule_playback_desktop::{MpvAudioDecoder, MpvConfig, MpvPlaybackBackend};
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
@@ -75,7 +76,8 @@ pub struct DesktopPlayerState {
 /// and hardened LGPL `libmpv 0.42` playback.
 pub struct DesktopHost {
     store: LibraryStore,
-    gateway: Arc<PluginRuntimeGateway>,
+    gateway: Arc<dyn ProviderGateway>,
+    catalog: CatalogService,
     artwork: Arc<ArtworkCache>,
     snapshots: SnapshotHub,
     playback: PlaybackCoordinator,
@@ -89,6 +91,20 @@ impl DesktopHost {
     /// Opens the desktop engine. Propagates [`MpvPlaybackBackend::new`] failures directly
     /// instead of silently falling back to a muted no-op player (`docs/NOTES.md`).
     pub fn open(config: DesktopConfig) -> Result<Self, CoreError> {
+        let trust_dir = config.data_dir.join("trust");
+        Self::open_internal(config, move |handle| {
+            let plugins = Arc::new(PluginRuntime::with_trust_dir(
+                Limits::default(),
+                Some(trust_dir),
+            ));
+            Arc::new(PluginRuntimeGateway::new(plugins, handle))
+        })
+    }
+
+    fn open_internal(
+        config: DesktopConfig,
+        build_gateway: impl FnOnce(tokio::runtime::Handle) -> Arc<dyn ProviderGateway>,
+    ) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&config.data_dir)?;
         std::fs::create_dir_all(&config.artwork_cache_dir)?;
 
@@ -100,14 +116,8 @@ impl DesktopHost {
             .map_err(|e| CoreError::Io(format!("failed to start tokio runtime: {e}")))?;
 
         let store = LibraryStore::open(config.data_dir.join("library.db"))?;
-        let plugins = Arc::new(PluginRuntime::with_trust_dir(
-            Limits::default(),
-            Some(config.data_dir.join("trust")),
-        ));
-        let gateway = Arc::new(PluginRuntimeGateway::new(
-            Arc::clone(&plugins),
-            tokio.handle().clone(),
-        ));
+        let gateway = build_gateway(tokio.handle().clone());
+        let catalog = CatalogService::new(store.clone(), Arc::clone(&gateway));
         let artwork = Arc::new(ArtworkCache::new(
             &config.artwork_cache_dir,
             config.artwork_max_bytes,
@@ -123,16 +133,23 @@ impl DesktopHost {
             tokio.handle().clone(),
             MpvConfig { audio_null },
         )?);
+        let audio_decoder = Arc::new(MpvAudioDecoder::from_api(
+            backend.api(),
+            tokio.handle().clone(),
+        ));
+        let audio_verifier =
+            build_acoustic_audio_verifier(audio_decoder, FingerprintConfig::default());
 
         let coord_cfg = CoordinatorConfig {
             allowed_local_roots: config.allowed_local_roots,
+            audio_verifier: Some(audio_verifier),
             ..CoordinatorConfig::default()
         };
         let playback = {
             let _guard = tokio.enter();
             PlaybackCoordinator::spawn(
                 store.clone(),
-                gateway.clone(),
+                Arc::clone(&gateway),
                 backend,
                 snapshots.clone(),
                 coord_cfg,
@@ -143,18 +160,26 @@ impl DesktopHost {
         let host = Self {
             store,
             gateway,
+            catalog,
             artwork,
             snapshots,
             playback,
             playhead_rx,
             tokio,
         };
-        let _ = host.refresh_home(Universe::Music);
+        let _ = host.tokio.block_on(
+            host.snapshots
+                .refresh_home_local_sections(&host.store, Universe::Music),
+        );
         Ok(host)
     }
 
     pub fn store(&self) -> &LibraryStore {
         &self.store
+    }
+
+    pub fn catalog(&self) -> &CatalogService {
+        &self.catalog
     }
 
     pub fn snapshots(&self) -> &SnapshotHub {
@@ -221,12 +246,24 @@ impl DesktopHost {
         self.snapshots.queue_snapshot()
     }
 
-    /// Rebuilds and returns the Home snapshot for `universe`.
+    /// Rebuilds and returns the Home snapshot for `universe`, aggregating shelves from active
+    /// `catalog` plugins while degrading gracefully when offline or when no plugins are installed.
     pub fn refresh_home(&self, universe: Universe) -> Result<HomeSnapshot, CoreError> {
-        self.tokio.block_on(
-            self.snapshots
-                .refresh_home(&self.store, universe, Vec::new()),
-        )
+        self.refresh_home_with_locale(universe, None)
+    }
+
+    /// Rebuilds and returns the Home snapshot for `universe` with an optional BCP-47 `locale`.
+    pub fn refresh_home_with_locale(
+        &self,
+        universe: Universe,
+        locale: Option<String>,
+    ) -> Result<HomeSnapshot, CoreError> {
+        self.tokio.block_on(self.catalog.refresh_home(
+            &self.snapshots,
+            universe,
+            locale,
+            CallCancel::new(),
+        ))
     }
 
     /// Returns the cached local artwork file path if `url_or_key` is already cached on disk.
@@ -341,13 +378,17 @@ impl DesktopHost {
             updated_at_ms: ts,
         };
         let persisted = self.store.ingest_local_file_item(&canonical_str, item)?;
-        let _ = self.refresh_home(Universe::Music);
+        let _ = self.tokio.block_on(
+            self.snapshots
+                .refresh_home_local_sections(&self.store, Universe::Music),
+        );
         Ok(persisted)
     }
 }
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
+        self.snapshots.cancel_home_refresh();
         if let Err(error) = self.tokio.block_on(self.playback.shutdown()) {
             eprintln!("Could not finish saving playback on shutdown: {error}");
         }
@@ -363,12 +404,22 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use vehicoule_core::PlaybackState;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use vehicoule_core::contract::{
+        CandidatesInput, CandidatesOutput, CatalogAlbumInput, CatalogAlbumOutput,
+        CatalogArtistInput, CatalogArtistOutput, CatalogHomeInput, CatalogHomeOutput,
+        CatalogItemRef, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogShelf, EditionHints,
+        LyricsInput, LyricsOutput, LyricsSearchInput, LyricsSearchOutput, ResolveInput,
+        ResolveOutput, SearchInput, SearchOutput, Stream, TrackCandidate,
+    };
+    use vehicoule_core::{BoxFuture, PlaybackState, ProviderRef, RefRole};
+    use vehicoule_egress::{EgressClient, EgressError, GrantToken, HostAllowlist};
 
     use super::*;
 
@@ -394,27 +445,73 @@ mod tests {
         }
     }
 
-    /// Writes a minimal valid 44.1 kHz mono 16-bit PCM WAV file (2.0 s) for real `libmpv` tests.
+    fn encode_pcm16_wav(samples: &[i16], sr: u32, channels: u16) -> Vec<u8> {
+        let data_bytes = (samples.len() * usize::from(channels) * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in samples {
+            for _ in 0..channels {
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+        }
+        wav
+    }
+
     fn write_test_wav(path: &Path) {
-        let sample_rate: u32 = 44_100;
-        let num_samples: u32 = sample_rate * 2;
-        let data_bytes: u32 = num_samples * 2;
-        let mut f = fs::File::create(path).unwrap();
-        f.write_all(b"RIFF").unwrap();
-        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
-        f.write_all(b"WAVE").unwrap();
-        f.write_all(b"fmt ").unwrap();
-        f.write_all(&16u32.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap();
-        f.write_all(&1u16.to_le_bytes()).unwrap();
-        f.write_all(&sample_rate.to_le_bytes()).unwrap();
-        f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
-        f.write_all(&2u16.to_le_bytes()).unwrap();
-        f.write_all(&16u16.to_le_bytes()).unwrap();
-        f.write_all(b"data").unwrap();
-        f.write_all(&data_bytes.to_le_bytes()).unwrap();
-        let samples = vec![0u8; data_bytes as usize];
-        f.write_all(&samples).unwrap();
+        fs::write(path, encode_pcm16_wav(&vec![0i16; 88_200], 44_100, 1)).unwrap();
+    }
+
+    fn synth_music_wav_44k(seed: u64, duration_secs: f64, start_s: f64, len_s: f64) -> Vec<u8> {
+        use std::f64::consts::PI;
+        let (sr, sr_f) = (44_100u32, 44_100.0_f64);
+        let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut events = Vec::new();
+        let mut t = 0.05_f64;
+        while t < duration_secs {
+            events.push((
+                t,
+                115.0 + (next() % 430) as f64,
+                620.0 + (next() % 1_700) as f64,
+                0.09 + (next() % 160) as f64 / 1_000.0,
+                0.4 + (next() % 40) as f64 / 100.0,
+            ));
+            t += 0.18 + (next() % 210) as f64 / 1_000.0;
+        }
+        let lo = (start_s * sr_f).round() as usize;
+        let hi = ((start_s + len_s).min(duration_secs) * sr_f).round() as usize;
+        let pcm: Vec<i16> = (lo..hi)
+            .map(|idx| {
+                let sec = (idx as f64) / sr_f;
+                let v: f64 = events
+                    .iter()
+                    .filter(|&&(st, ..)| sec >= st && sec < st + 0.5)
+                    .map(|&(st, f0, f1, decay, amp)| {
+                        let dt = sec - st;
+                        let env = (-dt / decay).exp() * (1.0 - (-dt / 0.004).exp());
+                        amp * env * ((2.0 * PI * f0 * dt).sin() + 0.5 * (2.0 * PI * f1 * dt).sin())
+                    })
+                    .sum();
+                ((v * 0.4).clamp(-1.0, 1.0) * 32_767.0).round() as i16
+            })
+            .collect();
+        encode_pcm16_wav(&pcm, sr, 2)
     }
 
     /// Minimal valid 1x1 chromatic PNG for testing `ArtworkCache` + OkLab accent wiring.
@@ -431,8 +528,8 @@ mod tests {
             || matches!(require_env, Some("1") | Some("true") | Some("TRUE"))
     }
 
-    fn open_test_desktop_host(cfg: DesktopConfig) -> Option<DesktopHost> {
-        match DesktopHost::open(cfg) {
+    fn unwrap_test_host(res: Result<DesktopHost, CoreError>) -> Option<DesktopHost> {
+        match res {
             Ok(h) => Some(h),
             Err(CoreError::Playback(msg)) if msg.contains("libmpv") => {
                 if live_libmpv_required(
@@ -445,10 +542,172 @@ mod tests {
                         "live libmpv is required (LIBMPV_LGPL_DIR or VEHICOULE_REQUIRE_LIVE_LIBMPV) but DesktopHost::open failed: {msg}"
                     );
                 }
-                // Local builds without libmpv installed still verify compilation and error propagation.
                 None
             }
             Err(other) => panic!("unexpected DesktopHost::open error: {other:?}"),
+        }
+    }
+
+    fn wait_for_playing(
+        host: &DesktopHost,
+        rx: &mut watch::Receiver<PlayerSnapshot>,
+        track_id: &MediaId,
+        timeout: Duration,
+    ) {
+        host.tokio.block_on(async {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    {
+                        let snap = rx.borrow();
+                        let loaded = snap
+                            .current_item
+                            .as_ref()
+                            .is_some_and(|i| &i.id == track_id);
+                        if loaded && snap.state == PlaybackState::Playing {
+                            break;
+                        }
+                        if let Some(err) = &snap.last_error {
+                            panic!("unexpected playback error: {err:?}");
+                        }
+                    }
+                    rx.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("timed out waiting for libmpv playback");
+        });
+    }
+
+    #[derive(Default)]
+    struct TestGateway {
+        providers: Vec<ProviderDescriptor>,
+        home_calls: AtomicUsize,
+        recovery_candidates: Vec<TrackCandidate>,
+        origin: String,
+        egress: Option<(EgressClient, GrantToken)>,
+    }
+
+    impl ProviderGateway for TestGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            self.providers.clone()
+        }
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: SearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_home<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            _: CatalogHomeInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+            self.home_calls.fetch_add(1, Ordering::SeqCst);
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                if pid == "org.vehicoule.offline" {
+                    return Err(CoreError::Egress(EgressError::Offline("offline".into())));
+                }
+                Ok(CatalogHomeOutput {
+                    shelves: vec![CatalogShelf {
+                        id: Some("quick-picks".into()),
+                        title: "Quick Picks".into(),
+                        subtitle: Some("From YTM".into()),
+                        items: vec![CatalogItemRef {
+                            provider_id: "vid-qp-1".into(),
+                            kind: "track".into(),
+                            title: "Aerodynamic".into(),
+                            subtitle: Some("Daft Punk".into()),
+                            artwork_url: None,
+                            explicit: None,
+                        }],
+                    }],
+                    continuation: None,
+                })
+            })
+        }
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogAlbumInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogArtistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn candidates<'a>(
+            &'a self,
+            _: &'a str,
+            input: CandidatesInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+            let cands = if input.verification_only {
+                self.recovery_candidates.clone()
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { Ok(CandidatesOutput { candidates: cands }) })
+        }
+        fn resolve<'a>(
+            &'a self,
+            _: &'a str,
+            input: ResolveInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+            let url = format!("{}/{}.wav", self.origin, input.provider_id);
+            Box::pin(async move {
+                Ok(ResolveOutput {
+                    provider_id: input.provider_id,
+                    streams: vec![Stream {
+                        url,
+                        mime: "audio/wav".into(),
+                        codec: Some("pcm".into()),
+                        bitrate: Some(1_411_200),
+                        expires_at: Some((now_ms() / 1_000 + 3_600) as u64),
+                        content_length: None,
+                        itag: None,
+                        is_progressive: Some(true),
+                    }],
+                    client_used: None,
+                })
+            })
+        }
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsSearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+            self.egress.clone()
         }
     }
 
@@ -471,7 +730,7 @@ mod tests {
         cfg.allowed_local_roots = vec![media_dir.clone()];
         cfg.mpv_audio_null = true;
 
-        let Some(host) = open_test_desktop_host(cfg) else {
+        let Some(host) = unwrap_test_host(DesktopHost::open(cfg)) else {
             return;
         };
 
@@ -497,27 +756,7 @@ mod tests {
 
         let mut rx = host.snapshots().subscribe_player();
         host.play_queue(vec![track.clone()], 0).unwrap();
-
-        // Wait deterministically for real libmpv playback to start or finish (no fixed sleeps).
-        host.tokio.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    {
-                        let snap = rx.borrow();
-                        let loaded = snap.current_item.as_ref().is_some_and(|i| i.id == track.id);
-                        if loaded && snap.state == PlaybackState::Playing {
-                            break;
-                        }
-                        if let Some(err) = &snap.last_error {
-                            panic!("unexpected playback error during local E2E: {err:?}");
-                        }
-                    }
-                    rx.changed().await.unwrap();
-                }
-            })
-            .await
-            .expect("timed out waiting for libmpv playback");
-        });
+        wait_for_playing(&host, &mut rx, &track.id, Duration::from_secs(5));
 
         let state = host.player_state();
         assert!(state.snapshot.last_error.is_none());
@@ -583,7 +822,7 @@ mod tests {
         let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
         cfg.mpv_audio_null = true; // allowed_local_roots intentionally empty
 
-        let Some(host) = open_test_desktop_host(cfg) else {
+        let Some(host) = unwrap_test_host(DesktopHost::open(cfg)) else {
             return;
         };
 
@@ -621,6 +860,257 @@ mod tests {
         assert!(
             matches!(err, Some(CoreError::Playback(ref msg)) if msg.contains("authorized")),
             "expected authorized-root playback denial, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_host_refresh_home_populates_provider_shelves_and_local_ingest_preserves_them() {
+        let tmp = TempDir::new("refresh-home");
+        let media_dir = tmp.0.join("media");
+        fs::create_dir_all(&media_dir).unwrap();
+        let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
+        cfg.allowed_local_roots = vec![media_dir.clone()];
+        cfg.mpv_audio_null = true;
+
+        let gw = Arc::new(TestGateway {
+            providers: vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.offline".into(),
+                    name: "Offline".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["catalog".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.ytm".into(),
+                    name: "YTM".into(),
+                    version: "0.4.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["catalog".into(), "resolve-stream".into()],
+                },
+            ],
+            ..TestGateway::default()
+        });
+        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, {
+            let gw = Arc::clone(&gw);
+            move |_| gw
+        })) else {
+            return;
+        };
+
+        // DesktopHost::open must stay local-only and not fire remote catalogHome calls.
+        assert_eq!(gw.home_calls.load(Ordering::SeqCst), 0);
+
+        let home = host.refresh_home(Universe::Music).unwrap();
+        assert_eq!(home.catalog_shelves.len(), 1);
+        assert_eq!(home.catalog_shelves[0].title, "Quick Picks");
+        let calls_after_refresh = gw.home_calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_refresh, 2);
+
+        // Local file ingestion updates SQLite sections while preserving fetched shelves without
+        // hitting remote providers again.
+        let wav = media_dir.join("local.wav");
+        write_test_wav(&wav);
+        let track = host
+            .ingest_local_audio(
+                &wav,
+                LocalAudioMetadata {
+                    title: "Local Track".into(),
+                    artists: vec!["Local".into()],
+                    ..LocalAudioMetadata::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(gw.home_calls.load(Ordering::SeqCst), calls_after_refresh);
+        let after_ingest = host.snapshots().home_snapshot();
+        assert_eq!(after_ingest.catalog_shelves.len(), 1);
+        assert_eq!(
+            after_ingest.random_pick.as_ref().map(|item| &item.id),
+            Some(&track.id)
+        );
+
+        // Universe with no active catalog plugins cleanly yields empty shelves.
+        let books_home = host.refresh_home(Universe::Books).unwrap();
+        assert!(books_home.catalog_shelves.is_empty());
+
+        // Ingesting local Music audio while viewing Books Home must NOT clobber Books Home.
+        let wav2 = media_dir.join("local2.wav");
+        write_test_wav(&wav2);
+        let _ = host
+            .ingest_local_audio(
+                &wav2,
+                LocalAudioMetadata {
+                    title: "Local Track 2".into(),
+                    artists: vec!["Local".into()],
+                    ..LocalAudioMetadata::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(host.snapshots().home_snapshot().universe, Universe::Books);
+    }
+
+    #[test]
+    fn desktop_host_acoustic_verification_uses_live_mpv_decoder_end_to_end() {
+        let tmp = TempDir::new("acoustic-e2e");
+        let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
+        cfg.mpv_audio_null = true;
+
+        let routes: Arc<HashMap<String, Vec<u8>>> = Arc::new(HashMap::from([
+            (
+                "/preview.wav".into(),
+                synth_music_wav_44k(707, 10.0, 2.0, 4.5),
+            ),
+            (
+                "/wrong-vid.wav".into(),
+                synth_music_wav_44k(909, 10.0, 0.0, 10.0),
+            ),
+            (
+                "/right-vid.wav".into(),
+                synth_music_wav_44k(707, 10.0, 0.0, 10.0),
+            ),
+        ]));
+
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let origin = server_rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let routes_bg = Arc::clone(&routes);
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let routes = Arc::clone(&routes_bg);
+                    tokio::spawn(async move {
+                        let mut req_buf = [0u8; 2048];
+                        let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&req_buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let start: usize = req
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("range: bytes=")
+                                    .map(str::to_string)
+                            })
+                            .and_then(|v| v.split('-').next()?.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if let Some(body) = routes.get(path) {
+                            let slice = &body[start.min(body.len())..];
+                            let end = body.len().saturating_sub(1);
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nETag: \"v1\"\r\nContent-Length: {}\r\n\r\n",
+                                body.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                        } else {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                        }
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            });
+            format!("http://{addr}")
+        });
+
+        let mut hints = EditionHints::default();
+        hints.labels.push("requires_audio_verification".into());
+        let make_cand = |pid: &str| TrackCandidate {
+            provider_id: pid.into(),
+            title: "Veridis Quo".into(),
+            artists: vec!["Daft Punk".into()],
+            album: Some("Discovery".into()),
+            duration_ms: Some(180_000),
+            isrc: None,
+            artwork_url: None,
+            edition_hints: hints.clone(),
+        };
+
+        let gw = Arc::new(TestGateway {
+            providers: vec![ProviderDescriptor {
+                id: "org.vehicoule.ytm".into(),
+                name: "YTM".into(),
+                version: "0.4.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec![
+                    "catalog".into(),
+                    "candidates".into(),
+                    "resolve-stream".into(),
+                ],
+            }],
+            recovery_candidates: vec![make_cand("wrong-vid"), make_cand("right-vid")],
+            origin: origin.clone(),
+            egress: Some((
+                EgressClient::new_for_loopback_tests(
+                    HostAllowlist::parse(&["example.com"]).unwrap(),
+                ),
+                GrantToken::new(),
+            )),
+            ..TestGateway::default()
+        });
+
+        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, move |_| gw)) else {
+            return;
+        };
+
+        let track = MediaItem {
+            id: MediaId::new(),
+            universe: Universe::Music,
+            kind: MediaKind::Track,
+            title: "Veridis Quo".into(),
+            subtitle: None,
+            artists: vec!["Daft Punk".into()],
+            album: Some("Discovery".into()),
+            album_id: None,
+            track_number: None,
+            disc_number: None,
+            duration_ms: Some(180_000),
+            isrc: None,
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        host.store().upsert_media_item(&track).unwrap();
+        host.store()
+            .attach_provider_ref(&ProviderRef {
+                media_id: track.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Catalog,
+                provider_item_id: "cat-vq".into(),
+                pinned_by_user: false,
+                extra_json: Some(format!(r#"{{"previewUrl":"{origin}/preview.wav"}}"#)),
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        let mut rx = host.snapshots().subscribe_player();
+        host.play_queue(vec![track.clone()], 0).unwrap();
+        wait_for_playing(&host, &mut rx, &track.id, Duration::from_secs(10));
+
+        // Shut down host so persistence worker flushes attached Playback ref before inspecting SQLite.
+        let store = host.store().clone();
+        drop(host);
+
+        let refs = store.refs_for_media(&track.id).unwrap();
+        assert!(
+            refs.iter()
+                .any(|r| r.role == RefRole::Playback && r.provider_item_id == "right-vid"),
+            "expected verified right-vid playback ref, got {refs:?}"
         );
     }
 }

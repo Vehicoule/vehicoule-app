@@ -1,0 +1,603 @@
+//! Playback source resolution, bounded [`StreamUrlCache`], authorized local file checks,
+//! multi-source candidate matching, and acoustic verification routing.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use vehicoule_contract::{CandidatesInput, ResolveInput, Stream, TrackCandidate};
+use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken};
+
+use super::verify::{ReferenceFingerprintCache, new_reference_cache};
+use super::{AudioVerificationRequest, AudioVerifier, PlaybackSource, now_epoch_ms};
+use crate::db::LibraryStore;
+use crate::error::CoreError;
+use crate::gateway::ProviderGateway;
+use crate::matcher::{
+    AudioVerificationOutcome, MatchDecision, MatchTarget, apply_audio_verification, rank_candidates,
+};
+use crate::model::{MediaItem, ProviderRef, RefRole};
+
+const EXPIRY_SAFETY_MARGIN_MS: i64 = 60_000;
+const DEFAULT_STREAM_TTL_MS: i64 = 15 * 60 * 1_000;
+const MAX_CACHED_STREAMS: usize = 256;
+const MAX_WEB_RECOVERY_CANDIDATES: usize = 3;
+
+#[derive(Debug, Clone)]
+struct CachedStreamEntry {
+    stream: Stream,
+    grant: GrantToken,
+    expires_at_ms: i64,
+    cached_at_ms: i64,
+}
+
+/// Bounded thread-safe stream URL cache honoring `Stream.expires_at` with a 60 s safety margin.
+#[derive(Clone, Default)]
+pub struct StreamUrlCache {
+    inner: Arc<Mutex<HashMap<(String, String), CachedStreamEntry>>>,
+}
+
+impl StreamUrlCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Inserts the best playable stream for `(plugin_id, provider_id)`, computing expiry from
+    /// that selected stream and pruning expired or excess entries.
+    pub fn insert(
+        &self,
+        plugin_id: String,
+        provider_id: String,
+        streams: Vec<Stream>,
+        now_ms: i64,
+        grant: GrantToken,
+    ) {
+        let Some(best) = pick_best_stream(&streams).cloned() else {
+            return;
+        };
+        let expires_at_ms = best
+            .expires_at
+            .map(normalize_epoch_ms)
+            .unwrap_or(now_ms.saturating_add(DEFAULT_STREAM_TTL_MS));
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if grant.is_revoked() {
+            return;
+        }
+        map.retain(|_, v| {
+            !v.grant.is_revoked()
+                && now_ms.saturating_add(EXPIRY_SAFETY_MARGIN_MS) < v.expires_at_ms
+        });
+        if map.len() >= MAX_CACHED_STREAMS
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, v)| v.cached_at_ms)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(
+            (plugin_id, provider_id),
+            CachedStreamEntry {
+                stream: best,
+                grant,
+                expires_at_ms,
+                cached_at_ms: now_ms,
+            },
+        );
+    }
+
+    /// Returns the cached [`Stream`] if it has at least `EXPIRY_SAFETY_MARGIN_MS` remaining.
+    fn get_valid_entry(
+        &self,
+        plugin_id: &str,
+        provider_id: &str,
+        now_ms: i64,
+    ) -> Option<CachedStreamEntry> {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (plugin_id.to_string(), provider_id.to_string());
+        let entry = map.get(&key)?;
+        if entry.grant.is_revoked()
+            || now_ms.saturating_add(EXPIRY_SAFETY_MARGIN_MS) >= entry.expires_at_ms
+        {
+            map.remove(&key);
+            return None;
+        }
+        Some(entry.clone())
+    }
+
+    pub fn get_valid(&self, plugin_id: &str, provider_id: &str, now_ms: i64) -> Option<Stream> {
+        self.get_valid_entry(plugin_id, provider_id, now_ms)
+            .map(|entry| entry.stream)
+    }
+
+    /// Returns `true` if a non-expired stream is currently cached for `(plugin_id, provider_id)`.
+    pub fn contains_valid(&self, plugin_id: &str, provider_id: &str, now_ms: i64) -> bool {
+        self.get_valid(plugin_id, provider_id, now_ms).is_some()
+    }
+
+    /// Evicts a single cached stream entry (e.g. after HTTP 403/410 playback error).
+    pub fn invalidate_item(&self, plugin_id: &str, provider_id: &str) {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&(plugin_id.to_string(), provider_id.to_string()));
+    }
+
+    /// Evicts all cached stream entries belonging to a deactivated plugin.
+    pub fn invalidate_plugin(&self, plugin_id: &str) {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|(pid, _), _| pid != plugin_id);
+    }
+}
+
+pub(crate) enum ResolvedTarget {
+    LocalFile {
+        path: PathBuf,
+        allowed_root: Option<PathBuf>,
+    },
+    Remote {
+        plugin_id: String,
+        provider_id: String,
+        stream: Stream,
+        egress: EgressClient,
+        grant: GrantToken,
+        matched_ref: Option<Box<ProviderRef>>,
+    },
+}
+
+impl ResolvedTarget {
+    pub(crate) fn into_playback_source(self) -> PlaybackSource {
+        match self {
+            Self::LocalFile { path, allowed_root } => {
+                PlaybackSource::LocalFile { path, allowed_root }
+            }
+            Self::Remote {
+                plugin_id,
+                stream,
+                egress,
+                grant,
+                ..
+            } => PlaybackSource::RemoteStream {
+                plugin_id,
+                url: stream.url,
+                egress,
+                grant,
+                mime: stream.mime,
+                content_length: stream.content_length,
+            },
+        }
+    }
+}
+
+pub(crate) struct ResolveContext {
+    pub(crate) store: LibraryStore,
+    pub(crate) gateway: Arc<dyn ProviderGateway>,
+    pub(crate) stream_cache: StreamUrlCache,
+    pub(crate) allowed_local_roots: Vec<PathBuf>,
+    pub(crate) audio_verifier: Option<AudioVerifier>,
+}
+
+pub(crate) fn resolve_authorized_local_path(
+    path: &Path,
+    roots: &[PathBuf],
+) -> Option<Result<(PathBuf, Option<PathBuf>), CoreError>> {
+    let canon = std::fs::canonicalize(path).ok()?;
+    if !canon.is_file() {
+        return None;
+    }
+    if let Some(matching_root) = roots.iter().find(|r| {
+        std::fs::canonicalize(r)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    }) {
+        Some(Ok((canon, Some(matching_root.clone()))))
+    } else {
+        Some(Err(CoreError::Playback(
+            "local file outside authorized roots".into(),
+        )))
+    }
+}
+
+pub(crate) async fn resolve_item(
+    ctx: &ResolveContext,
+    item: &MediaItem,
+    cancel: CallCancel,
+) -> Result<ResolvedTarget, CoreError> {
+    // 1. Load attached provider refs + completed offline downloads and probe local files off the
+    // async worker thread. Uses `downloads` directly as single source of truth for offline files.
+    let store_clone = ctx.store.clone();
+    let media_id = item.id.clone();
+    let roots = ctx.allowed_local_roots.clone();
+    let (refs, local_match) = tokio::task::spawn_blocking(move || -> Result<_, CoreError> {
+        let refs = store_clone.refs_for_media(&media_id)?;
+        let downloads = store_clone.completed_downloads_for_media(&media_id)?;
+
+        let mut local_found: Option<Result<(PathBuf, Option<PathBuf>), CoreError>> = None;
+        for dl in &downloads {
+            let path = PathBuf::from(&dl.local_path);
+            if let Some(res) = resolve_authorized_local_path(&path, &roots) {
+                local_found = Some(res);
+                break;
+            }
+        }
+        if local_found.is_none() {
+            for local_ref in refs.iter().filter(|r| r.role == RefRole::LocalFile) {
+                let path = PathBuf::from(&local_ref.provider_item_id);
+                if let Some(res) = resolve_authorized_local_path(&path, &roots) {
+                    local_found = Some(res);
+                    break;
+                }
+            }
+        }
+        Ok((refs, local_found))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("refs lookup panicked: {e}")))??;
+
+    // 2. Local file fast path (works completely offline).
+    if let Some(local_res) = local_match {
+        let (path, allowed_root) = local_res?;
+        return Ok(ResolvedTarget::LocalFile { path, allowed_root });
+    }
+
+    // 3. Direct Playback ref fast path (zero matching when catalog plugin also resolves streams).
+    let active = ctx.gateway.active_providers();
+    let active_playback = |pid: &str| {
+        active
+            .iter()
+            .any(|p| p.id == pid && p.has_capability("resolve-stream"))
+    };
+    if let Some(pb_ref) = refs
+        .iter()
+        .find(|r| r.role == RefRole::Playback && active_playback(&r.plugin_id))
+    {
+        return resolve_with_cache(
+            &ctx.gateway,
+            &ctx.stream_cache,
+            &pb_ref.plugin_id,
+            &pb_ref.provider_item_id,
+            cancel,
+        )
+        .await;
+    }
+
+    // 4. Multi-source / fallback matching via active `candidates` + `resolve-stream` plugin.
+    let provider = active
+        .into_iter()
+        .find(|p| {
+            p.supports_universe(item.universe)
+                && p.has_capability("candidates")
+                && p.has_capability("resolve-stream")
+        })
+        .ok_or(CoreError::NoActiveProvider)?;
+
+    let pinned_override = refs
+        .iter()
+        .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
+        .map(|r| r.provider_item_id.as_str());
+
+    let (_, candidate_grant) = ctx
+        .gateway
+        .egress_for(&provider.id)
+        .ok_or(CoreError::NoActiveProvider)?;
+    let cand_out = ctx
+        .gateway
+        .candidates(
+            &provider.id,
+            CandidatesInput {
+                title: item.title.clone(),
+                artists: item.artists.clone(),
+                album: item.album.clone(),
+                duration_ms: item.duration_ms,
+                isrc: item.isrc.clone(),
+                verification_only: false,
+                limit: 10,
+            },
+            cancel.clone(),
+        )
+        .await?;
+
+    let target = MatchTarget {
+        title: item.title.clone(),
+        artists: item.artists.clone(),
+        album: item.album.clone(),
+        duration_ms: item.duration_ms,
+        isrc: item.isrc.clone(),
+        explicit: Some(item.explicit),
+    };
+    let outcome = rank_candidates(&target, &cand_out.candidates, pinned_override);
+    let ref_cache = new_reference_cache();
+    let seen_ids: HashSet<&str> = cand_out
+        .candidates
+        .iter()
+        .map(|c| c.provider_id.as_str())
+        .collect();
+    let decision = match &outcome.decision {
+        MatchDecision::NeedsAudioVerification {
+            candidate_index, ..
+        } => {
+            let verdict = verify_candidate(
+                ctx,
+                item,
+                &provider.id,
+                &cand_out.candidates[*candidate_index],
+                &candidate_grant,
+                &ref_cache,
+                &cancel,
+            )
+            .await?;
+            apply_audio_verification(&outcome, verdict)
+        }
+        other => other.clone(),
+    };
+    let chosen_id = match decision {
+        MatchDecision::AutoAccept {
+            candidate_index, ..
+        } => cand_out.candidates[candidate_index].provider_id.clone(),
+        MatchDecision::NeedsReview { .. } | MatchDecision::NeedsAudioVerification { .. } => {
+            return Err(CoreError::MatchNeedsReview);
+        }
+        // Contract 1.1 `verificationOnly` web recovery: when standard candidates yield `NoMatch`
+        // and an acoustic verifier is configured, ask the provider for untrusted web-recovery
+        // candidates and auto-accept only one that passes audio verification.
+        MatchDecision::NoMatch if pinned_override.is_none() && ctx.audio_verifier.is_some() => {
+            resolve_web_recovery(
+                ctx,
+                &RecoverySession {
+                    item,
+                    plugin_id: &provider.id,
+                    candidate_grant: &candidate_grant,
+                    target: &target,
+                    seen_ids: &seen_ids,
+                    reference_cache: &ref_cache,
+                    cancel: &cancel,
+                },
+            )
+            .await?
+        }
+        MatchDecision::NoMatch => return Err(CoreError::NoMatch),
+    };
+
+    let mut resolved = resolve_with_cache(
+        &ctx.gateway,
+        &ctx.stream_cache,
+        &provider.id,
+        &chosen_id,
+        cancel,
+    )
+    .await?;
+
+    if let ResolvedTarget::Remote {
+        grant, matched_ref, ..
+    } = &mut resolved
+    {
+        if candidate_grant.is_revoked() || !candidate_grant.same_activation(grant) {
+            return Err(CoreError::Revoked);
+        }
+        *matched_ref = Some(Box::new(ProviderRef {
+            media_id: item.id.clone(),
+            plugin_id: provider.id.clone(),
+            role: RefRole::Playback,
+            provider_item_id: chosen_id,
+            pinned_by_user: false,
+            extra_json: None,
+            updated_at_ms: now_epoch_ms(),
+        }));
+    }
+
+    Ok(resolved)
+}
+
+pub(super) fn ensure_active(cancel: &CallCancel, grant: &GrantToken) -> Result<(), CoreError> {
+    if cancel.is_cancelled() {
+        return Err(CoreError::Egress(EgressError::Cancelled));
+    }
+    if grant.is_revoked() {
+        return Err(CoreError::Revoked);
+    }
+    Ok(())
+}
+
+async fn verify_candidate(
+    ctx: &ResolveContext,
+    item: &MediaItem,
+    plugin_id: &str,
+    candidate: &TrackCandidate,
+    candidate_grant: &GrantToken,
+    reference_cache: &ReferenceFingerprintCache,
+    cancel: &CallCancel,
+) -> Result<AudioVerificationOutcome, CoreError> {
+    ensure_active(cancel, candidate_grant)?;
+    let Some(verifier) = &ctx.audio_verifier else {
+        return Ok(AudioVerificationOutcome::Unavailable);
+    };
+    let req = AudioVerificationRequest {
+        item,
+        plugin_id,
+        candidate,
+        candidate_grant: candidate_grant.clone(),
+        store: &ctx.store,
+        gateway: &ctx.gateway,
+        stream_cache: &ctx.stream_cache,
+        allowed_local_roots: &ctx.allowed_local_roots,
+        cancel: cancel.clone(),
+        reference_cache: Arc::clone(reference_cache),
+    };
+    let verdict = tokio::select! {
+        _ = cancel.cancelled() => return Err(CoreError::Egress(EgressError::Cancelled)),
+        verdict = verifier.verify_request(&req) => verdict?,
+    };
+    ensure_active(cancel, candidate_grant)?;
+    Ok(verdict)
+}
+
+struct RecoverySession<'a> {
+    item: &'a MediaItem,
+    plugin_id: &'a str,
+    candidate_grant: &'a GrantToken,
+    target: &'a MatchTarget,
+    seen_ids: &'a HashSet<&'a str>,
+    reference_cache: &'a ReferenceFingerprintCache,
+    cancel: &'a CallCancel,
+}
+
+async fn resolve_web_recovery(
+    ctx: &ResolveContext,
+    session: &RecoverySession<'_>,
+) -> Result<String, CoreError> {
+    let recovery = match ctx
+        .gateway
+        .candidates(
+            session.plugin_id,
+            CandidatesInput {
+                title: session.item.title.clone(),
+                artists: session.item.artists.clone(),
+                album: session.item.album.clone(),
+                duration_ms: session.item.duration_ms,
+                isrc: session.item.isrc.clone(),
+                verification_only: true,
+                limit: MAX_WEB_RECOVERY_CANDIDATES,
+            },
+            session.cancel.clone(),
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
+            return Err(err);
+        }
+        Err(_) => return Err(CoreError::NoMatch),
+    };
+
+    let fresh: Vec<TrackCandidate> = recovery
+        .candidates
+        .into_iter()
+        .filter(|c| !session.seen_ids.contains(c.provider_id.as_str()))
+        .collect();
+    if fresh.is_empty() {
+        return Err(CoreError::NoMatch);
+    }
+
+    // Prioritize candidates ordered by `rank_candidates`, then include any remaining provider-
+    // shortlisted web-recovery entries (since recovery titles/artists are untrusted search
+    // metadata per `CONTRACT.md` §5 and every entry must still pass acoustic verification).
+    let ranked = rank_candidates(session.target, &fresh, None);
+    let mut ordered_indices: Vec<usize> = ranked.ranked.iter().map(|s| s.candidate_index).collect();
+    for idx in 0..fresh.len() {
+        if !ordered_indices.contains(&idx) {
+            ordered_indices.push(idx);
+        }
+    }
+
+    let mut saw_unavailable = false;
+    for idx in ordered_indices
+        .into_iter()
+        .take(MAX_WEB_RECOVERY_CANDIDATES)
+    {
+        let cand = &fresh[idx];
+        match verify_candidate(
+            ctx,
+            session.item,
+            session.plugin_id,
+            cand,
+            session.candidate_grant,
+            session.reference_cache,
+            session.cancel,
+        )
+        .await?
+        {
+            AudioVerificationOutcome::Matched => return Ok(cand.provider_id.clone()),
+            AudioVerificationOutcome::Rejected => continue,
+            AudioVerificationOutcome::Unavailable => {
+                saw_unavailable = true;
+            }
+        }
+    }
+
+    if saw_unavailable {
+        Err(CoreError::MatchNeedsReview)
+    } else {
+        Err(CoreError::NoMatch)
+    }
+}
+
+pub(crate) async fn resolve_with_cache(
+    gateway: &Arc<dyn ProviderGateway>,
+    stream_cache: &StreamUrlCache,
+    plugin_id: &str,
+    provider_id: &str,
+    cancel: CallCancel,
+) -> Result<ResolvedTarget, CoreError> {
+    let (egress, grant) = gateway
+        .egress_for(plugin_id)
+        .ok_or(CoreError::NoActiveProvider)?;
+    let now_ms = now_epoch_ms();
+    if let Some(cached) = stream_cache.get_valid_entry(plugin_id, provider_id, now_ms)
+        && cached.grant.same_activation(&grant)
+    {
+        return Ok(ResolvedTarget::Remote {
+            plugin_id: plugin_id.to_string(),
+            provider_id: provider_id.to_string(),
+            stream: cached.stream,
+            egress,
+            grant,
+            matched_ref: None,
+        });
+    }
+
+    let resolved = gateway
+        .resolve(
+            plugin_id,
+            ResolveInput {
+                provider_id: provider_id.to_string(),
+                preferred_client: None,
+            },
+            cancel.clone(),
+        )
+        .await?;
+    ensure_active(&cancel, &grant)?;
+    let best = pick_best_stream(&resolved.streams)
+        .cloned()
+        .ok_or_else(|| CoreError::Playback("provider returned no playable streams".into()))?;
+    stream_cache.insert(
+        plugin_id.to_string(),
+        provider_id.to_string(),
+        resolved.streams,
+        now_epoch_ms(),
+        grant.clone(),
+    );
+
+    Ok(ResolvedTarget::Remote {
+        plugin_id: plugin_id.to_string(),
+        provider_id: provider_id.to_string(),
+        stream: best,
+        egress,
+        grant,
+        matched_ref: None,
+    })
+}
+
+fn pick_best_stream(streams: &[Stream]) -> Option<&Stream> {
+    streams
+        .iter()
+        .filter(|s| !s.url.is_empty())
+        .max_by_key(|s| s.bitrate.unwrap_or(0))
+}
+
+fn normalize_epoch_ms(raw: u64) -> i64 {
+    if raw < 10_000_000_000 {
+        (raw as i64).saturating_mul(1_000)
+    } else {
+        raw as i64
+    }
+}

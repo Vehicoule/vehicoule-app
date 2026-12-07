@@ -1,0 +1,1088 @@
+//! Non-blocking [`PlaybackCoordinator`] actor, command/backend event orchestration,
+//! load-generation fencing, and dedicated off-loop SQLite persistence worker.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use vehicoule_egress::CallCancel;
+
+use super::preload::PreResolver;
+use super::queue::{PlaybackQueue, RemoveOutcome};
+use super::resolver::{ResolveContext, ResolvedTarget, StreamUrlCache, resolve_item};
+use super::{
+    BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackState, PlayheadSnapshot, now_epoch_ms,
+};
+use crate::db::LibraryStore;
+use crate::error::CoreError;
+use crate::gateway::ProviderGateway;
+use crate::model::{AccentSeed, MediaId, MediaItem, PlaybackProgress, ProviderRef, RepeatMode};
+use crate::snapshots::{PlayerSnapshot, SnapshotHub};
+
+pub(super) enum PlaybackCommand {
+    SetQueue {
+        items: Vec<MediaItem>,
+        start_index: usize,
+    },
+    EnqueueNext(MediaItem),
+    EnqueueEnd(MediaItem),
+    RemoveAt(usize),
+    MoveItem {
+        from: usize,
+        to: usize,
+    },
+    ClearQueue,
+    Play,
+    Pause,
+    TogglePlayPause,
+    Stop,
+    Next,
+    Previous,
+    JumpTo(usize),
+    Seek {
+        position_ms: u64,
+        load_id: Option<u64>,
+    },
+    SetVolume(f32),
+    SetRepeatMode(RepeatMode),
+    ToggleShuffle,
+    InvalidatePlugin {
+        plugin_id: String,
+        ack: oneshot::Sender<()>,
+    },
+    SetCurrentAccent {
+        media_id: MediaId,
+        accent: AccentSeed,
+    },
+    #[cfg(test)]
+    FlushPersistence(oneshot::Sender<Result<(), CoreError>>),
+    Shutdown(oneshot::Sender<Result<(), CoreError>>),
+}
+
+pub(super) enum PersistOp {
+    Playback {
+        progress: PlaybackProgress,
+        history_started_at_ms: Option<i64>,
+    },
+    AttachPlaybackRef(Box<ProviderRef>, vehicoule_egress::GrantToken),
+    Fence(oneshot::Sender<Result<(), CoreError>>),
+}
+
+struct LoadedTrack {
+    load_id: u64,
+    confirmed: bool,
+    matched_ref: Option<(Box<ProviderRef>, vehicoule_egress::GrantToken)>,
+    media_id: MediaId,
+    duration_ms: Option<u64>,
+    started_at_ms: i64,
+    history_recorded: bool,
+}
+
+pub(super) struct LoadCompletion {
+    pub(super) generation: u64,
+    pub(super) media_id: MediaId,
+    pub(super) duration_ms: Option<u64>,
+    pub(super) result: Result<ResolvedTarget, CoreError>,
+}
+
+/// Non-blocking playback coordinator actor handle.
+#[derive(Clone)]
+pub struct PlaybackCoordinator {
+    tx: mpsc::Sender<PlaybackCommand>,
+    backend: Arc<dyn PlaybackBackend>,
+    snapshots: SnapshotHub,
+    stream_cache: StreamUrlCache,
+}
+
+impl PlaybackCoordinator {
+    /// Spawns the playback coordinator actor and its dedicated non-blocking SQLite writer.
+    pub fn spawn(
+        store: LibraryStore,
+        gateway: Arc<dyn ProviderGateway>,
+        backend: Arc<dyn PlaybackBackend>,
+        snapshots: SnapshotHub,
+        config: CoordinatorConfig,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        let (persist_tx, persist_rx) = mpsc::channel(128);
+        let stream_cache = StreamUrlCache::new();
+
+        spawn_persistence_worker(store.clone(), persist_rx);
+
+        let actor = CoordinatorActor::new(
+            store,
+            gateway,
+            backend.clone(),
+            snapshots.clone(),
+            stream_cache.clone(),
+            persist_tx,
+            config,
+        );
+
+        tokio::spawn(actor.run(rx));
+
+        Self {
+            tx,
+            backend,
+            snapshots,
+            stream_cache,
+        }
+    }
+
+    pub fn snapshots(&self) -> &SnapshotHub {
+        &self.snapshots
+    }
+
+    pub fn stream_cache(&self) -> &StreamUrlCache {
+        &self.stream_cache
+    }
+
+    /// Decoupled playhead clock (`watch` channel) — never invalidates structural snapshots.
+    pub fn playhead_watch(&self) -> watch::Receiver<PlayheadSnapshot> {
+        self.backend.playhead_watch()
+    }
+
+    pub async fn set_queue(
+        &self,
+        items: Vec<MediaItem>,
+        start_index: usize,
+    ) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::SetQueue { items, start_index })
+            .await
+    }
+
+    pub async fn enqueue_next(&self, item: MediaItem) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::EnqueueNext(item)).await
+    }
+
+    pub async fn enqueue_end(&self, item: MediaItem) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::EnqueueEnd(item)).await
+    }
+
+    pub async fn remove_at(&self, index: usize) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::RemoveAt(index)).await
+    }
+
+    pub async fn move_item(&self, from: usize, to: usize) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::MoveItem { from, to }).await
+    }
+
+    pub async fn clear_queue(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::ClearQueue).await
+    }
+
+    pub async fn play(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Play).await
+    }
+
+    pub async fn pause(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Pause).await
+    }
+
+    pub async fn toggle_play_pause(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::TogglePlayPause).await
+    }
+
+    pub async fn stop(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Stop).await
+    }
+
+    pub async fn next(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Next).await
+    }
+
+    pub async fn previous(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Previous).await
+    }
+
+    pub async fn jump_to(&self, index: usize) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::JumpTo(index)).await
+    }
+
+    pub async fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Seek {
+            position_ms,
+            load_id: None,
+        })
+        .await
+    }
+
+    pub async fn seek_for_load(&self, load_id: u64, position_ms: u64) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::Seek {
+            position_ms,
+            load_id: Some(load_id),
+        })
+        .await
+    }
+
+    pub async fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::SetVolume(volume)).await
+    }
+
+    pub async fn set_repeat_mode(&self, mode: RepeatMode) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::SetRepeatMode(mode)).await
+    }
+
+    pub async fn toggle_shuffle(&self) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::ToggleShuffle).await
+    }
+
+    pub async fn invalidate_plugin(&self, plugin_id: String) -> Result<(), CoreError> {
+        self.stream_cache.invalidate_plugin(&plugin_id);
+        let (ack, ack_rx) = oneshot::channel();
+        self.send(PlaybackCommand::InvalidatePlugin { plugin_id, ack })
+            .await?;
+        let _ = ack_rx.await;
+        Ok(())
+    }
+
+    pub async fn set_current_accent(
+        &self,
+        media_id: MediaId,
+        accent: AccentSeed,
+    ) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::SetCurrentAccent { media_id, accent })
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn flush_persistence(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .send(PlaybackCommand::FlushPersistence(tx))
+            .await
+            .is_ok()
+        {
+            rx.await.unwrap().unwrap();
+        }
+    }
+
+    pub async fn shutdown(&self) -> Result<(), CoreError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.send(PlaybackCommand::Shutdown(ack_tx)).await?;
+        ack_rx
+            .await
+            .map_err(|_| CoreError::Playback("playback shutdown interrupted".into()))?
+    }
+
+    async fn send(&self, cmd: PlaybackCommand) -> Result<(), CoreError> {
+        self.tx
+            .send(cmd)
+            .await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+}
+
+pub(super) struct CoordinatorActor {
+    store: LibraryStore,
+    gateway: Arc<dyn ProviderGateway>,
+    backend: Arc<dyn PlaybackBackend>,
+    backend_events: broadcast::Receiver<BackendEvent>,
+    snapshots: SnapshotHub,
+    stream_cache: StreamUrlCache,
+    persist_tx: mpsc::Sender<PersistOp>,
+    config: CoordinatorConfig,
+
+    queue: PlaybackQueue,
+    preload: PreResolver,
+    loaded_track: Option<LoadedTrack>,
+    state: PlaybackState,
+    volume: f32,
+    accent: AccentSeed,
+    last_error: Option<CoreError>,
+    wants_pause: bool,
+    active_remote: Option<(String, String)>,
+    retried_current_stream: bool,
+
+    load_gen: u64,
+    load_in_flight: bool,
+    active_load_cancel: Option<CallCancel>,
+    active_load_task: Option<JoinHandle<()>>,
+    plugin_epoch: u64,
+    load_started_plugin_epoch: u64,
+    invalidated_plugin_epochs: HashMap<String, u64>,
+}
+
+impl CoordinatorActor {
+    pub(super) fn new(
+        store: LibraryStore,
+        gateway: Arc<dyn ProviderGateway>,
+        backend: Arc<dyn PlaybackBackend>,
+        snapshots: SnapshotHub,
+        stream_cache: StreamUrlCache,
+        persist_tx: mpsc::Sender<PersistOp>,
+        config: CoordinatorConfig,
+    ) -> Self {
+        let backend_events = backend.subscribe_events();
+        Self {
+            store,
+            gateway,
+            backend,
+            backend_events,
+            snapshots,
+            stream_cache,
+            persist_tx,
+            config,
+            queue: PlaybackQueue::new(),
+            preload: PreResolver::new(),
+            loaded_track: None,
+            state: PlaybackState::Idle,
+            volume: 1.0,
+            accent: AccentSeed::brand_fallback(),
+            last_error: None,
+            wants_pause: false,
+            active_remote: None,
+            retried_current_stream: false,
+            load_gen: 0,
+            load_in_flight: false,
+            active_load_cancel: None,
+            active_load_task: None,
+            plugin_epoch: 0,
+            load_started_plugin_epoch: 0,
+            invalidated_plugin_epochs: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pre_resolve_generation(&self) -> u64 {
+        self.preload.generation()
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
+        let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
+        let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<(u64, MediaId)>(8);
+
+        self.publish_all();
+
+        let shutdown_ack = loop {
+            tokio::select! {
+                biased;
+                cmd = rx.recv() => {
+                    let Some(cmd) = cmd else { break None };
+                    if let PlaybackCommand::Shutdown(ack) = cmd {
+                        break Some(ack);
+                    }
+                    self.handle_command(cmd, &load_done_tx, &pre_done_tx).await;
+                }
+                Some(done) = load_done_rx.recv() => {
+                    self.handle_load_completion(done);
+                }
+                evt = self.backend_events.recv() => {
+                    match evt {
+                        Ok(event) => self.handle_backend_event(event, &load_done_tx, &pre_done_tx).await,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break None,
+                    }
+                }
+                Some((pre_gen, resolved_media_id)) = pre_done_rx.recv() => {
+                    self.handle_pre_resolve_completion(pre_gen, resolved_media_id);
+                }
+            }
+        };
+
+        self.cancel_active_load();
+        self.preload.cancel();
+        self.flush_current_progress(false, true).await;
+        let _ = self.backend.stop();
+        let (fence_tx, fence_rx) = oneshot::channel();
+        let result = if self
+            .persist_tx
+            .send(PersistOp::Fence(fence_tx))
+            .await
+            .is_ok()
+        {
+            fence_rx
+                .await
+                .unwrap_or_else(|_| Err(CoreError::Storage("playback writer stopped".into())))
+        } else {
+            Err(CoreError::Storage("playback writer stopped".into()))
+        };
+
+        // Drop the actor (and its `Arc<dyn PlaybackBackend>`) on a blocking thread so native
+        // backend teardown (e.g. `mpv_terminate_destroy`) finishes cleanly while Tokio workers
+        // remain alive, before acknowledging shutdown to the caller.
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
+        if let Some(ack) = shutdown_ack {
+            let _ = ack.send(result);
+        }
+    }
+
+    pub(super) fn handle_pre_resolve_completion(
+        &mut self,
+        pre_gen: u64,
+        resolved_media_id: MediaId,
+    ) {
+        if self.state != PlaybackState::Playing {
+            return;
+        }
+        let expected_next = self
+            .queue
+            .next_index()
+            .and_then(|i| self.queue.get(i))
+            .map(|m| &m.id);
+        if self
+            .preload
+            .mark_completed(pre_gen, expected_next, &resolved_media_id)
+        {
+            self.publish_queue();
+        }
+    }
+
+    pub(super) async fn handle_command(
+        &mut self,
+        cmd: PlaybackCommand,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+    ) {
+        match cmd {
+            PlaybackCommand::SetQueue { items, start_index } => {
+                self.flush_current_progress(false, true).await;
+                self.preload.cancel();
+                self.wants_pause = false;
+                self.accent = AccentSeed::brand_fallback();
+                match self.queue.replace(items, start_index) {
+                    None => {
+                        self.cancel_active_load();
+                        self.loaded_track = None;
+                        self.active_remote = None;
+                        self.state = PlaybackState::Idle;
+                        let _ = self.backend.stop();
+                        self.publish_all();
+                    }
+                    Some(idx) => {
+                        self.start_load_index(idx, false, load_done_tx);
+                    }
+                }
+            }
+            PlaybackCommand::EnqueueNext(item) => {
+                self.queue.enqueue_next(item);
+                self.preload.cancel();
+                self.publish_queue();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::EnqueueEnd(item) => {
+                self.queue.enqueue_end(item);
+                if self.queue.shuffle() {
+                    self.preload.cancel();
+                }
+                self.publish_queue();
+                if self.state == PlaybackState::Playing && !self.preload.is_pre_resolved() {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::RemoveAt(index) => match self.queue.remove_at(index) {
+                RemoveOutcome::OutOfBounds => {}
+                RemoveOutcome::UnchangedCurrent => {
+                    self.preload.cancel();
+                    self.publish_all();
+                    if self.state == PlaybackState::Playing {
+                        self.schedule_pre_resolve(pre_done_tx);
+                    }
+                }
+                RemoveOutcome::CurrentRemovedEmpty => {
+                    self.flush_current_progress(false, true).await;
+                    self.loaded_track = None;
+                    self.accent = AccentSeed::brand_fallback();
+                    self.preload.cancel();
+                    self.cancel_active_load();
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
+                    self.publish_all();
+                }
+                RemoveOutcome::CurrentRemovedLoadNext(next) => {
+                    self.flush_current_progress(false, true).await;
+                    self.loaded_track = None;
+                    self.accent = AccentSeed::brand_fallback();
+                    self.preload.cancel();
+                    self.start_load_index(next, false, load_done_tx);
+                }
+            },
+            PlaybackCommand::MoveItem { from, to } => {
+                if !self.queue.move_item(from, to) {
+                    return;
+                }
+                self.preload.cancel();
+                self.publish_queue();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::ClearQueue => {
+                self.flush_current_progress(false, true).await;
+                self.cancel_active_load();
+                self.preload.cancel();
+                self.queue.clear();
+                self.loaded_track = None;
+                self.accent = AccentSeed::brand_fallback();
+                self.active_remote = None;
+                self.state = PlaybackState::Idle;
+                self.last_error = None;
+                let _ = self.backend.stop();
+                self.publish_all();
+            }
+            PlaybackCommand::Play => {
+                self.wants_pause = false;
+                if self.queue.current_index().is_none() && !self.queue.is_empty() {
+                    self.queue.rebuild_shuffle_order(Some(0));
+                    self.start_load_index(0, false, load_done_tx);
+                } else if self.state == PlaybackState::Idle
+                    && let Some(idx) = self.queue.current_index()
+                {
+                    self.start_load_index(idx, false, load_done_tx);
+                } else if !self.load_in_flight
+                    && let Err(err) = self.backend.play()
+                {
+                    self.set_error(err);
+                }
+            }
+            PlaybackCommand::Pause => {
+                self.wants_pause = true;
+                // Save resume progress only; do not duplicate play_history rows on pause.
+                self.flush_current_progress(false, false).await;
+                if let Err(err) = self.backend.pause() {
+                    self.set_error(err);
+                }
+            }
+            PlaybackCommand::TogglePlayPause => {
+                if self.load_in_flight
+                    || self
+                        .loaded_track
+                        .as_ref()
+                        .is_some_and(|track| !track.confirmed)
+                {
+                    self.wants_pause = !self.wants_pause;
+                    if self
+                        .loaded_track
+                        .as_ref()
+                        .is_some_and(|track| !track.confirmed)
+                    {
+                        let result = if self.wants_pause {
+                            self.backend.pause()
+                        } else {
+                            self.backend.play()
+                        };
+                        if let Err(error) = result {
+                            self.set_error(error);
+                        }
+                    }
+                    return;
+                }
+                if self.state == PlaybackState::Playing {
+                    self.wants_pause = true;
+                    self.flush_current_progress(false, false).await;
+                    if let Err(err) = self.backend.pause() {
+                        self.set_error(err);
+                    }
+                } else if self.state == PlaybackState::Idle
+                    && let Some(idx) = self.queue.current_index()
+                {
+                    self.wants_pause = false;
+                    self.start_load_index(idx, false, load_done_tx);
+                } else if self.queue.current_index().is_some() {
+                    self.wants_pause = false;
+                    if !self.load_in_flight
+                        && let Err(err) = self.backend.play()
+                    {
+                        self.set_error(err);
+                    }
+                } else if !self.queue.is_empty() {
+                    self.wants_pause = false;
+                    self.queue.rebuild_shuffle_order(Some(0));
+                    self.start_load_index(0, false, load_done_tx);
+                }
+            }
+            PlaybackCommand::Stop => {
+                self.wants_pause = false;
+                self.flush_current_progress(false, true).await;
+                self.cancel_active_load();
+                self.preload.cancel();
+                self.loaded_track = None;
+                self.active_remote = None;
+                self.state = PlaybackState::Idle;
+                self.last_error = None;
+                let _ = self.backend.stop();
+                self.publish_player();
+            }
+            PlaybackCommand::Next => {
+                self.flush_current_progress(false, true).await;
+                self.preload.cancel();
+                if let Some(next_idx) = self.queue.next_index() {
+                    self.start_load_index(next_idx, false, load_done_tx);
+                } else {
+                    self.cancel_active_load();
+                    self.loaded_track = None;
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
+                    self.publish_player();
+                }
+            }
+            PlaybackCommand::Previous => {
+                let pos = self.backend.playhead_watch().borrow().position_ms;
+                if self.loaded_track.is_some() && pos > 3_000 {
+                    // Restart current track without discarding pre-resolved next track.
+                    self.flush_current_progress(false, false).await;
+                    let _ = self.backend.seek(0);
+                    return;
+                }
+                if let Some(prev_idx) = self.queue.prev_index() {
+                    self.flush_current_progress(false, true).await;
+                    self.preload.cancel();
+                    self.start_load_index(prev_idx, false, load_done_tx);
+                } else if self.loaded_track.is_some() {
+                    self.flush_current_progress(false, false).await;
+                    let _ = self.backend.seek(0);
+                }
+            }
+            PlaybackCommand::JumpTo(idx) => {
+                if idx < self.queue.len() {
+                    self.flush_current_progress(false, true).await;
+                    self.preload.cancel();
+                    self.start_load_index(idx, false, load_done_tx);
+                }
+            }
+            PlaybackCommand::Seek {
+                position_ms,
+                load_id,
+            } => {
+                if let Some(load_id) = load_id
+                    && !self
+                        .loaded_track
+                        .as_ref()
+                        .is_some_and(|track| track.load_id == load_id)
+                {
+                    return;
+                }
+                if self.load_in_flight {
+                    return;
+                }
+                if let Err(err) = self.backend.seek(position_ms) {
+                    self.set_error(err);
+                } else {
+                    self.flush_current_progress(false, false).await;
+                }
+            }
+            PlaybackCommand::SetVolume(vol) => {
+                self.volume = vol.clamp(0.0, 1.0);
+                if let Err(err) = self.backend.set_volume(self.volume) {
+                    self.set_error(err);
+                } else {
+                    self.publish_player();
+                }
+            }
+            PlaybackCommand::SetRepeatMode(mode) => {
+                self.queue.set_repeat_mode(mode);
+                self.preload.cancel();
+                self.publish_all();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::ToggleShuffle => {
+                self.queue.toggle_shuffle();
+                self.preload.cancel();
+                self.publish_all();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::InvalidatePlugin { plugin_id, ack } => {
+                self.stream_cache.invalidate_plugin(&plugin_id);
+                self.plugin_epoch = self.plugin_epoch.wrapping_add(1);
+                self.invalidated_plugin_epochs
+                    .insert(plugin_id.clone(), self.plugin_epoch);
+                self.preload.cancel();
+                if self
+                    .active_remote
+                    .as_ref()
+                    .is_some_and(|(pid, _)| pid == &plugin_id)
+                {
+                    self.flush_current_progress(false, true).await;
+                    self.cancel_active_load();
+                    self.loaded_track = None;
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
+                    self.publish_all();
+                } else {
+                    self.publish_queue();
+                }
+                let _ = ack.send(());
+            }
+            PlaybackCommand::SetCurrentAccent { media_id, accent } => {
+                if self
+                    .queue
+                    .current_item()
+                    .is_some_and(|item| item.id == media_id)
+                {
+                    self.accent = accent;
+                    self.publish_player();
+                }
+            }
+            #[cfg(test)]
+            PlaybackCommand::FlushPersistence(ack) => {
+                let _ = self.persist_tx.send(PersistOp::Fence(ack)).await;
+            }
+            PlaybackCommand::Shutdown(_) => {}
+        }
+    }
+
+    pub(super) fn handle_load_completion(&mut self, done: LoadCompletion) {
+        if done.generation != self.load_gen {
+            // Stale resolution superseded by a rapid skip / stop / clear.
+            return;
+        }
+        self.load_in_flight = false;
+        self.active_load_task = None;
+
+        let (source, matched_ref) = match done.result {
+            Ok(target @ ResolvedTarget::LocalFile { .. }) => {
+                self.active_remote = None;
+                (target.into_playback_source(), None)
+            }
+            Ok(ResolvedTarget::Remote {
+                plugin_id,
+                provider_id,
+                stream,
+                egress,
+                grant,
+                matched_ref,
+            }) => {
+                // Reject any completion whose plugin was invalidated/replaced while resolving.
+                if self
+                    .invalidated_plugin_epochs
+                    .get(&plugin_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > self.load_started_plugin_epoch
+                {
+                    self.loaded_track = None;
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
+                    self.publish_player();
+                    return;
+                }
+                if grant.is_revoked() {
+                    self.loaded_track = None;
+                    self.active_remote = None;
+                    let _ = self.backend.stop();
+                    self.set_error(CoreError::Revoked);
+                    return;
+                }
+                self.active_remote = Some((plugin_id.clone(), provider_id.clone()));
+                let matched_ref = matched_ref.map(|reference| (reference, grant.clone()));
+                let source = ResolvedTarget::Remote {
+                    plugin_id,
+                    provider_id,
+                    stream,
+                    egress,
+                    grant,
+                    matched_ref: None,
+                }
+                .into_playback_source();
+                (source, matched_ref)
+            }
+            Err(err) => {
+                self.loaded_track = None;
+                self.active_remote = None;
+                let _ = self.backend.stop();
+                self.set_error(err);
+                return;
+            }
+        };
+
+        if let Err(err) = self.backend.load(done.generation, source, self.wants_pause) {
+            self.loaded_track = None;
+            self.active_remote = None;
+            self.set_error(err);
+            return;
+        }
+
+        self.loaded_track = Some(LoadedTrack {
+            load_id: done.generation,
+            confirmed: false,
+            matched_ref,
+            media_id: done.media_id,
+            duration_ms: done.duration_ms,
+            started_at_ms: now_epoch_ms(),
+            history_recorded: false,
+        });
+    }
+
+    async fn handle_backend_event(
+        &mut self,
+        event: BackendEvent,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+    ) {
+        let Some(track) = self.loaded_track.as_mut() else {
+            return;
+        };
+        if self.load_in_flight || event.load_id() != track.load_id {
+            return;
+        }
+        let playhead = *self.backend.playhead_watch().borrow();
+        track.confirmed |= playhead.load_id == track.load_id && playhead.confirmed;
+        track.confirmed |= matches!(event, BackendEvent::Loaded(_));
+        if track.confirmed
+            && let Some((reference, grant)) = track.matched_ref.take()
+        {
+            let _ = self
+                .persist_tx
+                .try_send(PersistOp::AttachPlaybackRef(reference, grant));
+        }
+        match event {
+            BackendEvent::Loaded(_) => {}
+            BackendEvent::StateChanged(_, new_state) => {
+                if !track.confirmed && new_state != PlaybackState::Loading {
+                    return;
+                }
+                let entered_playing =
+                    new_state == PlaybackState::Playing && self.state != PlaybackState::Playing;
+                self.state = new_state;
+                if entered_playing {
+                    self.last_error = None;
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+                self.publish_player();
+            }
+            BackendEvent::Ended(_) => {
+                if !track.confirmed || self.state == PlaybackState::Idle {
+                    return;
+                }
+                self.flush_current_progress(true, true).await;
+                self.loaded_track = None;
+                self.preload.cancel();
+                if self.queue.repeat_mode() == RepeatMode::One
+                    && let Some(cur) = self.queue.current_index()
+                {
+                    self.start_load_index(cur, false, load_done_tx);
+                } else if let Some(next_idx) = self.queue.next_index() {
+                    self.start_load_index(next_idx, false, load_done_tx);
+                } else {
+                    self.active_remote = None;
+                    self.state = PlaybackState::Idle;
+                    self.publish_player();
+                }
+            }
+            BackendEvent::Error(_, err) => {
+                // Single automatic refresh retry if a cached stream URL expired or failed (e.g. 403/410).
+                if self.state != PlaybackState::Idle
+                    && !self.retried_current_stream
+                    && let (Some(cur), Some((pid, prov_id))) =
+                        (self.queue.current_index(), self.active_remote.clone())
+                {
+                    self.stream_cache.invalidate_item(&pid, &prov_id);
+                    self.retried_current_stream = true;
+                    self.start_load_index(cur, true, load_done_tx);
+                    return;
+                }
+                self.loaded_track = None;
+                self.set_error(err);
+            }
+        }
+    }
+
+    /// Starts resolving and loading `index` asynchronously without blocking the actor loop.
+    fn start_load_index(
+        &mut self,
+        index: usize,
+        is_retry: bool,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+    ) {
+        if self.queue.current_index() != Some(index) {
+            self.accent = AccentSeed::brand_fallback();
+        }
+        self.cancel_active_load();
+        self.preload.cancel();
+        self.load_gen = self.load_gen.wrapping_add(1);
+        let generation = self.load_gen;
+        self.load_in_flight = true;
+        self.load_started_plugin_epoch = self.plugin_epoch;
+        self.loaded_track = None;
+        self.active_remote = None;
+        self.queue.set_current_index(Some(index));
+        self.state = PlaybackState::Loading;
+        self.last_error = None;
+        self.retried_current_stream = is_retry;
+        self.publish_all();
+
+        let Some(item) = self.queue.get(index).cloned() else {
+            self.load_in_flight = false;
+            return;
+        };
+        let cancel = CallCancel::new();
+        self.active_load_cancel = Some(cancel.clone());
+
+        let ctx = self.resolve_context();
+        let done_tx = load_done_tx.clone();
+
+        self.active_load_task = Some(tokio::spawn(async move {
+            let media_id = item.id.clone();
+            let duration_ms = item.duration_ms;
+            let result = resolve_item(&ctx, &item, cancel).await;
+            let _ = done_tx
+                .send(LoadCompletion {
+                    generation,
+                    media_id,
+                    duration_ms,
+                    result,
+                })
+                .await;
+        }));
+    }
+
+    fn resolve_context(&self) -> ResolveContext {
+        ResolveContext {
+            store: self.store.clone(),
+            gateway: self.gateway.clone(),
+            stream_cache: self.stream_cache.clone(),
+            allowed_local_roots: self.config.allowed_local_roots.clone(),
+            audio_verifier: self.config.audio_verifier.clone(),
+        }
+    }
+
+    fn cancel_active_load(&mut self) {
+        // Bump generation so any `LoadCompletion` already queued in `load_done_rx` before
+        // `Stop` / `ClearQueue` / `SetQueue` / `InvalidatePlugin` is guaranteed rejected.
+        self.load_gen = self.load_gen.wrapping_add(1);
+        self.load_in_flight = false;
+        if let Some(cancel) = self.active_load_cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(handle) = self.active_load_task.take() {
+            handle.abort();
+        }
+    }
+
+    fn schedule_pre_resolve(&mut self, pre_done_tx: &mpsc::Sender<(u64, MediaId)>) {
+        self.preload.cancel();
+        let Some(next_idx) = self.queue.next_index() else {
+            return;
+        };
+        if Some(next_idx) == self.queue.current_index() {
+            return;
+        }
+        let Some(next_item) = self.queue.get(next_idx).cloned() else {
+            return;
+        };
+
+        self.preload.schedule(
+            next_item,
+            self.config.pre_resolve_debounce,
+            self.resolve_context(),
+            pre_done_tx.clone(),
+        );
+    }
+
+    async fn flush_current_progress(&mut self, completed: bool, record_history: bool) {
+        let Some(loaded) = self.loaded_track.as_mut() else {
+            return;
+        };
+        let ph = *self.backend.playhead_watch().borrow();
+        if ph.load_id != loaded.load_id || !(loaded.confirmed || ph.confirmed) {
+            return;
+        }
+        let completed = completed || ph.ended;
+        let history_started_at_ms =
+            (record_history && !loaded.history_recorded && (ph.position_ms > 0 || completed))
+                .then_some(loaded.started_at_ms);
+        let update = PersistOp::Playback {
+            progress: PlaybackProgress {
+                media_id: loaded.media_id.clone(),
+                position_ms: ph.position_ms,
+                duration_ms: ph.duration_ms.or(loaded.duration_ms),
+                completed,
+                updated_at_ms: now_epoch_ms(),
+            },
+            history_started_at_ms,
+        };
+        if record_history {
+            // Only wait for a queue slot. SQLite runs on the persistence worker.
+            if self.persist_tx.send(update).await.is_ok() && history_started_at_ms.is_some() {
+                loaded.history_recorded = true;
+            }
+        } else {
+            let _ = self.persist_tx.try_send(update);
+        }
+    }
+
+    fn set_error(&mut self, err: CoreError) {
+        self.state = PlaybackState::Error;
+        self.last_error = Some(err);
+        self.publish_player();
+    }
+
+    fn publish_all(&self) {
+        self.publish_player();
+        self.publish_queue();
+    }
+
+    fn publish_player(&self) {
+        let current_item = self.queue.current_item().cloned();
+        self.snapshots.publish_player(PlayerSnapshot {
+            current_item,
+            load_id: if self.load_in_flight {
+                Some(self.load_gen)
+            } else {
+                self.loaded_track.as_ref().map(|track| track.load_id)
+            },
+            state: self.state,
+            repeat_mode: self.queue.repeat_mode(),
+            shuffle: self.queue.shuffle(),
+            volume: self.volume,
+            accent: self.accent,
+            last_error: self.last_error.clone(),
+            version: 0,
+        });
+    }
+
+    fn publish_queue(&self) {
+        self.snapshots
+            .publish_queue(self.queue.to_snapshot(self.preload.is_pre_resolved()));
+    }
+}
+
+fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistOp>) {
+    tokio::spawn(async move {
+        let mut first_error = None;
+        let mut batch = Vec::new();
+        while rx.recv_many(&mut batch, 128).await != 0 {
+            let store_clone = store.clone();
+            let writes = std::mem::take(&mut batch);
+            first_error = tokio::task::spawn_blocking(move || {
+                for op in writes {
+                    let result = match op {
+                        PersistOp::Playback {
+                            progress,
+                            history_started_at_ms,
+                        } => store_clone.persist_playback(&progress, history_started_at_ms),
+                        PersistOp::AttachPlaybackRef(pref, grant) if !grant.is_revoked() => {
+                            store_clone.attach_provider_ref(&pref)
+                        }
+                        PersistOp::AttachPlaybackRef(..) => Ok(()),
+                        PersistOp::Fence(ack) => {
+                            let _ = ack.send(first_error.take().map_or(Ok(()), Err));
+                            continue;
+                        }
+                    };
+                    if let Err(error) = result {
+                        first_error.get_or_insert(error);
+                    }
+                }
+                first_error
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Some(CoreError::Storage(format!(
+                    "playback writer failed: {error}"
+                )))
+            });
+        }
+    });
+}

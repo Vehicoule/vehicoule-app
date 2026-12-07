@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vehicoule_contract::{
     CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
-    CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogTrack,
-    LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
+    CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogShelf,
+    CatalogTrack, LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
 };
 use vehicoule_egress::{CallCancel, EgressError};
 
@@ -19,6 +19,7 @@ use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::gateway::{ProviderDescriptor, ProviderGateway};
 use crate::model::{MediaId, MediaItem, MediaKind, RefRole, Universe};
+use crate::snapshots::{HomeSnapshot, SnapshotHub};
 
 /// A provider result that becomes a library entry only when explicitly selected.
 #[derive(Debug, Clone)]
@@ -186,6 +187,78 @@ impl CatalogService {
             )
             .await?;
         Ok((provider.id, out))
+    }
+
+    /// Collects Contract `1.1` `catalogHome` shelves across all active `catalog` plugins
+    /// supporting `universe`.
+    ///
+    /// Local-first & fault-tolerant: returns an empty list when no catalog plugins are active,
+    /// skips individual providers that are offline, revoked, or fail transiently, and aborts
+    /// immediately if `cancel` is triggered.
+    pub async fn collect_home_shelves(
+        &self,
+        universe: Universe,
+        locale: Option<String>,
+        cancel: CallCancel,
+    ) -> Result<Vec<CatalogShelf>, CoreError> {
+        let providers = self.gateway.active_providers();
+        let mut shelves = Vec::new();
+        for provider in providers
+            .iter()
+            .filter(|p| p.supports_universe(universe) && p.has_capability("catalog"))
+        {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Egress(EgressError::Cancelled));
+            }
+            let input = CatalogHomeInput {
+                universe: Some(universe.as_str().to_string()),
+                locale: locale.clone(),
+                continuation: None,
+            };
+            match self
+                .gateway
+                .catalog_home(&provider.id, input, cancel.clone())
+                .await
+            {
+                Ok(output) => shelves.extend(output.shelves),
+                Err(CoreError::Egress(EgressError::Cancelled)) => {
+                    return Err(CoreError::Egress(EgressError::Cancelled));
+                }
+                Err(_) => {}
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        Ok(shelves)
+    }
+
+    /// Rebuilds and publishes [`HomeSnapshot`] combining SQLite local sections with shelves
+    /// collected from active `catalog` plugins for `universe`.
+    ///
+    /// Atomically cancels any prior in-flight Home refresh and reserves the Home snapshot
+    /// generation before invoking remote plugins so a slow earlier refresh cannot overwrite
+    /// a newer universe switch or refresh.
+    pub async fn refresh_home(
+        &self,
+        snapshots: &SnapshotHub,
+        universe: Universe,
+        locale: Option<String>,
+        cancel: CallCancel,
+    ) -> Result<HomeSnapshot, CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        let (version, token) = snapshots.begin_home_refresh(Some(cancel));
+        let shelves = self
+            .collect_home_shelves(universe, locale, token.clone())
+            .await?;
+        if token.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        snapshots
+            .finish_home_refresh(version, &self.store, universe, shelves)
+            .await
     }
 
     /// Fetches Contract `1.1` `catalogAlbum` and ingests all tracks into [`LibraryStore`].
@@ -457,6 +530,9 @@ mod tests {
     struct StubGateway {
         providers: Vec<ProviderDescriptor>,
         failing_search_plugins: Vec<String>,
+        failing_home_plugins: Vec<String>,
+        home_title_from_plugin: bool,
+        home_gate: Option<(tokio::sync::watch::Sender<bool>, Arc<tokio::sync::Notify>)>,
     }
 
     impl StubGateway {
@@ -464,6 +540,9 @@ mod tests {
             Self {
                 providers,
                 failing_search_plugins: Vec::new(),
+                failing_home_plugins: Vec::new(),
+                home_title_from_plugin: false,
+                home_gate: None,
             }
         }
     }
@@ -506,11 +585,35 @@ mod tests {
 
         fn catalog_home<'a>(
             &'a self,
-            _plugin_id: &'a str,
+            plugin_id: &'a str,
             _input: CatalogHomeInput,
             _cancel: CallCancel,
         ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
-            Box::pin(async {
+            let pid = plugin_id.to_string();
+            let should_fail = self.failing_home_plugins.iter().any(|id| id == plugin_id);
+            let title_from_plugin = self.home_title_from_plugin;
+            let gate = self.home_gate.as_ref().map(|(started, release)| {
+                let _ = started.send(true);
+                Arc::clone(release)
+            });
+            Box::pin(async move {
+                if let Some(release) = gate {
+                    release.notified().await;
+                }
+                if should_fail {
+                    return Err(CoreError::Egress(EgressError::Offline("offline".into())));
+                }
+                if title_from_plugin {
+                    return Ok(CatalogHomeOutput {
+                        shelves: vec![CatalogShelf {
+                            id: Some(format!("shelf-{pid}")),
+                            title: format!("From {pid}"),
+                            subtitle: None,
+                            items: Vec::new(),
+                        }],
+                        continuation: None,
+                    });
+                }
                 Ok(CatalogHomeOutput {
                     shelves: vec![vehicoule_contract::CatalogShelf {
                         id: Some("shelf-quick".into()),
@@ -846,7 +949,8 @@ mod tests {
     async fn search_unified_resilient_to_partial_provider_failure() {
         let store = LibraryStore::open_in_memory().unwrap();
         let gateway = Arc::new(StubGateway {
-            providers: vec![
+            failing_search_plugins: vec!["org.vehicoule.broken".into()],
+            ..StubGateway::with_providers(vec![
                 ProviderDescriptor {
                     id: "org.vehicoule.broken".into(),
                     name: "Broken".into(),
@@ -861,8 +965,7 @@ mod tests {
                     universes: vec![Universe::Music],
                     capabilities: vec!["search".into(), "resolve-stream".into()],
                 },
-            ],
-            failing_search_plugins: vec!["org.vehicoule.broken".into()],
+            ])
         });
         let catalog = CatalogService::new(store, gateway);
 
@@ -1101,5 +1204,103 @@ mod tests {
             .unwrap()
             .expect("provider ref exists");
         assert_eq!(resolved.id, original.id);
+    }
+
+    #[tokio::test]
+    async fn collect_home_shelves_aggregates_healthy_providers_and_degrades_offline_cleanly() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let gw = Arc::new(StubGateway {
+            failing_home_plugins: vec!["org.vehicoule.offline".into()],
+            home_title_from_plugin: true,
+            ..StubGateway::with_providers(vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.offline".into(),
+                    name: "Offline".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["catalog".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.ytm".into(),
+                    name: "YTM".into(),
+                    version: "0.4.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["catalog".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.books".into(),
+                    name: "Books".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Books],
+                    capabilities: vec!["catalog".into()],
+                },
+            ])
+        });
+        let svc = CatalogService::new(store, gw);
+        let hub = SnapshotHub::new();
+
+        let snap = svc
+            .refresh_home(&hub, Universe::Music, None, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(snap.catalog_shelves.len(), 1);
+        assert_eq!(snap.catalog_shelves[0].title, "From org.vehicoule.ytm");
+
+        // Universe with no active catalog providers degrades cleanly to empty shelves.
+        let video = svc
+            .refresh_home(&hub, Universe::Video, None, CallCancel::new())
+            .await
+            .unwrap();
+        assert!(video.catalog_shelves.is_empty());
+    }
+
+    #[tokio::test]
+    async fn refresh_home_fences_slow_catalog_call_against_newer_universe_switch() {
+        use tokio::sync::{Notify, watch};
+
+        let (started_tx, mut started_rx) = watch::channel(false);
+        let release = Arc::new(Notify::new());
+        let store = LibraryStore::open_in_memory().unwrap();
+        let svc = CatalogService::new(
+            store,
+            Arc::new(StubGateway {
+                home_title_from_plugin: true,
+                home_gate: Some((started_tx, Arc::clone(&release))),
+                ..StubGateway::with_providers(vec![ProviderDescriptor {
+                    id: "org.vehicoule.slow".into(),
+                    name: "Slow".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["catalog".into()],
+                }])
+            }),
+        );
+        let hub = SnapshotHub::new();
+
+        let svc_music = svc.clone();
+        let hub_music = hub.clone();
+        let slow_music = tokio::spawn(async move {
+            svc_music
+                .refresh_home(&hub_music, Universe::Music, None, CallCancel::new())
+                .await
+        });
+        started_rx.wait_for(|&s| s).await.unwrap();
+
+        // User switches to Video while Music catalogHome is still in flight.
+        let video_snap = svc
+            .refresh_home(&hub, Universe::Video, None, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(video_snap.universe, Universe::Video);
+
+        // Slow Music refresh finishes later and MUST be fenced out as Cancelled.
+        release.notify_waiters();
+        let music_res = slow_music.await.unwrap();
+        assert!(matches!(
+            music_res,
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        assert_eq!(hub.home_snapshot().universe, Universe::Video);
+        assert!(hub.home_snapshot().catalog_shelves.is_empty());
     }
 }

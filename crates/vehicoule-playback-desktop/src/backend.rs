@@ -46,7 +46,7 @@ pub struct MpvConfig {
 /// `libmpv` client API (`mpv_command`, `mpv_set_property`, `mpv_wait_event`, `mpv_wakeup`)
 /// is thread-safe per `mpv/client.h`.
 #[derive(Clone, Copy)]
-struct SendMpvHandle(*mut MpvHandle);
+pub(crate) struct SendMpvHandle(pub(crate) *mut MpvHandle);
 
 // SAFETY: `libmpv` documents that `mpv_handle` functions are thread-safe (except
 // `mpv_terminate_destroy`, which is called once in `MpvHandleGuard::drop` after joining
@@ -58,10 +58,10 @@ unsafe impl Sync for SendMpvHandle {}
 /// RAII owner of `mpv_handle` ensuring `mpv_terminate_destroy` always runs BEFORE
 /// `registry` (stream_cb `user_data`) and `api` (`libloading::Library`) are dropped,
 /// even if initialization fails midway.
-struct MpvHandleGuard {
-    api: Arc<MpvApi>,
-    handle: SendMpvHandle,
-    registry: Arc<StreamRegistry>,
+pub(crate) struct MpvHandleGuard {
+    pub(crate) api: Arc<MpvApi>,
+    pub(crate) handle: SendMpvHandle,
+    pub(crate) registry: Arc<StreamRegistry>,
 }
 
 impl Drop for MpvHandleGuard {
@@ -72,6 +72,79 @@ impl Drop for MpvHandleGuard {
         // `self.api` remain valid for every callback until this call returns.
         unsafe { (self.api.terminate_destroy)(self.handle.0) };
     }
+}
+
+/// Creates, hardens (`docs/PLAN.md` §4), initializes, and binds a `vehicoule://` `mpv_handle`.
+///
+/// Shared by both [`MpvPlaybackBackend`] and [`crate::MpvAudioDecoder`] so mandatory §4
+/// protocol-whitelist and script-disabling options have a single source of truth.
+pub(crate) fn create_hardened_mpv_handle(
+    api: Arc<MpvApi>,
+    tokio_handle: tokio::runtime::Handle,
+    configure_extra: impl FnOnce(&MpvApi, SendMpvHandle) -> Result<(), CoreError>,
+) -> Result<MpvHandleGuard, CoreError> {
+    // SAFETY: `mpv_create` allocates a new uninitialized `mpv_handle`.
+    let raw = unsafe { (api.create)() };
+    if raw.is_null() {
+        return Err(CoreError::Playback("mpv_create returned null".into()));
+    }
+    let handle = SendMpvHandle(raw);
+    let registry = StreamRegistry::new(tokio_handle);
+    let guard = MpvHandleGuard {
+        api: Arc::clone(&api),
+        handle,
+        registry: Arc::clone(&registry),
+    };
+
+    // Mandatory security & audio-only hardening BEFORE `mpv_initialize` (`docs/PLAN.md` §4).
+    set_required_option(&api, handle, "config", "no")?;
+    set_required_option(&api, handle, "load-scripts", "no")?;
+    set_required_option(&api, handle, "osd-level", "0")?;
+    set_required_option(&api, handle, "terminal", "no")?;
+    set_required_option(&api, handle, "vo", "null")?;
+    set_required_option(&api, handle, "vid", "no")?;
+    set_required_option(&api, handle, "access-references", "no")?;
+    set_required_option(&api, handle, "load-unsafe-playlists", "no")?;
+    set_required_option(&api, handle, "sub-auto", "no")?;
+    set_required_option(&api, handle, "audio-file-auto", "no")?;
+    set_required_option(&api, handle, "cover-art-auto", "no")?;
+    set_required_option(
+        &api,
+        handle,
+        "stream-lavf-o",
+        "protocol_whitelist=vehicoule",
+    )?;
+    set_required_option(
+        &api,
+        handle,
+        "demuxer-lavf-o",
+        "protocol_whitelist=vehicoule",
+    )?;
+    // Best-effort options (compiled out in LGPL builds with Lua/ytdl/OSC disabled).
+    set_optional_option(&api, handle, "osc", "no")?;
+    set_optional_option(&api, handle, "ytdl", "no")?;
+
+    configure_extra(&api, handle)?;
+
+    // SAFETY: `handle.0` is a valid uninitialized `mpv_handle`.
+    let rc = unsafe { (api.initialize)(handle.0) };
+    if rc < MPV_ERROR_SUCCESS {
+        return Err(CoreError::Playback(format!(
+            "mpv_initialize failed with code {rc}"
+        )));
+    }
+
+    let proto = CString::new("vehicoule").expect("static cstr");
+    let reg_ptr = Arc::as_ptr(&registry) as *mut c_void;
+    // SAFETY: `guard` holds `registry` alive until after `mpv_terminate_destroy` completes.
+    let rc = unsafe { (api.stream_cb_add_ro)(handle.0, proto.as_ptr(), reg_ptr, mpv_open_ro_cb) };
+    if rc < MPV_ERROR_SUCCESS {
+        return Err(CoreError::Playback(format!(
+            "mpv_stream_cb_add_ro failed with code {rc}"
+        )));
+    }
+
+    Ok(guard)
 }
 
 /// Desktop `libmpv 0.42` playback backend.
@@ -90,69 +163,13 @@ impl MpvPlaybackBackend {
     /// Initializes a hardened LGPL `libmpv 0.42` instance bound to `tokio_handle`.
     pub fn new(tokio_handle: tokio::runtime::Handle, config: MpvConfig) -> Result<Self, CoreError> {
         let api = MpvApi::load()?;
-
-        // SAFETY: `mpv_create` allocates a new uninitialized `mpv_handle`.
-        let raw = unsafe { (api.create)() };
-        if raw.is_null() {
-            return Err(CoreError::Playback("mpv_create returned null".into()));
-        }
-        let handle = SendMpvHandle(raw);
-        let registry = StreamRegistry::new(tokio_handle);
-        let guard = MpvHandleGuard {
-            api: api.clone(),
-            handle,
-            registry: registry.clone(),
-        };
-
-        // Mandatory security & audio-only hardening BEFORE `mpv_initialize` (`docs/PLAN.md` §4).
-        set_required_option(&api, handle, "config", "no")?;
-        set_required_option(&api, handle, "load-scripts", "no")?;
-        set_required_option(&api, handle, "osd-level", "0")?;
-        set_required_option(&api, handle, "terminal", "no")?;
-        set_required_option(&api, handle, "vo", "null")?;
-        set_required_option(&api, handle, "vid", "no")?;
-        set_required_option(&api, handle, "access-references", "no")?;
-        set_required_option(&api, handle, "load-unsafe-playlists", "no")?;
-        set_required_option(&api, handle, "sub-auto", "no")?;
-        set_required_option(&api, handle, "audio-file-auto", "no")?;
-        set_required_option(&api, handle, "cover-art-auto", "no")?;
-        set_required_option(
-            &api,
-            handle,
-            "stream-lavf-o",
-            "protocol_whitelist=vehicoule",
-        )?;
-        set_required_option(
-            &api,
-            handle,
-            "demuxer-lavf-o",
-            "protocol_whitelist=vehicoule",
-        )?;
-        if config.audio_null {
-            set_required_option(&api, handle, "ao", "null")?;
-        }
-        // Best-effort options (compiled out in LGPL builds with Lua/ytdl/OSC disabled).
-        set_optional_option(&api, handle, "osc", "no")?;
-        set_optional_option(&api, handle, "ytdl", "no")?;
-
-        // SAFETY: `handle.0` is a valid uninitialized `mpv_handle`.
-        let rc = unsafe { (api.initialize)(handle.0) };
-        if rc < MPV_ERROR_SUCCESS {
-            return Err(CoreError::Playback(format!(
-                "mpv_initialize failed with code {rc}"
-            )));
-        }
-
-        let proto = CString::new("vehicoule").expect("static cstr");
-        let reg_ptr = Arc::as_ptr(&registry) as *mut c_void;
-        // SAFETY: `guard` holds `registry` alive until after `mpv_terminate_destroy` completes.
-        let rc =
-            unsafe { (api.stream_cb_add_ro)(handle.0, proto.as_ptr(), reg_ptr, mpv_open_ro_cb) };
-        if rc < MPV_ERROR_SUCCESS {
-            return Err(CoreError::Playback(format!(
-                "mpv_stream_cb_add_ro failed with code {rc}"
-            )));
-        }
+        let guard = create_hardened_mpv_handle(Arc::clone(&api), tokio_handle, |api, handle| {
+            if config.audio_null {
+                set_required_option(api, handle, "ao", "null")?;
+            }
+            Ok(())
+        })?;
+        let handle = guard.handle;
 
         // Observe playback properties event-driven (zero polling).
         observe_prop(&api, handle, PROP_PAUSE, "pause", MPV_FORMAT_FLAG)?;
@@ -212,6 +229,11 @@ impl MpvPlaybackBackend {
             playlist_load,
             guard,
         })
+    }
+
+    /// Returns the shared dynamically loaded LGPL `libmpv` API handle.
+    pub fn api(&self) -> Arc<MpvApi> {
+        Arc::clone(&self.guard.api)
     }
 
     /// Loads a URI strictly validated to use the custom `vehicoule://` protocol.
@@ -533,7 +555,7 @@ fn read_flag_property(api: &MpvApi, handle: SendMpvHandle, name: &std::ffi::CStr
     (result >= MPV_ERROR_SUCCESS).then_some(flag != 0)
 }
 
-fn set_required_option(
+pub(crate) fn set_required_option(
     api: &MpvApi,
     handle: SendMpvHandle,
     name: &str,
@@ -551,7 +573,7 @@ fn set_required_option(
     Ok(())
 }
 
-fn set_optional_option(
+pub(crate) fn set_optional_option(
     api: &MpvApi,
     handle: SendMpvHandle,
     name: &str,
@@ -587,7 +609,11 @@ fn observe_prop(
     Ok(())
 }
 
-fn run_command(api: &MpvApi, handle: SendMpvHandle, args: &[&str]) -> Result<(), CoreError> {
+pub(crate) fn run_command(
+    api: &MpvApi,
+    handle: SendMpvHandle,
+    args: &[&str],
+) -> Result<(), CoreError> {
     let c_args: Vec<CString> = args
         .iter()
         .map(|s| CString::new(*s).map_err(|_| CoreError::InvalidInput((*s).into())))
@@ -661,7 +687,7 @@ fn now_epoch_ms() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -670,33 +696,38 @@ mod tests {
 
     use super::*;
 
-    /// Generates a valid 0.25s 16-bit mono 8 kHz PCM WAV in memory.
-    fn synthetic_wav_250ms() -> Vec<u8> {
-        let sample_rate: u32 = 8_000;
-        let num_samples: u32 = sample_rate / 4;
-        let data_len = num_samples * 2;
+    pub(crate) fn encode_pcm16_wav(samples: &[i16], sr: u32, channels: u16) -> Vec<u8> {
+        let data_len = (samples.len() * usize::from(channels) * 2) as u32;
         let mut out = Vec::with_capacity(44 + data_len as usize);
         out.extend_from_slice(b"RIFF");
         out.extend_from_slice(&(36 + data_len).to_le_bytes());
-        out.extend_from_slice(b"WAVE");
-        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(b"WAVEfmt ");
         out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        out.extend_from_slice(&1u16.to_le_bytes()); // mono
-        out.extend_from_slice(&sample_rate.to_le_bytes());
-        out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sr.to_le_bytes());
+        out.extend_from_slice(&(sr * u32::from(channels) * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
         out.extend_from_slice(&16u16.to_le_bytes());
         out.extend_from_slice(b"data");
         out.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..num_samples {
-            let sample = if (i / 10) % 2 == 0 { 1200i16 } else { -1200i16 };
-            out.extend_from_slice(&sample.to_le_bytes());
+        for &s in samples {
+            for _ in 0..channels {
+                out.extend_from_slice(&s.to_le_bytes());
+            }
         }
         out
     }
 
-    async fn spawn_wav_server(payload: Vec<u8>) -> String {
+    /// Generates a valid 0.25s 16-bit mono 8 kHz PCM WAV in memory.
+    fn synthetic_wav_250ms() -> Vec<u8> {
+        let samples: Vec<i16> = (0..2_000)
+            .map(|i| if (i / 10) % 2 == 0 { 1200 } else { -1200 })
+            .collect();
+        encode_pcm16_wav(&samples, 8_000, 1)
+    }
+
+    pub(crate) async fn spawn_wav_server(payload: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -731,7 +762,7 @@ mod tests {
         format!("http://{addr}/tone.wav")
     }
 
-    fn live_libmpv_required(lgpl_dir: Option<&str>, require_env: Option<&str>) -> bool {
+    pub(crate) fn live_libmpv_required(lgpl_dir: Option<&str>, require_env: Option<&str>) -> bool {
         lgpl_dir.is_some_and(|v| !v.is_empty())
             || matches!(require_env, Some("1") | Some("true") | Some("TRUE"))
     }
