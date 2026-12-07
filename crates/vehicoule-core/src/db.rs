@@ -12,7 +12,7 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 
 const SCHEMA_V1_SQL: &str = r#"
@@ -197,7 +197,7 @@ impl LibraryStore {
         Self::init_connection(conn, false)
     }
 
-    fn init_connection(conn: Connection, enable_wal: bool) -> Result<Self, CoreError> {
+    fn init_connection(mut conn: Connection, enable_wal: bool) -> Result<Self, CoreError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5_000i64)?;
         if enable_wal {
@@ -211,9 +211,18 @@ impl LibraryStore {
                 "unsupported schema version {current_version} (max {SCHEMA_VERSION})"
             )));
         }
-        if current_version < 1 {
-            conn.execute_batch(SCHEMA_V1_SQL)?;
-            conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        if current_version < SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if current_version < 1 {
+                tx.execute_batch(SCHEMA_V1_SQL)?;
+            }
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_download_removals (
+                    local_path TEXT PRIMARY KEY NOT NULL
+                );",
+            )?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
         }
 
         Ok(Self {
@@ -244,12 +253,50 @@ impl LibraryStore {
     /// history, and downloads, and updating the FTS5 index via triggers.
     /// Returns `true` if a row was deleted.
     pub fn delete_media_item(&self, id: &MediaId) -> Result<bool, CoreError> {
-        let conn = self.lock();
-        let deleted = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_download_removals (local_path)
+             SELECT local_path FROM downloads WHERE media_id = ?1",
+            params![id.as_str()],
+        )?;
+        let deleted = tx.execute(
             "DELETE FROM media_items WHERE id = ?1",
             params![id.as_str()],
         )?;
+        tx.commit()?;
         Ok(deleted > 0)
+    }
+
+    pub(crate) fn pending_download_removals(&self) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT p.local_path FROM pending_download_removals p
+             WHERE NOT EXISTS (SELECT 1 FROM downloads d WHERE d.local_path = p.local_path)",
+        )?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()
+            .map_err(CoreError::from)
+    }
+
+    pub(crate) fn finish_download_removal(
+        &self,
+        local_path: &str,
+        remove_files: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<(), CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pending = tx.execute(
+            "DELETE FROM pending_download_removals WHERE local_path = ?1
+             AND NOT EXISTS (SELECT 1 FROM downloads WHERE local_path = ?1)",
+            params![local_path],
+        )?;
+        if pending != 0 {
+            remove_files()?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Attaches or updates a [`ProviderRef`] for a [`MediaId`] without silently rebinding an
@@ -665,17 +712,29 @@ impl LibraryStore {
         completed: bool,
     ) -> Result<i64, CoreError> {
         let conn = self.lock();
-        conn.execute(
-            "INSERT INTO play_history (media_id, started_at_ms, played_ms, completed)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![
-                media_id.as_str(),
-                started_at_ms,
-                played_ms as i64,
-                i64::from(completed)
-            ],
+        insert_history_conn(&conn, media_id, started_at_ms, played_ms, completed)
+    }
+
+    pub(crate) fn persist_playback(
+        &self,
+        progress: &PlaybackProgress,
+        history_started_at_ms: Option<i64>,
+    ) -> Result<(), CoreError> {
+        let Some(started_at_ms) = history_started_at_ms else {
+            return self.upsert_progress(progress);
+        };
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_progress_conn(&tx, progress)?;
+        insert_history_conn(
+            &tx,
+            &progress.media_id,
+            started_at_ms,
+            progress.position_ms,
+            progress.completed,
         )?;
-        Ok(conn.last_insert_rowid())
+        tx.commit()?;
+        Ok(())
     }
 
     /// Lists recent play history entries for a universe.
@@ -736,12 +795,13 @@ impl LibraryStore {
     /// Inserts or updates a persistent download record.
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), CoreError> {
         let conn = self.lock();
-        conn.execute(
+        let changed = conn.execute(
             "INSERT INTO downloads (
                 id, media_id, plugin_id, provider_item_id, source_url, local_path,
                 total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
                 error_code, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+               WHERE NOT EXISTS (SELECT 1 FROM pending_download_removals WHERE local_path = ?6)
              ON CONFLICT(id) DO UPDATE SET
                 source_url = excluded.source_url,
                 local_path = excluded.local_path,
@@ -752,7 +812,11 @@ impl LibraryStore {
                 sha256 = excluded.sha256,
                 status = excluded.status,
                 error_code = excluded.error_code,
-                updated_at_ms = excluded.updated_at_ms",
+                updated_at_ms = excluded.updated_at_ms
+             WHERE downloads.media_id = excluded.media_id
+               AND downloads.plugin_id = excluded.plugin_id
+               AND downloads.provider_item_id = excluded.provider_item_id
+               AND downloads.local_path = excluded.local_path",
             params![
                 record.id,
                 record.media_id.as_str(),
@@ -770,6 +834,11 @@ impl LibraryStore {
                 record.updated_at_ms,
             ],
         )?;
+        if changed == 0 {
+            return Err(CoreError::InvalidInput(
+                "download ID or destination conflicts with an existing download".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1059,7 +1128,7 @@ impl LibraryStore {
         serde_json::to_string_pretty(&doc).map_err(|e| CoreError::BackupFormat(e.to_string()))
     }
 
-    /// Atomically imports a JSON backup document (idempotent upsert inside a single transaction).
+    /// Atomically imports a JSON backup without rebinding references or rolling back progress.
     pub fn import_backup_json(&self, json: &str) -> Result<BackupImportStats, CoreError> {
         let doc: BackupDocument =
             serde_json::from_str(json).map_err(|e| CoreError::BackupFormat(e.to_string()))?;
@@ -1077,7 +1146,16 @@ impl LibraryStore {
             upsert_media_item_conn(&tx, item)?;
         }
         for pref in &doc.provider_refs {
-            attach_provider_ref_conn(&tx, pref, true)?;
+            if let Some(existing) =
+                find_by_provider_ref_conn(&tx, &pref.plugin_id, pref.role, &pref.provider_item_id)?
+                && existing.id != pref.media_id
+            {
+                return Err(CoreError::BackupFormat(
+                    "backup contains a provider reference already linked to another media item"
+                        .into(),
+                ));
+            }
+            attach_provider_ref_conn(&tx, pref, false)?;
         }
         for col in &doc.collections {
             upsert_collection_conn(&tx, col)?;
@@ -1299,7 +1377,8 @@ fn upsert_progress_conn(conn: &Connection, progress: &PlaybackProgress) -> Resul
             position_ms = excluded.position_ms,
             duration_ms = COALESCE(excluded.duration_ms, playback_progress.duration_ms),
             completed = excluded.completed,
-            updated_at_ms = excluded.updated_at_ms",
+            updated_at_ms = excluded.updated_at_ms
+         WHERE excluded.updated_at_ms >= playback_progress.updated_at_ms",
         params![
             progress.media_id.as_str(),
             progress.position_ms as i64,
@@ -1309,6 +1388,26 @@ fn upsert_progress_conn(conn: &Connection, progress: &PlaybackProgress) -> Resul
         ],
     )?;
     Ok(())
+}
+
+fn insert_history_conn(
+    conn: &Connection,
+    media_id: &MediaId,
+    started_at_ms: i64,
+    played_ms: u64,
+    completed: bool,
+) -> Result<i64, CoreError> {
+    conn.execute(
+        "INSERT INTO play_history (media_id, started_at_ms, played_ms, completed)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            media_id.as_str(),
+            started_at_ms,
+            played_ms as i64,
+            i64::from(completed)
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 fn sanitize_fts_query(raw: &str) -> Option<String> {

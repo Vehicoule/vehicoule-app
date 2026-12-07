@@ -202,6 +202,8 @@
           license = "LGPL-2.1-or-later"; licenseFiles = [ "COPYING.LGPLv2.1" "LICENSE.md" ]; }
         { name = "libplacebo"; pkg = libplacebo-lgpl; dylibs = [ "libplacebo.387.dylib" ]; license = "LGPL-2.1-or-later"; licenseFiles = [ "LICENSE" ]; }
         { name = "libass"; pkg = libass-lgpl; dylibs = [ "libass.9.dylib" ]; license = "ISC"; licenseFiles = [ "COPYING" ]; }
+        { name = "libiconv"; pkg = pkgs.libiconv; dylibs = [ "libiconv.2.dylib" "libcharset.1.dylib" ];
+          license = "BSD-2-Clause AND BSD-3-Clause AND APSL-1.0"; licenseFiles = [ "libiconv.txt" "libiconv.plist" ]; }
         { name = "harfbuzz"; pkg = harfbuzz-minimal; dylibs = [ "libharfbuzz.0.dylib" ]; license = "MIT-Modern-Variant"; licenseFiles = [ "COPYING" ]; }
         { name = "freetype"; pkg = pkgs.freetype; dylibs = [ "libfreetype.6.dylib" ]; license = "FTL"; licenseFiles = [ "LICENSE.TXT" "docs/FTL.TXT" ]; }
         { name = "fribidi"; pkg = pkgs.fribidi; dylibs = [ "libfribidi.0.dylib" ]; license = "LGPL-2.1-or-later"; licenseFiles = [ "COPYING" ]; }

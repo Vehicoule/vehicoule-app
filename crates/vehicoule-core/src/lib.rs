@@ -19,7 +19,7 @@ pub mod snapshots;
 pub use vehicoule_contract as contract;
 
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
-pub use catalog::{CatalogService, UnifiedSearchResults};
+pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
 pub use db::{BackupDocument, BackupImportStats, LibraryStore};
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;

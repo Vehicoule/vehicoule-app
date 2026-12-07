@@ -51,6 +51,11 @@ pub struct MpvEventProperty {
 }
 
 #[repr(C)]
+pub struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
+}
+
+#[repr(C)]
 pub struct MpvEventEndFile {
     pub reason: c_int,
     pub error: c_int,
@@ -97,6 +102,8 @@ type FnMpvSetOptionString =
 type FnMpvCommand = unsafe extern "C" fn(*mut MpvHandle, *mut *const c_char) -> c_int;
 type FnMpvSetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetProperty =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnMpvObserveProperty =
     unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int;
 type FnMpvWaitEvent = unsafe extern "C" fn(*mut MpvHandle, f64) -> *mut MpvEvent;
@@ -114,6 +121,7 @@ pub struct MpvApi {
     pub set_option_string: FnMpvSetOptionString,
     pub command: FnMpvCommand,
     pub set_property: FnMpvSetProperty,
+    pub get_property: FnMpvGetProperty,
     pub observe_property: FnMpvObserveProperty,
     pub wait_event: FnMpvWaitEvent,
     pub wakeup: FnMpvWakeup,
@@ -147,6 +155,9 @@ impl MpvApi {
             let set_property = *lib
                 .get::<FnMpvSetProperty>(b"mpv_set_property\0")
                 .map_err(sym_err)?;
+            let get_property = *lib
+                .get::<FnMpvGetProperty>(b"mpv_get_property\0")
+                .map_err(sym_err)?;
             let observe_property = *lib
                 .get::<FnMpvObserveProperty>(b"mpv_observe_property\0")
                 .map_err(sym_err)?;
@@ -166,6 +177,7 @@ impl MpvApi {
                 set_option_string,
                 command,
                 set_property,
+                get_property,
                 observe_property,
                 wait_event,
                 wakeup,

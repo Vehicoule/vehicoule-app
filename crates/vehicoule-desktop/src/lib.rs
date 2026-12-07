@@ -171,13 +171,13 @@ impl DesktopHost {
 
     /// Reads the latest decoupled 4 Hz playhead state without locking the command actor.
     pub fn playhead_snapshot(&self) -> PlayheadSnapshot {
-        *self.playhead_rx.borrow()
+        (*self.playhead_rx.borrow()).for_load(self.snapshots.player_load_id())
     }
 
     /// Returns the current player state with fresh SQLite `liked` status and WCAG accent palette.
     pub fn player_state(&self) -> DesktopPlayerState {
         let mut snapshot = self.snapshots.player_snapshot();
-        let playhead = self.playhead_snapshot();
+        let playhead = (*self.playhead_rx.borrow()).for_load(snapshot.load_id);
 
         // Always read mutable `liked` from SQLite, never from a stale queue clone (`docs/NOTES.md`).
         let current_liked = snapshot
@@ -187,11 +187,15 @@ impl DesktopHost {
             .map(|fresh| fresh.liked)
             .unwrap_or(false);
 
-        let cached_art = snapshot
-            .current_item
-            .as_ref()
-            .and_then(|item| item.artwork_url.as_deref())
-            .and_then(|url| self.artwork.get_cached(url));
+        let cached_art = snapshot.current_item.as_ref().and_then(|item| {
+            let url = item.artwork_url.as_deref()?;
+            let Some(plugin_id) = &item.artwork_plugin_id else {
+                return self.artwork.get_cached(url);
+            };
+            let (egress, grant) = self.gateway.egress_for(plugin_id)?;
+            self.artwork
+                .get_cached_for_plugin(plugin_id, url, &egress, &grant)
+        });
 
         let artwork_path = cached_art.as_ref().map(|cached| cached.path.clone());
 
@@ -344,7 +348,9 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
-        self.tokio.block_on(self.playback.shutdown());
+        if let Err(error) = self.tokio.block_on(self.playback.shutdown()) {
+            eprintln!("Could not finish saving playback on shutdown: {error}");
+        }
     }
 }
 

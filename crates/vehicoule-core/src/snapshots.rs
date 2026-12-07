@@ -2,11 +2,11 @@
 //! Desktop and Android views never suffer root-wide invalidation
 //! (`docs/PLAN.md` §5).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 use vehicoule_contract::CatalogShelf;
+use vehicoule_egress::EgressError;
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
@@ -68,6 +68,7 @@ impl Default for LibrarySnapshot {
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
     pub current_item: Option<MediaItem>,
+    pub load_id: Option<u64>,
     pub state: PlaybackState,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -81,6 +82,7 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             current_item: None,
+            load_id: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -136,10 +138,8 @@ struct SnapshotHubInner {
     library_tx: watch::Sender<LibrarySnapshot>,
     player_tx: watch::Sender<PlayerSnapshot>,
     queue_tx: watch::Sender<QueueSnapshot>,
-    home_ver: AtomicU64,
-    library_ver: AtomicU64,
-    player_ver: AtomicU64,
-    queue_ver: AtomicU64,
+    home_request: Mutex<u64>,
+    library_request: Mutex<u64>,
 }
 
 impl SnapshotHub {
@@ -154,10 +154,8 @@ impl SnapshotHub {
                 library_tx,
                 player_tx,
                 queue_tx,
-                home_ver: AtomicU64::new(0),
-                library_ver: AtomicU64::new(0),
-                player_ver: AtomicU64::new(0),
-                queue_ver: AtomicU64::new(0),
+                home_request: Mutex::new(0),
+                library_request: Mutex::new(0),
             }),
         }
     }
@@ -190,18 +188,26 @@ impl SnapshotHub {
         self.inner.player_tx.borrow().clone()
     }
 
+    pub fn player_load_id(&self) -> Option<u64> {
+        self.inner.player_tx.borrow().load_id
+    }
+
     pub fn queue_snapshot(&self) -> QueueSnapshot {
         self.inner.queue_tx.borrow().clone()
     }
 
     pub fn publish_player(&self, mut snap: PlayerSnapshot) {
-        snap.version = self.inner.player_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.player_tx.send_replace(snap);
+        self.inner.player_tx.send_modify(|current| {
+            snap.version = current.version + 1;
+            *current = snap;
+        });
     }
 
     pub fn publish_queue(&self, mut snap: QueueSnapshot) {
-        snap.version = self.inner.queue_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.queue_tx.send_replace(snap);
+        self.inner.queue_tx.send_modify(|current| {
+            snap.version = current.version + 1;
+            *current = snap;
+        });
     }
 
     /// Rebuilds and publishes [`HomeSnapshot`] from SQLite off the async worker thread.
@@ -211,6 +217,7 @@ impl SnapshotHub {
         universe: Universe,
         catalog_shelves: Vec<CatalogShelf>,
     ) -> Result<HomeSnapshot, CoreError> {
+        let version = start_request(&self.inner.home_request);
         let store = store.clone();
         let primary_kind = match universe {
             Universe::Music => MediaKind::Track,
@@ -227,7 +234,6 @@ impl SnapshotHub {
         .map_err(|e| CoreError::Storage(format!("home refresh task failed: {e}")))??;
 
         let recent_items = recent_history.into_iter().map(|(_, item)| item).collect();
-        let version = self.inner.home_ver.fetch_add(1, Ordering::AcqRel) + 1;
         let snap = HomeSnapshot {
             universe,
             resume_items,
@@ -236,8 +242,7 @@ impl SnapshotHub {
             catalog_shelves,
             version,
         };
-        self.inner.home_tx.send_replace(snap.clone());
-        Ok(snap)
+        publish_latest(&self.inner.home_request, &self.inner.home_tx, version, snap)
     }
 
     /// Rebuilds and publishes [`LibrarySnapshot`] from SQLite off the async worker thread.
@@ -246,6 +251,7 @@ impl SnapshotHub {
         store: &LibraryStore,
         universe: Universe,
     ) -> Result<LibrarySnapshot, CoreError> {
+        let version = start_request(&self.inner.library_request);
         let store = store.clone();
         let (liked_items, collections, recent_history, downloads) =
             tokio::task::spawn_blocking(move || {
@@ -258,7 +264,6 @@ impl SnapshotHub {
             .await
             .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))??;
 
-        let version = self.inner.library_ver.fetch_add(1, Ordering::AcqRel) + 1;
         let snap = LibrarySnapshot {
             universe,
             liked_items,
@@ -267,13 +272,56 @@ impl SnapshotHub {
             downloads,
             version,
         };
-        self.inner.library_tx.send_replace(snap.clone());
-        Ok(snap)
+        publish_latest(
+            &self.inner.library_request,
+            &self.inner.library_tx,
+            version,
+            snap,
+        )
     }
+}
+
+fn start_request(request: &Mutex<u64>) -> u64 {
+    let mut latest = request.lock().unwrap();
+    *latest += 1;
+    *latest
+}
+
+fn publish_latest<S: Clone>(
+    request: &Mutex<u64>,
+    tx: &watch::Sender<S>,
+    version: u64,
+    snapshot: S,
+) -> Result<S, CoreError> {
+    let latest = request.lock().unwrap();
+    if *latest != version {
+        return Err(EgressError::Cancelled.into());
+    }
+    tx.send_replace(snapshot.clone());
+    Ok(snapshot)
 }
 
 impl Default for SnapshotHub {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_refresh_cannot_publish_after_newer_request_starts() {
+        let request = Mutex::new(0);
+        let (tx, rx) = watch::channel(Universe::Music);
+        let older = start_request(&request);
+        let newer = start_request(&request);
+        assert!(matches!(
+            publish_latest(&request, &tx, older, Universe::Video),
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        publish_latest(&request, &tx, newer, Universe::Books).unwrap();
+        assert_eq!(*rx.borrow(), Universe::Books);
     }
 }
