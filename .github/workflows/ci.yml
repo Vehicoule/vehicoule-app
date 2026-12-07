@@ -357,34 +357,21 @@ jobs:
           workspaces: vehicoule-app -> target
           key: android-arm64
 
-      - name: Build Android native Rust library (arm64-v8a)
-        working-directory: vehicoule-app
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p vehicoule-ffi --release --locked
-          else
-            cargo ndk -t arm64-v8a -o apps/android/app/src/main/jniLibs build -p vehicoule-ffi --locked
-          fi
-
-      - name: Verify UniFFI Kotlin bindings freshness
-        working-directory: vehicoule-app
-        run: |
-          set -euo pipefail
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          cargo run --locked -p vehicoule-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
-            --library apps/android/app/src/main/jniLibs/arm64-v8a/libvehicoule_ffi.so \
-            --language kotlin \
-            --no-format \
-            --out-dir "$tmp"
-          diff -u apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt \
-            "$tmp/org/vehicoule/ffi/vehicoule_ffi.kt"
-
       - name: Run Android JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/apps/android
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+
+      - name: Verify Android native library and UniFFI bindings
+        working-directory: vehicoule-app
+        run: |
+          set -euo pipefail
+          app=apps/android/app
+          packaged="$(mktemp -d)"
+          trap 'rm -rf "$packaged"' EXIT
+          unzip -p "$app/build/outputs/apk/debug/app-debug.apk" lib/arm64-v8a/libvehicoule_ffi.so \
+            > "$packaged/libvehicoule_ffi.so"
+          test -s "$packaged/libvehicoule_ffi.so"
+          apps/android/build-rust-ffi.sh verify
 
   weekly-mutation-test:
     name: Weekly Security Mutation Testing (egress)

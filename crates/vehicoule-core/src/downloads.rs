@@ -8,11 +8,13 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use vehicoule_contract::ResolveInput;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken, ResourceIdentity};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
-use crate::model::{DownloadRecord, DownloadStatus, MediaId};
+use crate::gateway::ProviderGateway;
+use crate::model::{DownloadRecord, DownloadStatus, MediaId, RefRole};
 
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,6 +33,7 @@ pub struct DownloadParams {
 }
 
 struct ActiveDownload {
+    media_id: MediaId,
     cancel: CallCancel,
     final_path: PathBuf,
 }
@@ -66,6 +69,7 @@ impl DownloadManager {
             downloads_dir: dir,
             active: Mutex::new(HashMap::new()),
         };
+        manager.remove_pending_download_files()?;
         manager.recover_interrupted_finalizations()?;
         Ok(manager)
     }
@@ -284,6 +288,114 @@ impl DownloadManager {
         }
     }
 
+    /// Delete library state and its downloaded files while excluding new downloads for this item.
+    pub fn delete_media_item(&self, media_id: &MediaId) -> Result<bool, CoreError> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.values().any(|entry| &entry.media_id == media_id) {
+            return Err(CoreError::InvalidInput(
+                "cannot delete media while it is downloading".into(),
+            ));
+        }
+        let deleted = self.store.delete_media_item(media_id)?;
+        self.remove_pending_download_files()?;
+        drop(active);
+        Ok(deleted)
+    }
+
+    fn remove_pending_download_files(&self) -> Result<(), CoreError> {
+        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
+        for path in self.store.pending_download_removals()? {
+            let result = self.store.finish_download_removal(&path, || {
+                if let Some((final_path, part_path)) =
+                    self.validated_paths_in_dir(&canonical_dir, &path)
+                {
+                    for file in [final_path, part_path] {
+                        if let Err(error) = std::fs::remove_file(file)
+                            && error.kind() != ErrorKind::NotFound
+                        {
+                            return Err(error.into());
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("Download removal will be retried: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Downloads a saved track directly from its attached playback provider. The provider
+    /// resolves the URL and the same activation must still authorize the byte stream.
+    pub async fn download_saved_track(
+        &self,
+        media_id: MediaId,
+        gateway: &dyn ProviderGateway,
+    ) -> Result<DownloadRecord, CoreError> {
+        let refs = self.store.refs_for_media(&media_id)?;
+        let (reference, (egress, grant)) = refs
+            .into_iter()
+            .filter(|reference| reference.role == RefRole::Playback)
+            .find_map(|reference| {
+                let access = gateway.egress_for(&reference.plugin_id)?;
+                Some((reference, access))
+            })
+            .ok_or(CoreError::NoActiveProvider)?;
+        let streams = gateway
+            .resolve(
+                &reference.plugin_id,
+                ResolveInput {
+                    provider_id: reference.provider_item_id.clone(),
+                    preferred_client: None,
+                },
+                CallCancel::new(),
+            )
+            .await?;
+        if grant.is_revoked() {
+            return Err(CoreError::Revoked);
+        }
+        let stream = streams
+            .streams
+            .into_iter()
+            .filter(|stream| {
+                stream.is_progressive == Some(true)
+                    && stream.mime.starts_with("audio/")
+                    && !stream.url.is_empty()
+            })
+            .max_by_key(|stream| stream.bitrate.unwrap_or_default())
+            .ok_or_else(|| {
+                CoreError::Playback("provider returned no downloadable audio stream".into())
+            })?;
+        let mut digest = Sha256::new();
+        for field in [
+            &media_id.0,
+            &reference.plugin_id,
+            &reference.provider_item_id,
+        ] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+        let download_id = hex::encode(digest.finalize());
+        self.download_stream(
+            DownloadParams {
+                file_name: format!("{download_id}.audio"),
+                download_id,
+                media_id,
+                plugin_id: reference.plugin_id,
+                provider_item_id: reference.provider_item_id,
+                source_url: stream.url,
+                expected_identity: None,
+            },
+            &egress,
+            grant,
+        )
+        .await
+    }
+
     /// Downloads (or resumes from `.part`) a stream strictly through `egress` with
     /// persisted `ResourceIdentity` verification, incremental SHA-256, and atomic finalization.
     pub async fn download_stream(
@@ -317,6 +429,7 @@ impl DownloadManager {
             active.insert(
                 params.download_id.clone(),
                 ActiveDownload {
+                    media_id: params.media_id.clone(),
                     cancel: cancel.clone(),
                     final_path: final_path.clone(),
                 },
@@ -327,6 +440,30 @@ impl DownloadManager {
             download_id: params.download_id.clone(),
         };
 
+        let prior_record = self.store.get_download(&params.download_id)?;
+        if let Some(record) = &prior_record
+            && (record.media_id != params.media_id
+                || record.plugin_id != params.plugin_id
+                || record.provider_item_id != params.provider_item_id
+                || Path::new(&record.local_path) != final_path)
+        {
+            return Err(CoreError::InvalidInput(
+                "download ID belongs to another media, source or destination".into(),
+            ));
+        }
+
+        if let Some(record) = &prior_record
+            && record.status == DownloadStatus::Completed
+            && std::fs::symlink_metadata(&final_path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
+            && let Some(expected_sha) = &record.sha256
+            && sha256_file_streaming(&final_path).is_ok_and(|(sha, len)| {
+                sha.eq_ignore_ascii_case(expected_sha) && len == record.downloaded_bytes
+            })
+        {
+            return Ok(record.clone());
+        }
+
         if let Some(recovered) =
             self.recover_interrupted_for_media(&params.media_id, Some(&params.download_id))?
             && Path::new(&recovered.local_path).file_name() == final_path.file_name()
@@ -334,47 +471,57 @@ impl DownloadManager {
             return Ok(recovered);
         }
 
-        self.run_download(&params, &final_path, &part_path, egress, grant, cancel)
-            .await
+        self.run_download(
+            &params,
+            prior_record.as_ref(),
+            (&final_path, &part_path),
+            egress,
+            grant,
+            cancel,
+        )
+        .await
     }
 
     async fn run_download(
         &self,
         params: &DownloadParams,
-        final_path: &Path,
-        part_path: &Path,
+        prior_record: Option<&DownloadRecord>,
+        (final_path, part_path): (&Path, &Path),
         egress: &EgressClient,
         grant: GrantToken,
         cancel: CallCancel,
     ) -> Result<DownloadRecord, CoreError> {
-        let mut existing_offset = std::fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
-        let prior_record = self.store.get_download(&params.download_id)?;
-
-        // Reuse persisted ResourceIdentity when resuming an existing `.part` file across restarts.
-        let expected_identity = params.expected_identity.clone().or_else(|| {
-            if existing_offset == 0 {
-                return None;
+        let part_len = match std::fs::symlink_metadata(part_path) {
+            Ok(meta) if meta.is_file() => meta.len(),
+            Ok(_) => {
+                return Err(CoreError::InvalidInput(
+                    "partial download is not a file".into(),
+                ));
             }
-            prior_record.as_ref().and_then(|r| {
-                if r.total_bytes.is_some() || r.etag.is_some() || r.last_modified.is_some() {
-                    Some(ResourceIdentity {
-                        total_len: r.total_bytes,
-                        strong_etag: r.etag.clone(),
-                        last_modified: r.last_modified.clone(),
-                    })
-                } else {
-                    None
-                }
+            Err(error) if error.kind() == ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
+        // Only the validator recorded for the partial file can authorize appending to it.
+        let resume_identity = prior_record
+            .filter(|record| {
+                part_len > 0
+                    && record.source_url == params.source_url
+                    && record.etag.is_some()
+                    && record.total_bytes.is_none_or(|total| part_len < total)
             })
-        });
-
-        // If `.part` is already >= expected total_len, discard it to avoid an HTTP 416 loop.
-        if let Some(total) = expected_identity.as_ref().and_then(|id| id.total_len)
-            && existing_offset >= total
-        {
-            let _ = std::fs::remove_file(part_path);
-            existing_offset = 0;
-        }
+            .map(|record| ResourceIdentity {
+                total_len: record.total_bytes,
+                strong_etag: record.etag.clone(),
+                last_modified: record.last_modified.clone(),
+            });
+        let existing_offset = if resume_identity.is_some() {
+            part_len
+        } else {
+            0
+        };
+        let expected_identity = resume_identity
+            .as_ref()
+            .or(params.expected_identity.as_ref());
 
         let mut record = DownloadRecord {
             id: params.download_id.clone(),
@@ -383,12 +530,10 @@ impl DownloadManager {
             provider_item_id: params.provider_item_id.clone(),
             source_url: params.source_url.clone(),
             local_path: final_path.to_string_lossy().to_string(),
-            total_bytes: expected_identity.as_ref().and_then(|i| i.total_len),
+            total_bytes: resume_identity.as_ref().and_then(|i| i.total_len),
             downloaded_bytes: existing_offset,
-            etag: expected_identity
-                .as_ref()
-                .and_then(|i| i.strong_etag.clone()),
-            last_modified: expected_identity
+            etag: resume_identity.as_ref().and_then(|i| i.strong_etag.clone()),
+            last_modified: resume_identity
                 .as_ref()
                 .and_then(|i| i.last_modified.clone()),
             sha256: None,
@@ -402,7 +547,7 @@ impl DownloadManager {
             .open_range(
                 &params.source_url,
                 existing_offset,
-                expected_identity.as_ref(),
+                expected_identity,
                 OPEN_TIMEOUT,
                 grant.clone(),
                 cancel.clone(),
@@ -421,17 +566,31 @@ impl DownloadManager {
         } else {
             0
         };
+        if (resume_from > 0 && stream.final_url != params.source_url)
+            || params
+                .expected_identity
+                .as_ref()
+                .is_some_and(|expected| !expected.matches(&stream.identity))
+        {
+            return Err(self.record_egress_failure(
+                &mut record,
+                part_path,
+                EgressError::IdentityMismatch,
+            ));
+        }
+        record.source_url.clone_from(&stream.final_url);
         record.total_bytes = stream.identity.total_len;
         record.etag = stream.identity.strong_etag.clone();
         record.last_modified = stream.identity.last_modified.clone();
         record.downloaded_bytes = resume_from;
         record.updated_at_ms = now_epoch_ms();
-        self.store.upsert_download(&record)?;
 
         let (mut file, mut hasher) = match open_part_and_hash_prefix(part_path, resume_from) {
             Ok(pair) => pair,
             Err(io_err) => return Err(self.record_io_failure(&mut record, part_path, io_err)),
         };
+        // Truncate any superseded bytes before publishing the replacement validator.
+        self.store.upsert_download(&record)?;
 
         loop {
             match stream.read_chunk(CHUNK_READ_TIMEOUT).await {
@@ -777,6 +936,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_id_cannot_be_rebound_to_another_media() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let first = insert_dummy_track(&store);
+        let second = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-owner");
+        let manager = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let bytes = b"first media".to_vec();
+        let params = DownloadParams {
+            download_id: "download".into(),
+            media_id: first.clone(),
+            plugin_id: "org.vehicoule.ytm".into(),
+            provider_item_id: "item".into(),
+            source_url: serve_range(bytes.clone(), "v1").await,
+            file_name: "track.opus".into(),
+            expected_identity: None,
+        };
+        let completed = manager
+            .download_stream(params.clone(), &egress, GrantToken::new())
+            .await
+            .unwrap();
+        let result = manager
+            .download_stream(
+                DownloadParams {
+                    media_id: second,
+                    ..params
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await;
+        assert!(matches!(result, Err(CoreError::InvalidInput(_))));
+        assert_eq!(
+            store.get_download("download").unwrap().unwrap().media_id,
+            first
+        );
+        assert_eq!(std::fs::read(completed.local_path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn pending_download_removal_is_completed_after_reopen() {
+        let dir = TempDirGuard::new("vehicoule-dl-delete");
+        let database = dir.path().join("library.sqlite");
+        let downloads = dir.path().join("downloads");
+        let store = LibraryStore::open(&database).unwrap();
+        let media_id = insert_dummy_track(&store);
+        let manager = DownloadManager::new(store.clone(), &downloads).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let bytes = b"offline media";
+        let completed = manager
+            .download_stream(
+                DownloadParams {
+                    download_id: "download".into(),
+                    media_id: media_id.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "item".into(),
+                    source_url: serve_range(bytes.to_vec(), "v1").await,
+                    file_name: "track.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .unwrap();
+        // Simulate exit after the delete transaction and before filesystem cleanup.
+        assert!(store.delete_media_item(&media_id).unwrap());
+        assert!(Path::new(&completed.local_path).exists());
+        drop(manager);
+        drop(store);
+
+        let reopened = LibraryStore::open(database).unwrap();
+        let _manager = DownloadManager::new(reopened.clone(), downloads).unwrap();
+        assert!(!Path::new(&completed.local_path).exists());
+        assert!(reopened.pending_download_removals().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_bytes_without_a_validator_are_replaced() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-unverified");
+        let manager = DownloadManager::new(store, dir.path()).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let (_, part_path) = manager.paths_for("download", "track.opus");
+        std::fs::write(&part_path, b"wrong").unwrap();
+        let bytes = b"verified new media".to_vec();
+        let completed = manager
+            .download_stream(
+                DownloadParams {
+                    download_id: "download".into(),
+                    media_id,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "item".into(),
+                    source_url: serve_range(bytes.clone(), "v2").await,
+                    file_name: "track.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(completed.local_path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
     async fn download_resumes_verifies_sha256_persists_identity_and_honors_revocation() {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
@@ -787,6 +1056,7 @@ mod tests {
 
         let payload = b"0123456789abcdef-vehicoule-audio".to_vec();
         let (final_path, part_path) = mgr.paths_for("dl-1", "song.opus");
+        let bad_url = serve_range(payload.clone(), "v2-different").await;
         // Pre-seed partial file + persisted ResourceIdentity in SQLite to test cross-restart resume.
         std::fs::write(&part_path, &payload[..10]).unwrap();
         store
@@ -795,7 +1065,7 @@ mod tests {
                 media_id: media_id.clone(),
                 plugin_id: "org.vehicoule.ytm".into(),
                 provider_item_id: "vid1".into(),
-                source_url: "http://placeholder".into(),
+                source_url: bad_url.clone(),
                 local_path: final_path.to_string_lossy().to_string(),
                 total_bytes: Some(payload.len() as u64),
                 downloaded_bytes: 10,
@@ -809,7 +1079,6 @@ mod tests {
             .unwrap();
 
         // Mismatched ETag on resume must fail with IdentityMismatch and delete `.part`.
-        let bad_url = serve_range(payload.clone(), "v2-different").await;
         let mismatch = mgr
             .download_stream(
                 DownloadParams {
@@ -842,8 +1111,11 @@ mod tests {
 
         // Re-seed `.part` and instantiate a fresh DownloadManager to verify cross-restart resume.
         std::fs::write(&part_path, &payload[..10]).unwrap();
-        let restarted_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let url = serve_range(payload.clone(), "v1").await;
+        let mut fixture = store.get_download("dl-1").unwrap().unwrap();
+        fixture.source_url.clone_from(&url);
+        store.upsert_download(&fixture).unwrap();
+        let restarted_mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
         let rec = restarted_mgr
             .download_stream(
                 DownloadParams {
@@ -1259,7 +1531,12 @@ mod tests {
     }
 
     impl crate::playback::PlaybackBackend for OfflineRecordingBackend {
-        fn load(&self, source: crate::playback::PlaybackSource) -> Result<(), CoreError> {
+        fn load(
+            &self,
+            load_id: u64,
+            source: crate::playback::PlaybackSource,
+            _start_paused: bool,
+        ) -> Result<(), CoreError> {
             if let crate::playback::PlaybackSource::LocalFile { path, allowed_root } = source {
                 self.loaded_local_files
                     .lock()
@@ -1268,7 +1545,11 @@ mod tests {
             }
             let _ = self
                 .events_tx
+                .send(crate::playback::BackendEvent::Loaded(load_id));
+            let _ = self
+                .events_tx
                 .send(crate::playback::BackendEvent::StateChanged(
+                    load_id,
                     crate::playback::PlaybackState::Playing,
                 ));
             Ok(())
@@ -1410,7 +1691,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].0, std::fs::canonicalize(&final_path).unwrap());
         assert_eq!(loaded[0].1.as_deref(), Some(downloads_dir.as_path()));
-        coord.shutdown().await;
+        coord.shutdown().await.unwrap();
     }
 
     #[test]
@@ -1634,7 +1915,7 @@ mod tests {
                 Some(CoreError::NoActiveProvider)
             ));
             assert!(backend.loaded_local_files.lock().unwrap().is_empty());
-            coord.shutdown().await;
+            coord.shutdown().await.unwrap();
         }
     }
 

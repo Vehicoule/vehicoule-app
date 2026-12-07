@@ -26,7 +26,7 @@ const MAX_REGISTERED_STREAMS: usize = 32;
 /// `PlaybackCoordinator` and reports transport state & playhead back via `VehicouleHost`.
 #[uniffi::export(callback_interface)]
 pub trait PlatformPlayerBridge: Send + Sync {
-    fn on_load(&self, source: FfiPlaybackSource);
+    fn on_load(&self, load_id: u64, source: FfiPlaybackSource, start_paused: bool);
     fn on_play(&self);
     fn on_pause(&self);
     fn on_stop(&self);
@@ -35,14 +35,15 @@ pub trait PlatformPlayerBridge: Send + Sync {
 }
 
 enum BridgeCmd {
-    Load(FfiPlaybackSource),
+    Load(u64, FfiPlaybackSource, bool),
     Play,
     Pause,
     Stop,
     Seek(u64),
     SetVolume(f32),
-    Shutdown,
 }
+
+type BridgeCall = (Arc<dyn PlatformPlayerBridge>, BridgeCmd);
 
 #[derive(Clone)]
 pub struct RegisteredRemoteStream {
@@ -56,8 +57,8 @@ pub struct RegisteredRemoteStream {
 /// [`PlatformPlayerBridge`] off Tokio worker threads and routing platform events back
 /// to `PlaybackCoordinator`.
 pub struct FfiPlaybackBackend {
-    bridge: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>>,
-    cmd_tx: mpsc::Sender<BridgeCmd>,
+    bridge: Mutex<Option<Arc<dyn PlatformPlayerBridge>>>,
+    cmd_tx: mpsc::Sender<Option<BridgeCall>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     streams: Mutex<HashMap<String, RegisteredRemoteStream>>,
     event_tx: broadcast::Sender<BackendEvent>,
@@ -66,18 +67,16 @@ pub struct FfiPlaybackBackend {
 
 impl FfiPlaybackBackend {
     pub fn new() -> Self {
-        let bridge: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>> = Arc::new(Mutex::new(None));
-        let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCmd>();
-        let bridge_for_thread = Arc::clone(&bridge);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
         let dispatcher = std::thread::Builder::new()
             .name("vehicoule-ffi-bridge".into())
-            .spawn(move || run_bridge_dispatcher(bridge_for_thread, cmd_rx))
+            .spawn(move || run_bridge_dispatcher(cmd_rx))
             .expect("spawn ffi bridge dispatcher thread");
 
         let (event_tx, _) = broadcast::channel(64);
         let (playhead_tx, _) = watch::channel(PlayheadSnapshot::default());
         Self {
-            bridge,
+            bridge: Mutex::new(None),
             cmd_tx,
             dispatcher: Mutex::new(Some(dispatcher)),
             streams: Mutex::new(HashMap::new()),
@@ -118,20 +117,50 @@ impl FfiPlaybackBackend {
         map.retain(|_, s| s.plugin_id != plugin_id);
     }
 
-    pub fn emit_state(&self, state: PlaybackState) {
-        let _ = self.event_tx.send(BackendEvent::StateChanged(state));
+    pub fn emit_loaded(&self, load_id: u64) {
+        self.playhead_tx.send_if_modified(|playhead| {
+            if playhead.load_id != load_id || load_id == 0 {
+                return false;
+            }
+            playhead.confirmed = true;
+            true
+        });
+        let _ = self.event_tx.send(BackendEvent::Loaded(load_id));
     }
 
-    pub fn emit_ended(&self) {
-        let _ = self.event_tx.send(BackendEvent::Ended);
+    pub fn emit_state(&self, load_id: u64, state: PlaybackState) {
+        let _ = self
+            .event_tx
+            .send(BackendEvent::StateChanged(load_id, state));
     }
 
-    pub fn emit_error(&self, err: CoreError) {
-        let _ = self.event_tx.send(BackendEvent::Error(err));
+    pub fn emit_ended(&self, load_id: u64) {
+        self.playhead_tx.send_if_modified(|playhead| {
+            if playhead.load_id != load_id || load_id == 0 {
+                return false;
+            }
+            playhead.ended = true;
+            playhead.is_playing = false;
+            true
+        });
+        let _ = self.event_tx.send(BackendEvent::Ended(load_id));
+    }
+
+    pub fn emit_error(&self, load_id: u64, err: CoreError) {
+        let _ = self.event_tx.send(BackendEvent::Error(load_id, err));
     }
 
     pub fn update_playhead(&self, snap: PlayheadSnapshot) {
-        self.playhead_tx.send_replace(snap);
+        self.playhead_tx.send_if_modified(|current| {
+            if snap.load_id == 0 || current.load_id != snap.load_id || current.ended {
+                return false;
+            }
+            *current = PlayheadSnapshot {
+                confirmed: current.confirmed,
+                ..snap
+            };
+            true
+        });
     }
 
     pub fn current_playhead(&self) -> PlayheadSnapshot {
@@ -139,9 +168,18 @@ impl FfiPlaybackBackend {
     }
 
     fn dispatch(&self, cmd: BridgeCmd) -> Result<(), CoreError> {
-        self.cmd_tx
-            .send(cmd)
-            .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))
+        let bridge = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(target) = bridge.as_ref() {
+            self.cmd_tx
+                .send(Some((Arc::clone(target), cmd)))
+                .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))?;
+        } else if matches!(cmd, BridgeCmd::Load(..)) {
+            return Err(CoreError::Playback("no platform player attached".into()));
+        }
+        Ok(())
     }
 }
 
@@ -153,7 +191,7 @@ impl Default for FfiPlaybackBackend {
 
 impl Drop for FfiPlaybackBackend {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(BridgeCmd::Shutdown);
+        let _ = self.cmd_tx.send(None);
         if let Some(handle) = self
             .dispatcher
             .lock()
@@ -166,7 +204,12 @@ impl Drop for FfiPlaybackBackend {
 }
 
 impl PlaybackBackend for FfiPlaybackBackend {
-    fn load(&self, source: PlaybackSource) -> Result<(), CoreError> {
+    fn load(
+        &self,
+        load_id: u64,
+        source: PlaybackSource,
+        start_paused: bool,
+    ) -> Result<(), CoreError> {
         let ffi_source = match source {
             PlaybackSource::RemoteStream {
                 plugin_id,
@@ -204,7 +247,11 @@ impl PlaybackBackend for FfiPlaybackBackend {
                 path: path.to_string_lossy().to_string(),
             },
         };
-        self.dispatch(BridgeCmd::Load(ffi_source))
+        self.playhead_tx.send_replace(PlayheadSnapshot {
+            load_id,
+            ..PlayheadSnapshot::default()
+        });
+        self.dispatch(BridgeCmd::Load(load_id, ffi_source, start_paused))
     }
 
     fn play(&self) -> Result<(), CoreError> {
@@ -216,6 +263,7 @@ impl PlaybackBackend for FfiPlaybackBackend {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        self.playhead_tx.send_replace(PlayheadSnapshot::default());
         self.dispatch(BridgeCmd::Stop)
     }
 
@@ -236,29 +284,15 @@ impl PlaybackBackend for FfiPlaybackBackend {
     }
 }
 
-fn run_bridge_dispatcher(
-    bridge_slot: Arc<Mutex<Option<Arc<dyn PlatformPlayerBridge>>>>,
-    rx: mpsc::Receiver<BridgeCmd>,
-) {
-    while let Ok(cmd) = rx.recv() {
-        if matches!(cmd, BridgeCmd::Shutdown) {
-            break;
-        }
-        let bridge = bridge_slot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        let Some(bridge) = bridge else {
-            continue;
-        };
+fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
+    while let Ok(Some((bridge, cmd))) = rx.recv() {
         match cmd {
-            BridgeCmd::Load(src) => bridge.on_load(src),
+            BridgeCmd::Load(id, src, start_paused) => bridge.on_load(id, src, start_paused),
             BridgeCmd::Play => bridge.on_play(),
             BridgeCmd::Pause => bridge.on_pause(),
             BridgeCmd::Stop => bridge.on_stop(),
             BridgeCmd::Seek(pos) => bridge.on_seek(pos),
             BridgeCmd::SetVolume(vol) => bridge.on_set_volume(vol),
-            BridgeCmd::Shutdown => break,
         }
     }
 }

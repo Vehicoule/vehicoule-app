@@ -3,7 +3,8 @@
     <string name="app_name">Vehicoule</string>
     <string name="ffi_bridge_title">Moteur natif</string>
     <string name="ffi_status_ready">Pont FFI Rust initialisé</string>
-    <string name="ffi_status_error">Échec d’initialisation du moteur : %1$s</string>
+    <string name="ffi_status_loading">Démarrage du moteur natif…</string>
+    <string name="ffi_status_error">Échec d’initialisation du moteur</string>
     <string name="ffi_version_label">Version du cœur : %1$s</string>
     <string name="ffi_active_plugins_label">Extensions actives : %1$d</string>
 </resources>

@@ -2,11 +2,11 @@
 //! Desktop and Android views never suffer root-wide invalidation
 //! (`docs/PLAN.md` §5).
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
 use vehicoule_contract::CatalogShelf;
+use vehicoule_egress::{CallCancel, EgressError};
 
 use crate::db::LibraryStore;
 use crate::error::CoreError;
@@ -68,6 +68,7 @@ impl Default for LibrarySnapshot {
 #[derive(Debug, Clone)]
 pub struct PlayerSnapshot {
     pub current_item: Option<MediaItem>,
+    pub load_id: Option<u64>,
     pub state: PlaybackState,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -81,6 +82,7 @@ impl Default for PlayerSnapshot {
     fn default() -> Self {
         Self {
             current_item: None,
+            load_id: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -131,15 +133,18 @@ pub struct SnapshotHub {
     inner: Arc<SnapshotHubInner>,
 }
 
+struct HomeRefreshState {
+    latest_version: u64,
+    active_cancel: Option<CallCancel>,
+}
+
 struct SnapshotHubInner {
     home_tx: watch::Sender<HomeSnapshot>,
     library_tx: watch::Sender<LibrarySnapshot>,
     player_tx: watch::Sender<PlayerSnapshot>,
     queue_tx: watch::Sender<QueueSnapshot>,
-    home_ver: AtomicU64,
-    library_ver: AtomicU64,
-    player_ver: AtomicU64,
-    queue_ver: AtomicU64,
+    home_state: Mutex<HomeRefreshState>,
+    library_request: Mutex<u64>,
 }
 
 impl SnapshotHub {
@@ -154,10 +159,11 @@ impl SnapshotHub {
                 library_tx,
                 player_tx,
                 queue_tx,
-                home_ver: AtomicU64::new(0),
-                library_ver: AtomicU64::new(0),
-                player_ver: AtomicU64::new(0),
-                queue_ver: AtomicU64::new(0),
+                home_state: Mutex::new(HomeRefreshState {
+                    latest_version: 0,
+                    active_cancel: None,
+                }),
+                library_request: Mutex::new(0),
             }),
         }
     }
@@ -190,18 +196,57 @@ impl SnapshotHub {
         self.inner.player_tx.borrow().clone()
     }
 
+    pub fn player_load_id(&self) -> Option<u64> {
+        self.inner.player_tx.borrow().load_id
+    }
+
     pub fn queue_snapshot(&self) -> QueueSnapshot {
         self.inner.queue_tx.borrow().clone()
     }
 
     pub fn publish_player(&self, mut snap: PlayerSnapshot) {
-        snap.version = self.inner.player_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.player_tx.send_replace(snap);
+        self.inner.player_tx.send_modify(|current| {
+            snap.version = current.version + 1;
+            *current = snap;
+        });
     }
 
     pub fn publish_queue(&self, mut snap: QueueSnapshot) {
-        snap.version = self.inner.queue_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        self.inner.queue_tx.send_replace(snap);
+        self.inner.queue_tx.send_modify(|current| {
+            snap.version = current.version + 1;
+            *current = snap;
+        });
+    }
+
+    /// Atomically cancels any prior in-flight Home refresh and reserves the next monotonic
+    /// generation under a single lock so concurrent callers cannot self-cancel.
+    pub(crate) fn begin_home_refresh(&self, cancel: Option<CallCancel>) -> (u64, CallCancel) {
+        let mut state = self
+            .inner
+            .home_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = state.active_cancel.take() {
+            prev.cancel();
+        }
+        state.latest_version += 1;
+        let version = state.latest_version;
+        let token = cancel.unwrap_or_default();
+        state.active_cancel = Some(token.clone());
+        (version, token)
+    }
+
+    /// Cancels any currently in-flight Home refresh without altering the published snapshot.
+    pub fn cancel_home_refresh(&self) {
+        let mut state = self
+            .inner
+            .home_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = state.active_cancel.take() {
+            prev.cancel();
+        }
+        state.latest_version += 1;
     }
 
     /// Rebuilds and publishes [`HomeSnapshot`] from SQLite off the async worker thread.
@@ -211,33 +256,83 @@ impl SnapshotHub {
         universe: Universe,
         catalog_shelves: Vec<CatalogShelf>,
     ) -> Result<HomeSnapshot, CoreError> {
-        let store = store.clone();
-        let primary_kind = match universe {
-            Universe::Music => MediaKind::Track,
-            Universe::Video => MediaKind::Movie,
-            Universe::Books => MediaKind::Book,
-        };
-        let (resume_items, random_pick, recent_history) = tokio::task::spawn_blocking(move || {
-            let resume = store.recent_progress(universe, 12)?;
-            let pick = store.random_pick(universe, primary_kind)?;
-            let hist = store.recent_history(universe, 12)?;
-            Ok::<_, CoreError>((resume, pick, hist))
-        })
-        .await
-        .map_err(|e| CoreError::Storage(format!("home refresh task failed: {e}")))??;
+        let (version, _) = self.begin_home_refresh(None);
+        self.finish_home_refresh(version, store, universe, catalog_shelves)
+            .await
+    }
 
-        let recent_items = recent_history.into_iter().map(|(_, item)| item).collect();
-        let version = self.inner.home_ver.fetch_add(1, Ordering::AcqRel) + 1;
-        let snap = HomeSnapshot {
-            universe,
-            resume_items,
-            random_pick,
-            recent_items,
-            catalog_shelves,
-            version,
-        };
-        self.inner.home_tx.send_replace(snap.clone());
-        Ok(snap)
+    /// Refreshes only the local SQLite sections (`resume_items`, `random_pick`, `recent_items`)
+    /// in place when the currently displayed Home snapshot matches `universe`.
+    ///
+    /// Does not bump or cancel an in-flight remote `refresh_home`, never rolls back shelves
+    /// published concurrently, and never clobbers another active universe.
+    pub async fn refresh_home_local_sections(
+        &self,
+        store: &LibraryStore,
+        universe: Universe,
+    ) -> Result<HomeSnapshot, CoreError> {
+        if self.inner.home_tx.borrow().universe != universe {
+            return Ok(self.home_snapshot());
+        }
+        let (resume_items, random_pick, recent_items) =
+            load_local_home_sections(store, universe).await?;
+        let mut published = None;
+        self.inner.home_tx.send_modify(|current| {
+            if current.universe == universe {
+                current.resume_items = resume_items;
+                current.random_pick = random_pick;
+                current.recent_items = recent_items;
+                current.version += 1;
+            }
+            published = Some(current.clone());
+        });
+        Ok(published.unwrap_or_else(|| self.home_snapshot()))
+    }
+
+    /// Completes a previously begun Home refresh only if `version` is still the latest request.
+    pub(crate) async fn finish_home_refresh(
+        &self,
+        version: u64,
+        store: &LibraryStore,
+        universe: Universe,
+        catalog_shelves: Vec<CatalogShelf>,
+    ) -> Result<HomeSnapshot, CoreError> {
+        {
+            let state = self
+                .inner
+                .home_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.latest_version != version {
+                return Err(EgressError::Cancelled.into());
+            }
+        }
+        let (resume_items, random_pick, recent_items) =
+            load_local_home_sections(store, universe).await?;
+
+        let mut state = self
+            .inner
+            .home_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.latest_version != version {
+            return Err(EgressError::Cancelled.into());
+        }
+        state.active_cancel = None;
+        let mut published = None;
+        self.inner.home_tx.send_modify(|current| {
+            let next_ver = current.version.saturating_add(1).max(version);
+            *current = HomeSnapshot {
+                universe,
+                resume_items,
+                random_pick,
+                recent_items,
+                catalog_shelves,
+                version: next_ver,
+            };
+            published = Some(current.clone());
+        });
+        Ok(published.expect("send_modify ran"))
     }
 
     /// Rebuilds and publishes [`LibrarySnapshot`] from SQLite off the async worker thread.
@@ -246,6 +341,7 @@ impl SnapshotHub {
         store: &LibraryStore,
         universe: Universe,
     ) -> Result<LibrarySnapshot, CoreError> {
+        let version = start_request(&self.inner.library_request);
         let store = store.clone();
         let (liked_items, collections, recent_history, downloads) =
             tokio::task::spawn_blocking(move || {
@@ -258,7 +354,6 @@ impl SnapshotHub {
             .await
             .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))??;
 
-        let version = self.inner.library_ver.fetch_add(1, Ordering::AcqRel) + 1;
         let snap = LibrarySnapshot {
             universe,
             liked_items,
@@ -267,13 +362,85 @@ impl SnapshotHub {
             downloads,
             version,
         };
-        self.inner.library_tx.send_replace(snap.clone());
-        Ok(snap)
+        publish_latest(
+            &self.inner.library_request,
+            &self.inner.library_tx,
+            version,
+            snap,
+        )
     }
+}
+
+async fn load_local_home_sections(
+    store: &LibraryStore,
+    universe: Universe,
+) -> Result<
+    (
+        Vec<(MediaItem, PlaybackProgress)>,
+        Option<MediaItem>,
+        Vec<MediaItem>,
+    ),
+    CoreError,
+> {
+    let store = store.clone();
+    let primary_kind = match universe {
+        Universe::Music => MediaKind::Track,
+        Universe::Video => MediaKind::Movie,
+        Universe::Books => MediaKind::Book,
+    };
+    let (resume_items, random_pick, recent_history) = tokio::task::spawn_blocking(move || {
+        let resume = store.recent_progress(universe, 12)?;
+        let pick = store.random_pick(universe, primary_kind)?;
+        let hist = store.recent_history(universe, 12)?;
+        Ok::<_, CoreError>((resume, pick, hist))
+    })
+    .await
+    .map_err(|e| CoreError::Storage(format!("home refresh task failed: {e}")))??;
+    let recent_items = recent_history.into_iter().map(|(_, item)| item).collect();
+    Ok((resume_items, random_pick, recent_items))
+}
+
+fn start_request(request: &Mutex<u64>) -> u64 {
+    let mut latest = request.lock().unwrap();
+    *latest += 1;
+    *latest
+}
+
+fn publish_latest<S: Clone>(
+    request: &Mutex<u64>,
+    tx: &watch::Sender<S>,
+    version: u64,
+    snapshot: S,
+) -> Result<S, CoreError> {
+    let latest = request.lock().unwrap();
+    if *latest != version {
+        return Err(EgressError::Cancelled.into());
+    }
+    tx.send_replace(snapshot.clone());
+    Ok(snapshot)
 }
 
 impl Default for SnapshotHub {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_refresh_cannot_publish_after_newer_request_starts() {
+        let request = Mutex::new(0);
+        let (tx, rx) = watch::channel(Universe::Music);
+        let older = start_request(&request);
+        let newer = start_request(&request);
+        assert!(matches!(
+            publish_latest(&request, &tx, older, Universe::Video),
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        publish_latest(&request, &tx, newer, Universe::Books).unwrap();
+        assert_eq!(*rx.borrow(), Universe::Books);
     }
 }

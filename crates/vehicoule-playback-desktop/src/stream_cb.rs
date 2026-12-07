@@ -29,12 +29,17 @@ use crate::ffi::{
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
+struct RegistryState {
+    sources: HashMap<String, PlaybackSource>,
+    in_flight_cancels: Vec<CallCancel>,
+    cancelled: bool,
+}
+
 /// Registry mapping opaque `vehicoule://<token>` URIs to policy-checked stream sources.
 pub struct StreamRegistry {
     tokio: tokio::runtime::Handle,
     next_id: AtomicU64,
-    sources: Mutex<HashMap<String, PlaybackSource>>,
-    in_flight_cancels: Mutex<Vec<CallCancel>>,
+    state: Mutex<RegistryState>,
 }
 
 impl StreamRegistry {
@@ -42,8 +47,11 @@ impl StreamRegistry {
         Arc::new(Self {
             tokio,
             next_id: AtomicU64::new(1),
-            sources: Mutex::new(HashMap::new()),
-            in_flight_cancels: Mutex::new(Vec::new()),
+            state: Mutex::new(RegistryState {
+                sources: HashMap::new(),
+                in_flight_cancels: Vec::new(),
+                cancelled: false,
+            }),
         })
     }
 
@@ -51,11 +59,13 @@ impl StreamRegistry {
     pub fn register(&self, source: PlaybackSource) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = format!("stream-{id}");
-        let mut map = self
-            .sources
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.insert(token.clone(), source);
+        if !state.cancelled {
+            state.sources.insert(token.clone(), source);
+        }
         format!("vehicoule://{token}")
     }
 
@@ -63,58 +73,61 @@ impl StreamRegistry {
     pub fn register_replacing(&self, source: PlaybackSource) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = format!("stream-{id}");
-        let mut map = self
-            .sources
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.clear();
-        map.insert(token.clone(), source);
+        state.sources.clear();
+        if !state.cancelled {
+            state.sources.insert(token.clone(), source);
+        }
         format!("vehicoule://{token}")
     }
 
     /// Removes a previously registered URI (e.g. if `loadfile` failed before `open_cb`).
     pub fn remove_uri(&self, uri: &str) {
         if let Some(token) = uri.strip_prefix("vehicoule://") {
-            let mut map = self
-                .sources
+            let mut state = self
+                .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.remove(token);
+            state.sources.remove(token);
         }
     }
 
-    /// Immediately cancels all in-flight opens and active stream reads (called during `Drop`).
+    /// Atomically marks the registry cancelled, clears pending sources, and cancels all
+    /// in-flight opens and active stream reads (called during `Drop` or cancellation).
     pub fn cancel_all(&self) {
-        let mut list = self
-            .in_flight_cancels
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for c in list.drain(..) {
+        state.cancelled = true;
+        state.sources.clear();
+        for c in state.in_flight_cancels.drain(..) {
             c.cancel();
         }
-        let mut map = self
-            .sources
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.clear();
     }
 
-    fn track_cancel(&self, cancel: CallCancel) {
-        let mut list = self
-            .in_flight_cancels
+    fn take_source_and_track_cancel(
+        &self,
+        uri: &str,
+    ) -> Result<(PlaybackSource, CallCancel), StreamCbError> {
+        let token = uri
+            .strip_prefix("vehicoule://")
+            .ok_or(StreamCbError::NotFound)?;
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        list.retain(|c| !c.is_cancelled());
-        list.push(cancel);
-    }
-
-    fn take_source(&self, uri: &str) -> Option<PlaybackSource> {
-        let token = uri.strip_prefix("vehicoule://")?;
-        let mut map = self
-            .sources
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(token)
+        if state.cancelled {
+            return Err(StreamCbError::Cancelled);
+        }
+        let source = state.sources.remove(token).ok_or(StreamCbError::NotFound)?;
+        let cancel = CallCancel::new();
+        state.in_flight_cancels.retain(|c| !c.is_cancelled());
+        state.in_flight_cancels.push(cancel.clone());
+        Ok((source, cancel))
     }
 }
 
@@ -169,9 +182,7 @@ pub struct VehicouleStream {
 impl VehicouleStream {
     /// Opens a registered `vehicoule://<token>` stream from `registry`.
     pub fn open(uri: &str, registry: &StreamRegistry) -> Result<Self, StreamCbError> {
-        let source = registry.take_source(uri).ok_or(StreamCbError::NotFound)?;
-        let cancel = CallCancel::new();
-        registry.track_cancel(cancel.clone());
+        let (source, cancel) = registry.take_source_and_track_cancel(uri)?;
         match source {
             PlaybackSource::RemoteStream {
                 url,

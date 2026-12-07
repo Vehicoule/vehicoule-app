@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_int, c_void};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 use vehicoule_core::CoreError;
@@ -48,6 +48,11 @@ pub struct MpvEventProperty {
     pub name: *const c_char,
     pub format: c_int,
     pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct MpvEventStartFile {
+    pub playlist_entry_id: i64,
 }
 
 #[repr(C)]
@@ -97,6 +102,8 @@ type FnMpvSetOptionString =
 type FnMpvCommand = unsafe extern "C" fn(*mut MpvHandle, *mut *const c_char) -> c_int;
 type FnMpvSetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetProperty =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnMpvObserveProperty =
     unsafe extern "C" fn(*mut MpvHandle, u64, *const c_char, c_int) -> c_int;
 type FnMpvWaitEvent = unsafe extern "C" fn(*mut MpvHandle, f64) -> *mut MpvEvent;
@@ -114,6 +121,7 @@ pub struct MpvApi {
     pub set_option_string: FnMpvSetOptionString,
     pub command: FnMpvCommand,
     pub set_property: FnMpvSetProperty,
+    pub get_property: FnMpvGetProperty,
     pub observe_property: FnMpvObserveProperty,
     pub wait_event: FnMpvWaitEvent,
     pub wakeup: FnMpvWakeup,
@@ -128,7 +136,23 @@ const _: fn() = || {
 impl MpvApi {
     /// Dynamically loads LGPL `libmpv` from `$LIBMPV_LGPL_DIR`, macOS `.app` `../Frameworks/`,
     /// or standard OS library paths.
+    ///
+    /// Keeps the loaded [`Library`] alive for the lifetime of the process so `dlclose(libmpv)`
+    /// never runs while FFmpeg/mpv thread-local state or audio backends are tearing down on Linux.
     pub fn load() -> Result<Arc<Self>, CoreError> {
+        static LOADED: Mutex<Option<Arc<MpvApi>>> = Mutex::new(None);
+        let mut slot = LOADED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(api) = slot.as_ref() {
+            return Ok(Arc::clone(api));
+        }
+        let api = Self::load_uncached()?;
+        *slot = Some(Arc::clone(&api));
+        Ok(api)
+    }
+
+    fn load_uncached() -> Result<Arc<Self>, CoreError> {
         let lib = open_libmpv()?;
         // SAFETY: All symbols match the exact `libmpv 0.42` C ABI (`mpv/client.h`, `stream_cb.h`),
         // and `_lib` is stored inside `MpvApi` so the resolved pointers remain valid for `Self`'s lifetime.
@@ -146,6 +170,9 @@ impl MpvApi {
             let command = *lib.get::<FnMpvCommand>(b"mpv_command\0").map_err(sym_err)?;
             let set_property = *lib
                 .get::<FnMpvSetProperty>(b"mpv_set_property\0")
+                .map_err(sym_err)?;
+            let get_property = *lib
+                .get::<FnMpvGetProperty>(b"mpv_get_property\0")
                 .map_err(sym_err)?;
             let observe_property = *lib
                 .get::<FnMpvObserveProperty>(b"mpv_observe_property\0")
@@ -166,6 +193,7 @@ impl MpvApi {
                 set_option_string,
                 command,
                 set_property,
+                get_property,
                 observe_property,
                 wait_event,
                 wakeup,

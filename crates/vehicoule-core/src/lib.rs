@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod db;
 pub mod downloads;
 pub mod error;
+pub mod fingerprint;
 pub mod gateway;
 pub mod matcher;
 pub mod model;
@@ -17,12 +18,17 @@ pub mod playback;
 pub mod snapshots;
 
 pub use vehicoule_contract as contract;
+pub use vehicoule_egress::CallCancel;
 
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
-pub use catalog::{CatalogService, UnifiedSearchResults};
+pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
 pub use db::{BackupDocument, BackupImportStats, LibraryStore};
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;
+pub use fingerprint::{
+    AudioFingerprint, DecodedAudioExcerpt, FINGERPRINT_SAMPLE_RATE, FingerprintConfig, compare_pcm,
+    compare_pcm_with_config, decode_wav_to_mono_8khz,
+};
 pub use gateway::{BoxFuture, ProviderDescriptor, ProviderGateway};
 pub use matcher::{
     AudioVerificationOutcome, MatchDecision, MatchOutcome, MatchTarget, ScoredCandidate,
@@ -38,8 +44,9 @@ pub use palette::{
     wcag_contrast_ratio,
 };
 pub use playback::{
-    AudioVerifier, BackendEvent, CoordinatorConfig, PlaybackBackend, PlaybackCoordinator,
-    PlaybackSource, PlaybackState, PlayheadSnapshot, StreamUrlCache,
+    AudioExcerptDecoder, AudioVerificationRequest, AudioVerifier, BackendEvent, CoordinatorConfig,
+    PlaybackBackend, PlaybackCoordinator, PlaybackSource, PlaybackState, PlayheadSnapshot,
+    StreamUrlCache, build_acoustic_audio_verifier,
 };
 pub use snapshots::{
     HomeSnapshot, LibrarySnapshot, PlayerSnapshot, QueueEntry, QueueSnapshot, SnapshotHub,

@@ -16,7 +16,7 @@ use vehicoule_core::{
     ArtworkCache, CatalogService, Collection, CoordinatorConfig, CoreError, DownloadManager,
     DownloadParams, LibraryStore, MediaId, MediaItem, PlaybackCoordinator, SnapshotHub,
 };
-use vehicoule_egress::{CallCancel, EgressRangeStream, GrantToken, ResourceIdentity};
+use vehicoule_egress::{CallCancel, EgressError, EgressRangeStream, GrantToken, ResourceIdentity};
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
 pub use bridge::PlatformPlayerBridge;
@@ -27,11 +27,17 @@ pub use types::{
     FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch, FfiMediaItem,
     FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
     FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot,
-    FfiRepeatMode, FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
+    FfiRemoteSearchHit, FfiRepeatMode, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
+    StreamIdentity,
 };
 
 use bridge::FfiPlaybackBackend;
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
+
+const CATALOG_TRUST_ANCHOR: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../vehicoule-plugins/catalog/trust-anchor.json"
+));
 
 const DEFAULT_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -148,8 +154,11 @@ impl Drop for EgressStreamHandle {
 pub struct VehicouleHost {
     tokio: tokio::runtime::Runtime,
     plugins: Arc<PluginRuntime>,
+    plugin_changes: Mutex<()>,
+    gateway: Arc<PluginRuntimeGateway>,
     store: LibraryStore,
     catalog: CatalogService,
+    active_search: Mutex<Option<CallCancel>>,
     snapshots: SnapshotHub,
     backend: Arc<FfiPlaybackBackend>,
     coordinator: PlaybackCoordinator,
@@ -193,7 +202,7 @@ impl VehicouleHost {
             let _enter = tokio.enter();
             PlaybackCoordinator::spawn(
                 store.clone(),
-                gateway,
+                gateway.clone(),
                 backend.clone(),
                 snapshots.clone(),
                 coord_config,
@@ -203,8 +212,11 @@ impl VehicouleHost {
         Ok(Arc::new(Self {
             tokio,
             plugins,
+            plugin_changes: Mutex::new(()),
+            gateway,
             store,
             catalog,
+            active_search: Mutex::new(None),
             snapshots,
             backend,
             coordinator,
@@ -212,6 +224,43 @@ impl VehicouleHost {
             downloads,
             ephemeral_root,
         }))
+    }
+
+    fn activate_signed_plugin(
+        &self,
+        keys_chain: &[&[u8]],
+        index_json: &[u8],
+        now: OffsetDateTime,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<PluginSummary, FfiError> {
+        let _operation = self.plugin_changes.lock().unwrap();
+        let verified = self.plugins.verify_catalog(
+            CATALOG_TRUST_ANCHOR.as_bytes(),
+            keys_chain,
+            index_json,
+            now,
+        )?;
+        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
+        // any active plugin evicted by revocations or delistings in this verified catalog
+        // even if activating `plugin_id` itself subsequently fails.
+        for evicted_id in &verified.evicted_plugins {
+            self.invalidate_plugin_state(evicted_id);
+        }
+        let prepared =
+            self.plugins
+                .prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
+        // Evict stale stream URLs, tokens, and active playback for the previous activation
+        // BEFORE committing the replacement slot so grant-retirement errors cannot race into
+        // an auto-retry on the new slot.
+        self.invalidate_plugin_state(prepared.plugin_id());
+        let manifest = self.plugins.commit_prepared_plugin(prepared)?;
+        Ok(PluginSummary {
+            id: manifest.id,
+            name: manifest.name,
+            version: manifest.version,
+            contract_version: manifest.contract_version,
+        })
     }
 
     fn invalidate_plugin_state(&self, plugin_id: &str) {
@@ -224,7 +273,9 @@ impl VehicouleHost {
 
 impl Drop for VehicouleHost {
     fn drop(&mut self) {
-        self.tokio.block_on(self.coordinator.shutdown());
+        if let Err(error) = self.tokio.block_on(self.coordinator.shutdown()) {
+            eprintln!("Could not finish saving playback on shutdown: {error}");
+        }
         if let Some(root) = self.ephemeral_root.take() {
             let _ = std::fs::remove_dir_all(root);
         }
@@ -271,53 +322,23 @@ impl VehicouleHost {
     // Plugin lifecycle & revocable egress streams
     // -------------------------------------------------------------------------
 
-    /// Verifies a signed catalog (`vehicoule-trust` via `vehicoule-plugins-host` serialized
-    /// monotonic `TrustStateStore`) and activates a single Wasm plugin (`wasmi 2.0.4` preflight
-    /// + network-denied manifest), evicting any stale cached streams/tokens for `plugin_id`
-    /// before committing the replacement slot.
-    pub fn verify_and_activate_plugin(
+    /// Activates a plugin using the build-pinned catalog root and the current clock.
+    /// The caller supplies signed artifacts from the approved installation source.
+    pub fn install_signed_plugin(
         &self,
-        anchor_json: String,
-        keys_json: String,
+        root_keys_chain: Vec<String>,
         index_json: String,
-        now_epoch_secs: i64,
         plugin_id: String,
         wasm_bytes: Vec<u8>,
     ) -> Result<PluginSummary, FfiError> {
-        let now = OffsetDateTime::from_unix_timestamp(now_epoch_secs).map_err(|e| {
-            FfiError::InvalidArgument {
-                detail: format!("invalid unix timestamp: {e}"),
-            }
-        })?;
-        let verified = self.plugins.verify_catalog(
-            anchor_json.as_bytes(),
-            &[keys_json.as_bytes()],
+        let keys_chain: Vec<_> = root_keys_chain.iter().map(|keys| keys.as_bytes()).collect();
+        self.activate_signed_plugin(
+            &keys_chain,
             index_json.as_bytes(),
-            now,
-        )?;
-        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
-        // any active plugin evicted by revocations or delistings in this verified catalog —
-        // even if activating `plugin_id` itself subsequently fails. Skip if a newer concurrent
-        // revision already re-installed a live slot for that plugin ID.
-        for evicted_id in &verified.evicted_plugins {
-            if self.plugins.grant_for(evicted_id).is_none() {
-                self.invalidate_plugin_state(evicted_id);
-            }
-        }
-        let prepared =
-            self.plugins
-                .prepare_from_verified(&verified.index, &plugin_id, &wasm_bytes)?;
-        // Evict stale stream URLs, tokens, and active playback for the previous activation
-        // BEFORE committing the replacement slot so grant-retirement errors cannot race into
-        // an auto-retry on the new slot.
-        self.invalidate_plugin_state(prepared.plugin_id());
-        let manifest = self.plugins.commit_prepared_plugin(prepared)?;
-        Ok(PluginSummary {
-            id: manifest.id,
-            name: manifest.name,
-            version: manifest.version,
-            contract_version: manifest.contract_version,
-        })
+            OffsetDateTime::now_utc(),
+            &plugin_id,
+            &wasm_bytes,
+        )
     }
 
     /// Returns the number of currently active plugins.
@@ -328,6 +349,7 @@ impl VehicouleHost {
     /// Deactivates a plugin, immediately retires its grant (aborting all active streams),
     /// invalidates its registered playback tokens, and evicts its cached stream URLs.
     pub fn deactivate_plugin(&self, plugin_id: String) {
+        let _operation = self.plugin_changes.lock().unwrap();
         self.plugins.deactivate(&plugin_id);
         self.invalidate_plugin_state(&plugin_id);
     }
@@ -414,7 +436,7 @@ impl VehicouleHost {
     }
 
     pub fn delete_media_item(&self, media_id: String) -> Result<bool, FfiError> {
-        Ok(self.store.delete_media_item(&MediaId(media_id))?)
+        Ok(self.downloads.delete_media_item(&MediaId(media_id))?)
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
@@ -491,14 +513,28 @@ impl VehicouleHost {
         limit: u32,
         include_lyrics_search: bool,
     ) -> Result<FfiUnifiedSearchResults, FfiError> {
+        let cancel = CallCancel::new();
+        if let Some(previous) = self.active_search.lock().unwrap().replace(cancel.clone()) {
+            previous.cancel();
+        }
         let res = self.tokio.block_on(self.catalog.search_unified(
             &query,
             universe.into(),
             limit as usize,
             include_lyrics_search,
-            CallCancel::new(),
+            cancel,
         ))?;
         Ok(res.into())
+    }
+
+    pub fn cancel_search(&self) {
+        if let Some(search) = self.active_search.lock().unwrap().take() {
+            search.cancel();
+        }
+    }
+
+    pub fn save_search_hit(&self, hit: FfiRemoteSearchHit) -> Result<FfiMediaItem, FfiError> {
+        Ok(self.catalog.save_search_hit(hit.into())?.into())
     }
 
     pub fn catalog_home(
@@ -646,7 +682,10 @@ impl VehicouleHost {
     }
 
     pub fn playhead_snapshot(&self) -> FfiPlayheadSnapshot {
-        self.backend.current_playhead().into()
+        self.backend
+            .current_playhead()
+            .for_load(self.snapshots.player_load_id())
+            .into()
     }
 
     // -------------------------------------------------------------------------
@@ -661,16 +700,38 @@ impl VehicouleHost {
         self.backend.detach_bridge();
     }
 
-    pub fn report_playback_state(&self, state: FfiPlaybackState) {
-        self.backend.emit_state(state.into());
+    pub fn report_playback_loaded(&self, load_id: u64) {
+        self.backend.emit_loaded(load_id);
     }
 
-    pub fn report_playback_ended(&self) {
-        self.backend.emit_ended();
+    pub fn report_playback_state(&self, load_id: u64, state: FfiPlaybackState) {
+        self.backend.emit_state(load_id, state.into());
     }
 
-    pub fn report_playback_error(&self, detail: String) {
-        self.backend.emit_error(CoreError::Playback(detail));
+    pub fn report_playback_ended(&self, load_id: u64) {
+        self.backend.emit_ended(load_id);
+    }
+
+    pub fn report_playback_error(&self, load_id: u64, error: FfiError) {
+        let egress = match error {
+            FfiError::Revoked => {
+                self.backend.emit_error(load_id, CoreError::Revoked);
+                return;
+            }
+            FfiError::Cancelled => EgressError::Cancelled,
+            FfiError::Offline { detail } => EgressError::Offline(detail),
+            FfiError::UpstreamTimeout { detail } => EgressError::UpstreamTimeout(detail),
+            FfiError::DeadlineExceeded => EgressError::DeadlineExceeded,
+            FfiError::PolicyDenied { detail } => EgressError::PolicyDenied(detail),
+            FfiError::IdentityMismatch => EgressError::IdentityMismatch,
+            FfiError::HttpStatus { status } => EgressError::HttpStatus(status),
+            other => {
+                self.backend
+                    .emit_error(load_id, CoreError::Playback(other.to_string()));
+                return;
+            }
+        };
+        self.backend.emit_error(load_id, CoreError::Egress(egress));
     }
 
     pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
@@ -761,6 +822,12 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn playback_seek_for_load(&self, load_id: u64, position_ms: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.seek_for_load(load_id, position_ms))?;
+        Ok(())
+    }
+
     pub fn playback_set_volume(&self, volume: f32) -> Result<(), FfiError> {
         self.tokio.block_on(self.coordinator.set_volume(volume))?;
         Ok(())
@@ -787,22 +854,23 @@ impl VehicouleHost {
         &self,
         plugin_id: String,
         url: String,
-        apply_to_player_accent: bool,
+        accent_for_media_id: Option<String>,
     ) -> Result<FfiCachedArtwork, FfiError> {
-        let (egress, grant) = self
-            .plugins
-            .egress_and_grant_for(&plugin_id)
-            .ok_or(FfiError::NotInstalled { plugin_id })?;
+        let Some((egress, grant)) = self.plugins.egress_and_grant_for(&plugin_id) else {
+            return Err(FfiError::NotInstalled { plugin_id });
+        };
         let cached = self.tokio.block_on(self.artwork.get_or_fetch(
+            &plugin_id,
             &url,
             &egress,
             &grant,
             &CallCancel::new(),
         ))?;
-        if apply_to_player_accent {
-            let _ = self
-                .tokio
-                .block_on(self.coordinator.set_current_accent(cached.accent));
+        if let Some(media_id) = accent_for_media_id {
+            let _ = self.tokio.block_on(
+                self.coordinator
+                    .set_current_accent(MediaId(media_id), cached.accent),
+            );
         }
         Ok(cached.into())
     }
@@ -834,6 +902,15 @@ impl VehicouleHost {
             &egress,
             grant,
         ))?;
+        Ok(record.into())
+    }
+
+    /// Resolves and downloads a saved track without requiring the shell to supply a URL.
+    pub fn download_saved_track(&self, media_id: String) -> Result<FfiDownloadRecord, FfiError> {
+        let record = self.tokio.block_on(
+            self.downloads
+                .download_saved_track(MediaId(media_id), self.gateway.as_ref()),
+        )?;
         Ok(record.into())
     }
 
@@ -923,22 +1000,20 @@ mod tests {
         assert_eq!(host.version(), env!("CARGO_PKG_VERSION"));
 
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
         // 2026-12-01T12:00:00Z (within catalog validity 2026-11-26..2026-12-26).
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
         let summary = host
-            .verify_and_activate_plugin(
-                anchor.clone(),
-                keys.clone(),
-                index.clone(),
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm.clone(),
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("lrclib activation");
         assert_eq!(summary.id, "org.vehicoule.lrclib");
@@ -949,13 +1024,12 @@ mod tests {
         let mut tampered = lrclib_wasm;
         tampered[0] ^= 0xff;
         let err = host
-            .verify_and_activate_plugin(
-                anchor,
-                keys,
-                index,
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                tampered,
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &tampered,
             )
             .unwrap_err();
         assert!(matches!(err, FfiError::BadSignature { .. }));
@@ -1033,12 +1107,11 @@ mod tests {
         let cache_dir = root.path().join("cache");
 
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
         {
             let host = VehicouleHost::open(
@@ -1046,13 +1119,12 @@ mod tests {
                 cache_dir.to_string_lossy().to_string(),
             )
             .expect("open persistent host");
-            host.verify_and_activate_plugin(
-                anchor.clone(),
-                keys.clone(),
-                index.clone(),
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm.clone(),
+            host.activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("activate plugin");
 
@@ -1088,13 +1160,12 @@ mod tests {
         )
         .expect("reopen persistent host");
         reopened
-            .verify_and_activate_plugin(
-                anchor,
-                keys,
-                index,
-                now_epoch_secs,
-                "org.vehicoule.lrclib".into(),
-                lrclib_wasm,
+            .activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
             )
             .expect("re-activate with persisted TrustState");
     }
@@ -1105,7 +1176,7 @@ mod tests {
     }
 
     impl PlatformPlayerBridge for RecordingBridge {
-        fn on_load(&self, _source: FfiPlaybackSource) {
+        fn on_load(&self, _load_id: u64, _source: FfiPlaybackSource, _start_paused: bool) {
             let _ = self.events_tx.lock().unwrap().send("load");
         }
         fn on_play(&self) {
@@ -1126,6 +1197,8 @@ mod tests {
 
     #[test]
     fn player_bridge_dispatches_off_tokio_in_order_and_playhead_is_decoupled() {
+        use vehicoule_core::{PlaybackBackend, PlaybackSource};
+
         let host = VehicouleHost::new().expect("host init");
         let (tx, rx) = mpsc::channel();
 
@@ -1150,17 +1223,35 @@ mod tests {
         let lib_ver_before = host.library_snapshot().version;
         let queue_ver_before = host.queue_snapshot().version;
 
-        host.report_playhead(FfiPlayheadSnapshot {
+        host.backend
+            .load(
+                1,
+                PlaybackSource::LocalFile {
+                    path: "test.wav".into(),
+                    allowed_root: None,
+                },
+                false,
+            )
+            .unwrap();
+        let tick = FfiPlayheadSnapshot {
+            load_id: 1,
             position_ms: 42_000,
             buffered_ms: 80_000,
             duration_ms: Some(320_000),
             is_playing: true,
             updated_at_ms: 5_000,
+        };
+        host.report_playhead(tick);
+        host.report_playhead(FfiPlayheadSnapshot {
+            load_id: 2,
+            position_ms: 0,
+            ..tick
         });
 
-        let ph = host.playhead_snapshot();
+        let ph = host.backend.current_playhead();
         assert_eq!(ph.position_ms, 42_000);
         assert!(ph.is_playing);
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
         assert_eq!(host.home_snapshot().version, home_ver_before);
         assert_eq!(host.library_snapshot().version, lib_ver_before);
         assert_eq!(host.queue_snapshot().version, queue_ver_before);
@@ -1175,20 +1266,18 @@ mod tests {
 
         let host = VehicouleHost::new().expect("host init");
         let catalog = catalog_dir();
-        let anchor = std::fs::read_to_string(catalog.join("trust-anchor.json")).unwrap();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
             std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now_epoch_secs = 1_796_126_400;
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
 
-        host.verify_and_activate_plugin(
-            anchor.clone(),
-            keys.clone(),
-            index.clone(),
-            now_epoch_secs,
-            "org.vehicoule.lrclib".into(),
-            lrclib_wasm.clone(),
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
         )
         .expect("initial activation");
 
@@ -1209,18 +1298,20 @@ mod tests {
             "prov-1".into(),
             vec![sample_stream("https://lrclib.net/stale.opus")],
             now_ms,
+            host.plugins.grant_for("org.vehicoule.lrclib").unwrap(),
         );
         host.coordinator.stream_cache().insert(
             "org.vehicoule.other".into(),
             "prov-2".into(),
             vec![sample_stream("https://other.example/keep.opus")],
             now_ms,
+            GrantToken::new(),
         );
 
         let (token_tx, token_rx) = mpsc::channel();
         struct TokenCaptureBridge(Mutex<mpsc::Sender<String>>);
         impl PlatformPlayerBridge for TokenCaptureBridge {
-            fn on_load(&self, source: FfiPlaybackSource) {
+            fn on_load(&self, _load_id: u64, source: FfiPlaybackSource, _start_paused: bool) {
                 if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
                     let _ = self.0.lock().unwrap().send(stream_token);
                 }
@@ -1237,14 +1328,18 @@ mod tests {
             .egress_and_grant_for("org.vehicoule.lrclib")
             .expect("active plugin egress");
         host.backend
-            .load(PlaybackSource::RemoteStream {
-                plugin_id: "org.vehicoule.lrclib".into(),
-                url: "https://lrclib.net/stale.opus".into(),
-                egress,
-                grant,
-                mime: "audio/webm".into(),
-                content_length: Some(1_024),
-            })
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    url: "https://lrclib.net/stale.opus".into(),
+                    egress,
+                    grant,
+                    mime: "audio/webm".into(),
+                    content_length: Some(1_024),
+                },
+                false,
+            )
             .expect("register backend stream token");
         let token = token_rx
             .recv_timeout(Duration::from_secs(2))
@@ -1258,13 +1353,12 @@ mod tests {
         assert!(host.backend.resolve_stream_token(&token).is_some());
 
         // Re-activating / replacing the plugin must evict its cached stream URLs and tokens.
-        host.verify_and_activate_plugin(
-            anchor,
-            keys,
-            index,
-            now_epoch_secs,
-            "org.vehicoule.lrclib".into(),
-            lrclib_wasm,
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
         )
         .expect("replacement activation");
 

@@ -8,16 +8,49 @@ import java.util.concurrent.atomic.AtomicBoolean
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verifyNoInteractions
+import org.mockito.Mockito.`when`
+import org.vehicoule.ffi.EgressStreamHandle
 import org.vehicoule.ffi.EgressStreamHandleInterface
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.StreamIdentity
+import org.vehicoule.ffi.VehicouleHostInterface
 
 @UnstableApi
 class VehicouleDataSourceTest {
+
+    @Test
+    fun playbackOpenerPassesTheOpaqueTokenAndRangeToRust() {
+        val host = mock(VehicouleHostInterface::class.java)
+        val uri = mock(Uri::class.java)
+        val stream = mock(EgressStreamHandle::class.java)
+        val identity = StreamIdentity(totalLen = 32uL, strongEtag = "\"v1\"", lastModified = null)
+        `when`(uri.scheme).thenReturn("vehicoule")
+        `when`(uri.authority).thenReturn("playback")
+        `when`(uri.pathSegments).thenReturn(listOf("test-token"))
+        `when`(host.openPlaybackStream("test-token", 17uL, identity, 100uL)).thenReturn(stream)
+
+        assertSame(stream, VehicouleDataSource.openerForPlayback(host).open(uri, 17, identity, 100))
+    }
+
+    @Test
+    fun playbackOpenerRejectsRawNetworkUrisWithoutCallingRust() {
+        val host = mock(VehicouleHostInterface::class.java)
+        val uri = mock(Uri::class.java)
+        `when`(uri.scheme).thenReturn("https")
+        `when`(uri.pathSegments).thenReturn(listOf("audio"))
+
+        assertThrows(java.io.IOException::class.java) {
+            VehicouleDataSource.openerForPlayback(host).open(uri, 0, null, 100)
+        }
+        verifyNoInteractions(host)
+    }
 
     private class FakeStreamHandle(
         chunks: List<ByteArray>,

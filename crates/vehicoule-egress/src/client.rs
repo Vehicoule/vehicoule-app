@@ -45,6 +45,10 @@ impl GrantToken {
         self.revoked.load(Ordering::Acquire)
     }
 
+    pub fn same_activation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.revoked, &other.revoked)
+    }
+
     pub async fn revoked(&self) {
         if self.is_revoked() {
             return;
@@ -202,18 +206,18 @@ impl ResourceIdentity {
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        if let (Some(a), Some(b)) = (self.total_len, other.total_len)
-            && a != b
+        if let Some(expected) = self.total_len
+            && other.total_len != Some(expected)
         {
             return false;
         }
-        if let (Some(a), Some(b)) = (&self.strong_etag, &other.strong_etag)
-            && a != b
+        if let Some(expected) = &self.strong_etag
+            && other.strong_etag.as_ref() != Some(expected)
         {
             return false;
         }
-        if let (Some(a), Some(b)) = (&self.last_modified, &other.last_modified)
-            && a != b
+        if let Some(expected) = &self.last_modified
+            && other.last_modified.as_ref() != Some(expected)
         {
             return false;
         }
@@ -292,6 +296,10 @@ impl EgressClient {
             }
         }
         validate_url(raw, &self.allowlist)
+    }
+
+    pub fn check_url(&self, raw: &str) -> Result<(), EgressError> {
+        self.validate_hop_url(raw).map(|_| ())
     }
 
     /// Executes a bounded HTTP/1.1 request with manual per-hop redirect validation.
