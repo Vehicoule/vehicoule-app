@@ -16,6 +16,7 @@ import org.junit.Test
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.verifyNoInteractions
 import org.mockito.Mockito.`when`
+import org.vehicoule.ffi.EgressStreamHandle
 import org.vehicoule.ffi.EgressStreamHandleInterface
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.StreamIdentity
@@ -28,8 +29,8 @@ class VehicouleDataSourceTest {
     fun playbackOpenerPassesTheOpaqueTokenAndRangeToRust() {
         val host = mock(VehicouleHostInterface::class.java)
         val uri = mock(Uri::class.java)
-        val stream = FakeStreamHandle(emptyList())
-        val identity = stream.identity()
+        val stream = mock(EgressStreamHandle::class.java)
+        val identity = StreamIdentity(totalLen = 32uL, strongEtag = "\"v1\"", lastModified = null)
         `when`(uri.scheme).thenReturn("vehicoule")
         `when`(uri.authority).thenReturn("playback")
         `when`(uri.pathSegments).thenReturn(listOf("test-token"))
