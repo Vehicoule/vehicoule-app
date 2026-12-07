@@ -18,8 +18,21 @@ case "$mode" in
             echo "vehicoule-plugins must be checked out at $pinned_revision" >&2
             exit 1
         fi
-        cargo ndk -t arm64-v8a -o "$jni_dir" build -p vehicoule-ffi --release --locked
-        test -s "$library"
+        stage_parent="${TMPDIR:-/tmp}"
+        if [[ "$mode" == build ]]; then
+            stage_parent="$(dirname "$jni_dir")"
+            mkdir -p "$stage_parent" "$jni_dir/arm64-v8a"
+        fi
+        staging_dir="$(mktemp -d "$stage_parent/vehicoule-ffi.XXXXXXXX")"
+        trap 'rm -rf "$staging_dir"' EXIT
+        cargo ndk -t arm64-v8a -o "$staging_dir" build -p vehicoule-ffi --release --locked
+        staged_library="$staging_dir/arm64-v8a/libvehicoule_ffi.so"
+        test -s "$staged_library"
+        if [[ "$mode" == build ]]; then
+            mv -f "$staged_library" "$library"
+            exit 0
+        fi
+        library="$staged_library"
         ;;
     verify)
         generated_dir="$(mktemp -d)"
@@ -30,10 +43,6 @@ case "$mode" in
         exit 2
         ;;
 esac
-
-if [[ "$mode" == build ]]; then
-    exit 0
-fi
 
 cargo run --locked -p vehicoule-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
   --library "$library" \
