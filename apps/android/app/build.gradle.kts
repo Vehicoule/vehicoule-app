@@ -3,10 +3,25 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val rustJniLibs = layout.buildDirectory.dir("rust/jniLibs")
+val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
+    // Let Cargo track the workspace and sibling crate inputs on every assembly.
+    commandLine("bash", rootProject.file("build-rust-ffi.sh"), "build", rustJniLibs.get().asFile)
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildRustFfi)
+}
+
 android {
     namespace = "org.vehicoule"
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"
+
+    sourceSets.getByName("main").jniLibs.directories.apply {
+        clear()
+        add(rustJniLibs.get().asFile.absolutePath)
+    }
 
     compileSdk {
         version = release(37) {

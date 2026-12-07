@@ -1,6 +1,8 @@
 package org.vehicoule
 
+import android.app.Application
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
@@ -13,50 +15,54 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
+
+class VehicouleApplication : Application() {
+    val host: VehicouleHost by lazy {
+        VehicouleHost.open(filesDir.absolutePath, cacheDir.absolutePath)
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = application as VehicouleApplication
         setContent {
             MaterialTheme {
-                VehicouleBootstrapScreen()
+                VehicouleBootstrapScreen(app)
             }
         }
     }
 }
 
 private sealed interface HostBootstrapState {
-    data class Ready(val host: VehicouleHost, val version: String, val pluginCount: Int) :
-        HostBootstrapState
+    data object Loading : HostBootstrapState
 
-    data class Failed(val detail: String) : HostBootstrapState
+    data class Ready(val version: String, val pluginCount: Int) : HostBootstrapState
+
+    data object Failed : HostBootstrapState
 }
 
 @Composable
-private fun VehicouleBootstrapScreen() {
-    val state = remember {
-        try {
-            val host = VehicouleHost()
-            HostBootstrapState.Ready(
-                host = host,
-                version = host.version(),
-                pluginCount = host.pluginCount().toInt(),
-            )
-        } catch (t: Throwable) {
-            HostBootstrapState.Failed(t.message ?: t.javaClass.simpleName)
-        }
-    }
-
-    DisposableEffect(state) {
-        onDispose {
-            if (state is HostBootstrapState.Ready) {
-                state.host.close()
+private fun VehicouleBootstrapScreen(app: VehicouleApplication) {
+    val state by produceState<HostBootstrapState>(HostBootstrapState.Loading, app) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val host = app.host
+                HostBootstrapState.Ready(host.version(), host.pluginCount().toInt())
+            } catch (error: Exception) {
+                Log.e("Vehicoule", "Could not open the native host", error)
+                HostBootstrapState.Failed
+            } catch (error: LinkageError) {
+                Log.e("Vehicoule", "Could not load the native library", error)
+                HostBootstrapState.Failed
             }
         }
     }
@@ -79,29 +85,33 @@ private fun VehicouleBootstrapScreen() {
                         text = stringResource(R.string.ffi_bridge_title),
                         style = MaterialTheme.typography.titleMedium,
                     )
-                    when (state) {
+                    when (val current = state) {
+                        HostBootstrapState.Loading -> {
+                            Text(text = stringResource(R.string.ffi_status_loading))
+                        }
+
                         is HostBootstrapState.Ready -> {
                             Text(
                                 text = stringResource(R.string.ffi_status_ready),
                                 style = MaterialTheme.typography.bodyLarge,
                             )
                             Text(
-                                text = stringResource(R.string.ffi_version_label, state.version),
+                                text = stringResource(R.string.ffi_version_label, current.version),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                             Text(
                                 text =
                                     stringResource(
                                         R.string.ffi_active_plugins_label,
-                                        state.pluginCount,
+                                        current.pluginCount,
                                     ),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
                         }
 
-                        is HostBootstrapState.Failed -> {
+                        HostBootstrapState.Failed -> {
                             Text(
-                                text = stringResource(R.string.ffi_status_error, state.detail),
+                                text = stringResource(R.string.ffi_status_error),
                                 color = MaterialTheme.colorScheme.error,
                                 style = MaterialTheme.typography.bodyMedium,
                             )
