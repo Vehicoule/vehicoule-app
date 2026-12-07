@@ -27,11 +27,6 @@ Longbridge is optional. Before making it a dependency, verify one representative
 
 | Skill | Upstream snapshot |
 | --- | --- |
-| [nsh](../.agents/skills/nsh/SKILL.md) and [nsh-design-guides](../.agents/skills/nsh-design-guides/SKILL.md) | [longbridge/nsh v0.8.0](https://github.com/longbridge/nsh/tree/9a8afffa70042b74600217e0862ae7e364635e61/skills) |
-| [nsh-longbridge](../.agents/skills/nsh-longbridge/SKILL.md) | [longbridge/nsh-longbridge](https://github.com/longbridge/nsh-longbridge/tree/b5a5b7610a47df05bd4efed613173aec000545e0/skills/nsh-longbridge). Reference for the optional kit, not a decision to add it. |
 | [adaptive](../.agents/skills/adaptive/SKILL.md) and [jetpack-compose-performance](../.agents/skills/jetpack-compose-performance/SKILL.md) | [Google Android skills](https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/jetpack-compose) |
-| [appkit-interop](../.agents/skills/appkit-interop/SKILL.md), [window-management](../.agents/skills/window-management/SKILL.md), and [build-run-debug](../.agents/skills/build-run-debug/SKILL.md) | [OpenAI Build macOS Apps](https://github.com/openai/plugins/tree/981b02c0c44058b595f3b4180002c3ae3c806d40/plugins/build-macos-apps). Native windows, AppKit/SwiftUI interop, and launch verification. |
-| [swiftui-ui-patterns](../.agents/skills/swiftui-ui-patterns/SKILL.md) | [OpenAI Build iOS Apps](https://github.com/openai/plugins/tree/981b02c0c44058b595f3b4180002c3ae3c806d40/plugins/build-ios-apps). SwiftUI navigation and composition. |
-| [winui-design](../.agents/skills/winui-design/SKILL.md) and [winui-code-review](../.agents/skills/winui-code-review/SKILL.md) | [Microsoft WinUI plugin source](https://github.com/microsoft/winappCli/tree/7486a0844ebff7919b14227e54a71dd3923769cf/plugins/winui/agent-plugin/skills). These two skills are only for WinUI 3, not for plain Win32. The complete plugin, its CLI, and packaging workflow are not installed. |
 
 The snapshots include their bundled references and upstream licenses. Update a skill and its references together, record the new source revision here, and keep Vehicoule-specific guidance in the project docs rather than editing upstream copies.
