@@ -7,7 +7,7 @@ use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeSnapshot, LibrarySnapshot, MediaId, MediaItem, MediaKind,
     PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot,
-    QueueEntry, QueueSnapshot, RepeatMode, UnifiedSearchResults, Universe,
+    QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode, UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -853,6 +853,7 @@ impl From<QueueSnapshot> for FfiQueueSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPlayheadSnapshot {
+    pub load_id: u64,
     pub position_ms: u64,
     pub buffered_ms: u64,
     pub duration_ms: Option<u64>,
@@ -863,6 +864,7 @@ pub struct FfiPlayheadSnapshot {
 impl From<PlayheadSnapshot> for FfiPlayheadSnapshot {
     fn from(p: PlayheadSnapshot) -> Self {
         Self {
+            load_id: p.load_id,
             position_ms: p.position_ms,
             buffered_ms: p.buffered_ms,
             duration_ms: p.duration_ms,
@@ -875,6 +877,7 @@ impl From<PlayheadSnapshot> for FfiPlayheadSnapshot {
 impl From<FfiPlayheadSnapshot> for PlayheadSnapshot {
     fn from(p: FfiPlayheadSnapshot) -> Self {
         Self {
+            load_id: p.load_id,
             position_ms: p.position_ms,
             buffered_ms: p.buffered_ms,
             duration_ms: p.duration_ms,
@@ -953,11 +956,39 @@ impl FfiLyricMatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRemoteSearchHit {
+    pub plugin_id: String,
+    pub provider_id: String,
+    pub item: FfiMediaItem,
+}
+
+impl From<RemoteSearchHit> for FfiRemoteSearchHit {
+    fn from(hit: RemoteSearchHit) -> Self {
+        Self {
+            plugin_id: hit.plugin_id,
+            provider_id: hit.provider_id,
+            item: hit.item.into(),
+        }
+    }
+}
+
+impl From<FfiRemoteSearchHit> for RemoteSearchHit {
+    fn from(hit: FfiRemoteSearchHit) -> Self {
+        Self {
+            plugin_id: hit.plugin_id,
+            provider_id: hit.provider_id,
+            item: hit.item.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiUnifiedSearchResults {
     pub query: String,
     pub local_items: Vec<FfiMediaItem>,
-    pub remote_items: Vec<FfiMediaItem>,
+    pub remote_items: Vec<FfiRemoteSearchHit>,
     pub lyric_matches: Vec<FfiLyricMatch>,
+    pub failed_providers: Vec<String>,
 }
 
 impl From<UnifiedSearchResults> for FfiUnifiedSearchResults {
@@ -966,6 +997,7 @@ impl From<UnifiedSearchResults> for FfiUnifiedSearchResults {
             query: r.query,
             local_items: r.local_items.into_iter().map(Into::into).collect(),
             remote_items: r.remote_items.into_iter().map(Into::into).collect(),
+            failed_providers: r.failed_providers,
             lyric_matches: r
                 .lyric_matches
                 .into_iter()

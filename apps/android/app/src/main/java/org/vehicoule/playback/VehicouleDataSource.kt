@@ -204,18 +204,25 @@ class VehicouleDataSource(
     companion object {
         const val DEFAULT_TIMEOUT_MS: Long = 15_000L
 
-        fun openerForPlugin(
-            host: VehicouleHostInterface,
-            pluginId: String,
-            resolveRemoteUrl: (Uri) -> String,
-        ): EgressStreamOpener = EgressStreamOpener { uri, offset, expectedIdentity, timeoutMs ->
-            host.openPluginStream(
-                pluginId = pluginId,
-                url = resolveRemoteUrl(uri),
-                offset = offset.toULong(),
-                expectedIdentity = expectedIdentity,
-                timeoutMs = timeoutMs.toULong(),
-            )
-        }
+        fun playbackUri(token: String): Uri =
+            Uri.Builder().scheme("vehicoule").authority("playback").appendPath(token).build()
+
+        fun openerForPlayback(host: VehicouleHostInterface): EgressStreamOpener =
+            EgressStreamOpener { uri, offset, expectedIdentity, timeoutMs ->
+                val token = uri.pathSegments.singleOrNull()
+                if (
+                    uri.scheme != "vehicoule" ||
+                        uri.authority != "playback" ||
+                        token.isNullOrEmpty()
+                ) {
+                    throw IOException("Expected an opaque Vehicoule playback URI")
+                }
+                host.openPlaybackStream(
+                    streamToken = token,
+                    offset = offset.toULong(),
+                    expectedIdentity = expectedIdentity,
+                    timeoutMs = timeoutMs.toULong(),
+                )
+            }
     }
 }

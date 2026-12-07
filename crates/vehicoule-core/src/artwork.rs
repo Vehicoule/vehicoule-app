@@ -125,14 +125,18 @@ impl ArtworkCache {
     /// Returns cached artwork immediately on hit, or fetches it strictly via `egress` on miss.
     pub async fn get_or_fetch(
         &self,
+        plugin_id: &str,
         url: &str,
         egress: &EgressClient,
         grant: &GrantToken,
         cancel: &CallCancel,
     ) -> Result<CachedArtwork, CoreError> {
-        let key = url_cache_key(url);
+        egress.check_url(url)?;
+        check_artwork_request(grant, cancel)?;
+        let key = url_cache_key(&format!("plugin:{plugin_id}\0{url}"));
 
         if let Some(hit) = self.touch_hit(&key) {
+            check_artwork_request(grant, cancel)?;
             return Ok(hit);
         }
 
@@ -171,6 +175,7 @@ impl ArtworkCache {
         .await
         .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
 
+        check_artwork_request(grant, cancel)?;
         self.commit_staged_artwork(key, bytes_len, staged)
     }
 
@@ -194,8 +199,7 @@ impl ArtworkCache {
         self.commit_staged_artwork(key, bytes_len, staged)
     }
 
-    /// Atomically publishes staged image + accent sidecar files and updates/evicts LRU state
-    /// under a single `self.state` lock so concurrent writes and evictions cannot interleave.
+    /// Publishes an image atomically. Clear any old derived accent before replacing its image.
     fn commit_staged_artwork(
         &self,
         key: String,
@@ -209,15 +213,13 @@ impl ArtworkCache {
         let final_path = self.cache_dir.join(&key);
         let sidecar_path = accent_sidecar_path(&final_path);
 
-        if let Err(err) = std::fs::rename(&staged.image_tmp, &final_path) {
-            let _ = std::fs::remove_file(&staged.image_tmp);
-            let _ = std::fs::remove_file(&staged.sidecar_tmp);
+        if let Err(err) = std::fs::remove_file(&sidecar_path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
             return Err(err.into());
         }
-        if let Err(err) = std::fs::rename(&staged.sidecar_tmp, &sidecar_path) {
-            let _ = std::fs::remove_file(&staged.sidecar_tmp);
-            return Err(err.into());
-        }
+        std::fs::rename(&staged.image_tmp, &final_path)?;
+        let _ = std::fs::rename(&staged.sidecar_tmp, &sidecar_path);
 
         st.seq += 1;
         let seq = st.seq;
@@ -290,6 +292,22 @@ struct StagedArtwork {
     accent: AccentSeed,
 }
 
+impl Drop for StagedArtwork {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.image_tmp);
+        let _ = std::fs::remove_file(&self.sidecar_tmp);
+    }
+}
+
+fn check_artwork_request(grant: &GrantToken, cancel: &CallCancel) -> Result<(), EgressError> {
+    if grant.is_revoked() {
+        return Err(EgressError::Revoked);
+    }
+    if cancel.is_cancelled() {
+        return Err(EgressError::Cancelled);
+    }
+    Ok(())
+}
 fn evict_if_needed_locked(st: &mut LruState, max_bytes: u64, keep_key: Option<&str>) {
     while st.total_bytes > max_bytes && !st.entries.is_empty() {
         let Some(oldest_key) = st
@@ -424,7 +442,13 @@ mod tests {
 
         let url1 = serve_bytes_once(png1.clone()).await;
         let first = cache
-            .get_or_fetch(&url1, &egress, &grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url1,
+                &egress,
+                &grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap();
         assert!(!first.accent.is_fallback);
@@ -432,7 +456,13 @@ mod tests {
 
         // Second call hits disk cache (server already closed after 1 request).
         let cached = cache
-            .get_or_fetch(&url1, &egress, &grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url1,
+                &egress,
+                &grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap();
         assert_eq!(cached.path, first.path);
@@ -441,7 +471,13 @@ mod tests {
         // Corrupt HTTP 200 body must be rejected and not cached.
         let bad_url = serve_bytes_once(b"<html>not an image</html>".to_vec()).await;
         let bad_err = cache
-            .get_or_fetch(&bad_url, &egress, &grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &bad_url,
+                &egress,
+                &grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(bad_err, CoreError::InvalidInput(_)));
@@ -449,7 +485,13 @@ mod tests {
         // Fetching a second image exceeding `cap` evicts the first entry.
         let url2 = serve_bytes_once(png2).await;
         let second = cache
-            .get_or_fetch(&url2, &egress, &grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url2,
+                &egress,
+                &grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap();
         assert!(second.path.exists());
@@ -458,6 +500,7 @@ mod tests {
         // Disallowed non-loopback host is rejected by egress policy.
         let denied = cache
             .get_or_fetch(
+                "org.vehicoule.test",
                 "https://unlisted.example.org/cover.png",
                 &egress,
                 &grant,
@@ -485,7 +528,13 @@ mod tests {
         let oversized = vec![0x89u8; 512];
         let url = serve_bytes_once(oversized).await;
         let err = cache
-            .get_or_fetch(&url, &egress, &grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url,
+                &egress,
+                &grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(
@@ -508,7 +557,13 @@ mod tests {
         revoked_grant.retire();
         let url1 = serve_bytes_once(png_bytes([180, 60, 80])).await;
         let err1 = cache
-            .get_or_fetch(&url1, &egress, &revoked_grant, &CallCancel::new())
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url1,
+                &egress,
+                &revoked_grant,
+                &CallCancel::new(),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err1, CoreError::Egress(EgressError::Revoked)));
@@ -518,7 +573,13 @@ mod tests {
         cancelled.cancel();
         let url2 = serve_bytes_once(png_bytes([60, 180, 80])).await;
         let err2 = cache
-            .get_or_fetch(&url2, &egress, &active_grant, &cancelled)
+            .get_or_fetch(
+                "org.vehicoule.test",
+                &url2,
+                &egress,
+                &active_grant,
+                &cancelled,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err2, CoreError::Egress(EgressError::Cancelled)));

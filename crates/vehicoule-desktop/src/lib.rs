@@ -344,7 +344,9 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
-        self.tokio.block_on(self.playback.shutdown());
+        if let Err(error) = self.tokio.block_on(self.playback.shutdown()) {
+            eprintln!("Could not finish saving playback on shutdown: {error}");
+        }
     }
 }
 

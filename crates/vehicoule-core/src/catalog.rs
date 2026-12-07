@@ -18,15 +18,24 @@ use vehicoule_egress::{CallCancel, EgressError};
 use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::gateway::{ProviderDescriptor, ProviderGateway};
-use crate::model::{MediaId, MediaItem, MediaKind, Universe};
+use crate::model::{MediaId, MediaItem, MediaKind, RefRole, Universe};
+
+/// A provider result that becomes a library entry only when explicitly selected.
+#[derive(Debug, Clone)]
+pub struct RemoteSearchHit {
+    pub plugin_id: String,
+    pub provider_id: String,
+    pub item: MediaItem,
+}
 
 /// Combined results from local FTS5 and active remote search / lyrics-search plugins.
 #[derive(Debug, Clone)]
 pub struct UnifiedSearchResults {
     pub query: String,
     pub local_items: Vec<MediaItem>,
-    pub remote_items: Vec<MediaItem>,
+    pub remote_items: Vec<RemoteSearchHit>,
     pub lyric_matches: Vec<(String, TrackCandidate)>,
+    pub failed_providers: Vec<String>,
 }
 
 /// High-level catalog & search facade backed by [`LibraryStore`] and [`ProviderGateway`].
@@ -52,11 +61,13 @@ impl CatalogService {
         cancel: CallCancel,
     ) -> Result<UnifiedSearchResults, CoreError> {
         let local_items = self.store.search_fts(query, Some(universe), limit)?;
+        let local_ids: HashSet<_> = local_items.iter().map(|item| &item.id).collect();
         let providers = self.gateway.active_providers();
         let now_ms = now_epoch_ms();
 
         let mut remote_items = Vec::new();
-        let mut seen_ids = HashSet::new();
+        let mut seen_refs = HashSet::new();
+        let mut failed_providers = Vec::new();
         for provider in providers
             .iter()
             .filter(|p| p.supports_universe(universe) && p.has_capability("search"))
@@ -77,24 +88,32 @@ impl CatalogService {
                 .await
             {
                 Ok(output) => {
-                    let direct_playback = provider.has_capability("resolve-stream");
                     for item in &output.items {
-                        let ingested = self.ingest_search_item(
-                            &provider.id,
-                            universe,
-                            direct_playback,
-                            item,
-                            now_ms,
-                        )?;
-                        if seen_ids.insert(ingested.id.clone()) {
-                            remote_items.push(ingested);
+                        if !seen_refs.insert((provider.id.clone(), item.provider_id.clone())) {
+                            continue;
                         }
+                        if self
+                            .store
+                            .find_by_provider_ref(
+                                &provider.id,
+                                RefRole::Catalog,
+                                &item.provider_id,
+                            )?
+                            .is_some_and(|existing| local_ids.contains(&existing.id))
+                        {
+                            continue;
+                        }
+                        remote_items.push(RemoteSearchHit {
+                            plugin_id: provider.id.clone(),
+                            provider_id: item.provider_id.clone(),
+                            item: search_media_item(&provider.id, universe, item, now_ms),
+                        });
                     }
                 }
                 Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
                     return Err(err);
                 }
-                Err(_) => {}
+                Err(_) => failed_providers.push(provider.id.clone()),
             }
         }
 
@@ -124,16 +143,23 @@ impl CatalogService {
                     Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
                         return Err(err);
                     }
+                    Err(_) if !failed_providers.contains(&provider.id) => {
+                        failed_providers.push(provider.id.clone());
+                    }
                     Err(_) => {}
                 }
             }
         }
 
+        if cancel.is_cancelled() {
+            return Err(EgressError::Cancelled.into());
+        }
         Ok(UnifiedSearchResults {
             query: query.to_string(),
             local_items,
             remote_items,
             lyric_matches,
+            failed_providers,
         })
     }
 
@@ -320,54 +346,36 @@ impl CatalogService {
         )
     }
 
-    /// Atomically ingests a [`SearchItem`] into SQLite with the same zero-matching rule for
-    /// playable tracks.
-    pub fn ingest_search_item(
-        &self,
-        plugin_id: &str,
-        universe: Universe,
-        supports_resolve_stream: bool,
-        search_item: &SearchItem,
-        now_ms: i64,
-    ) -> Result<MediaItem, CoreError> {
-        let kind = MediaKind::parse(&search_item.kind).unwrap_or(MediaKind::Track);
-        let explicit = search_item
-            .edition_hints
-            .as_ref()
-            .and_then(|h| h.explicit)
-            .unwrap_or(false);
-
-        let item = MediaItem {
-            id: MediaId::new(),
-            universe,
-            kind,
-            title: search_item.title.clone(),
-            subtitle: None,
-            artists: search_item.artists.clone(),
-            album: search_item.album.clone(),
-            album_id: None,
-            track_number: None,
-            disc_number: None,
-            duration_ms: search_item.duration_ms,
-            isrc: search_item.isrc.clone(),
-            artwork_plugin_id: search_item
-                .artwork_url
-                .as_ref()
-                .map(|_| plugin_id.to_string()),
-            artwork_url: search_item.artwork_url.clone(),
-            explicit,
-            liked: false,
-            liked_at_ms: None,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        };
-        let attach_playback = supports_resolve_stream
+    /// Materializes a selected discovery with the active provider's current capabilities.
+    pub fn save_search_hit(&self, hit: RemoteSearchHit) -> Result<MediaItem, CoreError> {
+        let RemoteSearchHit {
+            plugin_id,
+            provider_id,
+            mut item,
+        } = hit;
+        let provider = self
+            .gateway
+            .active_providers()
+            .into_iter()
+            .find(|provider| {
+                provider.id == plugin_id
+                    && provider.supports_universe(item.universe)
+                    && provider.has_capability("search")
+            })
+            .ok_or(CoreError::NoActiveProvider)?;
+        let attach_playback = provider.has_capability("resolve-stream")
             && matches!(
-                kind,
+                item.kind,
                 MediaKind::Track | MediaKind::Movie | MediaKind::Episode
             );
+        item.id = MediaId::new();
+        item.liked = false;
+        item.liked_at_ms = None;
+        item.artwork_plugin_id = item.artwork_url.as_ref().map(|_| plugin_id.clone());
+        item.created_at_ms = now_epoch_ms();
+        item.updated_at_ms = item.created_at_ms;
         self.store
-            .ingest_provider_item(plugin_id, &search_item.provider_id, attach_playback, item)
+            .ingest_provider_item(&plugin_id, &provider_id, attach_playback, item)
     }
 
     fn resolve_catalog_provider(
@@ -386,6 +394,45 @@ impl CatalogService {
             .into_iter()
             .find(|p| p.supports_universe(universe) && p.has_capability("catalog"))
             .ok_or(CoreError::NoActiveProvider)
+    }
+}
+
+fn search_media_item(
+    plugin_id: &str,
+    universe: Universe,
+    search_item: &SearchItem,
+    now_ms: i64,
+) -> MediaItem {
+    let kind = MediaKind::parse(&search_item.kind).unwrap_or(MediaKind::Track);
+    let explicit = search_item
+        .edition_hints
+        .as_ref()
+        .and_then(|h| h.explicit)
+        .unwrap_or(false);
+
+    MediaItem {
+        id: MediaId::new(),
+        universe,
+        kind,
+        title: search_item.title.clone(),
+        subtitle: None,
+        artists: search_item.artists.clone(),
+        album: search_item.album.clone(),
+        album_id: None,
+        track_number: None,
+        disc_number: None,
+        duration_ms: search_item.duration_ms,
+        isrc: search_item.isrc.clone(),
+        artwork_plugin_id: search_item
+            .artwork_url
+            .as_ref()
+            .map(|_| plugin_id.to_string()),
+        artwork_url: search_item.artwork_url.clone(),
+        explicit,
+        liked: false,
+        liked_at_ms: None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
     }
 }
 
@@ -732,6 +779,28 @@ mod tests {
         assert_eq!(res.remote_items.len(), 1);
         assert_eq!(res.lyric_matches.len(), 1);
         assert_eq!(res.lyric_matches[0].0, "org.vehicoule.lrclib");
+
+        let repeated = catalog
+            .search_unified("Bohemian", Universe::Music, 10, false, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(repeated.local_items.len(), 1);
+        assert_eq!(repeated.remote_items.len(), 1);
+
+        let saved = catalog
+            .save_search_hit(repeated.remote_items.into_iter().next().unwrap())
+            .unwrap();
+        let after_save = catalog
+            .search_unified("Bohemian", Universe::Music, 10, false, CallCancel::new())
+            .await
+            .unwrap();
+        assert!(
+            after_save
+                .local_items
+                .iter()
+                .any(|item| item.id == saved.id)
+        );
+        assert!(after_save.remote_items.is_empty());
     }
 
     #[tokio::test]
@@ -802,7 +871,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.remote_items.len(), 1);
-        assert_eq!(res.remote_items[0].title, "Bohemian Rhapsody");
+        assert_eq!(res.remote_items[0].item.title, "Bohemian Rhapsody");
+        assert_eq!(res.failed_providers, ["org.vehicoule.broken"]);
     }
 
     #[tokio::test]
@@ -875,7 +945,13 @@ mod tests {
             let si = search_item.clone();
             handles.push(thread::spawn(move || {
                 let store = LibraryStore::open(&path).expect("worker open wal store");
-                let gateway = Arc::new(StubGateway::with_providers(vec![]));
+                let gateway = Arc::new(StubGateway::with_providers(vec![ProviderDescriptor {
+                    id: "org.vehicoule.ytm".into(),
+                    name: "YTM".into(),
+                    version: "0.4.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into(), "resolve-stream".into()],
+                }]));
                 let catalog = CatalogService::new(store, gateway);
                 bar.wait();
                 if i % 2 == 0 {
@@ -891,13 +967,16 @@ mod tests {
                         .id
                 } else {
                     catalog
-                        .ingest_search_item(
-                            "org.vehicoule.ytm",
-                            Universe::Music,
-                            true,
-                            &si,
-                            1_000 + i as i64,
-                        )
+                        .save_search_hit(RemoteSearchHit {
+                            plugin_id: "org.vehicoule.ytm".into(),
+                            provider_id: si.provider_id.clone(),
+                            item: search_media_item(
+                                "org.vehicoule.ytm",
+                                Universe::Music,
+                                &si,
+                                1_000 + i as i64,
+                            ),
+                        })
                         .expect("ingest search item")
                         .id
                 }
