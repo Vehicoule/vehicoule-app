@@ -169,7 +169,13 @@ pub fn preflight(
                     let table =
                         table.map_err(|e| HostError::Preflight(format!("bad table: {e}")))?;
                     table_count += 1;
-                    if table_count > 1 || table.ty.initial > limits.max_table_elements {
+                    if table_count > 1
+                        || table.ty.initial > limits.max_table_elements
+                        || table
+                            .ty
+                            .maximum
+                            .is_some_and(|max| max > limits.max_table_elements)
+                    {
                         return Err(HostError::Preflight("table exceeds preflight cap".into()));
                     }
                 }

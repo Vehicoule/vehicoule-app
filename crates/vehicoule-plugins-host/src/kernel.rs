@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, GrantToken, Method};
-use wasmi::{Caller, Config, Engine, Linker, Module, Store, TypedFunc};
+use wasmi::{
+    Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 use crate::HostError;
 use crate::preflight::Limits;
@@ -64,6 +66,7 @@ impl HttpTransport for EgressTransport {
 
 struct ExtismState {
     limits: Limits,
+    store_limits: StoreLimits,
     input: Vec<u8>,
     output_offset: u64,
     output_len: u64,
@@ -86,8 +89,15 @@ struct ExtismState {
 
 impl ExtismState {
     fn new(limits: Limits, transport: Arc<dyn HttpTransport>) -> Self {
+        const WASM_PAGE_BYTES: u64 = 64 * 1024;
+        let memory_bytes = limits.max_memory_pages.saturating_mul(WASM_PAGE_BYTES);
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(usize::try_from(memory_bytes).unwrap_or(usize::MAX))
+            .table_elements(usize::try_from(limits.max_table_elements).unwrap_or(usize::MAX))
+            .build();
         Self {
             limits,
+            store_limits,
             input: Vec::new(),
             output_offset: 0,
             output_len: 0,
@@ -126,13 +136,13 @@ impl ExtismState {
         self.budget_trapped = false;
     }
 
-    fn alloc(&mut self, len: usize) -> Result<u64, wasmi::Error> {
-        let next_total = self.total_alloc_bytes.saturating_add(len);
-        if next_total > self.limits.max_alloc_bytes {
+    fn alloc(&mut self, len: u64) -> Result<u64, wasmi::Error> {
+        let remaining = self.limits.max_alloc_bytes - self.total_alloc_bytes;
+        let Some(len) = usize::try_from(len).ok().filter(|len| *len <= remaining) else {
             self.budget_trapped = true;
             return Err(wasmi::Error::new("extism alloc cap exceeded"));
-        }
-        self.total_alloc_bytes = next_total;
+        };
+        self.total_alloc_bytes += len;
         let base = self.next_offset;
         self.next_offset = base + (len as u64).max(1);
         self.last_idx = self.blocks.len();
@@ -152,6 +162,18 @@ impl ExtismState {
         self.last_idx = self.blocks.len();
         self.blocks.push((base, bytes));
         Ok(base)
+    }
+
+    fn input_bytes<const N: usize>(&self, offset: u64) -> Option<[u8; N]> {
+        let offset = usize::try_from(offset).ok()?;
+        self.input.get(offset..)?.first_chunk().copied()
+    }
+
+    fn output_bytes(&mut self) -> Vec<u8> {
+        let len = usize::try_from(self.output_len).unwrap_or(usize::MAX);
+        self.get_block(self.output_offset)
+            .map(|block| block[..len.min(block.len())].to_vec())
+            .unwrap_or_default()
     }
 
     fn find_block_idx(&mut self, addr: u64) -> Option<usize> {
@@ -287,7 +309,7 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
 
     linker
         .func_wrap(m, "alloc", |mut c: Caller<'_, ExtismState>, len: u64| {
-            c.data_mut().alloc(len as usize)
+            c.data_mut().alloc(len)
         })
         .unwrap();
     linker
@@ -391,7 +413,12 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u8",
             |c: Caller<'_, ExtismState>, off: u64| -> u32 {
-                c.data().input.get(off as usize).copied().unwrap_or(0) as u32
+                u32::from(
+                    c.data()
+                        .input_bytes(off)
+                        .map(u8::from_le_bytes)
+                        .unwrap_or(0),
+                )
             },
         )
         .unwrap();
@@ -400,11 +427,8 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u64",
             |c: Caller<'_, ExtismState>, off: u64| -> u64 {
-                let i = off as usize;
                 c.data()
-                    .input
-                    .get(i..i + 8)
-                    .and_then(|s| s.try_into().ok())
+                    .input_bytes(off)
                     .map(u64::from_le_bytes)
                     .unwrap_or(0)
             },
@@ -538,6 +562,7 @@ impl PluginInstance {
     ) -> Result<Self, HostError> {
         let linker = build_linker(engine);
         let mut store = Store::new(engine, ExtismState::new(limits, Arc::new(DenyAllTransport)));
+        store.limiter(|state| &mut state.store_limits);
         store
             .set_fuel(limits.default_fuel)
             .map_err(|e| HostError::Trap(format!("fuel init failed: {e}")))?;
@@ -570,16 +595,7 @@ impl PluginInstance {
             .reset_call(input_json.to_vec(), deadline, transport);
 
         match self.invoke_fn.call(&mut self.store, ()) {
-            Ok(0) => {
-                let st = self.store.data_mut();
-                let off = st.output_offset;
-                let len = st.output_len as usize;
-                let bytes = st
-                    .get_block(off)
-                    .map(|b| b[..len.min(b.len())].to_vec())
-                    .unwrap_or_default();
-                Ok(bytes)
-            }
+            Ok(0) => Ok(self.store.data_mut().output_bytes()),
             Ok(code) => Err(HostError::Trap(format!(
                 "non-zero Extism exit code: {code}"
             ))),
@@ -596,5 +612,89 @@ impl PluginInstance {
                 Err(HostError::Trap(err.to_string()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasmi::{Memory, MemoryType, Ref, RefType, Table, TableType};
+
+    use super::*;
+    use crate::preflight;
+
+    #[test]
+    fn plugin_store_enforces_memory_and_table_caps() {
+        // (module (table 1 2 funcref) (memory 1)
+        //   (func (export "vehicoule_invoke") (result i32) i32.const 0))
+        let wasm = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\
+            \x04\x05\x01\x70\x01\x01\x02\x05\x03\x01\0\x01\
+            \x07\x14\x01\x10vehicoule_invoke\0\0\
+            \x0a\x06\x01\x04\0\x41\0\x0b";
+        let limits = Limits {
+            max_memory_pages: 2,
+            max_table_elements: 2,
+            ..Limits::default()
+        };
+        let stricter_table_limit = Limits {
+            max_table_elements: 1,
+            ..limits
+        };
+        assert!(matches!(
+            preflight(wasm, &[], &stricter_table_limit),
+            Err(HostError::Preflight(_))
+        ));
+        preflight(wasm, &[], &limits).unwrap();
+        let engine = new_engine();
+        let module = Module::new(&engine, wasm).unwrap();
+        let no_memory_limits = Limits {
+            max_memory_pages: 0,
+            ..limits
+        };
+        let no_table_limits = Limits {
+            max_table_elements: 0,
+            ..limits
+        };
+        for limits in [no_memory_limits, no_table_limits] {
+            assert!(matches!(
+                PluginInstance::instantiate(&engine, &module, limits),
+                Err(HostError::Trap(_))
+            ));
+        }
+        let mut plugin = PluginInstance::instantiate(&engine, &module, limits).unwrap();
+
+        let memory = Memory::new(&mut plugin.store, MemoryType::new(1, None)).unwrap();
+        assert_eq!(memory.grow(&mut plugin.store, 1).unwrap(), 1);
+        assert!(memory.grow(&mut plugin.store, 1).is_err());
+
+        let null = Ref::null(RefType::Func);
+        let table = Table::new(
+            &mut plugin.store,
+            TableType::new(RefType::Func, 1, None),
+            null,
+        )
+        .unwrap();
+        assert_eq!(table.grow(&mut plugin.store, 1, null).unwrap(), 1);
+        assert!(table.grow(&mut plugin.store, 1, null).is_err());
+    }
+
+    #[test]
+    fn host_io_respects_buffer_bounds() {
+        let limits = Limits {
+            max_alloc_bytes: 8,
+            ..Limits::default()
+        };
+        let mut state = ExtismState::new(limits, Arc::new(DenyAllTransport));
+        state.input = b"12345678".to_vec();
+        assert_eq!(state.input_bytes(0), Some(*b"12345678"));
+        assert_eq!(state.input_bytes(7), Some(*b"8"));
+        assert_eq!(state.input_bytes::<8>(1), None);
+        assert_eq!(state.input_bytes::<1>(u64::MAX), None);
+
+        state.output_offset = state.alloc_bytes(b"result".to_vec()).unwrap();
+        state.output_len = u64::MAX;
+        assert_eq!(state.output_bytes(), b"result");
+        assert!(state.alloc(2).is_ok());
+        assert!(state.alloc(1).is_err());
+        assert!(state.budget_trapped);
     }
 }
