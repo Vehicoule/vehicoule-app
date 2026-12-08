@@ -136,13 +136,13 @@ impl ExtismState {
         self.budget_trapped = false;
     }
 
-    fn alloc(&mut self, len: usize) -> Result<u64, wasmi::Error> {
-        let next_total = self.total_alloc_bytes.saturating_add(len);
-        if next_total > self.limits.max_alloc_bytes {
+    fn alloc(&mut self, len: u64) -> Result<u64, wasmi::Error> {
+        let remaining = self.limits.max_alloc_bytes - self.total_alloc_bytes;
+        let Some(len) = usize::try_from(len).ok().filter(|len| *len <= remaining) else {
             self.budget_trapped = true;
             return Err(wasmi::Error::new("extism alloc cap exceeded"));
-        }
-        self.total_alloc_bytes = next_total;
+        };
+        self.total_alloc_bytes += len;
         let base = self.next_offset;
         self.next_offset = base + (len as u64).max(1);
         self.last_idx = self.blocks.len();
@@ -162,6 +162,18 @@ impl ExtismState {
         self.last_idx = self.blocks.len();
         self.blocks.push((base, bytes));
         Ok(base)
+    }
+
+    fn input_bytes<const N: usize>(&self, offset: u64) -> Option<[u8; N]> {
+        let offset = usize::try_from(offset).ok()?;
+        self.input.get(offset..)?.first_chunk().copied()
+    }
+
+    fn output_bytes(&mut self) -> Vec<u8> {
+        let len = usize::try_from(self.output_len).unwrap_or(usize::MAX);
+        self.get_block(self.output_offset)
+            .map(|block| block[..len.min(block.len())].to_vec())
+            .unwrap_or_default()
     }
 
     fn find_block_idx(&mut self, addr: u64) -> Option<usize> {
@@ -297,8 +309,6 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
 
     linker
         .func_wrap(m, "alloc", |mut c: Caller<'_, ExtismState>, len: u64| {
-            let len =
-                usize::try_from(len).map_err(|_| wasmi::Error::new("extism alloc cap exceeded"))?;
             c.data_mut().alloc(len)
         })
         .unwrap();
@@ -403,11 +413,12 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u8",
             |c: Caller<'_, ExtismState>, off: u64| -> u32 {
-                usize::try_from(off)
-                    .ok()
-                    .and_then(|i| c.data().input.get(i).copied())
-                    .map(u32::from)
-                    .unwrap_or(0)
+                u32::from(
+                    c.data()
+                        .input_bytes(off)
+                        .map(u8::from_le_bytes)
+                        .unwrap_or(0),
+                )
             },
         )
         .unwrap();
@@ -416,10 +427,8 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u64",
             |c: Caller<'_, ExtismState>, off: u64| -> u64 {
-                usize::try_from(off)
-                    .ok()
-                    .and_then(|i| c.data().input.get(i..))
-                    .and_then(|rest| rest.first_chunk().copied())
+                c.data()
+                    .input_bytes(off)
                     .map(u64::from_le_bytes)
                     .unwrap_or(0)
             },
@@ -586,16 +595,7 @@ impl PluginInstance {
             .reset_call(input_json.to_vec(), deadline, transport);
 
         match self.invoke_fn.call(&mut self.store, ()) {
-            Ok(0) => {
-                let st = self.store.data_mut();
-                let off = st.output_offset;
-                let len = usize::try_from(st.output_len).unwrap_or(usize::MAX);
-                let bytes = st
-                    .get_block(off)
-                    .map(|b| b[..len.min(b.len())].to_vec())
-                    .unwrap_or_default();
-                Ok(bytes)
-            }
+            Ok(0) => Ok(self.store.data_mut().output_bytes()),
             Ok(code) => Err(HostError::Trap(format!(
                 "non-zero Extism exit code: {code}"
             ))),
@@ -624,9 +624,11 @@ mod tests {
 
     #[test]
     fn plugin_store_enforces_memory_and_table_caps() {
-        // (module (table 0 2 funcref) (func (export "vehicoule_invoke") (result i32) i32.const 0))
+        // (module (table 1 2 funcref) (memory 1)
+        //   (func (export "vehicoule_invoke") (result i32) i32.const 0))
         let wasm = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\
-            \x04\x05\x01\x70\x01\0\x02\x07\x14\x01\x10vehicoule_invoke\0\0\
+            \x04\x05\x01\x70\x01\x01\x02\x05\x03\x01\0\x01\
+            \x07\x14\x01\x10vehicoule_invoke\0\0\
             \x0a\x06\x01\x04\0\x41\0\x0b";
         let limits = Limits {
             max_memory_pages: 2,
@@ -644,6 +646,20 @@ mod tests {
         preflight(wasm, &[], &limits).unwrap();
         let engine = new_engine();
         let module = Module::new(&engine, wasm).unwrap();
+        let no_memory_limits = Limits {
+            max_memory_pages: 0,
+            ..limits
+        };
+        let no_table_limits = Limits {
+            max_table_elements: 0,
+            ..limits
+        };
+        for limits in [no_memory_limits, no_table_limits] {
+            assert!(matches!(
+                PluginInstance::instantiate(&engine, &module, limits),
+                Err(HostError::Trap(_))
+            ));
+        }
         let mut plugin = PluginInstance::instantiate(&engine, &module, limits).unwrap();
 
         let memory = Memory::new(&mut plugin.store, MemoryType::new(1, None)).unwrap();
@@ -659,5 +675,26 @@ mod tests {
         .unwrap();
         assert_eq!(table.grow(&mut plugin.store, 1, null).unwrap(), 1);
         assert!(table.grow(&mut plugin.store, 1, null).is_err());
+    }
+
+    #[test]
+    fn host_io_respects_buffer_bounds() {
+        let limits = Limits {
+            max_alloc_bytes: 8,
+            ..Limits::default()
+        };
+        let mut state = ExtismState::new(limits, Arc::new(DenyAllTransport));
+        state.input = b"12345678".to_vec();
+        assert_eq!(state.input_bytes(0), Some(*b"12345678"));
+        assert_eq!(state.input_bytes(7), Some(*b"8"));
+        assert_eq!(state.input_bytes::<8>(1), None);
+        assert_eq!(state.input_bytes::<1>(u64::MAX), None);
+
+        state.output_offset = state.alloc_bytes(b"result".to_vec()).unwrap();
+        state.output_len = u64::MAX;
+        assert_eq!(state.output_bytes(), b"result");
+        assert!(state.alloc(2).is_ok());
+        assert!(state.alloc(1).is_err());
+        assert!(state.budget_trapped);
     }
 }
