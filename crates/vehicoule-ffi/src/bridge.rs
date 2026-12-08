@@ -518,6 +518,7 @@ impl FfiPlaybackBackend {
         });
     }
 
+    #[cfg(test)]
     pub fn current_playhead(&self) -> PlayheadSnapshot {
         *self.playhead_tx.borrow()
     }
