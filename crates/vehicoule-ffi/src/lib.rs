@@ -19,19 +19,19 @@ use vehicoule_core::{
 use vehicoule_egress::{CallCancel, EgressError, EgressRangeStream, GrantToken, ResourceIdentity};
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
-pub use bridge::PlatformPlayerBridge;
+pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
 pub use types::{
     FfiAccentSeed, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
     FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch,
-    FfiMediaItem, FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource,
-    FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry,
-    FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiUnifiedSearchResults, FfiUniverse,
-    PluginSummary, StreamIdentity,
+    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress,
+    FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot,
+    FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind,
+    FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
 };
 
-use bridge::FfiPlaybackBackend;
+use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
 
 const CATALOG_TRUST_ANCHOR: &str = include_str!(concat!(
@@ -160,6 +160,7 @@ pub struct VehicouleHost {
     catalog: CatalogService,
     active_search: Mutex<Option<CallCancel>>,
     snapshots: SnapshotHub,
+    observer_relay: SnapshotObserverRelay,
     backend: Arc<FfiPlaybackBackend>,
     coordinator: PlaybackCoordinator,
     artwork: ArtworkCache,
@@ -190,6 +191,7 @@ impl VehicouleHost {
         ));
         let catalog = CatalogService::new(store.clone(), gateway.clone());
         let snapshots = SnapshotHub::new();
+        let observer_relay = SnapshotObserverRelay::new();
         let backend = Arc::new(FfiPlaybackBackend::new());
         let artwork = ArtworkCache::new(artwork_dir, DEFAULT_ARTWORK_CACHE_BYTES)?;
         let downloads = DownloadManager::new(store.clone(), downloads_dir)?;
@@ -218,6 +220,7 @@ impl VehicouleHost {
             catalog,
             active_search: Mutex::new(None),
             snapshots,
+            observer_relay,
             backend,
             coordinator,
             artwork,
@@ -273,6 +276,8 @@ impl VehicouleHost {
 
 impl Drop for VehicouleHost {
     fn drop(&mut self) {
+        self.observer_relay.detach();
+        self.snapshots.cancel_home_refresh();
         if let Err(error) = self.tokio.block_on(self.coordinator.shutdown()) {
             eprintln!("Could not finish saving playback on shutdown: {error}");
         }
@@ -478,6 +483,21 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn delete_collection(&self, collection_id: String) -> Result<bool, FfiError> {
+        Ok(self.store.delete_collection(&collection_id)?)
+    }
+
+    pub fn rename_collection(
+        &self,
+        collection_id: String,
+        title: String,
+        now_ms: i64,
+    ) -> Result<bool, FfiError> {
+        Ok(self
+            .store
+            .rename_collection(&collection_id, &title, now_ms)?)
+    }
+
     pub fn add_to_collection(
         &self,
         collection_id: String,
@@ -489,9 +509,35 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn remove_from_collection(
+        &self,
+        collection_id: String,
+        position: i64,
+        now_ms: i64,
+    ) -> Result<bool, FfiError> {
+        Ok(self
+            .store
+            .remove_from_collection(&collection_id, position, now_ms)?)
+    }
+
     pub fn collection_items(&self, collection_id: String) -> Result<Vec<FfiMediaItem>, FfiError> {
         let items = self.store.collection_items(&collection_id)?;
         Ok(items.into_iter().map(Into::into).collect())
+    }
+
+    pub fn top_played(
+        &self,
+        universe: FfiUniverse,
+        limit: u32,
+    ) -> Result<Vec<FfiTopPlayedEntry>, FfiError> {
+        let entries = self.store.top_played(universe.into(), limit as usize)?;
+        Ok(entries
+            .into_iter()
+            .map(|(item, play_count)| FfiTopPlayedEntry {
+                item: item.into(),
+                play_count,
+            })
+            .collect())
     }
 
     pub fn export_backup_json(&self, now_ms: i64) -> Result<String, FfiError> {
@@ -640,22 +686,56 @@ impl VehicouleHost {
         })
     }
 
+    pub fn fetch_lyrics(
+        &self,
+        media_id: String,
+        plugin_id: Option<String>,
+    ) -> Result<FfiLyrics, FfiError> {
+        let item = self
+            .store
+            .get_media_item(&MediaId(media_id.clone()))?
+            .ok_or(FfiError::NotFound { detail: media_id })?;
+        let pair = self.tokio.block_on(self.catalog.lyrics_for_item(
+            &item,
+            plugin_id.as_deref(),
+            CallCancel::new(),
+        ))?;
+        Ok(FfiLyrics::from_pair(pair))
+    }
+
     // -------------------------------------------------------------------------
     // Scoped snapshots & decoupled playhead
     // -------------------------------------------------------------------------
 
+    /// Attaches a reactive observer receiving scoped snapshot change notifications off-Tokio.
+    pub fn attach_snapshot_observer(&self, observer: Box<dyn SnapshotObserver>) {
+        self.observer_relay
+            .attach(&self.snapshots, self.tokio.handle(), observer);
+    }
+
+    /// Detaches any active reactive snapshot observer.
+    pub fn detach_snapshot_observer(&self) {
+        self.observer_relay.detach();
+    }
+
+    /// Rebuilds and publishes `HomeSnapshot` combining local SQLite sections with shelves
+    /// collected concurrently from active `catalog` plugins for `universe`.
     pub fn refresh_home(
         &self,
         universe: FfiUniverse,
-        catalog_shelves: Vec<FfiHomeCatalogShelf>,
+        locale: Option<String>,
     ) -> Result<FfiHomeSnapshot, FfiError> {
-        let shelves = catalog_shelves.into_iter().map(Into::into).collect();
-        let snap = self.tokio.block_on(self.snapshots.refresh_home(
-            &self.store,
+        let snap = self.tokio.block_on(self.catalog.refresh_home(
+            &self.snapshots,
             universe.into(),
-            shelves,
+            locale,
+            CallCancel::new(),
         ))?;
         Ok(snap.into())
+    }
+
+    pub fn cancel_home_refresh(&self) {
+        self.snapshots.cancel_home_refresh();
     }
 
     pub fn refresh_library(&self, universe: FfiUniverse) -> Result<FfiLibrarySnapshot, FfiError> {
@@ -1097,7 +1177,7 @@ mod tests {
             assert_eq!(lib_snap.liked_items.len(), 1);
             assert_eq!(lib_snap.version, 1);
 
-            let home_snap = host.refresh_home(FfiUniverse::Music, vec![]).unwrap();
+            let home_snap = host.refresh_home(FfiUniverse::Music, None).unwrap();
             assert!(home_snap.random_pick.is_some());
             assert_eq!(home_snap.version, 1);
 
@@ -1415,5 +1495,175 @@ mod tests {
         );
 
         host.detach_player_bridge();
+    }
+
+    #[test]
+    fn backend_stream_token_registry_evicts_lru_without_wiping_active_tokens() {
+        use vehicoule_core::{PlaybackBackend, PlaybackSource};
+        use vehicoule_egress::{EgressClient, HostAllowlist};
+
+        let host = VehicouleHost::new().expect("host init");
+        let (token_tx, token_rx) = mpsc::channel();
+        struct CaptureBridge(Mutex<mpsc::Sender<String>>);
+        impl PlatformPlayerBridge for CaptureBridge {
+            fn on_load(
+                &self,
+                _load_id: u64,
+                source: FfiPlaybackSource,
+                _start_paused: bool,
+                _start_position_ms: u64,
+            ) {
+                if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
+                    let _ = self.0.lock().unwrap().send(stream_token);
+                }
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _position_ms: u64) {}
+            fn on_set_volume(&self, _volume: f32) {}
+        }
+        host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
+
+        let egress = EgressClient::new(HostAllowlist::parse(&["example.com"]).unwrap()).unwrap();
+        let grant = GrantToken::new();
+
+        let mut tokens = Vec::new();
+        for i in 1..=40u64 {
+            host.backend
+                .load(
+                    i,
+                    PlaybackSource::RemoteStream {
+                        plugin_id: "org.vehicoule.test".into(),
+                        url: format!("https://example.com/track-{i}.opus"),
+                        egress: egress.clone(),
+                        grant: grant.clone(),
+                        mime: "audio/webm".into(),
+                        content_length: None,
+                    },
+                    false,
+                    0,
+                )
+                .unwrap();
+            let tok = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            tokens.push(tok);
+            // Touch token 0 right before the cap boundary so LRU keeps it alive!
+            if i == 31 {
+                assert!(host.backend.resolve_stream_token(&tokens[0]).is_some());
+            }
+        }
+
+        // Token 0 was refreshed via resolve_stream_token, so it MUST still be live!
+        assert!(
+            host.backend.resolve_stream_token(&tokens[0]).is_some(),
+            "actively accessed token must survive bounded LRU eviction"
+        );
+        // The most recent 31 tokens (indices 9..40) must remain live — never wiped by map.clear().
+        for (idx, tok) in tokens.iter().enumerate().skip(9) {
+            assert!(
+                host.backend.resolve_stream_token(tok).is_some(),
+                "recent token {idx} must remain registered"
+            );
+        }
+        // Unaccessed oldest tokens (indices 1..9) must have been evicted to stay within the 32 cap.
+        for (idx, tok) in tokens.iter().enumerate().take(9).skip(1) {
+            assert!(
+                host.backend.resolve_stream_token(tok).is_none(),
+                "stale unaccessed token {idx} should have been evicted"
+            );
+        }
+
+        host.detach_player_bridge();
+    }
+
+    #[test]
+    fn snapshot_observer_delivers_scoped_updates_off_tokio_and_supports_collections_and_top_played()
+    {
+        let host = VehicouleHost::new().expect("host init");
+        let (tx, rx) = mpsc::channel();
+
+        struct RecordingObserver {
+            tx: Mutex<mpsc::Sender<(FfiSnapshotKind, u64)>>,
+            host: Arc<VehicouleHost>,
+        }
+        impl SnapshotObserver for RecordingObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                // Re-entering host methods from inside observer callback must not panic Tokio.
+                let _ = self.host.player_snapshot();
+                let _ = self.tx.lock().unwrap().send((kind, version));
+            }
+        }
+
+        host.attach_snapshot_observer(Box::new(RecordingObserver {
+            tx: Mutex::new(tx),
+            host: Arc::clone(&host),
+        }));
+
+        // Exercise collection rename/remove/delete + refresh_library + refresh_home notifications.
+        let track = sample_ffi_item("track-obs", "Observer Song");
+        host.upsert_media_item(track.clone()).unwrap();
+        host.upsert_collection(FfiCollection {
+            id: "col-obs".into(),
+            universe: FfiUniverse::Music,
+            kind: FfiCollectionKind::Playlist,
+            title: "Before".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        })
+        .unwrap();
+        host.add_to_collection("col-obs".into(), track.id.clone(), 110)
+            .unwrap();
+        assert!(
+            host.rename_collection("col-obs".into(), "After".into(), 120)
+                .unwrap()
+        );
+        assert!(
+            host.remove_from_collection("col-obs".into(), 0, 130)
+                .unwrap()
+        );
+        assert!(host.collection_items("col-obs".into()).unwrap().is_empty());
+        assert!(host.delete_collection("col-obs".into()).unwrap());
+
+        // Top played query returns empty cleanly before plays and ranks after history rows.
+        assert!(host.top_played(FfiUniverse::Music, 10).unwrap().is_empty());
+        host.store
+            .record_play_history(&MediaId(track.id.clone()), 500, 90_000, true)
+            .unwrap();
+        let top = host.top_played(FfiUniverse::Music, 10).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].item.id, track.id);
+        assert_eq!(top[0].play_count, 1);
+
+        // Fetch lyrics with no lyrics plugin active returns typed NoActiveProvider.
+        assert!(matches!(
+            host.fetch_lyrics(track.id.clone(), None),
+            Err(FfiError::NoActiveProvider)
+        ));
+
+        host.refresh_home(FfiUniverse::Music, None).unwrap();
+        host.refresh_library(FfiUniverse::Music).unwrap();
+        host.playback_set_volume(0.5).unwrap();
+        host.playback_enqueue_end(track).unwrap();
+
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !(seen.contains(&FfiSnapshotKind::Home)
+            && seen.contains(&FfiSnapshotKind::Library)
+            && seen.contains(&FfiSnapshotKind::Player)
+            && seen.contains(&FfiSnapshotKind::Queue))
+            && std::time::Instant::now() < deadline
+        {
+            if let Ok(evt) = rx.recv_timeout(Duration::from_millis(250)) {
+                seen.push(evt.0);
+            }
+        }
+        assert!(seen.contains(&FfiSnapshotKind::Home), "seen={seen:?}");
+        assert!(seen.contains(&FfiSnapshotKind::Library), "seen={seen:?}");
+        assert!(seen.contains(&FfiSnapshotKind::Player), "seen={seen:?}");
+        assert!(seen.contains(&FfiSnapshotKind::Queue), "seen={seen:?}");
+
+        host.detach_snapshot_observer();
     }
 }

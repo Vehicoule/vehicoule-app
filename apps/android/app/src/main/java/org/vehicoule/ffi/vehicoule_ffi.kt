@@ -726,6 +726,9 @@ internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod4 : com.sun.
 internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod5 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`volume`: Float,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
+internal interface UniffiCallbackInterfaceSnapshotObserverMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`kind`: RustBuffer.ByValue,`version`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+}
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "onLoad", "onPlay", "onPause", "onStop", "onSeek", "onSetVolume")
 internal open class UniffiVTableCallbackInterfacePlatformPlayerBridge(
     @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
@@ -757,6 +760,25 @@ internal open class UniffiVTableCallbackInterfacePlatformPlayerBridge(
         `onStop` = other.`onStop`
         `onSeek` = other.`onSeek`
         `onSetVolume` = other.`onSetVolume`
+    }
+
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "onSnapshotChanged")
+internal open class UniffiVTableCallbackInterfaceSnapshotObserver(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `onSnapshotChanged`: UniffiCallbackInterfaceSnapshotObserverMethod0? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `onSnapshotChanged`: UniffiCallbackInterfaceSnapshotObserverMethod0? = null,
+    ): UniffiVTableCallbackInterfaceSnapshotObserver(`uniffiFree`,`uniffiClone`,`onSnapshotChanged`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceSnapshotObserver) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `onSnapshotChanged` = other.`onSnapshotChanged`
     }
 
 }
@@ -797,7 +819,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_snapshot_observer(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_search(
     ): Int
@@ -813,9 +839,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_delete_collection(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_delete_media_item(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_player_bridge(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_snapshot_observer(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media(
     ): Int
@@ -824,6 +854,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_export_backup_json(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_artwork(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_lyrics(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item(
     ): Int
@@ -895,6 +927,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_library(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_remove_from_collection(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_rename_collection(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_ended(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_error(
@@ -914,6 +950,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection(
     ): Int
@@ -937,6 +975,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_set_volume(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_snapshotobserver_on_snapshot_changed(
+    ): Int
     external fun ffi_vehicoule_ffi_uniffi_contract_version(
     ): Int
 
@@ -955,6 +995,7 @@ internal object UniffiLib {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "vehicoule_ffi"))
         uniffiEnsureInitialized()
         uniffiCallbackInterfacePlatformPlayerBridge.register(this)
+        uniffiCallbackInterfaceSnapshotObserver.register(this)
         
     }
 
@@ -983,8 +1024,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_player_bridge(`ptr`: Long,`bridge`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_snapshot_observer(`ptr`: Long,`observer`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_home_refresh(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_search(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_catalog_album(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`providerAlbumId`: RustBuffer.ByValue,`locale`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -999,9 +1044,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_deactivate_plugin(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_delete_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_delete_media_item(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_player_bridge(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_snapshot_observer(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_media(`ptr`: Long,`params`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1010,6 +1059,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_export_backup_json(`ptr`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_artwork(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,`accentForMediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_lyrics(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_get_media_item(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1077,10 +1128,14 @@ internal object UniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_queue_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_refresh_home(`ptr`: Long,`universe`: RustBuffer.ByValue,`catalogShelves`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_refresh_home(`ptr`: Long,`universe`: RustBuffer.ByValue,`locale`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_refresh_library(`ptr`: Long,`universe`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_remove_from_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`position`: Long,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_rename_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_ended(`ptr`: Long,`loadId`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_error(`ptr`: Long,`loadId`: Long,`error`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1101,6 +1156,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_playback_override(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`providerItemId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_top_played(`ptr`: Long,`universe`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_collection(`ptr`: Long,`collection`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_media_item(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1108,6 +1165,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_version(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_init_callback_vtable_platformplayerbridge(`vtable`: UniffiVTableCallbackInterfacePlatformPlayerBridge,
+    ): Unit
+    external fun uniffi_vehicoule_ffi_fn_init_callback_vtable_snapshotobserver(`vtable`: UniffiVTableCallbackInterfaceSnapshotObserver,
     ): Unit
     external fun ffi_vehicoule_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1246,7 +1305,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge() and 0xFFFF) != 1634) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_snapshot_observer() and 0xFFFF) != 45463) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download() and 0xFFFF) != 43416) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh() and 0xFFFF) != 39925) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_search() and 0xFFFF) != 36694) {
@@ -1270,10 +1335,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin() and 0xFFFF) != 39434) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_delete_collection() and 0xFFFF) != 13524) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_delete_media_item() and 0xFFFF) != 7784) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_player_bridge() and 0xFFFF) != 37611) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_snapshot_observer() and 0xFFFF) != 11305) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media() and 0xFFFF) != 19434) {
@@ -1286,6 +1357,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_artwork() and 0xFFFF) != 19914) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_lyrics() and 0xFFFF) != 39644) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item() and 0xFFFF) != 15846) {
@@ -1387,10 +1461,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_queue_snapshot() and 0xFFFF) != 8636) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home() and 0xFFFF) != 44864) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home() and 0xFFFF) != 57051) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_library() and 0xFFFF) != 30856) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_remove_from_collection() and 0xFFFF) != 36260) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_rename_collection() and 0xFFFF) != 50105) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_ended() and 0xFFFF) != 63401) {
@@ -1421,6 +1501,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override() and 0xFFFF) != 464) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played() and 0xFFFF) != 62353) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection() and 0xFFFF) != 28405) {
@@ -1454,6 +1537,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_set_volume() and 0xFFFF) != 54414) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_snapshotobserver_on_snapshot_changed() and 0xFFFF) != 20660) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2337,7 +2423,14 @@ public interface VehicouleHostInterface {
     
     fun `attachPlayerBridge`(`bridge`: PlatformPlayerBridge)
     
+    /**
+     * Attaches a reactive observer receiving scoped snapshot change notifications off-Tokio.
+     */
+    fun `attachSnapshotObserver`(`observer`: SnapshotObserver)
+    
     fun `cancelDownload`(`downloadId`: kotlin.String): kotlin.Boolean
+    
+    fun `cancelHomeRefresh`()
     
     fun `cancelSearch`()
     
@@ -2357,9 +2450,16 @@ public interface VehicouleHostInterface {
      */
     fun `deactivatePlugin`(`pluginId`: kotlin.String)
     
+    fun `deleteCollection`(`collectionId`: kotlin.String): kotlin.Boolean
+    
     fun `deleteMediaItem`(`mediaId`: kotlin.String): kotlin.Boolean
     
     fun `detachPlayerBridge`()
+    
+    /**
+     * Detaches any active reactive snapshot observer.
+     */
+    fun `detachSnapshotObserver`()
     
     /**
      * Starts or resumes a verifiable, cancellable offline download strictly through
@@ -2379,6 +2479,8 @@ public interface VehicouleHostInterface {
      * allowlisted `EgressClient` + revocable `GrantToken`, computing its OkLab accent.
      */
     fun `fetchArtwork`(`pluginId`: kotlin.String, `url`: kotlin.String, `accentForMediaId`: kotlin.String?): FfiCachedArtwork
+    
+    fun `fetchLyrics`(`mediaId`: kotlin.String, `pluginId`: kotlin.String?): FfiLyrics
     
     fun `getMediaItem`(`mediaId`: kotlin.String): FfiMediaItem?
     
@@ -2460,9 +2562,17 @@ public interface VehicouleHostInterface {
     
     fun `queueSnapshot`(): FfiQueueSnapshot
     
-    fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiHomeCatalogShelf>): FfiHomeSnapshot
+    /**
+     * Rebuilds and publishes `HomeSnapshot` combining local SQLite sections with shelves
+     * collected concurrently from active `catalog` plugins for `universe`.
+     */
+    fun `refreshHome`(`universe`: FfiUniverse, `locale`: kotlin.String?): FfiHomeSnapshot
     
     fun `refreshLibrary`(`universe`: FfiUniverse): FfiLibrarySnapshot
+    
+    fun `removeFromCollection`(`collectionId`: kotlin.String, `position`: kotlin.Long, `nowMs`: kotlin.Long): kotlin.Boolean
+    
+    fun `renameCollection`(`collectionId`: kotlin.String, `title`: kotlin.String, `nowMs`: kotlin.Long): kotlin.Boolean
     
     fun `reportPlaybackEnded`(`loadId`: kotlin.ULong)
     
@@ -2483,6 +2593,8 @@ public interface VehicouleHostInterface {
     fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
     
     fun `setPlaybackOverride`(`mediaId`: kotlin.String, `pluginId`: kotlin.String, `providerItemId`: kotlin.String, `nowMs`: kotlin.Long)
+    
+    fun `topPlayed`(`universe`: FfiUniverse, `limit`: kotlin.UInt): List<FfiTopPlayedEntry>
     
     fun `upsertCollection`(`collection`: FfiCollection)
     
@@ -2646,6 +2758,22 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
     
 
+    
+    /**
+     * Attaches a reactive observer receiving scoped snapshot change notifications off-Tokio.
+     */override fun `attachSnapshotObserver`(`observer`: SnapshotObserver)
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_snapshot_observer(
+        it,
+        
+        FfiConverterTypeSnapshotObserver.lower(`observer`),_status)
+}
+    }
+    
+    
+
     override fun `cancelDownload`(`downloadId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
@@ -2658,6 +2786,18 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     }
     )
     }
+    
+
+    override fun `cancelHomeRefresh`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_home_refresh(
+        it,
+        _status)
+}
+    }
+    
     
 
     override fun `cancelSearch`()
@@ -2775,6 +2915,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    @Throws(FfiException::class)override fun `deleteCollection`(`collectionId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_delete_collection(
+        it,
+        
+        FfiConverterString.lower(`collectionId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `deleteMediaItem`(`mediaId`: kotlin.String): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
@@ -2794,6 +2949,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_player_bridge(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Detaches any active reactive snapshot observer.
+     */override fun `detachSnapshotObserver`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_snapshot_observer(
         it,
         _status)
 }
@@ -2868,6 +3038,22 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         FfiConverterString.lower(`pluginId`),
         FfiConverterString.lower(`url`),
         FfiConverterOptionalString.lower(`accentForMediaId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `fetchLyrics`(`mediaId`: kotlin.String, `pluginId`: kotlin.String?): FfiLyrics {
+            return FfiConverterTypeFfiLyrics.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_lyrics(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),
+        FfiConverterOptionalString.lower(`pluginId`),_status)
 }
     }
     )
@@ -3358,7 +3544,11 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiHomeCatalogShelf>): FfiHomeSnapshot {
+    /**
+     * Rebuilds and publishes `HomeSnapshot` combining local SQLite sections with shelves
+     * collected concurrently from active `catalog` plugins for `universe`.
+     */
+    @Throws(FfiException::class)override fun `refreshHome`(`universe`: FfiUniverse, `locale`: kotlin.String?): FfiHomeSnapshot {
             return FfiConverterTypeFfiHomeSnapshot.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
@@ -3366,7 +3556,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
-        FfiConverterSequenceTypeFfiHomeCatalogShelf.lower(`catalogShelves`),_status)
+        FfiConverterOptionalString.lower(`locale`),_status)
 }
     }
     )
@@ -3382,6 +3572,40 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `removeFromCollection`(`collectionId`: kotlin.String, `position`: kotlin.Long, `nowMs`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_remove_from_collection(
+        it,
+        
+        FfiConverterString.lower(`collectionId`),
+        FfiConverterLong.lower(`position`),
+        FfiConverterLong.lower(`nowMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `renameCollection`(`collectionId`: kotlin.String, `title`: kotlin.String, `nowMs`: kotlin.Long): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_rename_collection(
+        it,
+        
+        FfiConverterString.lower(`collectionId`),
+        FfiConverterString.lower(`title`),
+        FfiConverterLong.lower(`nowMs`),_status)
 }
     }
     )
@@ -3536,6 +3760,22 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `topPlayed`(`universe`: FfiUniverse, `limit`: kotlin.UInt): List<FfiTopPlayedEntry> {
+            return FfiConverterSequenceTypeFfiTopPlayedEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_top_played(
+        it,
+        
+        FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -4532,6 +4772,84 @@ public object FfiConverterTypeFfiLyricMatch: FfiConverterRustBuffer<FfiLyricMatc
 
 
 
+data class FfiLyrics (
+    var `pluginId`: kotlin.String
+    , 
+    var `providerId`: kotlin.String
+    , 
+    var `trackName`: kotlin.String
+    , 
+    var `artistName`: kotlin.String
+    , 
+    var `albumName`: kotlin.String?
+    , 
+    var `durationMs`: kotlin.ULong?
+    , 
+    var `instrumental`: kotlin.Boolean
+    , 
+    var `plainLyrics`: kotlin.String?
+    , 
+    var `syncedLyrics`: kotlin.String?
+    , 
+    var `hasWordSync`: kotlin.Boolean?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLyrics: FfiConverterRustBuffer<FfiLyrics> {
+    override fun read(buf: ByteBuffer): FfiLyrics {
+        return FfiLyrics(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLyrics) = (
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`providerId`) +
+            FfiConverterString.allocationSize(value.`trackName`) +
+            FfiConverterString.allocationSize(value.`artistName`) +
+            FfiConverterOptionalString.allocationSize(value.`albumName`) +
+            FfiConverterOptionalULong.allocationSize(value.`durationMs`) +
+            FfiConverterBoolean.allocationSize(value.`instrumental`) +
+            FfiConverterOptionalString.allocationSize(value.`plainLyrics`) +
+            FfiConverterOptionalString.allocationSize(value.`syncedLyrics`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`hasWordSync`)
+    )
+
+    override fun write(value: FfiLyrics, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`providerId`, buf)
+            FfiConverterString.write(value.`trackName`, buf)
+            FfiConverterString.write(value.`artistName`, buf)
+            FfiConverterOptionalString.write(value.`albumName`, buf)
+            FfiConverterOptionalULong.write(value.`durationMs`, buf)
+            FfiConverterBoolean.write(value.`instrumental`, buf)
+            FfiConverterOptionalString.write(value.`plainLyrics`, buf)
+            FfiConverterOptionalString.write(value.`syncedLyrics`, buf)
+            FfiConverterOptionalBoolean.write(value.`hasWordSync`, buf)
+    }
+}
+
+
+
 data class FfiMediaItem (
     var `id`: kotlin.String
     , 
@@ -5051,6 +5369,44 @@ public object FfiConverterTypeFfiRemoteSearchHit: FfiConverterRustBuffer<FfiRemo
             FfiConverterString.write(value.`providerId`, buf)
             FfiConverterTypeFfiMediaItem.write(value.`item`, buf)
             FfiConverterOptionalString.write(value.`previewUrl`, buf)
+    }
+}
+
+
+
+data class FfiTopPlayedEntry (
+    var `item`: FfiMediaItem
+    , 
+    var `playCount`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTopPlayedEntry: FfiConverterRustBuffer<FfiTopPlayedEntry> {
+    override fun read(buf: ByteBuffer): FfiTopPlayedEntry {
+        return FfiTopPlayedEntry(
+            FfiConverterTypeFfiMediaItem.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiTopPlayedEntry) = (
+            FfiConverterTypeFfiMediaItem.allocationSize(value.`item`) +
+            FfiConverterULong.allocationSize(value.`playCount`)
+    )
+
+    override fun write(value: FfiTopPlayedEntry, buf: ByteBuffer) {
+            FfiConverterTypeFfiMediaItem.write(value.`item`, buf)
+            FfiConverterULong.write(value.`playCount`, buf)
     }
 }
 
@@ -6224,6 +6580,45 @@ public object FfiConverterTypeFfiRepeatMode: FfiConverterRustBuffer<FfiRepeatMod
 
 
 
+/**
+ * Identifies which scoped snapshot channel updated for [`crate::SnapshotObserver`].
+ */
+
+enum class FfiSnapshotKind {
+    
+    HOME,
+    LIBRARY,
+    PLAYER,
+    QUEUE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSnapshotKind: FfiConverterRustBuffer<FfiSnapshotKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSnapshotKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSnapshotKind) = 4UL
+
+    override fun write(value: FfiSnapshotKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 enum class FfiUniverse {
     
@@ -6396,6 +6791,74 @@ internal object uniffiCallbackInterfacePlatformPlayerBridge {
  * @suppress
  */
 public object FfiConverterTypePlatformPlayerBridge: FfiConverterCallbackInterface<PlatformPlayerBridge>()
+
+
+
+
+
+/**
+ * Reactive observer callback implemented by native mobile/desktop shells (CMP / Kotlin / Swift)
+ * so views can react to scoped snapshot updates without polling.
+ *
+ * Dispatched on a dedicated off-Tokio OS thread (separate from [`PlatformPlayerBridge`]) so
+ * UI observer callbacks never stall audio transport commands and can safely re-enter host getters.
+ */
+public interface SnapshotObserver {
+    
+    fun `onSnapshotChanged`(`kind`: FfiSnapshotKind, `version`: kotlin.ULong)
+    
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceSnapshotObserver {
+    internal object `onSnapshotChanged`: UniffiCallbackInterfaceSnapshotObserverMethod0 {
+        override fun callback(`uniffiHandle`: Long,`kind`: RustBuffer.ByValue,`version`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeSnapshotObserver.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`onSnapshotChanged`(
+                    FfiConverterTypeFfiSnapshotKind.lift(`kind`),
+                    FfiConverterULong.lift(`version`),
+                )
+            }
+            val writeReturn = { _: Unit -> Unit }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeSnapshotObserver.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeSnapshotObserver.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceSnapshotObserver.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `onSnapshotChanged`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_vehicoule_ffi_fn_init_callback_vtable_snapshotobserver(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeSnapshotObserver: FfiConverterCallbackInterface<SnapshotObserver>()
 
 
 
@@ -7081,6 +7544,34 @@ public object FfiConverterSequenceTypeFfiRemoteSearchHit: FfiConverterRustBuffer
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiRemoteSearchHit.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiTopPlayedEntry: FfiConverterRustBuffer<List<FfiTopPlayedEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiTopPlayedEntry> {
+        val len = buf.getInt()
+        return List<FfiTopPlayedEntry>(len) {
+            FfiConverterTypeFfiTopPlayedEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiTopPlayedEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiTopPlayedEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiTopPlayedEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiTopPlayedEntry.write(it, buf)
         }
     }
 }

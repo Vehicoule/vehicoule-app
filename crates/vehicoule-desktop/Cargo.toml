@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+time.workspace = true
 tokio.workspace = true
 vehicoule-core.workspace = true
 vehicoule-playback-desktop.workspace = true

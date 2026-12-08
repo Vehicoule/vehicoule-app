@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, GrantToken, Method};
 
 use crate::error::CoreError;
@@ -44,12 +45,92 @@ struct LruState {
     seq: u64,
 }
 
+struct InFlightArtwork {
+    grant: GrantToken,
+    cancel: CallCancel,
+    waiters: usize,
+    done_tx: watch::Sender<Option<Result<CachedArtwork, CoreError>>>,
+}
+
+type InFlightMap = Arc<Mutex<HashMap<String, Vec<Arc<Mutex<InFlightArtwork>>>>>>;
+
+struct FlightWaiterGuard {
+    in_flight: InFlightMap,
+    key: String,
+    flight: Arc<Mutex<InFlightArtwork>>,
+}
+
+impl Drop for FlightWaiterGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cancel_to_trigger = {
+            let mut st = self
+                .flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.waiters = st.waiters.saturating_sub(1);
+            if st.waiters == 0 && st.done_tx.borrow().is_none() {
+                Some(st.cancel.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(cancel) = cancel_to_trigger {
+            remove_flight_locked(&mut map, &self.key, &self.flight);
+            cancel.cancel();
+        }
+    }
+}
+
+struct FlightTaskGuard {
+    in_flight: InFlightMap,
+    key: String,
+    flight: Arc<Mutex<InFlightArtwork>>,
+}
+
+impl Drop for FlightTaskGuard {
+    fn drop(&mut self) {
+        {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            remove_flight_locked(&mut map, &self.key, &self.flight);
+        }
+        let st = self
+            .flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if st.done_tx.borrow().is_none() {
+            st.done_tx
+                .send_replace(Some(Err(CoreError::Egress(EgressError::Cancelled))));
+        }
+    }
+}
+
+fn remove_flight_locked(
+    map: &mut HashMap<String, Vec<Arc<Mutex<InFlightArtwork>>>>,
+    key: &str,
+    target: &Arc<Mutex<InFlightArtwork>>,
+) {
+    if let Some(list) = map.get_mut(key) {
+        list.retain(|entry| !Arc::ptr_eq(entry, target));
+        if list.is_empty() {
+            map.remove(key);
+        }
+    }
+}
+
 /// Bounded disk LRU cache for artwork + precomputed OkLab [`AccentSeed`].
 pub struct ArtworkCache {
     cache_dir: PathBuf,
     max_bytes: u64,
     max_response_bytes: usize,
-    state: Mutex<LruState>,
+    state: Arc<Mutex<LruState>>,
+    in_flight: InFlightMap,
 }
 
 impl ArtworkCache {
@@ -114,17 +195,22 @@ impl ArtworkCache {
             cache_dir: dir,
             max_bytes,
             max_response_bytes: effective_max_resp,
-            state: Mutex::new(LruState {
+            state: Arc::new(Mutex::new(LruState {
                 entries,
                 total_bytes,
                 seq,
-            }),
+            })),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
         };
         cache.evict_if_needed(None);
         Ok(cache)
     }
 
     /// Returns cached artwork immediately on hit, or fetches it strictly via `egress` on miss.
+    ///
+    /// Concurrent misses for the same `(plugin_id, url)` within the same plugin grant activation
+    /// are coalesced into a single HTTP request (singleflight). Cancelling one caller never aborts
+    /// other waiting callers; cancelling all callers aborts the underlying HTTP fetch.
     pub async fn get_or_fetch(
         &self,
         plugin_id: &str,
@@ -142,42 +228,118 @@ impl ArtworkCache {
             return Ok(hit);
         }
 
-        let resp = egress
-            .execute(
-                EgressRequest {
-                    method: Method::GET,
-                    url: url.to_string(),
-                    headers: BTreeMap::new(),
-                    body: Vec::new(),
-                    max_response_bytes: self.max_response_bytes,
-                    timeout: DEFAULT_FETCH_TIMEOUT,
-                },
-                grant,
-                cancel,
-            )
-            .await?;
+        let (flight, mut rx, spawn_fetch) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        if !(200..300).contains(&resp.status) {
-            return Err(CoreError::Egress(EgressError::HttpStatus(resp.status)));
+            // Re-check disk cache under coordination lock in case an earlier flight just finished.
+            if let Some(hit) = self.touch_hit(&key, Some(grant)) {
+                check_artwork_request(grant, cancel)?;
+                return Ok(hit);
+            }
+
+            let list = map.entry(key.clone()).or_default();
+            list.retain(|entry| {
+                let st = entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.done_tx.borrow().is_none()
+                    && !st.grant.is_revoked()
+                    && !st.cancel.is_cancelled()
+                    && st.waiters > 0
+            });
+
+            if let Some(existing) = list.iter().find(|entry| {
+                let st = entry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.grant.same_activation(grant)
+            }) {
+                let flight = Arc::clone(existing);
+                let rx = {
+                    let mut st = flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.waiters += 1;
+                    st.done_tx.subscribe()
+                };
+                (flight, rx, None)
+            } else {
+                let flight_cancel = CallCancel::new();
+                let (done_tx, rx) = watch::channel(None);
+                let flight = Arc::new(Mutex::new(InFlightArtwork {
+                    grant: grant.clone(),
+                    cancel: flight_cancel.clone(),
+                    waiters: 1,
+                    done_tx,
+                }));
+                list.push(Arc::clone(&flight));
+                (flight, rx, Some(flight_cancel))
+            }
+        };
+
+        let _waiter_guard = FlightWaiterGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            key: key.clone(),
+            flight: Arc::clone(&flight),
+        };
+
+        if let Some(flight_cancel) = spawn_fetch {
+            let task_in_flight = Arc::clone(&self.in_flight);
+            let task_flight = Arc::clone(&flight);
+            let task_key = key.clone();
+            let task_url = url.to_string();
+            let task_egress = egress.clone();
+            let task_grant = grant.clone();
+            let task_state = Arc::clone(&self.state);
+            let task_cache_dir = self.cache_dir.clone();
+            let max_bytes = self.max_bytes;
+            let max_response_bytes = self.max_response_bytes;
+
+            tokio::spawn(async move {
+                let _cleanup = FlightTaskGuard {
+                    in_flight: task_in_flight,
+                    key: task_key.clone(),
+                    flight: Arc::clone(&task_flight),
+                };
+                let outcome = execute_artwork_fetch(FetchTaskParams {
+                    state: task_state,
+                    cache_dir: task_cache_dir,
+                    max_bytes,
+                    max_response_bytes,
+                    key: task_key,
+                    url: task_url,
+                    egress: task_egress,
+                    grant: task_grant,
+                    cancel: flight_cancel,
+                })
+                .await;
+                let st = task_flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.done_tx.send_replace(Some(outcome));
+            });
         }
 
-        let bytes_len = resp.body.len() as u64;
-        if bytes_len > self.max_bytes {
-            return Err(CoreError::Egress(EgressError::ResponseTooLarge {
-                limit: self.max_response_bytes,
-            }));
-        }
-
-        let cache_dir = self.cache_dir.clone();
-        let key_for_io = key.clone();
-        let body = resp.body;
-        let staged = tokio::task::spawn_blocking(move || {
-            stage_artwork_tmp_files(&cache_dir, &key_for_io, &body)
-        })
-        .await
-        .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
-
-        self.commit_staged_artwork(key, bytes_len, staged, Some((grant, cancel)))
+        let result = loop {
+            if let Some(res) = rx.borrow().clone() {
+                break res;
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(CoreError::Egress(EgressError::Cancelled)),
+                _ = grant.revoked() => return Err(CoreError::Egress(EgressError::Revoked)),
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Err(CoreError::Egress(EgressError::Cancelled));
+                    }
+                }
+            }
+        };
+        check_artwork_request(grant, cancel)?;
+        result
     }
 
     /// Synchronous cache-hit lookup without performing any network request.
@@ -219,46 +381,15 @@ impl ArtworkCache {
         staged: StagedArtwork,
         authorization: Option<(&GrantToken, &CallCancel)>,
     ) -> Result<CachedArtwork, CoreError> {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((grant, cancel)) = authorization {
-            check_artwork_request(grant, cancel)?;
-        }
-        let final_path = self.cache_dir.join(&key);
-        let sidecar_path = accent_sidecar_path(&final_path);
-
-        if let Err(err) = std::fs::remove_file(&sidecar_path)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(err.into());
-        }
-        std::fs::rename(&staged.image_tmp, &final_path)?;
-        let _ = std::fs::rename(&staged.sidecar_tmp, &sidecar_path);
-
-        st.seq += 1;
-        let seq = st.seq;
-        if let Some(prev) = st.entries.insert(
-            key.clone(),
-            CacheEntry {
-                path: final_path.clone(),
-                bytes_len,
-                last_used_seq: seq,
-                accent: staged.accent,
-                grant: authorization.map(|(grant, _)| grant.clone()),
-            },
-        ) {
-            st.total_bytes = st.total_bytes.saturating_sub(prev.bytes_len);
-        }
-        st.total_bytes = st.total_bytes.saturating_add(bytes_len);
-        evict_if_needed_locked(&mut st, self.max_bytes, Some(&key));
-
-        Ok(CachedArtwork {
-            path: final_path,
-            accent: staged.accent,
+        commit_staged_artwork_shared(
+            &self.state,
+            &self.cache_dir,
+            self.max_bytes,
+            key,
             bytes_len,
-        })
+            staged,
+            authorization,
+        )
     }
 
     /// Returns total cached bytes currently tracked in the LRU cache.
@@ -323,6 +454,116 @@ impl Drop for StagedArtwork {
         let _ = std::fs::remove_file(&self.image_tmp);
         let _ = std::fs::remove_file(&self.sidecar_tmp);
     }
+}
+
+struct FetchTaskParams {
+    state: Arc<Mutex<LruState>>,
+    cache_dir: PathBuf,
+    max_bytes: u64,
+    max_response_bytes: usize,
+    key: String,
+    url: String,
+    egress: EgressClient,
+    grant: GrantToken,
+    cancel: CallCancel,
+}
+
+async fn execute_artwork_fetch(params: FetchTaskParams) -> Result<CachedArtwork, CoreError> {
+    let resp = params
+        .egress
+        .execute(
+            EgressRequest {
+                method: Method::GET,
+                url: params.url,
+                headers: BTreeMap::new(),
+                body: Vec::new(),
+                max_response_bytes: params.max_response_bytes,
+                timeout: DEFAULT_FETCH_TIMEOUT,
+            },
+            &params.grant,
+            &params.cancel,
+        )
+        .await?;
+
+    if !(200..300).contains(&resp.status) {
+        return Err(CoreError::Egress(EgressError::HttpStatus(resp.status)));
+    }
+
+    let bytes_len = resp.body.len() as u64;
+    if bytes_len > params.max_bytes {
+        return Err(CoreError::Egress(EgressError::ResponseTooLarge {
+            limit: params.max_response_bytes,
+        }));
+    }
+
+    let dir_for_io = params.cache_dir.clone();
+    let key_for_io = params.key.clone();
+    let body = resp.body;
+    let staged = tokio::task::spawn_blocking(move || {
+        stage_artwork_tmp_files(&dir_for_io, &key_for_io, &body)
+    })
+    .await
+    .map_err(|e| CoreError::Io(format!("artwork write task panicked: {e}")))??;
+
+    commit_staged_artwork_shared(
+        &params.state,
+        &params.cache_dir,
+        params.max_bytes,
+        params.key,
+        bytes_len,
+        staged,
+        Some((&params.grant, &params.cancel)),
+    )
+}
+
+fn commit_staged_artwork_shared(
+    state: &Mutex<LruState>,
+    cache_dir: &Path,
+    max_bytes: u64,
+    key: String,
+    bytes_len: u64,
+    staged: StagedArtwork,
+    authorization: Option<(&GrantToken, &CallCancel)>,
+) -> Result<CachedArtwork, CoreError> {
+    let mut st = state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((grant, cancel)) = authorization {
+        check_artwork_request(grant, cancel)?;
+    }
+    let final_path = cache_dir.join(&key);
+    let sidecar_path = accent_sidecar_path(&final_path);
+
+    if let Err(err) = std::fs::remove_file(&sidecar_path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    std::fs::rename(&staged.image_tmp, &final_path)?;
+    let _ = std::fs::rename(&staged.sidecar_tmp, &sidecar_path);
+
+    st.seq += 1;
+    let seq = st.seq;
+    if let Some(prev) = st.entries.insert(
+        key.clone(),
+        CacheEntry {
+            path: final_path.clone(),
+            bytes_len,
+            last_used_seq: seq,
+            accent: staged.accent,
+            grant: authorization.map(|(grant, _)| grant.clone()),
+        },
+    ) {
+        st.total_bytes = st.total_bytes.saturating_sub(prev.bytes_len);
+    }
+    st.total_bytes = st.total_bytes.saturating_add(bytes_len);
+    evict_if_needed_locked(&mut st, max_bytes, Some(&key));
+
+    Ok(CachedArtwork {
+        path: final_path,
+        accent: staged.accent,
+        bytes_len,
+    })
 }
 
 fn check_artwork_request(grant: &GrantToken, cancel: &CallCancel) -> Result<(), EgressError> {
@@ -646,5 +887,116 @@ mod tests {
         assert!(second.path.exists());
         assert!(!first.path.exists(), "LRU entry should have been evicted");
         assert!(cache.get_cached("local://a").is_none());
+    }
+
+    #[tokio::test]
+    async fn singleflight_deduplicates_concurrent_misses_and_isolates_caller_cancellation() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("vehicoule-art-sf-{}", unique_tmp_nonce())));
+        let cache = Arc::new(ArtworkCache::new(&dir.0, 1024 * 1024).unwrap());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let grant = GrantToken::new();
+
+        let body = png_bytes([40, 120, 220]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let req_received = Arc::new(Notify::new());
+        let release_resp = Arc::new(Notify::new());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits_bg = Arc::clone(&hits);
+        let req_bg = Arc::clone(&req_received);
+        let rel_bg = Arc::clone(&release_resp);
+        let body_bg = body.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 1024];
+                let _ = sock.read(&mut req).await;
+                req_bg.notify_one();
+                rel_bg.notified().await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n",
+                    body_bg.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_bg).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let url = format!("http://{addr}/cover.png");
+
+        // Launch 4 concurrent callers for the exact same (plugin_id, url, grant).
+        // Caller 0 will cancel while in flight; Callers 1..=3 MUST still succeed via the single HTTP request.
+        let cancel_0 = CallCancel::new();
+        let t0 = {
+            let c = Arc::clone(&cache);
+            let e = egress.clone();
+            let g = grant.clone();
+            let u = url.clone();
+            let k = cancel_0.clone();
+            tokio::spawn(async move { c.get_or_fetch("org.vehicoule.test", &u, &e, &g, &k).await })
+        };
+        req_received.notified().await;
+
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let c = Arc::clone(&cache);
+            let e = egress.clone();
+            let g = grant.clone();
+            let u = url.clone();
+            peers.push(tokio::spawn(async move {
+                c.get_or_fetch("org.vehicoule.test", &u, &e, &g, &CallCancel::new())
+                    .await
+            }));
+        }
+        // Yield until peers join the in-flight map.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let waiters = {
+                    let map = cache.in_flight.lock().unwrap();
+                    map.values()
+                        .flat_map(|v| v.iter())
+                        .map(|f| f.lock().unwrap().waiters)
+                        .sum::<usize>()
+                };
+                if waiters == 4 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("peers should join singleflight");
+
+        // Cancel leader (Caller 0): Caller 0 fails with Cancelled, flight stays alive for peers!
+        cancel_0.cancel();
+        let err0 = t0.await.unwrap().unwrap_err();
+        assert!(matches!(err0, CoreError::Egress(EgressError::Cancelled)));
+
+        // Release HTTP response: all 3 remaining peers succeed with identical CachedArtwork.
+        release_resp.notify_waiters();
+        let mut results = Vec::new();
+        for h in peers {
+            results.push(h.await.unwrap().unwrap());
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "only one HTTP fetch allowed"
+        );
+        assert!(results.iter().all(|r| r.path == results[0].path));
+        assert!(results[0].path.exists());
     }
 }

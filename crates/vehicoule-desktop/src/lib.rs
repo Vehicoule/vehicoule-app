@@ -4,10 +4,12 @@
 //! Consumed by native Desktop shells and the shared `nsh` content layer.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use time::OffsetDateTime;
 use tokio::sync::watch;
+use vehicoule_core::contract::{LyricsOutput, Manifest};
 use vehicoule_core::{
     AccentPalette, AccentSeed, ArtworkCache, CallCancel, CatalogService, CoordinatorConfig,
     CoreError, DEFAULT_MAX_ARTWORK_BYTES, FingerprintConfig, HomeSnapshot, LibraryStore, MediaId,
@@ -17,7 +19,12 @@ use vehicoule_core::{
 };
 use vehicoule_playback_desktop::{MpvAudioDecoder, MpvConfig, MpvPlaybackBackend};
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
-use vehicoule_plugins_host::{Limits, PluginRuntime};
+use vehicoule_plugins_host::{HostError, Limits, PluginRuntime};
+
+const CATALOG_TRUST_ANCHOR: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../vehicoule-plugins/catalog/trust-anchor.json"
+));
 
 /// Default artwork LRU cache cap (64 MiB).
 pub const DESKTOP_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -76,6 +83,8 @@ pub struct DesktopPlayerState {
 /// and hardened LGPL `libmpv 0.42` playback.
 pub struct DesktopHost {
     store: LibraryStore,
+    plugins: Option<Arc<PluginRuntime>>,
+    plugin_changes: Mutex<()>,
     gateway: Arc<dyn ProviderGateway>,
     catalog: CatalogService,
     artwork: Arc<ArtworkCache>,
@@ -92,17 +101,19 @@ impl DesktopHost {
     /// instead of silently falling back to a muted no-op player (`docs/NOTES.md`).
     pub fn open(config: DesktopConfig) -> Result<Self, CoreError> {
         let trust_dir = config.data_dir.join("trust");
-        Self::open_internal(config, move |handle| {
-            let plugins = Arc::new(PluginRuntime::with_trust_dir(
-                Limits::default(),
-                Some(trust_dir),
-            ));
-            Arc::new(PluginRuntimeGateway::new(plugins, handle))
+        let plugins = Arc::new(PluginRuntime::with_trust_dir(
+            Limits::default(),
+            Some(trust_dir),
+        ));
+        let plugins_for_gw = Arc::clone(&plugins);
+        Self::open_internal(config, Some(plugins), move |handle| {
+            Arc::new(PluginRuntimeGateway::new(plugins_for_gw, handle))
         })
     }
 
     fn open_internal(
         config: DesktopConfig,
+        plugins: Option<Arc<PluginRuntime>>,
         build_gateway: impl FnOnce(tokio::runtime::Handle) -> Arc<dyn ProviderGateway>,
     ) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&config.data_dir)?;
@@ -159,6 +170,8 @@ impl DesktopHost {
 
         let host = Self {
             store,
+            plugins,
+            plugin_changes: Mutex::new(()),
             gateway,
             catalog,
             artwork,
@@ -192,6 +205,88 @@ impl DesktopHost {
 
     pub fn active_providers(&self) -> Vec<ProviderDescriptor> {
         self.gateway.active_providers()
+    }
+
+    /// Verifies a signed plugin catalog against the pinned trust anchor and atomically activates
+    /// `plugin_id` using the current UTC clock, evicting any revoked/delisted active plugins and
+    /// invalidating prior cached streams before committing the replacement slot.
+    pub fn install_signed_plugin(
+        &self,
+        keys_chain: &[&[u8]],
+        index_json: &[u8],
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<Manifest, HostError> {
+        self.install_signed_plugin_at(
+            keys_chain,
+            index_json,
+            OffsetDateTime::now_utc(),
+            plugin_id,
+            wasm_bytes,
+        )
+    }
+
+    /// Verifies and activates a signed plugin at an explicit `now` timestamp (for deterministic
+    /// trust-window verification).
+    pub fn install_signed_plugin_at(
+        &self,
+        keys_chain: &[&[u8]],
+        index_json: &[u8],
+        now: OffsetDateTime,
+        plugin_id: &str,
+        wasm_bytes: &[u8],
+    ) -> Result<Manifest, HostError> {
+        let Some(plugins) = &self.plugins else {
+            return Err(HostError::NotInstalled(plugin_id.to_string()));
+        };
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let verified =
+            plugins.verify_catalog(CATALOG_TRUST_ANCHOR.as_bytes(), keys_chain, index_json, now)?;
+        for evicted_id in &verified.evicted_plugins {
+            let _ = self
+                .tokio
+                .block_on(self.playback.invalidate_plugin(evicted_id.clone()));
+        }
+        let prepared = plugins.prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
+        let _ = self.tokio.block_on(
+            self.playback
+                .invalidate_plugin(prepared.plugin_id().to_string()),
+        );
+        plugins.commit_prepared_plugin(prepared)
+    }
+
+    /// Deactivates a plugin, immediately retiring its grant, evicting its cached streams, and
+    /// stopping active remote playback sourced from it.
+    pub fn deactivate_plugin(&self, plugin_id: &str) {
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(plugins) = &self.plugins {
+            plugins.deactivate(plugin_id);
+        }
+        let _ = self
+            .tokio
+            .block_on(self.playback.invalidate_plugin(plugin_id.to_string()));
+    }
+
+    /// Fetches synced or plain lyrics for a stored library item from an active `lyrics` plugin.
+    pub fn fetch_lyrics(
+        &self,
+        media_id: &MediaId,
+        plugin_id: Option<&str>,
+    ) -> Result<(String, LyricsOutput), CoreError> {
+        let item = self
+            .store
+            .get_media_item(media_id)?
+            .ok_or_else(|| CoreError::NotFound(media_id.0.clone()))?;
+        self.tokio.block_on(
+            self.catalog
+                .lyrics_for_item(&item, plugin_id, CallCancel::new()),
+        )
     }
 
     /// Reads the latest decoupled 4 Hz playhead state without locking the command actor.
@@ -903,7 +998,7 @@ mod tests {
             ],
             ..TestGateway::default()
         });
-        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, {
+        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, None, {
             let gw = Arc::clone(&gw);
             move |_| gw
         })) else {
@@ -1073,7 +1168,8 @@ mod tests {
             ..TestGateway::default()
         });
 
-        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, move |_| gw)) else {
+        let Some(host) = unwrap_test_host(DesktopHost::open_internal(cfg, None, move |_| gw))
+        else {
             return;
         };
 
@@ -1125,5 +1221,53 @@ mod tests {
                 .any(|r| r.role == RefRole::Playback && r.provider_item_id == "right-vid"),
             "expected verified right-vid playback ref, got {refs:?}"
         );
+    }
+
+    #[test]
+    fn desktop_host_activates_and_deactivates_real_signed_plugin() {
+        let tmp = TempDir::new("plugin-lifecycle");
+        let mut cfg = DesktopConfig::new(tmp.0.join("data"), tmp.0.join("artwork"));
+        cfg.mpv_audio_null = true;
+
+        let Some(host) = unwrap_test_host(DesktopHost::open(cfg)) else {
+            return;
+        };
+        assert!(host.active_providers().is_empty());
+
+        let catalog =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vehicoule-plugins/catalog");
+        let keys = fs::read(catalog.join("keys.json")).unwrap();
+        let index = fs::read(catalog.join("index.json")).unwrap();
+        let lrclib_wasm = fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
+        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+
+        let manifest = host
+            .install_signed_plugin_at(
+                &[keys.as_slice()],
+                index.as_slice(),
+                now,
+                "org.vehicoule.lrclib",
+                &lrclib_wasm,
+            )
+            .expect("activate real signed lrclib plugin on DesktopHost");
+        assert_eq!(manifest.id, "org.vehicoule.lrclib");
+        assert_eq!(host.active_providers().len(), 1);
+
+        // Tampered bytes must be rejected before committing.
+        let mut tampered = lrclib_wasm;
+        tampered[0] ^= 0xFF;
+        assert!(matches!(
+            host.install_signed_plugin_at(
+                &[keys.as_slice()],
+                index.as_slice(),
+                now,
+                "org.vehicoule.lrclib",
+                &tampered,
+            ),
+            Err(HostError::BadSignature(_))
+        ));
+
+        host.deactivate_plugin("org.vehicoule.lrclib");
+        assert!(host.active_providers().is_empty());
     }
 }

@@ -905,4 +905,119 @@ mod tests {
         assert_eq!(active_ids, expected);
         assert!(active_ids.len() >= 2);
     }
+
+    #[test]
+    fn slow_call_on_plugin_slot_does_not_head_of_line_block_interactive_call() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingTransport {
+            inner: FixtureTransport,
+            state: Arc<(Mutex<(bool, bool)>, Condvar)>,
+            should_block: bool,
+        }
+
+        impl HttpTransport for BlockingTransport {
+            fn execute(&self, req: EgressRequest) -> Result<EgressResponse, EgressError> {
+                if self.should_block {
+                    let (lock, cv) = &*self.state;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true; // signal that slow call entered HTTP
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                self.inner.execute(req)
+            }
+        }
+
+        let repo = plugins_repo();
+        let catalog = repo.join("catalog");
+        let anchor_bytes = std::fs::read(catalog.join("trust-anchor.json")).unwrap();
+        let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
+        let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
+        let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
+        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let (_new_state, verified) =
+            verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
+
+        let runtime = Arc::new(PluginRuntime::new(Limits::default()));
+        let ytm_entry = verified
+            .payload()
+            .plugins
+            .iter()
+            .find(|p| p.id == "org.vehicoule.ytm")
+            .unwrap();
+        let ytm_wasm = std::fs::read(catalog.join(&ytm_entry.url)).unwrap();
+        runtime
+            .activate(&verified, "org.vehicoule.ytm", &ytm_wasm)
+            .unwrap();
+
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let fixture_path = repo.join("conformance/fixtures/ytm/recorded.json");
+
+        let slow_transport = Arc::new(BlockingTransport {
+            inner: FixtureTransport::from_recorded(fixture_path.clone()),
+            state: Arc::clone(&gate),
+            should_block: true,
+        });
+        let fast_transport = Arc::new(BlockingTransport {
+            inner: FixtureTransport::from_recorded(fixture_path),
+            state: Arc::clone(&gate),
+            should_block: false,
+        });
+
+        let rt_slow = Arc::clone(&runtime);
+        let slow_handle = std::thread::spawn(move || {
+            rt_slow
+                .invoke_with_custom_transport::<_, CandidatesOutput>(
+                    "org.vehicoule.ytm",
+                    "candidates",
+                    &CandidatesInput {
+                        title: "Bohemian Rhapsody".into(),
+                        artists: vec!["Queen".into()],
+                        album: None,
+                        duration_ms: Some(355_000),
+                        isrc: None,
+                        limit: default_limit(),
+                        verification_only: false,
+                    },
+                    slow_transport,
+                )
+                .unwrap()
+        });
+
+        // Wait until the slow call is actively inside its HTTP transport on org.vehicoule.ytm.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Interactive resolve on the SAME plugin MUST complete immediately without waiting for slow!
+        let resolved: ResolveOutput = runtime
+            .invoke_with_custom_transport(
+                "org.vehicoule.ytm",
+                "resolve",
+                &ResolveInput {
+                    provider_id: "BSTsnWoslP4".into(),
+                    preferred_client: None,
+                },
+                fast_transport,
+            )
+            .unwrap();
+        assert!(!resolved.streams.is_empty());
+
+        // Release the blocked slow call and verify it also completes cleanly.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        let cands = slow_handle.join().unwrap();
+        assert!(!cands.candidates.is_empty());
+    }
 }
