@@ -58,9 +58,10 @@ Allowed production dependencies within this workspace are listed below. Names om
 | --- | --- | --- |
 | M0 · Workspace and contracts | Complete | Pinned Nix shell and plugin contract, verified Wasm host, UniFFI bindings, Android stream bridge and debug APK. |
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
-| M2 · Music on Android and Desktop | Next | Prove generated JNA bindings inside the desktop native image. Ship shared Shell & Player first. Add Home, Library, details, Explore, Downloads and Sources & Plugins in approved slices. Complete EN/FR, Android SAF import, desktop media controls and LGPL packaging with notices and corresponding source. |
-| M3 · Music on iOS | Planned | Shared UI with Kotlin/Native and Metal, AVAudioSession and system Now Playing. Reassess native desktop alternatives after launch. |
-| M4 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
-| M5 · Books | Planned | Book plugins, Readium on Android, desktop EPUB/PDF/CBZ reading and reading while listening to music. |
+| M2 · CMP foundation, Shell & Player (Android and Desktop) | Next | Prove generated JNA bindings and `SnapshotObserver` inside the GraalVM CE desktop native image, unify desktop libmpv wiring behind `VehicouleHost`, establish the shared `commonMain` module with Zinc and Graphite themes, ship adaptive Shell & Player (mini-player, full player, queue, lyrics) across Android Media3 and Desktop libmpv, and persist playback session/queue across restarts. |
+| M3 · Complete Music v1 (Android and Desktop) | Planned | Add persistent plugin storage and update consent, local file import with metadata tags (Android SAF and desktop file picker) and `app_settings`. Deliver Home, Explore, Library, detail views, Downloads and Sources & Plugins in approved visual slices with full EN/FR localization, desktop OS media controls (`nucleus.media-control`) and release packages (APK, DMG, NSIS, Deb) with LGPL notices and corresponding source. |
+| M4 · Music on iOS | Planned | Thin iOS shell (Kotlin/Native with Skiko Metal, `AVAudioSession`, `MPNowPlayingInfoCenter` and system pickers) over the stabilized `commonMain` UI. Reassess native desktop alternatives after launch. |
+| M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
+| M6 · Books | Planned | Book plugins, Readium on Android, desktop EPUB/PDF/CBZ reading and reading while listening to music. |
 
 Update the milestone table when a milestone closes. The [contributor instructions](../AGENTS.md) specify the audit and visual approval gates.
