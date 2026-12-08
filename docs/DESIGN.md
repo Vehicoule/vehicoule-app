@@ -1,44 +1,58 @@
-# Vehicoule · Design Language
+# Design language
 
-Vehicoule uses a **Neutral Expressive** visual identity grounded in **Material 3 Expressive** via **Compose Multiplatform (`1.13`)**: calm neutral surfaces, clean adaptive navigation, expressive typography, and surgical dynamic artwork accents — shared across **Android, iOS, and Desktop** (with **Nucleus `3.0.4`** no-AWT Tao window chrome & OS integrations on Desktop).
+The shared Music UI uses Material 3 Expressive. Zinc is the light theme and Graphite is the dark theme. The appearance setting offers System, Light and Dark. Artwork supplies the color on screen. Chrome, controls, focus and selection use neutral tokens in both themes.
 
-Core principle: **one shared `commonMain` Compose UI drives every screen from immutable Rust snapshots, while thin platform shells provide OS-native windowing, system bars, media controls, file pickers, and platform playback surfaces.**
+This is the specification for the M2 shared theme. The current Android bootstrap uses the default Material theme.
 
-## 1. Shared Brand & Visual Identity
+## Color tokens
 
-- **Typography**: clean platform-aware UI typography (**Google Sans Flex** / system sans on Android, Linux, and Windows; **SF Pro** / system sans on Apple platforms), crisp hierarchy (Large Title / Section / Body / Subhead / Caption), and tabular numerals for all durations and timestamps.
-- **Neutral Expressive Color & Surgical Dynamic Accent**:
-  - **Calm, near-neutral surfaces** (Light, Dark, and pure Black OLED) with minimal surface chroma so content never looks muddy. Never wash dark Album or Queue lists in colored gradients.
-  - **Surgical dynamic accent** computed once in `vehicoule-core` (OkLab on a downscaled thumbnail, falling back to `#5B7CFA` on low-chroma art), WCAG-clamped to `>= 3.0:1` (Standard) / `>= 4.5:1` (High Contrast) against both Light and Dark/OLED surfaces, with play-button ink guaranteed `>= 4.5:1` (preferring crisp `#FFFFFF` ink on Light).
-  - Accent lives **strictly** in primary Play/Pause, active progress track, and subtle active-track emphasis — never painting whole backgrounds, universe switchers, sidebar cards, or generic controls.
-  - Modes: `System` / `Light` / `Dark` / `Black (OLED)`. Contrast: `Standard` / `High`.
-- **Iconography**: Keep one canonical vector icon set inside shared Compose resources (Home, Explore, Library, Player, Queue, Downloads, Settings) and never maintain parallel hand-drawn copies per platform. Use generic glyphs from the [OpenAI Apps SDK UI SVG sources](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg), with the [MIT notice](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE) when assets are imported. For Library, use `Stack` rotated by a quarter turn so the layers read as upright spines. Check legibility at actual toolbar and navigation-bar sizes. Import only the glyphs in use, without React, the full kit, or brand marks.
-- **Clean Imagery & Content First**:
-  - Never put unreadable text or clutter directly over content artwork; keep imagery sharp and clean. No SaaS promo banners and no heavy dashboard-style stat cards.
-- **Artwork Shapes (Semantic)**:
-  - Albums: rounded square (`radius 10–14`).
-  - Artists: circle.
-  - User playlists / app mixes: clean rounded square (`radius 10–12`) with distinct subtle treatment.
-  - Tracks: compact rounded thumbnails (`radius 6–8`) inside clean rows.
-  - Video posters / book covers: `2:3` aspect ratio (`radius 10–14`); video thumbnails `16:9`.
-- **Spacing Scale**: `4 · 6 · 8 · 12 · 16 · 20 · 24 · 32`. Spacing inside a group is always smaller than spacing between groups.
+Map these roles once in the shared theme. Components consume the semantic role even when two Material slots have the same value.
 
-## 2. Adaptive Layout & Platform Shell Split
+| Role | Zinc | Graphite | Material slot or use |
+| --- | --- | --- | --- |
+| `bg.canvas` | `#E9ECF1` | `#0B0C0E` | `surface` · page, search backdrop, gaps between rows |
+| `bg.surface` | `#FFFFFF` | `#27292F` | `surfaceContainerLowest` (light), `surfaceContainerLow` (dark) · floating chrome and idle rows |
+| `bg.tonal` | `#D3D8E2` | `#3E414A` | `surfaceContainer`, `surfaceContainerHigh`, `secondaryContainer` · selection and secondary controls |
+| `bg.strong` | `#111215` | `#F4F6F9` | `primary`, `primaryContainer` · focal actions and active toggles |
+| `fg.primary` | `#111215` | `#F4F6F9` | `onSurface` · titles, liked heart, active dot and progress |
+| `fg.secondary` | `#454A54` | `#CCD1DC` | `onSurfaceVariant` · metadata, durations and idle icons |
+| `fg.onStrong` | `#FFFFFF` | `#0B0C0E` | `onPrimary`, `onPrimaryContainer` · content on strong fills |
+| `border.chrome` | `fg.primary` at 12% | `fg.primary` at 18% | 1 dp outline on floating surface containers |
+| `border.subtle` | `#C4CAD6` | `#464A56` | `outlineVariant` · dividers |
+| `track.inactive` | `#B8BFC9` | `#5D6270` | `surfaceContainerHighest` · scrub rail, ring track, drag handle |
+| `backdrop.veil` | `bg.canvas` at 68% | `bg.canvas` at 72% | Full-screen drawer over a 56 dp blur, with the veil feathered across 90% of the swipe width |
 
-- **Shared Compose Multiplatform (`commonMain`)**:
-  - Uses Material 3 Adaptive window-size classes (`Compact` → bottom navigation + mini-player + modal player sheet; `Medium` → navigation rail; `Expanded` → navigation rail/sidebar + collapsible right player/queue panel).
-  - Renders Home, Explore, Library, Album/Artist/Playlist details, Downloads, Queue, Lyrics, and Settings strictly from scoped Rust snapshots (`HomeSnapshot`, `LibrarySnapshot`, `PlayerSnapshot`, `QueueSnapshot`) and the decoupled 4 Hz playhead clock.
-  - Consumes cached local artwork files from `vehicoule-core::ArtworkCache` with zero direct UI networking (`docs/PLAN.md` §4).
-- **Thin Platform Shells**:
-  - **Android**: edge-to-edge system bars, predictive back, touch targets `>= 48 dp`, Media3 `VehicoulePlaybackService` (`MediaSessionService`), SAF file picker, widgets / Android Auto, and future `libass-android` / Readium surfaces.
-  - **Desktop (macOS / Linux / Windows)**: **Nucleus `3.0.4`** no-AWT Tao window chrome, system titlebar/menus, keyboard shortcuts (`⌘F` / `Ctrl+F`, Space, Arrows, `⌘,`, `⌘I`), native file picker, OS media controls (`nucleus.media-control` — macOS Now Playing, Linux MPRIS, Windows SMTC), and native `libmpv` playback surface.
-  - **iOS (M3)**: Kotlin/Native + Skiko Metal shell, `AVAudioSession` / `MPNowPlayingInfoCenter`, and system share/file pickers.
+Preserve the visible steps between canvas, surface and tonal fills. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
-## 3. Craft & Performance Discipline Rules
+## Player and selection
 
-1. **Visual sign-off before plumbing breadth**: build UI in focused visual slices (**Shared Shell & Player** → **1–2 screens at a time**) and get explicit user visual sign-off on real Light & Dark screenshots before expanding. Never generate procedural fake-artwork shapes; preview with real local media or signed plugin data.
-2. **Keep idle CPU near 0 % and 120 Hz frame work ~1 ms**: never run `withFrameNanos` or infinite animations while idle or paused; read animated values in the draw phase (`drawWithContent` / `graphicsLayer { }`); always provide stable keys (`entry_id`, `MediaId`) and `contentType` in `LazyColumn` / `LazyRow`.
-3. **Keep the Kotlin heap tiny (`~3–20 MB` live set)**: avoid duplicating large track lists, decoded bitmaps, or caches on the Kotlin side so GraalVM CE Serial GC stays fast (`0.1 %` jank on 120 Hz) and Android PSS stays lean.
-4. **No duplicated screens**: Explore and Library reuse the exact same Album / Artist / Playlist detail view.
-5. **Destructive actions**: reversible actions offer Undo; irreversible actions require confirmation; never silently wipe user data.
-6. **States**: every screen handles loading (skeletons), empty, offline, and error states with one shared component per state.
+- The mini-player, collapsed search bar and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
+- Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
+- Play/pause, the floating navigation and settings actions, the active drawer universe and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
+- An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. Its player button retains the same tonal background. Keep progress and the mini-player ring monochrome.
+
+## Type, artwork and spacing
+
+Use platform-aware sans typography (Google Sans Flex or system sans, SF Pro or system sans on Apple). Distinguish page title, section, body, subhead and caption by size and weight. Use tabular numerals for time. Group related controls using the spacing scale 4, 6, 8, 12, 16, 20, 24 and 32 dp.
+
+| Content | Artwork treatment |
+| --- | --- |
+| Album | Square, 10–14 dp corner radius |
+| Artist | Circle |
+| Playlist or mix | Square, 10–12 dp radius |
+| Track | Compact square thumbnail, 6–8 dp radius |
+| Video or book | 2:3 poster or cover, 10–14 dp radius. Widescreen video thumbnails use 16:9. |
+
+Keep text off busy artwork. Import only the shared vector glyphs a slice uses and include the MIT notice. Library uses the quarter-turned Stack glyph. [Pinned icon source](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg) · [License](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE)
+
+## Layout and interaction
+
+| Window | Navigation and playback |
+| --- | --- |
+| Compact | Bottom navigation and mini-player. Expand the player in a modal sheet. |
+| Medium | Navigation rail. Keep the current destination and queue as the window changes size. |
+| Expanded | Rail or sidebar with a collapsible player/queue pane on the right. |
+
+Use shared loading, empty, offline and error states. Offer Undo for reversible changes and confirm irreversible deletion. On Android, support edge-to-edge insets, predictive back and at least 48 dp touch targets. On desktop, preserve native titlebar behavior, keyboard focus and platform shortcuts for search, transport, settings and information.
+
+For visual review, show both themes with real media, including an idle row, the current track, a liked item and the expanded player. Check text legibility and control states at actual display size. The [contributor instructions](../AGENTS.md) define slice approval.
