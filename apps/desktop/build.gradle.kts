@@ -7,7 +7,9 @@ plugins {
     alias(libs.plugins.nucleus)
 }
 
-val ffiProbe = providers.gradleProperty("ffiProbe").isPresent
+val ffiProbe = providers.gradleProperty("ffiProbe")
+    .map { it.isEmpty() || it.equals("true", ignoreCase = true) }
+    .getOrElse(false)
 val applicationName = if (ffiProbe) "VehicouleFfiProbe" else "Vehicoule"
 
 kotlin {
