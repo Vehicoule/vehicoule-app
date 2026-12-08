@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, EgressRequest, GrantToken, Method};
-use wasmi::{Caller, Config, Engine, Linker, Module, Store, TypedFunc};
+use wasmi::{
+    Caller, Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 use crate::HostError;
 use crate::preflight::Limits;
@@ -64,6 +66,7 @@ impl HttpTransport for EgressTransport {
 
 struct ExtismState {
     limits: Limits,
+    store_limits: StoreLimits,
     input: Vec<u8>,
     output_offset: u64,
     output_len: u64,
@@ -86,8 +89,15 @@ struct ExtismState {
 
 impl ExtismState {
     fn new(limits: Limits, transport: Arc<dyn HttpTransport>) -> Self {
+        const WASM_PAGE_BYTES: u64 = 64 * 1024;
+        let memory_bytes = limits.max_memory_pages.saturating_mul(WASM_PAGE_BYTES);
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(usize::try_from(memory_bytes).unwrap_or(usize::MAX))
+            .table_elements(usize::try_from(limits.max_table_elements).unwrap_or(usize::MAX))
+            .build();
         Self {
             limits,
+            store_limits,
             input: Vec::new(),
             output_offset: 0,
             output_len: 0,
@@ -287,7 +297,9 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
 
     linker
         .func_wrap(m, "alloc", |mut c: Caller<'_, ExtismState>, len: u64| {
-            c.data_mut().alloc(len as usize)
+            let len =
+                usize::try_from(len).map_err(|_| wasmi::Error::new("extism alloc cap exceeded"))?;
+            c.data_mut().alloc(len)
         })
         .unwrap();
     linker
@@ -391,7 +403,11 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u8",
             |c: Caller<'_, ExtismState>, off: u64| -> u32 {
-                c.data().input.get(off as usize).copied().unwrap_or(0) as u32
+                usize::try_from(off)
+                    .ok()
+                    .and_then(|i| c.data().input.get(i).copied())
+                    .map(u32::from)
+                    .unwrap_or(0)
             },
         )
         .unwrap();
@@ -400,11 +416,10 @@ fn build_linker(engine: &Engine) -> Linker<ExtismState> {
             m,
             "input_load_u64",
             |c: Caller<'_, ExtismState>, off: u64| -> u64 {
-                let i = off as usize;
-                c.data()
-                    .input
-                    .get(i..i + 8)
-                    .and_then(|s| s.try_into().ok())
+                usize::try_from(off)
+                    .ok()
+                    .and_then(|i| c.data().input.get(i..))
+                    .and_then(|rest| rest.first_chunk().copied())
                     .map(u64::from_le_bytes)
                     .unwrap_or(0)
             },
@@ -538,6 +553,7 @@ impl PluginInstance {
     ) -> Result<Self, HostError> {
         let linker = build_linker(engine);
         let mut store = Store::new(engine, ExtismState::new(limits, Arc::new(DenyAllTransport)));
+        store.limiter(|state| &mut state.store_limits);
         store
             .set_fuel(limits.default_fuel)
             .map_err(|e| HostError::Trap(format!("fuel init failed: {e}")))?;
@@ -573,7 +589,7 @@ impl PluginInstance {
             Ok(0) => {
                 let st = self.store.data_mut();
                 let off = st.output_offset;
-                let len = st.output_len as usize;
+                let len = usize::try_from(st.output_len).unwrap_or(usize::MAX);
                 let bytes = st
                     .get_block(off)
                     .map(|b| b[..len.min(b.len())].to_vec())
@@ -596,5 +612,52 @@ impl PluginInstance {
                 Err(HostError::Trap(err.to_string()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wasmi::{Memory, MemoryType, Ref, RefType, Table, TableType};
+
+    use super::*;
+    use crate::preflight;
+
+    #[test]
+    fn plugin_store_enforces_memory_and_table_caps() {
+        // (module (table 0 2 funcref) (func (export "vehicoule_invoke") (result i32) i32.const 0))
+        let wasm = b"\0asm\x01\0\0\0\x01\x05\x01\x60\0\x01\x7f\x03\x02\x01\0\
+            \x04\x05\x01\x70\x01\0\x02\x07\x14\x01\x10vehicoule_invoke\0\0\
+            \x0a\x06\x01\x04\0\x41\0\x0b";
+        let limits = Limits {
+            max_memory_pages: 2,
+            max_table_elements: 2,
+            ..Limits::default()
+        };
+        let stricter_table_limit = Limits {
+            max_table_elements: 1,
+            ..limits
+        };
+        assert!(matches!(
+            preflight(wasm, &[], &stricter_table_limit),
+            Err(HostError::Preflight(_))
+        ));
+        preflight(wasm, &[], &limits).unwrap();
+        let engine = new_engine();
+        let module = Module::new(&engine, wasm).unwrap();
+        let mut plugin = PluginInstance::instantiate(&engine, &module, limits).unwrap();
+
+        let memory = Memory::new(&mut plugin.store, MemoryType::new(1, None)).unwrap();
+        assert_eq!(memory.grow(&mut plugin.store, 1).unwrap(), 1);
+        assert!(memory.grow(&mut plugin.store, 1).is_err());
+
+        let null = Ref::null(RefType::Func);
+        let table = Table::new(
+            &mut plugin.store,
+            TableType::new(RefType::Func, 1, None),
+            null,
+        )
+        .unwrap();
+        assert_eq!(table.grow(&mut plugin.store, 1, null).unwrap(), 1);
+        assert!(table.grow(&mut plugin.store, 1, null).is_err());
     }
 }
