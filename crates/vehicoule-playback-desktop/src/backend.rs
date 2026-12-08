@@ -26,7 +26,7 @@ use crate::ffi::{
     MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvApi, MpvEventEndFile,
     MpvEventProperty, MpvEventStartFile, MpvHandle,
 };
-use crate::stream_cb::{StreamRegistry, mpv_open_ro_cb};
+use crate::stream_cb::{StreamOutcome, StreamRegistry, mpv_open_ro_cb};
 
 const PROP_PAUSE: u64 = 1;
 const PROP_PAUSED_FOR_CACHE: u64 = 2;
@@ -34,6 +34,14 @@ const PROP_TIME_POS: u64 = 3;
 const PROP_DURATION: u64 = 4;
 const PROP_CACHE_DURATION: u64 = 5;
 const PROP_IDLE_ACTIVE: u64 = 6;
+
+#[derive(Clone)]
+struct PendingLoad {
+    entry_id: i64,
+    load_id: u64,
+    start_position_ms: u64,
+    outcome: Arc<StreamOutcome>,
+}
 
 /// Runtime options for [`MpvPlaybackBackend`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -155,7 +163,7 @@ pub struct MpvPlaybackBackend {
     event_thread: Mutex<Option<JoinHandle<()>>>,
     events_tx: broadcast::Sender<BackendEvent>,
     playhead_tx: watch::Sender<PlayheadSnapshot>,
-    playlist_load: Arc<Mutex<Option<(i64, u64, u64)>>>,
+    playlist_load: Arc<Mutex<Option<PendingLoad>>>,
     guard: MpvHandleGuard,
 }
 
@@ -243,13 +251,14 @@ impl MpvPlaybackBackend {
         load_id: u64,
         start_paused: bool,
         start_position_ms: u64,
+        outcome: Arc<StreamOutcome>,
     ) -> Result<(), CoreError> {
         if !uri.starts_with("vehicoule://") {
             return Err(CoreError::Playback(
                 "disallowed protocol: only vehicoule:// URIs are permitted".into(),
             ));
         }
-        self.load_playlist_entry(uri, load_id, start_paused, start_position_ms)
+        self.load_playlist_entry(uri, load_id, start_paused, start_position_ms, outcome)
     }
 
     fn load_playlist_entry(
@@ -258,6 +267,7 @@ impl MpvPlaybackBackend {
         load_id: u64,
         start_paused: bool,
         start_position_ms: u64,
+        outcome: Arc<StreamOutcome>,
     ) -> Result<(), CoreError> {
         // A start-file event can arrive before loadfile returns. Configure pause/start and
         // resolve the playlist entry ID under one lock so rapid loads cannot interleave.
@@ -289,7 +299,12 @@ impl MpvPlaybackBackend {
                 "mpv playlist entry unavailable: {result}"
             )));
         }
-        *current = Some((entry_id, load_id, start_position_ms));
+        *current = Some(PendingLoad {
+            entry_id,
+            load_id,
+            start_position_ms,
+            outcome,
+        });
         Ok(())
     }
 }
@@ -302,8 +317,9 @@ impl PlaybackBackend for MpvPlaybackBackend {
         start_paused: bool,
         start_position_ms: u64,
     ) -> Result<(), CoreError> {
-        let uri = self.guard.registry.register_replacing(source);
-        if let Err(err) = self.load_uri_raw(&uri, load_id, start_paused, start_position_ms) {
+        let (uri, outcome) = self.guard.registry.register_replacing_with_outcome(source);
+        if let Err(err) = self.load_uri_raw(&uri, load_id, start_paused, start_position_ms, outcome)
+        {
             self.guard.registry.remove_uri(&uri);
             return Err(err);
         }
@@ -319,6 +335,7 @@ impl PlaybackBackend for MpvPlaybackBackend {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        self.guard.registry.cancel_in_flight();
         run_command(&self.guard.api, self.guard.handle, &["stop"])
     }
 
@@ -391,13 +408,13 @@ fn run_event_loop(
     events_tx: broadcast::Sender<BackendEvent>,
     playhead_tx: watch::Sender<PlayheadSnapshot>,
     shutdown: Arc<AtomicBool>,
-    playlist_load: Arc<Mutex<Option<(i64, u64, u64)>>>,
+    playlist_load: Arc<Mutex<Option<PendingLoad>>>,
 ) {
     let mut playhead = PlayheadSnapshot::default();
     let mut paused = false;
     let mut buffering = false;
     let mut file_loaded = false;
-    let mut active_entry = None;
+    let mut active_entry: Option<(i64, u64, Arc<StreamOutcome>)> = None;
 
     while !shutdown.load(Ordering::Acquire) {
         // SAFETY: `handle.0` is live until `Drop` joins this thread.
@@ -417,11 +434,18 @@ fn run_event_loop(
                 }
                 // SAFETY: for MPV_EVENT_START_FILE, mpv supplies a live MpvEventStartFile.
                 let start = unsafe { &*evt.data.cast::<MpvEventStartFile>() };
-                let registered = *playlist_load.lock().unwrap();
-                let matched = registered.filter(|(entry, _, _)| *entry == start.playlist_entry_id);
-                active_entry = matched.map(|(entry, load_id, _)| (entry, load_id));
-                let (load_id, start_position_ms) =
-                    matched.map_or((0, 0), |(_, load_id, start_ms)| (load_id, start_ms));
+                let registered = playlist_load.lock().unwrap().clone();
+                let matched =
+                    registered.filter(|pending| pending.entry_id == start.playlist_entry_id);
+                let (load_id, start_position_ms) = if let Some(pending) = matched {
+                    let load_id = pending.load_id;
+                    let start_ms = pending.start_position_ms;
+                    active_entry = Some((pending.entry_id, load_id, pending.outcome));
+                    (load_id, start_ms)
+                } else {
+                    active_entry = None;
+                    (0, 0)
+                };
                 playhead = PlayheadSnapshot {
                     load_id,
                     position_ms: start_position_ms,
@@ -463,7 +487,7 @@ fn run_event_loop(
                 if !evt.data.is_null() {
                     // SAFETY: For `MPV_EVENT_END_FILE`, `evt.data` points to `MpvEventEndFile`.
                     let end = unsafe { &*(evt.data as *const MpvEventEndFile) };
-                    let Some((entry, load_id)) = active_entry else {
+                    let Some((entry, load_id, outcome)) = active_entry.clone() else {
                         continue;
                     };
                     if entry != end.playlist_entry_id {
@@ -471,24 +495,35 @@ fn run_event_loop(
                     }
                     active_entry = None;
                     file_loaded = false;
+                    let terminal_err = matches!(
+                        end.reason,
+                        MPV_END_FILE_REASON_EOF | MPV_END_FILE_REASON_ERROR
+                    )
+                    .then(|| outcome.terminal_error())
+                    .flatten();
                     playhead.is_playing = false;
-                    playhead.ended = end.reason == MPV_END_FILE_REASON_EOF;
+                    playhead.ended =
+                        end.reason == MPV_END_FILE_REASON_EOF && terminal_err.is_none();
                     playhead.updated_at_ms = now_epoch_ms();
                     playhead_tx.send_replace(playhead);
-                    match end.reason {
-                        MPV_END_FILE_REASON_EOF => {
-                            let _ = events_tx.send(BackendEvent::Ended(load_id));
+                    if let Some(err) = terminal_err {
+                        let _ = events_tx.send(BackendEvent::Error(load_id, err));
+                    } else {
+                        match end.reason {
+                            MPV_END_FILE_REASON_EOF => {
+                                let _ = events_tx.send(BackendEvent::Ended(load_id));
+                            }
+                            MPV_END_FILE_REASON_ERROR => {
+                                let _ = events_tx.send(BackendEvent::Error(
+                                    load_id,
+                                    CoreError::Playback(format!(
+                                        "mpv end-file error code {}",
+                                        end.error
+                                    )),
+                                ));
+                            }
+                            _ => {}
                         }
-                        MPV_END_FILE_REASON_ERROR => {
-                            let _ = events_tx.send(BackendEvent::Error(
-                                load_id,
-                                CoreError::Playback(format!(
-                                    "mpv end-file error code {}",
-                                    end.error
-                                )),
-                            ));
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -883,19 +918,33 @@ pub(crate) mod tests {
         // Rust boundary rejects file:// and http:// URIs before reaching libmpv.
         assert!(
             backend
-                .load_uri_raw("file:///etc/hosts", 1, false, 0)
+                .load_uri_raw(
+                    "file:///etc/hosts",
+                    1,
+                    false,
+                    0,
+                    Arc::new(StreamOutcome::default())
+                )
                 .is_err()
         );
         assert!(
             backend
-                .load_uri_raw("http://127.0.0.1/tone.wav", 1, false, 0)
+                .load_uri_raw(
+                    "http://127.0.0.1/tone.wav",
+                    1,
+                    false,
+                    0,
+                    Arc::new(StreamOutcome::default())
+                )
                 .is_err()
         );
 
         // Even bypassing load_uri_raw, libmpv itself blocks raw http:// via protocol_whitelist=vehicoule.
         let wav = synthetic_wav_250ms();
         let url = spawn_wav_server(wav).await;
-        backend.load_playlist_entry(&url, 1, false, 0).unwrap();
+        backend
+            .load_playlist_entry(&url, 1, false, 0, Arc::new(StreamOutcome::default()))
+            .unwrap();
         let blocked = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
@@ -988,15 +1037,143 @@ pub(crate) mod tests {
         let revoked_err = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
-                    Ok(BackendEvent::Error(1, _)) => return true,
+                    Ok(BackendEvent::Error(1, err)) => return Some(err),
+                    Ok(BackendEvent::Ended(1)) => panic!("revoked stream must not emit Ended"),
                     Ok(_) => continue,
-                    Err(_) => return false,
+                    Err(_) => return None,
                 }
             }
         })
         .await
         .expect("timed out waiting for revoked stream error");
-        assert!(revoked_err, "retired grant must fail in mpv_stream_cb");
+        assert!(
+            matches!(revoked_err, Some(CoreError::Revoked)),
+            "retired grant must surface typed CoreError::Revoked, got {revoked_err:?}"
+        );
+        assert!(
+            !backend.playhead_watch().borrow().ended,
+            "revoked stream must not mark playhead.ended"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_surfaces_policy_denied_and_cancels_stalled_open_on_stop() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+
+        // 1. Policy-denied URL (non-loopback client rejecting unallowlisted host) must surface
+        //    typed `CoreError::Egress(EgressError::PolicyDenied(_))`, not generic `Playback`.
+        let strict_egress =
+            EgressClient::new(HostAllowlist::parse(&["allowed.example"]).unwrap()).unwrap();
+        backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: "https://blocked.example/audio.wav".into(),
+                    egress: strict_egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: None,
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let policy_err = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::Error(1, err)) => return err,
+                    Ok(BackendEvent::Ended(1)) => {
+                        panic!("policy-denied stream must not emit Ended")
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("event channel closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for policy-denied error");
+        assert!(
+            matches!(
+                policy_err,
+                CoreError::Egress(vehicoule_egress::EgressError::PolicyDenied(_))
+            ),
+            "expected typed PolicyDenied error, got {policy_err:?}"
+        );
+
+        // 2. A stalled open_range inside libmpv must be cancelled promptly by stop() without
+        //    waiting for the 15s HTTP open timeout, and a subsequent load must succeed cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                let _ = hold_rx.await;
+            }
+        });
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        backend
+            .load(
+                2,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: format!("http://{stall_addr}/stalled.wav"),
+                    egress: egress.clone(),
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: None,
+                },
+                false,
+                0,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("libmpv must dial the stalled loopback server")
+            .unwrap();
+
+        backend.stop().unwrap();
+
+        // Loading a valid track immediately after stop() must succeed promptly (<< 15s open timeout).
+        let wav = synthetic_wav_250ms();
+        let ok_url = spawn_wav_server(wav.clone()).await;
+        backend
+            .load(
+                3,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: ok_url,
+                    egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                0,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::Loaded(3)) => break,
+                    Ok(BackendEvent::Error(3, err)) => {
+                        panic!("subsequent load after stop() failed: {err}")
+                    }
+                    Ok(_) => continue,
+                    Err(e) => panic!("event channel closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("stop() must cancel stalled open promptly so subsequent load completes fast");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

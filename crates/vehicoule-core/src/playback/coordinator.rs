@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use vehicoule_egress::CallCancel;
+use vehicoule_egress::{CallCancel, GrantToken};
 
 use super::preload::PreResolver;
 use super::queue::{PlaybackQueue, RemoveOutcome};
@@ -294,6 +294,13 @@ impl PlaybackCoordinator {
     }
 }
 
+#[derive(Clone)]
+struct ActiveRemote {
+    plugin_id: String,
+    provider_id: String,
+    grant: GrantToken,
+}
+
 pub(super) struct CoordinatorActor {
     store: LibraryStore,
     gateway: Arc<dyn ProviderGateway>,
@@ -312,7 +319,7 @@ pub(super) struct CoordinatorActor {
     accent: AccentSeed,
     last_error: Option<CoreError>,
     wants_pause: bool,
-    active_remote: Option<(String, String)>,
+    active_remote: Option<ActiveRemote>,
     retried_current_stream: bool,
     resume_position_on_error_ms: Option<u64>,
     last_persisted_position: Option<(u64, u64)>,
@@ -674,8 +681,18 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Previous => {
-                let pos = self.backend.playhead_watch().borrow().position_ms;
-                if self.loaded_track.is_some() && pos > 3_000 {
+                let pos = self
+                    .loaded_track
+                    .as_ref()
+                    .map(|track| {
+                        self.backend
+                            .playhead_watch()
+                            .borrow()
+                            .for_load(Some(track.load_id))
+                            .position_ms
+                    })
+                    .unwrap_or(0);
+                if self.loaded_track.is_some() && !self.load_in_flight && pos > 3_000 {
                     // Restart current track without discarding pre-resolved next track.
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
@@ -761,7 +778,7 @@ impl CoordinatorActor {
                 if self
                     .active_remote
                     .as_ref()
-                    .is_some_and(|(pid, _)| pid == &plugin_id)
+                    .is_some_and(|remote| remote.plugin_id == plugin_id)
                 {
                     self.flush_current_progress(false, true).await;
                     self.cancel_active_load();
@@ -875,7 +892,11 @@ impl CoordinatorActor {
                     self.set_error(CoreError::Revoked);
                     return;
                 }
-                self.active_remote = Some((plugin_id.clone(), provider_id.clone()));
+                self.active_remote = Some(ActiveRemote {
+                    plugin_id: plugin_id.clone(),
+                    provider_id: provider_id.clone(),
+                    grant: grant.clone(),
+                });
                 let matched_ref = matched_ref.map(|reference| (reference, grant.clone()));
                 let source = ResolvedTarget::Remote {
                     plugin_id,
@@ -933,12 +954,27 @@ impl CoordinatorActor {
         load_done_tx: &mpsc::Sender<LoadCompletion>,
         pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
     ) {
+        let Some(track_load_id) = self.loaded_track.as_ref().map(|track| track.load_id) else {
+            return;
+        };
+        if self.load_in_flight || event.load_id() != track_load_id {
+            return;
+        }
+        // If the active remote activation grant was retired, never treat a backend EOF/error
+        // as normal completion or a retryable playback error.
+        if self
+            .active_remote
+            .as_ref()
+            .is_some_and(|remote| remote.grant.is_revoked())
+        {
+            self.preload.cancel();
+            let _ = self.backend.stop();
+            self.fail_loaded_with_error(CoreError::Revoked).await;
+            return;
+        }
         let Some(track) = self.loaded_track.as_mut() else {
             return;
         };
-        if self.load_in_flight || event.load_id() != track.load_id {
-            return;
-        }
         let playhead = *self.backend.playhead_watch().borrow();
         track.confirmed |= playhead.load_id == track.load_id && playhead.confirmed;
         track.confirmed |= matches!(event, BackendEvent::Loaded(_));
@@ -999,10 +1035,11 @@ impl CoordinatorActor {
                 if self.state != PlaybackState::Idle
                     && !self.retried_current_stream
                     && is_retryable_playback_error(&err)
-                    && let (Some(cur), Some((pid, prov_id))) =
+                    && let (Some(cur), Some(remote)) =
                         (self.queue.current_index(), self.active_remote.clone())
                 {
-                    self.stream_cache.invalidate_item(&pid, &prov_id);
+                    self.stream_cache
+                        .invalidate_item(&remote.plugin_id, &remote.provider_id);
                     self.retried_current_stream = true;
                     self.start_load_index(cur, true, resume_pos, load_done_tx);
                     return;
@@ -1254,6 +1291,7 @@ fn is_retryable_playback_error(err: &CoreError) -> bool {
                 | vehicoule_egress::EgressError::TooManyRedirects
                 | vehicoule_egress::EgressError::Cancelled
                 | vehicoule_egress::EgressError::ResponseTooLarge { .. }
+                | vehicoule_egress::EgressError::IdentityMismatch
         ),
         CoreError::Playback(_) | CoreError::Io(_) | CoreError::Provider(_) => true,
     }

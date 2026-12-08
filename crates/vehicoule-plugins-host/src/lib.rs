@@ -1020,4 +1020,191 @@ mod tests {
         let cands = slow_handle.join().unwrap();
         assert!(!cands.candidates.is_empty());
     }
+
+    #[test]
+    fn two_hosts_disk_sync_evicts_revoked_plugin_on_verify_and_commit_collecting() {
+        use vehicoule_trust::Revocation;
+
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let idx1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        let idx2_revoked = fx.sign_index(
+            2,
+            "2030-01-02T00:00:00Z",
+            vec![],
+            vec![Revocation {
+                id: fx.entry.id.clone(),
+                versions: vec![fx.entry.version.clone()],
+                reason: "revoked on peer host".into(),
+                revoked_at: "2030-01-02T00:00:00Z".into(),
+            }],
+        );
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // Case 1: verify_catalog_collecting surfaces disk-sync evictions even on rollback error.
+        {
+            let temp_dir = TempDirGuard(
+                std::env::temp_dir()
+                    .join(format!("vehicoule-sync-verify-{}", uuid::Uuid::new_v4())),
+            );
+            let host_a = PluginRuntime::with_trust_dir(Limits::default(), Some(temp_dir.0.clone()));
+            let host_b = PluginRuntime::with_trust_dir(Limits::default(), Some(temp_dir.0.clone()));
+
+            host_a
+                .verify_and_activate(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    idx1.as_bytes(),
+                    now,
+                    &fx.entry.id,
+                    &fx.wasm,
+                )
+                .expect("host A activate rev 1");
+            let grant_a = host_a.grant_for(&fx.entry.id).expect("host A grant");
+
+            host_b
+                .verify_catalog(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    idx2_revoked.as_bytes(),
+                    now,
+                )
+                .expect("host B verify rev 2 revocation");
+
+            let mut evicted = Vec::new();
+            let res = host_a.verify_catalog_collecting(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                idx1.as_bytes(),
+                now,
+                &mut evicted,
+            );
+            assert!(
+                matches!(res, Err(HostError::Trust { ref code, .. }) if code == "rollback"),
+                "expected rollback error after peer host advanced disk, got: {res:?}"
+            );
+            assert_eq!(evicted, vec![fx.entry.id.clone()]);
+            assert!(grant_a.is_revoked());
+            assert!(host_a.grant_for(&fx.entry.id).is_none());
+        }
+
+        // Case 2: commit_prepared_plugin_collecting surfaces disk-sync evictions when peer revokes.
+        {
+            let temp_dir = TempDirGuard(
+                std::env::temp_dir()
+                    .join(format!("vehicoule-sync-commit-{}", uuid::Uuid::new_v4())),
+            );
+            let host_a = PluginRuntime::with_trust_dir(Limits::default(), Some(temp_dir.0.clone()));
+            let host_b = PluginRuntime::with_trust_dir(Limits::default(), Some(temp_dir.0.clone()));
+
+            let verified_a = host_a
+                .verify_catalog(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    idx1.as_bytes(),
+                    now,
+                )
+                .expect("host A rev 1");
+            let first = host_a
+                .prepare_from_verified(&verified_a.index, &fx.entry.id, &fx.wasm)
+                .expect("prepare initial");
+            host_a
+                .commit_prepared_plugin(first)
+                .expect("commit initial");
+            let grant_a = host_a.grant_for(&fx.entry.id).expect("live grant");
+
+            let stale_replacement = host_a
+                .prepare_from_verified(&verified_a.index, &fx.entry.id, &fx.wasm)
+                .expect("prepare stale replacement");
+
+            host_b
+                .verify_catalog(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    idx2_revoked.as_bytes(),
+                    now,
+                )
+                .expect("host B verify rev 2 revocation");
+
+            let mut evicted = Vec::new();
+            let res = host_a.commit_prepared_plugin_collecting(stale_replacement, &mut evicted);
+            assert!(
+                matches!(res, Err(HostError::Trust { ref code, .. }) if code == "rollback"),
+                "expected rollback error on stale commit, got: {res:?}"
+            );
+            assert_eq!(evicted, vec![fx.entry.id.clone()]);
+            assert!(grant_a.is_revoked());
+            assert!(host_a.grant_for(&fx.entry.id).is_none());
+        }
+    }
+
+    #[test]
+    fn invoke_returns_revoked_when_grant_retires_before_guest_returns() {
+        struct RevokingTransport {
+            inner: FixtureTransport,
+            runtime: Arc<PluginRuntime>,
+            plugin_id: String,
+        }
+
+        impl HttpTransport for RevokingTransport {
+            fn execute(&self, req: EgressRequest) -> Result<EgressResponse, EgressError> {
+                let resp = self.inner.execute(req)?;
+                // Retire the active plugin slot after HTTP succeeds, while the guest still completes normally.
+                self.runtime.deactivate(&self.plugin_id);
+                Ok(resp)
+            }
+        }
+
+        let repo = plugins_repo();
+        let catalog = repo.join("catalog");
+        let anchor_bytes = std::fs::read(catalog.join("trust-anchor.json")).unwrap();
+        let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
+        let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
+        let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
+        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let (_new_state, verified) =
+            verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
+
+        let runtime = Arc::new(PluginRuntime::new(Limits::default()));
+        let ytm_entry = verified
+            .payload()
+            .plugins
+            .iter()
+            .find(|p| p.id == "org.vehicoule.ytm")
+            .unwrap();
+        let ytm_wasm = std::fs::read(catalog.join(&ytm_entry.url)).unwrap();
+        runtime
+            .activate(&verified, "org.vehicoule.ytm", &ytm_wasm)
+            .unwrap();
+
+        let transport = Arc::new(RevokingTransport {
+            inner: FixtureTransport::from_recorded(
+                repo.join("conformance/fixtures/ytm/recorded.json"),
+            ),
+            runtime: Arc::clone(&runtime),
+            plugin_id: "org.vehicoule.ytm".into(),
+        });
+
+        let err = runtime
+            .invoke_with_custom_transport::<_, ResolveOutput>(
+                "org.vehicoule.ytm",
+                "resolve",
+                &ResolveInput {
+                    provider_id: "BSTsnWoslP4".into(),
+                    preferred_client: None,
+                },
+                transport,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, HostError::Revoked),
+            "expected HostError::Revoked when grant retires mid-invoke, got: {err:?}"
+        );
+    }
 }

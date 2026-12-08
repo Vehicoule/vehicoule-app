@@ -17,9 +17,9 @@ use vehicoule_core::{
     BackendEvent, CoreError, PlaybackBackend, PlaybackSource, PlaybackState, PlayheadSnapshot,
     SnapshotHub,
 };
-use vehicoule_egress::{EgressClient, GrantToken};
+use vehicoule_egress::{CallCancel, EgressClient, GrantToken};
 
-use crate::types::{FfiPlaybackSource, FfiSnapshotKind};
+use crate::types::{FfiError, FfiPlaybackSource, FfiSnapshotKind};
 
 const MAX_REGISTERED_STREAMS: usize = 32;
 
@@ -276,6 +276,15 @@ pub struct RegisteredRemoteStream {
 struct RegisteredStreamEntry {
     stream: RegisteredRemoteStream,
     last_used_seq: u64,
+    active_cancels: Vec<CallCancel>,
+}
+
+impl RegisteredStreamEntry {
+    fn cancel_active(&mut self) {
+        for cancel in self.active_cancels.drain(..) {
+            cancel.cancel();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -286,7 +295,16 @@ struct StreamTokenRegistry {
 }
 
 impl StreamTokenRegistry {
+    fn cancel_all_active(&mut self) {
+        for entry in self.entries.values_mut() {
+            entry.cancel_active();
+        }
+    }
+
     fn insert(&mut self, token: String, stream: RegisteredRemoteStream) {
+        // Supersede any in-flight open/read from earlier playback loads immediately so
+        // Media3's loader thread is never stalled behind an old track on skip.
+        self.cancel_all_active();
         self.entries.retain(|_, e| !e.stream.grant.is_revoked());
         if let Some(active) = &self.active_token
             && !self.entries.contains_key(active)
@@ -303,7 +321,9 @@ impl StreamTokenRegistry {
             else {
                 break;
             };
-            self.entries.remove(&oldest_key);
+            if let Some(mut evicted) = self.entries.remove(&oldest_key) {
+                evicted.cancel_active();
+            }
         }
         self.seq = self.seq.wrapping_add(1);
         self.active_token = Some(token.clone());
@@ -312,32 +332,50 @@ impl StreamTokenRegistry {
             RegisteredStreamEntry {
                 stream,
                 last_used_seq: self.seq,
+                active_cancels: Vec::new(),
             },
         );
     }
 
     fn clear_active(&mut self) {
+        self.cancel_all_active();
         self.active_token = None;
     }
 
-    fn resolve(&mut self, token: &str) -> Option<RegisteredRemoteStream> {
-        let is_revoked = self.entries.get(token)?.stream.grant.is_revoked();
-        if is_revoked {
-            self.entries.remove(token);
+    fn resolve_with_cancel(
+        &mut self,
+        token: &str,
+    ) -> Result<(RegisteredRemoteStream, CallCancel), FfiError> {
+        let Some(entry) = self.entries.get_mut(token) else {
+            return Err(FfiError::NotFound {
+                detail: format!("unknown stream token: {token}"),
+            });
+        };
+        if entry.stream.grant.is_revoked() {
+            entry.cancel_active();
             if self.active_token.as_deref() == Some(token) {
                 self.active_token = None;
             }
-            return None;
+            return Err(FfiError::Revoked);
         }
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        let entry = self.entries.get_mut(token)?;
         entry.last_used_seq = seq;
-        Some(entry.stream.clone())
+        entry.active_cancels.retain(|c| !c.is_cancelled());
+        let cancel = CallCancel::new();
+        entry.active_cancels.push(cancel.clone());
+        Ok((entry.stream.clone(), cancel))
     }
 
     fn invalidate_plugin(&mut self, plugin_id: &str) {
-        self.entries.retain(|_, e| e.stream.plugin_id != plugin_id);
+        self.entries.retain(|_, e| {
+            if e.stream.plugin_id == plugin_id {
+                e.cancel_active();
+                false
+            } else {
+                true
+            }
+        });
         if let Some(active) = &self.active_token
             && !self.entries.contains_key(active)
         {
@@ -394,11 +432,14 @@ impl FfiPlaybackBackend {
             .take();
     }
 
-    pub fn resolve_stream_token(&self, token: &str) -> Option<RegisteredRemoteStream> {
+    pub fn resolve_stream_token(
+        &self,
+        token: &str,
+    ) -> Result<(RegisteredRemoteStream, CallCancel), FfiError> {
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .resolve(token)
+            .resolve_with_cancel(token)
     }
 
     pub fn invalidate_plugin_streams(&self, plugin_id: &str) {
@@ -482,6 +523,10 @@ impl Default for FfiPlaybackBackend {
 
 impl Drop for FfiPlaybackBackend {
     fn drop(&mut self) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_active();
         let _ = self.cmd_tx.send(None);
         if let Some(handle) = self
             .dispatcher

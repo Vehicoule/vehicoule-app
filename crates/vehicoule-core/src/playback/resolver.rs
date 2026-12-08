@@ -534,7 +534,10 @@ async fn resolve_web_recovery(
         .await
     {
         Ok(out) => out,
-        Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
+        Err(
+            err @ (CoreError::Revoked
+            | CoreError::Egress(EgressError::Revoked | EgressError::Cancelled)),
+        ) => {
             return Err(err);
         }
         Err(_) => return Err(CoreError::NoMatch),

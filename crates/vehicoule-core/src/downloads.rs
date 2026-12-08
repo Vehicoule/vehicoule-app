@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
 use vehicoule_contract::ResolveInput;
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken, ResourceIdentity};
 
@@ -19,6 +20,7 @@ use crate::model::{DownloadRecord, DownloadStatus, MediaId, RefRole};
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const CORRUPTED_FINAL_FILE_ERROR_CODE: &str = "corrupted_final_file";
+const WRITER_CHANNEL_CAPACITY: usize = 8;
 
 /// Input parameters for starting or resuming a download.
 #[derive(Debug, Clone)]
@@ -38,12 +40,12 @@ struct ActiveDownload {
     final_path: PathBuf,
 }
 
-struct ActiveDownloadGuard<'a> {
-    active: &'a Mutex<HashMap<String, ActiveDownload>>,
+struct ActiveDownloadGuard {
+    active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
     download_id: String,
 }
 
-impl Drop for ActiveDownloadGuard<'_> {
+impl Drop for ActiveDownloadGuard {
     fn drop(&mut self) {
         let mut map = self
             .active
@@ -53,11 +55,58 @@ impl Drop for ActiveDownloadGuard<'_> {
     }
 }
 
+fn reserve_active(
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    download_id: &str,
+    media_id: &MediaId,
+    final_path: &Path,
+    cancel: CallCancel,
+) -> Option<ActiveDownloadGuard> {
+    let mut map = active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.contains_key(download_id) || map.values().any(|entry| entry.final_path == final_path) {
+        return None;
+    }
+    map.insert(
+        download_id.to_string(),
+        ActiveDownload {
+            media_id: media_id.clone(),
+            cancel,
+            final_path: final_path.to_path_buf(),
+        },
+    );
+    Some(ActiveDownloadGuard {
+        active: Arc::clone(active),
+        download_id: download_id.to_string(),
+    })
+}
+
+enum StartCheck {
+    AlreadyCompleted(DownloadRecord),
+    Ready(Option<DownloadRecord>),
+}
+
+enum WriterCommand {
+    Chunk(Vec<u8>),
+    Finish,
+}
+
+enum WriterOutcome {
+    Finished { written_bytes: u64, digest: String },
+    Aborted { written_bytes: u64 },
+}
+
+enum FinalizeError {
+    Core(CoreError),
+    Io(std::io::Error),
+}
+
 /// Manages offline media downloads strictly through `vehicoule-egress::EgressRangeStream`.
 pub struct DownloadManager {
     store: LibraryStore,
     downloads_dir: PathBuf,
-    active: Mutex<HashMap<String, ActiveDownload>>,
+    active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
 }
 
 impl DownloadManager {
@@ -67,7 +116,7 @@ impl DownloadManager {
         let manager = Self {
             store,
             downloads_dir: dir,
-            active: Mutex::new(HashMap::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
         };
         manager.remove_pending_download_files()?;
         manager.recover_interrupted_finalizations()?;
@@ -85,186 +134,20 @@ impl DownloadManager {
         let records = self.store.list_incomplete_downloads()?;
         let mut recovered = 0usize;
         for record in &records {
-            if self.is_active(&record.id) {
-                continue;
-            }
-            if self.try_recover_record(record, &canonical_dir)?.is_some() {
+            if try_recover_record_blocking(
+                &self.store,
+                &self.downloads_dir,
+                &self.active,
+                record,
+                &canonical_dir,
+                None,
+            )?
+            .is_some()
+            {
                 recovered += 1;
             }
         }
         Ok(recovered)
-    }
-
-    fn recover_interrupted_for_media(
-        &self,
-        media_id: &MediaId,
-        owned_download_id: Option<&str>,
-    ) -> Result<Option<DownloadRecord>, CoreError> {
-        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
-        let records = self.store.downloads_for_media(media_id)?;
-        let mut recovered_owned = None;
-        for record in &records {
-            if Some(record.id.as_str()) != owned_download_id && self.is_active(&record.id) {
-                continue;
-            }
-            if let Some(updated) = self.try_recover_record(record, &canonical_dir)?
-                && Some(updated.id.as_str()) == owned_download_id
-            {
-                recovered_owned = Some(updated);
-            }
-        }
-        Ok(recovered_owned)
-    }
-
-    fn is_active(&self, download_id: &str) -> bool {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        active.contains_key(download_id)
-    }
-
-    fn validated_paths_in_dir(
-        &self,
-        canonical_dir: &Path,
-        raw_local_path: &str,
-    ) -> Option<(PathBuf, PathBuf)> {
-        if raw_local_path.is_empty()
-            || raw_local_path.ends_with('/')
-            || raw_local_path.ends_with('\\')
-            || raw_local_path.ends_with("/.")
-            || raw_local_path.ends_with("\\.")
-            || raw_local_path.ends_with("/..")
-            || raw_local_path.ends_with("\\..")
-        {
-            return None;
-        }
-        let raw = Path::new(raw_local_path);
-        let Component::Normal(file_name) = raw.components().next_back()? else {
-            return None;
-        };
-        if raw.file_name() != Some(file_name) {
-            return None;
-        }
-        let parent = raw.parent()?;
-        let parent_matches = if parent == self.downloads_dir || parent == canonical_dir {
-            true
-        } else if parent
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            false
-        } else {
-            std::fs::canonicalize(parent).ok().as_deref() == Some(canonical_dir)
-        };
-        if !parent_matches {
-            return None;
-        }
-
-        let final_path = canonical_dir.join(file_name);
-        let mut part_name = file_name.to_os_string();
-        part_name.push(".part");
-        let part_path = canonical_dir.join(part_name);
-        Some((final_path, part_path))
-    }
-
-    fn try_recover_record(
-        &self,
-        record: &DownloadRecord,
-        canonical_dir: &Path,
-    ) -> Result<Option<DownloadRecord>, CoreError> {
-        if matches!(
-            record.status,
-            DownloadStatus::Completed | DownloadStatus::Cancelled
-        ) {
-            return Ok(None);
-        }
-
-        let Some((final_path, part_path)) =
-            self.validated_paths_in_dir(canonical_dir, &record.local_path)
-        else {
-            return Ok(None);
-        };
-
-        // If `.part` still exists, the atomic rename has not completed.
-        match std::fs::symlink_metadata(&part_path) {
-            Ok(_) => return Ok(None),
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(CoreError::from(err)),
-        }
-
-        // Inspect `final_path` via `symlink_metadata` so symlinks are never followed.
-        let meta = match std::fs::symlink_metadata(&final_path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => return Err(CoreError::from(err)),
-        };
-
-        if !meta.file_type().is_file() {
-            if meta.file_type().is_symlink() {
-                let _ = std::fs::remove_file(&final_path);
-            }
-            self.mark_corrupted_final(record)?;
-            return Ok(None);
-        }
-
-        let len = meta.len();
-        let size_ok = if len == 0 {
-            false
-        } else if let Some(expected) = record.total_bytes {
-            len == expected
-        } else if record.downloaded_bytes > 0 {
-            len == record.downloaded_bytes
-        } else {
-            record.sha256.is_some()
-        };
-
-        if !size_ok {
-            let _ = std::fs::remove_file(&final_path);
-            self.mark_corrupted_final(record)?;
-            return Ok(None);
-        }
-
-        let (computed_sha, streamed_len) = match sha256_file_streaming(&final_path) {
-            Ok(pair) => pair,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                return Ok(None);
-            }
-            Err(err) => return Err(CoreError::from(err)),
-        };
-
-        let hash_ok = match &record.sha256 {
-            Some(expected_sha) => computed_sha.eq_ignore_ascii_case(expected_sha),
-            None => true,
-        };
-
-        if streamed_len != len || !hash_ok {
-            let _ = std::fs::remove_file(&final_path);
-            self.mark_corrupted_final(record)?;
-            return Ok(None);
-        }
-
-        let mut updated = record.clone();
-        updated.status = DownloadStatus::Completed;
-        updated.downloaded_bytes = len;
-        updated.sha256 = Some(computed_sha);
-        updated.error_code = None;
-        updated.updated_at_ms = now_epoch_ms();
-        self.store.upsert_download(&updated)?;
-        Ok(Some(updated))
-    }
-
-    fn mark_corrupted_final(&self, record: &DownloadRecord) -> Result<(), CoreError> {
-        let mut failed = record.clone();
-        failed.status = DownloadStatus::Failed;
-        failed.error_code = Some(CORRUPTED_FINAL_FILE_ERROR_CODE.to_string());
-        failed.downloaded_bytes = 0;
-        failed.sha256 = None;
-        failed.updated_at_ms = now_epoch_ms();
-        self.store.upsert_download(&failed)?;
-        Ok(())
     }
 
     pub(crate) fn paths_for(&self, download_id: &str, file_name: &str) -> (PathBuf, PathBuf) {
@@ -310,7 +193,7 @@ impl DownloadManager {
         for path in self.store.pending_download_removals()? {
             let result = self.store.finish_download_removal(&path, || {
                 if let Some((final_path, part_path)) =
-                    self.validated_paths_in_dir(&canonical_dir, &path)
+                    validated_paths_in_dir(&self.downloads_dir, &canonical_dir, &path)
                 {
                     for file in [final_path, part_path] {
                         if let Err(error) = std::fs::remove_file(file)
@@ -336,7 +219,11 @@ impl DownloadManager {
         media_id: MediaId,
         gateway: &dyn ProviderGateway,
     ) -> Result<DownloadRecord, CoreError> {
-        let refs = self.store.refs_for_media(&media_id)?;
+        let store = self.store.clone();
+        let lookup_id = media_id.clone();
+        let refs = tokio::task::spawn_blocking(move || store.refs_for_media(&lookup_id))
+            .await
+            .map_err(|e| CoreError::Storage(format!("download ref lookup failed: {e}")))??;
         let (reference, (egress, grant)) = refs
             .into_iter()
             .filter(|reference| reference.role == RefRole::Playback)
@@ -413,63 +300,69 @@ impl DownloadManager {
         let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
 
         let cancel = CallCancel::new();
-        {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if active.contains_key(&params.download_id)
-                || active.values().any(|entry| entry.final_path == final_path)
-            {
-                return Err(CoreError::InvalidInput(format!(
-                    "download already active: {}",
-                    params.download_id
-                )));
-            }
-            active.insert(
-                params.download_id.clone(),
-                ActiveDownload {
-                    media_id: params.media_id.clone(),
-                    cancel: cancel.clone(),
-                    final_path: final_path.clone(),
-                },
-            );
-        }
-        let _active_guard = ActiveDownloadGuard {
-            active: &self.active,
-            download_id: params.download_id.clone(),
+        let Some(_active_guard) = reserve_active(
+            &self.active,
+            &params.download_id,
+            &params.media_id,
+            &final_path,
+            cancel.clone(),
+        ) else {
+            return Err(CoreError::InvalidInput(format!(
+                "download already active: {}",
+                params.download_id
+            )));
         };
 
-        let prior_record = self.store.get_download(&params.download_id)?;
-        if let Some(record) = &prior_record
-            && (record.media_id != params.media_id
-                || record.plugin_id != params.plugin_id
-                || record.provider_item_id != params.provider_item_id
-                || Path::new(&record.local_path) != final_path)
-        {
-            return Err(CoreError::InvalidInput(
-                "download ID belongs to another media, source or destination".into(),
-            ));
-        }
+        let store = self.store.clone();
+        let downloads_dir = self.downloads_dir.clone();
+        let active = Arc::clone(&self.active);
+        let check_params = params.clone();
+        let check_final = final_path.clone();
+        let start_check = tokio::task::spawn_blocking(move || -> Result<StartCheck, CoreError> {
+            let prior_record = store.get_download(&check_params.download_id)?;
+            if let Some(record) = &prior_record
+                && (record.media_id != check_params.media_id
+                    || record.plugin_id != check_params.plugin_id
+                    || record.provider_item_id != check_params.provider_item_id
+                    || Path::new(&record.local_path) != check_final)
+            {
+                return Err(CoreError::InvalidInput(
+                    "download ID belongs to another media, source or destination".into(),
+                ));
+            }
 
-        if let Some(record) = &prior_record
-            && record.status == DownloadStatus::Completed
-            && std::fs::symlink_metadata(&final_path)
-                .is_ok_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
-            && let Some(expected_sha) = &record.sha256
-            && sha256_file_streaming(&final_path).is_ok_and(|(sha, len)| {
-                sha.eq_ignore_ascii_case(expected_sha) && len == record.downloaded_bytes
-            })
-        {
-            return Ok(record.clone());
-        }
+            if let Some(record) = &prior_record
+                && record.status == DownloadStatus::Completed
+                && std::fs::symlink_metadata(&check_final)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
+                && let Some(expected_sha) = &record.sha256
+                && sha256_file_streaming(&check_final).is_ok_and(|(sha, len)| {
+                    sha.eq_ignore_ascii_case(expected_sha) && len == record.downloaded_bytes
+                })
+            {
+                return Ok(StartCheck::AlreadyCompleted(record.clone()));
+            }
 
-        if let Some(recovered) =
-            self.recover_interrupted_for_media(&params.media_id, Some(&params.download_id))?
-            && Path::new(&recovered.local_path).file_name() == final_path.file_name()
-        {
-            return Ok(recovered);
-        }
+            if let Some(recovered) = recover_interrupted_for_media_blocking(
+                &store,
+                &downloads_dir,
+                &active,
+                &check_params.media_id,
+                Some(&check_params.download_id),
+            )? && Path::new(&recovered.local_path).file_name() == check_final.file_name()
+            {
+                return Ok(StartCheck::AlreadyCompleted(recovered));
+            }
+
+            Ok(StartCheck::Ready(prior_record))
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download preflight task failed: {e}")))??;
+
+        let prior_record = match start_check {
+            StartCheck::AlreadyCompleted(record) => return Ok(record),
+            StartCheck::Ready(prior) => prior,
+        };
 
         self.run_download(
             &params,
@@ -491,16 +384,19 @@ impl DownloadManager {
         grant: GrantToken,
         cancel: CallCancel,
     ) -> Result<DownloadRecord, CoreError> {
-        let part_len = match std::fs::symlink_metadata(part_path) {
-            Ok(meta) if meta.is_file() => meta.len(),
-            Ok(_) => {
-                return Err(CoreError::InvalidInput(
+        let stat_part = part_path.to_path_buf();
+        let part_len =
+            tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&stat_part) {
+                Ok(meta) if meta.is_file() => Ok(meta.len()),
+                Ok(_) => Err(CoreError::InvalidInput(
                     "partial download is not a file".into(),
-                ));
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
+                )),
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
+                Err(error) => Err(error.into()),
+            })
+            .await
+            .map_err(|e| CoreError::Storage(format!("download stat task failed: {e}")))??;
+
         // Only the validator recorded for the partial file can authorize appending to it.
         let resume_identity = prior_record
             .filter(|record| {
@@ -541,7 +437,7 @@ impl DownloadManager {
             error_code: None,
             updated_at_ms: now_epoch_ms(),
         };
-        self.store.upsert_download(&record)?;
+        self.upsert_download_async(&record).await?;
 
         let mut stream = match egress
             .open_range(
@@ -556,7 +452,9 @@ impl DownloadManager {
         {
             Ok(s) => s,
             Err(err) => {
-                return Err(self.record_egress_failure(&mut record, part_path, err));
+                return Err(self
+                    .record_egress_failure_async(&mut record, part_path, err)
+                    .await);
             }
         };
 
@@ -572,11 +470,9 @@ impl DownloadManager {
                 .as_ref()
                 .is_some_and(|expected| !expected.matches(&stream.identity))
         {
-            return Err(self.record_egress_failure(
-                &mut record,
-                part_path,
-                EgressError::IdentityMismatch,
-            ));
+            return Err(self
+                .record_egress_failure_async(&mut record, part_path, EgressError::IdentityMismatch)
+                .await);
         }
         record.source_url.clone_from(&stream.final_url);
         record.total_bytes = stream.identity.total_len;
@@ -585,76 +481,193 @@ impl DownloadManager {
         record.downloaded_bytes = resume_from;
         record.updated_at_ms = now_epoch_ms();
 
-        let (mut file, mut hasher) = match open_part_and_hash_prefix(part_path, resume_from) {
-            Ok(pair) => pair,
-            Err(io_err) => return Err(self.record_io_failure(&mut record, part_path, io_err)),
-        };
-        // Truncate any superseded bytes before publishing the replacement validator.
-        self.store.upsert_download(&record)?;
+        // Open `.part` on a blocking thread, verify/hash any resumed prefix on the same file
+        // descriptor, and publish the updated validator only after truncating/verifying `.part`.
+        let open_part = part_path.to_path_buf();
+        let store = self.store.clone();
+        let record_for_upsert = record.clone();
+        let open_res = tokio::task::spawn_blocking(move || {
+            let pair =
+                open_part_and_hash_prefix(&open_part, resume_from).map_err(FinalizeError::Io)?;
+            store
+                .upsert_download(&record_for_upsert)
+                .map_err(FinalizeError::Core)?;
+            Ok(pair)
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download open task failed: {e}")))?;
 
+        let (file, hasher) = match open_res {
+            Ok(pair) => pair,
+            Err(FinalizeError::Io(io_err)) => {
+                return Err(self
+                    .record_io_failure_async(&mut record, part_path, io_err)
+                    .await);
+            }
+            Err(FinalizeError::Core(err)) => return Err(err),
+        };
+
+        // Stream chunk writes, SHA-256 updates, and `sync_all` on a dedicated blocking task
+        // fed by a bounded channel so Tokio worker threads never block on disk I/O.
+        let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        let writer_task = tokio::task::spawn_blocking(move || {
+            let mut file = file;
+            let mut hasher = hasher;
+            let mut written_bytes = resume_from;
+            while let Some(cmd) = writer_rx.blocking_recv() {
+                match cmd {
+                    WriterCommand::Chunk(chunk) => {
+                        file.write_all(&chunk)?;
+                        hasher.update(&chunk);
+                        written_bytes = written_bytes.saturating_add(chunk.len() as u64);
+                    }
+                    WriterCommand::Finish => {
+                        file.sync_all()?;
+                        drop(file);
+                        let digest = hex::encode(hasher.finalize());
+                        return Ok::<WriterOutcome, std::io::Error>(WriterOutcome::Finished {
+                            written_bytes,
+                            digest,
+                        });
+                    }
+                }
+            }
+            drop(file);
+            Ok(WriterOutcome::Aborted { written_bytes })
+        });
+
+        let mut egress_err = None;
         loop {
             match stream.read_chunk(CHUNK_READ_TIMEOUT).await {
                 Ok(Some(chunk)) => {
-                    if let Err(io_err) = file.write_all(&chunk) {
-                        drop(file);
-                        return Err(self.record_io_failure(&mut record, part_path, io_err));
+                    if writer_tx.send(WriterCommand::Chunk(chunk)).await.is_err() {
+                        break;
                     }
-                    hasher.update(&chunk);
-                    record.downloaded_bytes =
-                        record.downloaded_bytes.saturating_add(chunk.len() as u64);
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    let _ = writer_tx.send(WriterCommand::Finish).await;
+                    break;
+                }
                 Err(err) => {
-                    drop(file);
-                    return Err(self.record_egress_failure(&mut record, part_path, err));
+                    egress_err = Some(err);
+                    break;
                 }
             }
         }
+        drop(writer_tx);
 
-        if let Err(io_err) = file.sync_all() {
-            drop(file);
-            return Err(self.record_io_failure(&mut record, part_path, io_err));
+        let writer_res = writer_task
+            .await
+            .map_err(|e| std::io::Error::other(format!("download writer task failed: {e}")))
+            .and_then(|res| res);
+
+        if let Some(err) = egress_err {
+            if let Ok(
+                WriterOutcome::Aborted { written_bytes }
+                | WriterOutcome::Finished { written_bytes, .. },
+            ) = writer_res
+            {
+                record.downloaded_bytes = written_bytes;
+            }
+            return Err(self
+                .record_egress_failure_async(&mut record, part_path, err)
+                .await);
         }
-        drop(file);
+
+        let (written_bytes, digest) = match writer_res {
+            Ok(WriterOutcome::Finished {
+                written_bytes,
+                digest,
+            }) => (written_bytes, digest),
+            Ok(WriterOutcome::Aborted { .. }) => {
+                return Err(self
+                    .record_io_failure_async(
+                        &mut record,
+                        part_path,
+                        std::io::Error::other("download writer exited unexpectedly"),
+                    )
+                    .await);
+            }
+            Err(io_err) => {
+                return Err(self
+                    .record_io_failure_async(&mut record, part_path, io_err)
+                    .await);
+            }
+        };
+        record.downloaded_bytes = written_bytes;
 
         if let Some(expected_total) = record.total_bytes
             && record.downloaded_bytes != expected_total
         {
             if record.downloaded_bytes > expected_total {
-                let _ = std::fs::remove_file(part_path);
+                let remove_path = part_path.to_path_buf();
+                let _ =
+                    tokio::task::spawn_blocking(move || std::fs::remove_file(&remove_path)).await;
                 record.downloaded_bytes = 0;
             }
             let err = EgressError::Offline("download size mismatch".into());
-            return Err(self.record_egress_failure(&mut record, part_path, err));
+            return Err(self
+                .record_egress_failure_async(&mut record, part_path, err)
+                .await);
         }
 
         if grant.is_revoked() {
-            return Err(self.record_egress_failure(&mut record, part_path, EgressError::Revoked));
+            return Err(self
+                .record_egress_failure_async(&mut record, part_path, EgressError::Revoked)
+                .await);
         }
         if cancel.is_cancelled() {
-            return Err(self.record_egress_failure(&mut record, part_path, EgressError::Cancelled));
+            return Err(self
+                .record_egress_failure_async(&mut record, part_path, EgressError::Cancelled)
+                .await);
         }
 
         // Persist integrity metadata before atomic rename so a crash between `rename` and the
         // `Completed` commit can be verified and recovered offline without re-downloading.
-        let digest = hex::encode(hasher.finalize());
-        record.sha256 = Some(digest);
-        record.updated_at_ms = now_epoch_ms();
-        self.store.upsert_download(&record)?;
+        let store = self.store.clone();
+        let downloads_dir = self.downloads_dir.clone();
+        let part_buf = part_path.to_path_buf();
+        let final_buf = final_path.to_path_buf();
+        let mut finalize_record = record.clone();
+        let finalize_res = tokio::task::spawn_blocking(move || {
+            finalize_record.sha256 = Some(digest);
+            finalize_record.updated_at_ms = now_epoch_ms();
+            store
+                .upsert_download(&finalize_record)
+                .map_err(FinalizeError::Core)?;
 
-        if let Err(io_err) = std::fs::rename(part_path, final_path) {
-            return Err(self.record_io_failure(&mut record, part_path, io_err));
+            std::fs::rename(&part_buf, &final_buf).map_err(FinalizeError::Io)?;
+            let _ = File::open(&downloads_dir).and_then(|dir| dir.sync_all());
+
+            finalize_record.status = DownloadStatus::Completed;
+            finalize_record.error_code = None;
+            finalize_record.updated_at_ms = now_epoch_ms();
+            store
+                .upsert_download(&finalize_record)
+                .map_err(FinalizeError::Core)?;
+            Ok(finalize_record)
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download finalize task failed: {e}")))?;
+
+        match finalize_res {
+            Ok(completed) => Ok(completed),
+            Err(FinalizeError::Io(io_err)) => Err(self
+                .record_io_failure_async(&mut record, part_path, io_err)
+                .await),
+            Err(FinalizeError::Core(err)) => Err(err),
         }
-        let _ = File::open(&self.downloads_dir).and_then(|dir| dir.sync_all());
-
-        record.status = DownloadStatus::Completed;
-        record.error_code = None;
-        record.updated_at_ms = now_epoch_ms();
-        self.store.upsert_download(&record)?;
-        Ok(record)
     }
 
-    fn record_egress_failure(
+    async fn upsert_download_async(&self, record: &DownloadRecord) -> Result<(), CoreError> {
+        let store = self.store.clone();
+        let record = record.clone();
+        tokio::task::spawn_blocking(move || store.upsert_download(&record))
+            .await
+            .map_err(|e| CoreError::Storage(format!("download upsert task failed: {e}")))?
+    }
+
+    async fn record_egress_failure_async(
         &self,
         record: &mut DownloadRecord,
         part_path: &Path,
@@ -693,32 +706,257 @@ impl DownloadManager {
             ),
         };
         if delete_part {
-            let _ = std::fs::remove_file(part_path);
             record.downloaded_bytes = 0;
             record.sha256 = None;
         }
         record.status = status;
         record.error_code = Some(code.to_string());
         record.updated_at_ms = now_epoch_ms();
-        let _ = self.store.upsert_download(record);
+
+        let store = self.store.clone();
+        let part_buf = part_path.to_path_buf();
+        let record_clone = record.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if delete_part {
+                let _ = std::fs::remove_file(&part_buf);
+            }
+            let _ = store.upsert_download(&record_clone);
+        })
+        .await;
         core_err
     }
 
-    fn record_io_failure(
+    async fn record_io_failure_async(
         &self,
         record: &mut DownloadRecord,
         part_path: &Path,
         io_err: std::io::Error,
     ) -> CoreError {
-        let _ = std::fs::remove_file(part_path);
         record.downloaded_bytes = 0;
         record.sha256 = None;
         record.status = DownloadStatus::Failed;
         record.error_code = Some("io_error".to_string());
         record.updated_at_ms = now_epoch_ms();
-        let _ = self.store.upsert_download(record);
+
+        let store = self.store.clone();
+        let part_buf = part_path.to_path_buf();
+        let record_clone = record.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_file(&part_buf);
+            let _ = store.upsert_download(&record_clone);
+        })
+        .await;
         CoreError::from(io_err)
     }
+}
+
+fn validated_paths_in_dir(
+    downloads_dir: &Path,
+    canonical_dir: &Path,
+    raw_local_path: &str,
+) -> Option<(PathBuf, PathBuf)> {
+    if raw_local_path.is_empty()
+        || raw_local_path.ends_with('/')
+        || raw_local_path.ends_with('\\')
+        || raw_local_path.ends_with("/.")
+        || raw_local_path.ends_with("\\.")
+        || raw_local_path.ends_with("/..")
+        || raw_local_path.ends_with("\\..")
+    {
+        return None;
+    }
+    let raw = Path::new(raw_local_path);
+    let Component::Normal(file_name) = raw.components().next_back()? else {
+        return None;
+    };
+    if raw.file_name() != Some(file_name) {
+        return None;
+    }
+    let parent = raw.parent()?;
+    let parent_matches = if parent == downloads_dir || parent == canonical_dir {
+        true
+    } else if parent
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        false
+    } else {
+        std::fs::canonicalize(parent).ok().as_deref() == Some(canonical_dir)
+    };
+    if !parent_matches {
+        return None;
+    }
+
+    let final_path = canonical_dir.join(file_name);
+    let mut part_name = file_name.to_os_string();
+    part_name.push(".part");
+    let part_path = canonical_dir.join(part_name);
+    Some((final_path, part_path))
+}
+
+fn recover_interrupted_for_media_blocking(
+    store: &LibraryStore,
+    downloads_dir: &Path,
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    media_id: &MediaId,
+    owned_download_id: Option<&str>,
+) -> Result<Option<DownloadRecord>, CoreError> {
+    let canonical_dir = std::fs::canonicalize(downloads_dir)?;
+    let records = store.downloads_for_media(media_id)?;
+    let mut recovered_owned = None;
+    for record in &records {
+        if let Some(updated) = try_recover_record_blocking(
+            store,
+            downloads_dir,
+            active,
+            record,
+            &canonical_dir,
+            owned_download_id,
+        )? && Some(updated.id.as_str()) == owned_download_id
+        {
+            recovered_owned = Some(updated);
+        }
+    }
+    Ok(recovered_owned)
+}
+
+fn try_recover_record_blocking(
+    store: &LibraryStore,
+    downloads_dir: &Path,
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    record: &DownloadRecord,
+    canonical_dir: &Path,
+    owned_download_id: Option<&str>,
+) -> Result<Option<DownloadRecord>, CoreError> {
+    if matches!(
+        record.status,
+        DownloadStatus::Completed | DownloadStatus::Cancelled
+    ) {
+        return Ok(None);
+    }
+
+    let Some((final_path, part_path)) =
+        validated_paths_in_dir(downloads_dir, canonical_dir, &record.local_path)
+    else {
+        return Ok(None);
+    };
+
+    // Atomically reserve this download ID + destination path so concurrent `download_stream`
+    // or `delete_media_item` calls cannot race with recovery inspection or cleanup.
+    let _recovery_guard = if Some(record.id.as_str()) == owned_download_id {
+        None
+    } else {
+        let Some(guard) = reserve_active(
+            active,
+            &record.id,
+            &record.media_id,
+            &final_path,
+            CallCancel::new(),
+        ) else {
+            return Ok(None);
+        };
+        Some(guard)
+    };
+
+    // Re-read the authoritative SQLite row under the reservation guard in case another
+    // caller completed, cancelled, or deleted the record just before reservation.
+    let Some(record) = store.get_download(&record.id)? else {
+        return Ok(None);
+    };
+    if matches!(
+        record.status,
+        DownloadStatus::Completed | DownloadStatus::Cancelled
+    ) {
+        return Ok(None);
+    }
+    let Some((fresh_final, fresh_part)) =
+        validated_paths_in_dir(downloads_dir, canonical_dir, &record.local_path)
+    else {
+        return Ok(None);
+    };
+    if fresh_final != final_path || fresh_part != part_path {
+        return Ok(None);
+    }
+
+    // If `.part` still exists, the atomic rename has not completed.
+    match std::fs::symlink_metadata(&part_path) {
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(CoreError::from(err)),
+    }
+
+    // Inspect `final_path` via `symlink_metadata` so symlinks are never followed.
+    let meta = match std::fs::symlink_metadata(&final_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(CoreError::from(err)),
+    };
+
+    if !meta.file_type().is_file() {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        mark_corrupted_final(store, &record)?;
+        return Ok(None);
+    }
+
+    let len = meta.len();
+    let size_ok = if len == 0 {
+        false
+    } else if let Some(expected) = record.total_bytes {
+        len == expected
+    } else if record.downloaded_bytes > 0 {
+        len == record.downloaded_bytes
+    } else {
+        record.sha256.is_some()
+    };
+
+    if !size_ok {
+        let _ = std::fs::remove_file(&final_path);
+        mark_corrupted_final(store, &record)?;
+        return Ok(None);
+    }
+
+    let (computed_sha, streamed_len) = match sha256_file_streaming(&final_path) {
+        Ok(pair) => pair,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => return Err(CoreError::from(err)),
+    };
+
+    let hash_ok = match &record.sha256 {
+        Some(expected_sha) => computed_sha.eq_ignore_ascii_case(expected_sha),
+        None => true,
+    };
+
+    if streamed_len != len || !hash_ok {
+        let _ = std::fs::remove_file(&final_path);
+        mark_corrupted_final(store, &record)?;
+        return Ok(None);
+    }
+
+    let mut updated = record;
+    updated.status = DownloadStatus::Completed;
+    updated.downloaded_bytes = len;
+    updated.sha256 = Some(computed_sha);
+    updated.error_code = None;
+    updated.updated_at_ms = now_epoch_ms();
+    store.upsert_download(&updated)?;
+    Ok(Some(updated))
+}
+
+fn mark_corrupted_final(store: &LibraryStore, record: &DownloadRecord) -> Result<(), CoreError> {
+    let mut failed = record.clone();
+    failed.status = DownloadStatus::Failed;
+    failed.error_code = Some(CORRUPTED_FINAL_FILE_ERROR_CODE.to_string());
+    failed.downloaded_bytes = 0;
+    failed.sha256 = None;
+    failed.updated_at_ms = now_epoch_ms();
+    store.upsert_download(&failed)?;
+    Ok(())
 }
 
 fn sha256_file_streaming(path: &Path) -> std::io::Result<(String, u64)> {
@@ -749,17 +987,62 @@ fn open_part_and_hash_prefix(
 ) -> Result<(File, Sha256), std::io::Error> {
     let mut hasher = Sha256::new();
     let file = if resume_from > 0 {
-        let mut existing = File::open(part_path)?;
+        let link_meta = std::fs::symlink_metadata(part_path)?;
+        if !link_meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "partial download is not a regular file",
+            ));
+        }
+        let mut file = OpenOptions::new().read(true).write(true).open(part_path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "partial download is not a regular file",
+            ));
+        }
+        if meta.len() != resume_from {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "partial download length mismatch: expected {resume_from} bytes, found {}",
+                    meta.len()
+                ),
+            ));
+        }
         let mut buf = [0u8; 8192];
+        let mut bytes_read = 0u64;
         loop {
-            let n = existing.read(&mut buf)?;
+            let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             hasher.update(&buf[..n]);
+            bytes_read = bytes_read.saturating_add(n as u64);
         }
-        OpenOptions::new().append(true).open(part_path)?
+        if bytes_read != resume_from || file.metadata()?.len() != resume_from {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "partial download changed during prefix hash: expected {resume_from} bytes, read {bytes_read}"
+                ),
+            ));
+        }
+        file.seek(SeekFrom::Start(resume_from))?;
+        file
     } else {
+        match std::fs::symlink_metadata(part_path) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "partial download path is not a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
         File::create(part_path)?
     };
     Ok((file, hasher))
@@ -2059,5 +2342,135 @@ mod tests {
         assert_eq!(rec.status, DownloadStatus::Completed);
         assert_eq!(rec.downloaded_bytes, payload.len() as u64);
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
+    }
+
+    #[test]
+    fn open_part_and_hash_prefix_rejects_mismatched_length_and_seeks_to_resume_offset() {
+        let dir = TempDirGuard::new("vehicoule-dl-prefix-check");
+        std::fs::create_dir_all(dir.path()).unwrap();
+        let part_path = dir.path().join("track.opus.part");
+        let prefix = b"0123456789";
+        std::fs::write(&part_path, prefix).unwrap();
+
+        // Matching length succeeds, hashes exact prefix, and positions the single handle at offset.
+        let (mut file, hasher) = open_part_and_hash_prefix(&part_path, prefix.len() as u64)
+            .expect("matching prefix must succeed");
+        assert_eq!(
+            hex::encode(hasher.finalize()),
+            hex::encode(Sha256::digest(prefix))
+        );
+        assert_eq!(file.stream_position().unwrap(), prefix.len() as u64);
+
+        // Truncated or grown `.part` relative to requested resume offset must fail closed.
+        let err_short = open_part_and_hash_prefix(&part_path, (prefix.len() + 4) as u64)
+            .expect_err("truncated .part must fail");
+        assert_eq!(err_short.kind(), ErrorKind::InvalidData);
+
+        let err_long = open_part_and_hash_prefix(&part_path, (prefix.len() - 2) as u64)
+            .expect_err("extended .part must fail");
+        assert_eq!(err_long.kind(), ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn download_manager_offloads_io_and_serializes_recovery_against_active_downloads() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-async-offload");
+        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+
+        // Seed an active reservation for `dl-race` while a corrupted final file exists on disk:
+        // recovery must skip the reserved record instead of deleting/mutating an active download.
+        let (final_path, _) = mgr.paths_for("dl-race", "race.opus");
+        std::fs::write(&final_path, b"in-flight-or-corrupt").unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-race".into(),
+                media_id: media_id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-race".into(),
+                source_url: "http://127.0.0.1:1/race.opus".into(),
+                local_path: final_path.to_string_lossy().to_string(),
+                total_bytes: Some(20),
+                downloaded_bytes: 20,
+                etag: None,
+                last_modified: None,
+                sha256: Some(
+                    "0000000000000000000000000000000000000000000000000000000000000000".into(),
+                ),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        {
+            let _guard = reserve_active(
+                &mgr.active,
+                "dl-race",
+                &media_id,
+                &final_path,
+                CallCancel::new(),
+            )
+            .expect("reserve active slot");
+            assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+            assert!(
+                final_path.exists(),
+                "recovery must not touch a download reserved in active map"
+            );
+            assert_eq!(
+                store.get_download("dl-race").unwrap().unwrap().status,
+                DownloadStatus::Downloading
+            );
+        }
+
+        // Now run a real streaming download over loopback while concurrently ticking an async
+        // heartbeat task on the 2-thread runtime to verify bounded writer offloading completes cleanly.
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_payload = payload.clone();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nETag: \"stream-1\"\r\nContent-Length: {}\r\n\r\n",
+                    server_payload.len() - 1,
+                    server_payload.len(),
+                    server_payload.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                for chunk in server_payload.chunks(8192) {
+                    let _ = sock.write_all(chunk).await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let dl_media = insert_dummy_track(&store);
+        let rec = mgr
+            .download_stream(
+                DownloadParams {
+                    download_id: "dl-stream-offload".into(),
+                    media_id: dl_media,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "vid-stream".into(),
+                    source_url: format!("http://{addr}/audio.opus"),
+                    file_name: "stream.opus".into(),
+                    expected_identity: None,
+                },
+                &egress,
+                GrantToken::new(),
+            )
+            .await
+            .expect("streaming download must succeed");
+
+        assert_eq!(rec.status, DownloadStatus::Completed);
+        assert_eq!(rec.downloaded_bytes, payload.len() as u64);
+        assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
+        assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
     }
 }

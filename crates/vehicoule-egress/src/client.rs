@@ -54,6 +54,8 @@ impl GrantToken {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_revoked() {
             return;
         }
@@ -89,6 +91,8 @@ impl CallCancel {
             return;
         }
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_cancelled() {
             return;
         }

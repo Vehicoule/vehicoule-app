@@ -3168,3 +3168,226 @@ async fn resolver_sorts_unsorted_providers_deterministically_and_honors_pinned_p
 
     coord.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn previous_during_in_flight_load_ignores_stale_playhead_and_navigates_back() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track_a = make_track(&store, "Track A", Some("vid-prev-a"));
+    let track_b = make_track(&store, "Track B", Some("vid-prev-b"));
+
+    let gateway = Arc::new(MockGateway::new());
+    let (mut b_started_rx, _b_release) = gateway.block_resolve("vid-prev-b");
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord
+        .set_queue(vec![track_a.clone(), track_b.clone()], 0)
+        .await
+        .unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+    })
+    .await;
+
+    // Track A is past the 3s restart threshold; advance to Track B whose resolution stalls.
+    backend.emit_playhead(45_000);
+    coord.next().await.unwrap();
+    wait_watch(&mut b_started_rx, |&started| started).await;
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Loading
+            && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+    })
+    .await;
+
+    // Pressing Previous while B is still loading must NOT misread A's stale 45s playhead as B's
+    // position; it must navigate back to A.
+    coord.previous().await.unwrap();
+    let back = wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+    })
+    .await;
+    assert_eq!(back.current_item.as_ref().map(|i| &i.id), Some(&track_a.id));
+
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn revoked_grant_on_active_remote_and_identity_mismatch_fail_without_retry() {
+    // 1. Revoking the active remote stream's grant before a backend Ended event must transition
+    //    to PlaybackState::Error(CoreError::Revoked) instead of advancing to the next track.
+    {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track_a = make_track(&store, "Track A", Some("vid-rev-a"));
+        let track_b = make_track(&store, "Track B", Some("vid-rev-b"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store,
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+        coord
+            .set_queue(vec![track_a.clone(), track_b], 0)
+            .await
+            .unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        assert_eq!(gateway.resolve_calls.lock().unwrap().len(), 1);
+
+        gateway.grant.retire();
+        backend.emit_ended();
+        let err_snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+        assert!(
+            matches!(err_snap.last_error, Some(CoreError::Revoked)),
+            "expected CoreError::Revoked, got {:?}",
+            err_snap.last_error
+        );
+        assert_eq!(
+            err_snap.current_item.as_ref().map(|i| &i.id),
+            Some(&track_a.id),
+            "revoked stream must not advance queue to next track"
+        );
+        assert_eq!(
+            gateway.resolve_calls.lock().unwrap().len(),
+            1,
+            "revoked stream must not auto-retry resolution"
+        );
+        coord.shutdown().await.unwrap();
+    }
+
+    // 2. EgressError::IdentityMismatch reported by the backend must be terminal (no auto-retry).
+    {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track_a = make_track(&store, "Track ID", Some("vid-id-mismatch"));
+        let gateway = Arc::new(MockGateway::new());
+        let backend = Arc::new(FakeBackend::new());
+        let hub = SnapshotHub::new();
+        let mut player_rx = hub.subscribe_player();
+
+        let coord = PlaybackCoordinator::spawn(
+            store,
+            gateway.clone(),
+            backend.clone(),
+            hub,
+            CoordinatorConfig {
+                pre_resolve_debounce: Duration::from_secs(60),
+                ..CoordinatorConfig::default()
+            },
+        );
+        coord.set_queue(vec![track_a], 0).await.unwrap();
+        wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+        assert_eq!(gateway.resolve_calls.lock().unwrap().len(), 1);
+
+        backend.emit_core_error(CoreError::Egress(EgressError::IdentityMismatch));
+        let err_snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+        assert!(
+            matches!(
+                err_snap.last_error,
+                Some(CoreError::Egress(EgressError::IdentityMismatch))
+            ),
+            "expected EgressError::IdentityMismatch, got {:?}",
+            err_snap.last_error
+        );
+        assert_eq!(
+            gateway.resolve_calls.lock().unwrap().len(),
+            1,
+            "IdentityMismatch must not auto-retry"
+        );
+        coord.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn acoustic_verifier_propagates_egress_revoked_without_swallowing() {
+    struct RevokingDecoder;
+    impl AudioExcerptDecoder for RevokingDecoder {
+        fn decode_8khz_mono(
+            &self,
+            _source: PlaybackSource,
+            _max_duration: Duration,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'static, Result<crate::DecodedAudioExcerpt, CoreError>> {
+            Box::pin(async { Err(CoreError::Egress(EgressError::Revoked)) })
+        }
+    }
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = crate::CatalogService::new(store.clone(), Arc::new(EmptyGateway))
+        .ingest_catalog_track_with_preview(
+            "org.vehicoule.ytm",
+            false,
+            &vehicoule_contract::CatalogTrack {
+                provider_id: "cat-rev-1".into(),
+                title: "Revoked Preview".into(),
+                artists: vec!["Artist".into()],
+                album: None,
+                album_id: None,
+                track_number: None,
+                disc_number: None,
+                duration_ms: Some(180_000),
+                isrc: None,
+                artwork_url: None,
+                edition_hints: None,
+            },
+            None,
+            Some("https://example.com/preview.opus"),
+            1_000,
+        )
+        .unwrap();
+
+    let gateway = MockGateway::new();
+    gateway.set_candidates(vec![verification_required_candidate("cand-rev-1", &track)]);
+    let gateway = Arc::new(gateway);
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let verifier = build_acoustic_audio_verifier(
+        Arc::new(RevokingDecoder),
+        crate::FingerprintConfig::default(),
+    );
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend,
+        hub,
+        CoordinatorConfig {
+            audio_verifier: Some(verifier),
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord.set_queue(vec![track], 0).await.unwrap();
+    let err_snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    assert!(
+        matches!(
+            err_snap.last_error,
+            Some(CoreError::Egress(EgressError::Revoked))
+        ),
+        "EgressError::Revoked from acoustic decoder must abort resolution, not degrade to Unavailable (got {:?})",
+        err_snap.last_error
+    );
+    coord.shutdown().await.unwrap();
+}

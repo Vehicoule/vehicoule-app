@@ -243,19 +243,35 @@ impl DesktopHost {
             .plugin_changes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let verified =
-            plugins.verify_catalog(CATALOG_TRUST_ANCHOR.as_bytes(), keys_chain, index_json, now)?;
-        for evicted_id in &verified.evicted_plugins {
+        let mut evicted = Vec::new();
+        let verify_res = plugins.verify_catalog_collecting(
+            CATALOG_TRUST_ANCHOR.as_bytes(),
+            keys_chain,
+            index_json,
+            now,
+            &mut evicted,
+        );
+        for evicted_id in evicted.drain(..) {
             let _ = self
                 .tokio
-                .block_on(self.playback.invalidate_plugin(evicted_id.clone()));
+                .block_on(self.playback.invalidate_plugin(evicted_id));
         }
-        let prepared = plugins.prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
-        let _ = self.tokio.block_on(
-            self.playback
-                .invalidate_plugin(prepared.plugin_id().to_string()),
-        );
-        plugins.commit_prepared_plugin(prepared)
+        let verified_index = verify_res?;
+        let prepared = plugins.prepare_from_verified(&verified_index, plugin_id, wasm_bytes)?;
+        let prepared_id = prepared.plugin_id().to_string();
+        let commit_res = plugins.commit_prepared_plugin_collecting(prepared, &mut evicted);
+        for evicted_id in evicted.drain(..) {
+            let _ = self
+                .tokio
+                .block_on(self.playback.invalidate_plugin(evicted_id));
+        }
+        let manifest = commit_res?;
+        // Invalidate stale stream cache & active playback AFTER committing the replacement slot
+        // so the previous slot is already retired and unreachable to concurrent callers.
+        let _ = self
+            .tokio
+            .block_on(self.playback.invalidate_plugin(prepared_id));
+        Ok(manifest)
     }
 
     /// Deactivates a plugin, immediately retiring its grant, evicting its cached streams, and
@@ -1252,9 +1268,15 @@ mod tests {
             .expect("activate real signed lrclib plugin on DesktopHost");
         assert_eq!(manifest.id, "org.vehicoule.lrclib");
         assert_eq!(host.active_providers().len(), 1);
+        let original_grant = host
+            .plugins
+            .as_ref()
+            .unwrap()
+            .grant_for("org.vehicoule.lrclib")
+            .expect("live desktop grant");
 
-        // Tampered bytes must be rejected before committing.
-        let mut tampered = lrclib_wasm;
+        // Tampered bytes must be rejected before committing without disturbing the live grant.
+        let mut tampered = lrclib_wasm.clone();
         tampered[0] ^= 0xFF;
         assert!(matches!(
             host.install_signed_plugin_at(
@@ -1266,8 +1288,36 @@ mod tests {
             ),
             Err(HostError::BadSignature(_))
         ));
+        assert!(
+            !original_grant.is_revoked(),
+            "failed replacement must preserve live plugin grant"
+        );
+        assert_eq!(host.active_providers().len(), 1);
+
+        // Valid replacement commits the new slot (retiring old grant) and keeps the plugin active.
+        host.install_signed_plugin_at(
+            &[keys.as_slice()],
+            index.as_slice(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
+        )
+        .expect("replace real signed lrclib plugin on DesktopHost");
+        assert!(
+            original_grant.is_revoked(),
+            "successful replacement must retire old plugin grant"
+        );
+        let replacement_grant = host
+            .plugins
+            .as_ref()
+            .unwrap()
+            .grant_for("org.vehicoule.lrclib")
+            .expect("replacement desktop grant");
+        assert!(!replacement_grant.is_revoked());
+        assert!(!original_grant.same_activation(&replacement_grant));
 
         host.deactivate_plugin("org.vehicoule.lrclib");
+        assert!(replacement_grant.is_revoked());
         assert!(host.active_providers().is_empty());
     }
 }

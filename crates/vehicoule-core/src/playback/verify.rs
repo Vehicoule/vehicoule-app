@@ -195,7 +195,10 @@ impl VerificationTask {
 fn unwrap_or_soft_fail<T>(res: Result<T, CoreError>) -> Result<Option<T>, CoreError> {
     match res {
         Ok(v) => Ok(Some(v)),
-        Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => Err(err),
+        Err(
+            err @ (CoreError::Revoked
+            | CoreError::Egress(EgressError::Revoked | EgressError::Cancelled)),
+        ) => Err(err),
         Err(_) => Ok(None),
     }
 }
