@@ -21,8 +21,12 @@ case "$(uname -s):$(uname -m)" in
         library_name=libvehicoule_ffi.so
         resource_platform=linux-x86-64
         ;;
+    Linux:aarch64)
+        library_name=libvehicoule_ffi.so
+        resource_platform=linux-aarch64
+        ;;
     *)
-        echo "Desktop FFI builds support macOS arm64 and Linux x86-64" >&2
+        echo "Desktop FFI builds support macOS arm64 and Linux x86-64/aarch64" >&2
         exit 1
         ;;
 esac
