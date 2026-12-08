@@ -28,7 +28,7 @@ gradle -p apps/desktop -PffiProbe createGraalvmNativeDistributable --no-daemon
 apps/desktop/build/compose/binaries/main/graalvm-app/VehicouleFfiProbe.app/Contents/MacOS/VehicouleFfiProbe --verify-ffi
 ```
 
-The opt-in probe builds the host library and generates its Kotlin bindings together. The packaged executable opens an ephemeral Rust host and checks that a Library snapshot published by Rust reaches the Kotlin observer with the expected version.
+The opt-in probe builds the host library and generates its Kotlin bindings together. The packaged executable opens the Desktop host with libmpv and a temporary `library.db`, then checks that a Library snapshot published by Rust reaches the Kotlin observer with the expected version.
 
 ## Project guide
 

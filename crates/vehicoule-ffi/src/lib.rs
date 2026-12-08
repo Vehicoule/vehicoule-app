@@ -507,9 +507,12 @@ impl VehicouleHost {
         expected_identity: Option<StreamIdentity>,
         timeout_ms: u64,
     ) -> Result<Arc<EgressStreamHandle>, FfiError> {
-        let player = self.platform_player.as_ref().ok_or_else(|| FfiError::NotFound {
-            detail: format!("unknown stream token: {stream_token}"),
-        })?;
+        let player = self
+            .platform_player
+            .as_ref()
+            .ok_or_else(|| FfiError::NotFound {
+                detail: format!("unknown stream token: {stream_token}"),
+            })?;
         let (reg, cancel) = player.resolve_stream_token(&stream_token)?;
         let expected_res = expected_identity.as_ref().map(ResourceIdentity::from);
         let stream = match self.tokio.block_on(reg.egress.open_range(
@@ -2481,8 +2484,7 @@ mod tests {
         let new_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         old_grant.retire();
-        backend
-            .invalidate_revoked_plugin_streams("org.vehicoule.lrclib");
+        backend.invalidate_revoked_plugin_streams("org.vehicoule.lrclib");
 
         assert!(
             matches!(
