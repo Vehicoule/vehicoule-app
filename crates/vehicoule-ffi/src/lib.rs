@@ -379,7 +379,10 @@ impl Drop for VehicouleHost {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[uniffi::export]
 impl VehicouleHost {
-    /// Opens the existing Desktop library and initializes the hardened libmpv backend.
+    /// Opens `library.db` and initializes the hardened libmpv backend for Desktop.
+    ///
+    /// libmpv owns transport and stream delivery on this host. The platform bridge and its
+    /// stream tokens apply to hosts created with `open` or `new`.
     #[uniffi::constructor]
     pub fn open_desktop(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FfiError> {
         Self::open_persistent(
@@ -1388,7 +1391,7 @@ mod tests {
             Ok(host) => host,
             Err(FfiError::Playback { detail })
                 if detail.starts_with("failed to load libmpv:")
-                    && std::env::var_os("LIBMPV_LGPL_DIR").is_none()
+                    && std::env::var_os("LIBMPV_LGPL_DIR").is_none_or(|path| path.is_empty())
                     && !matches!(
                         std::env::var("VEHICOULE_REQUIRE_LIVE_LIBMPV").as_deref(),
                         Ok("1" | "true" | "TRUE")
@@ -1400,27 +1403,48 @@ mod tests {
         };
         assert!(!data.join("library.sqlite").exists());
         assert!(host.platform_player.is_none());
+        assert!(matches!(
+            host.open_playback_stream("platform-token".into(), 0, None, 100),
+            Err(FfiError::NotFound { .. })
+        ));
         let library = host.refresh_library(FfiUniverse::Music).unwrap();
         let [liked] = library.liked_items.as_slice() else {
             panic!("expected exactly one liked track");
         };
         assert_eq!(liked.id, track.id);
-        assert_eq!(library.collections, [playlist.clone()]);
-        assert_eq!(host.collection_items(playlist.id).unwrap(), [liked.clone()]);
+        assert_eq!(
+            library.collections.as_slice(),
+            std::slice::from_ref(&playlist)
+        );
+        assert_eq!(
+            host.collection_items(playlist.id).unwrap().as_slice(),
+            std::slice::from_ref(liked),
+        );
 
+        let mut player = host.snapshots.subscribe_player();
         let mut playhead = host.playhead_rx.clone();
         host.playback_set_queue(vec![liked.clone()], 0).unwrap();
         let load_id = host.tokio.block_on(async {
-            let sample = tokio::time::timeout(
-                Duration::from_secs(3),
-                playhead.wait_for(|sample| sample.load_id != 0 && sample.confirmed),
-            )
+            tokio::time::timeout(Duration::from_secs(3), async {
+                player
+                    .wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Playing)
+                    .await
+                    .unwrap();
+                let sample = playhead
+                    .wait_for(|sample| sample.confirmed && sample.duration_ms == Some(10_000))
+                    .await
+                    .unwrap();
+                sample.load_id
+            })
             .await
-            .expect("libmpv confirmed the load")
-            .unwrap();
-            sample.load_id
+            .expect("libmpv published playback and a confirmed playhead")
         });
-        assert_eq!(host.playhead_snapshot().load_id, load_id);
+        let player = host.player_snapshot();
+        assert_eq!(player.state, FfiPlaybackState::Playing);
+        assert!(player.last_error.is_none());
+        let playhead = host.playhead_snapshot();
+        assert_eq!(playhead.load_id, load_id);
+        assert_eq!(playhead.duration_ms, Some(10_000));
     }
 
     #[test]
