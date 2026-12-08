@@ -23,8 +23,8 @@ use crate::ffi::{
     MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_ERROR_OPTION_NOT_FOUND,
     MPV_ERROR_SUCCESS, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
     MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MpvApi, MpvEventEndFile, MpvEventProperty,
-    MpvEventStartFile, MpvHandle,
+    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvApi, MpvEventEndFile,
+    MpvEventProperty, MpvEventStartFile, MpvHandle,
 };
 use crate::stream_cb::{StreamRegistry, mpv_open_ro_cb};
 
@@ -155,7 +155,7 @@ pub struct MpvPlaybackBackend {
     event_thread: Mutex<Option<JoinHandle<()>>>,
     events_tx: broadcast::Sender<BackendEvent>,
     playhead_tx: watch::Sender<PlayheadSnapshot>,
-    playlist_load: Arc<Mutex<Option<(i64, u64)>>>,
+    playlist_load: Arc<Mutex<Option<(i64, u64, u64)>>>,
     guard: MpvHandleGuard,
 }
 
@@ -237,19 +237,38 @@ impl MpvPlaybackBackend {
     }
 
     /// Loads a URI strictly validated to use the custom `vehicoule://` protocol.
-    fn load_uri_raw(&self, uri: &str, load_id: u64) -> Result<(), CoreError> {
+    fn load_uri_raw(
+        &self,
+        uri: &str,
+        load_id: u64,
+        start_paused: bool,
+        start_position_ms: u64,
+    ) -> Result<(), CoreError> {
         if !uri.starts_with("vehicoule://") {
             return Err(CoreError::Playback(
                 "disallowed protocol: only vehicoule:// URIs are permitted".into(),
             ));
         }
-        self.load_playlist_entry(uri, load_id)
+        self.load_playlist_entry(uri, load_id, start_paused, start_position_ms)
     }
 
-    fn load_playlist_entry(&self, uri: &str, load_id: u64) -> Result<(), CoreError> {
-        // A start-file event can arrive before loadfile returns. Resolve its entry ID only
-        // after the command has registered the association.
+    fn load_playlist_entry(
+        &self,
+        uri: &str,
+        load_id: u64,
+        start_paused: bool,
+        start_position_ms: u64,
+    ) -> Result<(), CoreError> {
+        // A start-file event can arrive before loadfile returns. Configure pause/start and
+        // resolve the playlist entry ID under one lock so rapid loads cannot interleave.
         let mut current = self.playlist_load.lock().unwrap();
+        set_flag_property(&self.guard.api, self.guard.handle, "pause", start_paused)?;
+        let start_val = if start_position_ms > 0 {
+            format!("+{:.3}", start_position_ms as f64 / 1_000.0)
+        } else {
+            "none".to_string()
+        };
+        set_string_property(&self.guard.api, self.guard.handle, "start", &start_val)?;
         run_command(
             &self.guard.api,
             self.guard.handle,
@@ -270,7 +289,7 @@ impl MpvPlaybackBackend {
                 "mpv playlist entry unavailable: {result}"
             )));
         }
-        *current = Some((entry_id, load_id));
+        *current = Some((entry_id, load_id, start_position_ms));
         Ok(())
     }
 }
@@ -281,10 +300,10 @@ impl PlaybackBackend for MpvPlaybackBackend {
         load_id: u64,
         source: PlaybackSource,
         start_paused: bool,
+        start_position_ms: u64,
     ) -> Result<(), CoreError> {
-        set_flag_property(&self.guard.api, self.guard.handle, "pause", start_paused)?;
         let uri = self.guard.registry.register_replacing(source);
-        if let Err(err) = self.load_uri_raw(&uri, load_id) {
+        if let Err(err) = self.load_uri_raw(&uri, load_id, start_paused, start_position_ms) {
             self.guard.registry.remove_uri(&uri);
             return Err(err);
         }
@@ -372,7 +391,7 @@ fn run_event_loop(
     events_tx: broadcast::Sender<BackendEvent>,
     playhead_tx: watch::Sender<PlayheadSnapshot>,
     shutdown: Arc<AtomicBool>,
-    playlist_load: Arc<Mutex<Option<(i64, u64)>>>,
+    playlist_load: Arc<Mutex<Option<(i64, u64, u64)>>>,
 ) {
     let mut playhead = PlayheadSnapshot::default();
     let mut paused = false;
@@ -399,11 +418,13 @@ fn run_event_loop(
                 // SAFETY: for MPV_EVENT_START_FILE, mpv supplies a live MpvEventStartFile.
                 let start = unsafe { &*evt.data.cast::<MpvEventStartFile>() };
                 let registered = *playlist_load.lock().unwrap();
-                active_entry = registered.filter(|(entry, _)| *entry == start.playlist_entry_id);
-                let load_id = active_entry.map_or(0, |(_, load_id)| load_id);
+                let matched = registered.filter(|(entry, _, _)| *entry == start.playlist_entry_id);
+                active_entry = matched.map(|(entry, load_id, _)| (entry, load_id));
+                let (load_id, start_position_ms) =
+                    matched.map_or((0, 0), |(_, load_id, start_ms)| (load_id, start_ms));
                 playhead = PlayheadSnapshot {
                     load_id,
-                    position_ms: 0,
+                    position_ms: start_position_ms,
                     buffered_ms: 0,
                     duration_ms: None,
                     is_playing: false,
@@ -630,6 +651,33 @@ pub(crate) fn run_command(
     Ok(())
 }
 
+fn set_string_property(
+    api: &MpvApi,
+    handle: SendMpvHandle,
+    name: &str,
+    val: &str,
+) -> Result<(), CoreError> {
+    let c_name = CString::new(name).map_err(|_| CoreError::InvalidInput(name.into()))?;
+    let c_val = CString::new(val).map_err(|_| CoreError::InvalidInput(val.into()))?;
+    let mut ptr = c_val.as_ptr();
+    // SAFETY: `MPV_FORMAT_STRING` expects a pointer to `*const c_char` pointing to a
+    // NUL-terminated UTF-8 string valid for the duration of `mpv_set_property`.
+    let rc = unsafe {
+        (api.set_property)(
+            handle.0,
+            c_name.as_ptr(),
+            MPV_FORMAT_STRING,
+            (&mut ptr as *mut *const std::ffi::c_char).cast::<c_void>(),
+        )
+    };
+    if rc < MPV_ERROR_SUCCESS {
+        return Err(CoreError::Playback(format!(
+            "mpv_set_property({name}={val}) failed with code {rc}"
+        )));
+    }
+    Ok(())
+}
+
 fn set_flag_property(
     api: &MpvApi,
     handle: SendMpvHandle,
@@ -807,17 +855,21 @@ pub(crate) mod tests {
         let mut events = backend.subscribe_events();
 
         // Rust boundary rejects file:// and http:// URIs before reaching libmpv.
-        assert!(backend.load_uri_raw("file:///etc/hosts", 1).is_err());
         assert!(
             backend
-                .load_uri_raw("http://127.0.0.1/tone.wav", 1)
+                .load_uri_raw("file:///etc/hosts", 1, false, 0)
+                .is_err()
+        );
+        assert!(
+            backend
+                .load_uri_raw("http://127.0.0.1/tone.wav", 1, false, 0)
                 .is_err()
         );
 
         // Even bypassing load_uri_raw, libmpv itself blocks raw http:// via protocol_whitelist=vehicoule.
         let wav = synthetic_wav_250ms();
         let url = spawn_wav_server(wav).await;
-        backend.load_playlist_entry(&url, 1).unwrap();
+        backend.load_playlist_entry(&url, 1, false, 0).unwrap();
         let blocked = tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match events.recv().await {
@@ -856,6 +908,7 @@ pub(crate) mod tests {
                     content_length: Some(wav.len() as u64),
                 },
                 false,
+                0,
             )
             .unwrap();
 
@@ -902,6 +955,7 @@ pub(crate) mod tests {
                     content_length: Some(wav.len() as u64),
                 },
                 false,
+                0,
             )
             .unwrap();
 
@@ -917,5 +971,92 @@ pub(crate) mod tests {
         .await
         .expect("timed out waiting for revoked stream error");
         assert!(revoked_err, "retired grant must fail in mpv_stream_cb");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_honors_start_position_ms_and_resets_for_subsequent_loads() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let playhead = backend.playhead_watch();
+
+        // 2-second 8 kHz mono PCM WAV so starting at 1_200 ms is unambiguous.
+        let samples: Vec<i16> = (0..16_000)
+            .map(|i| if (i / 10) % 2 == 0 { 1200 } else { -1200 })
+            .collect();
+        let wav = encode_pcm16_wav(&samples, 8_000, 1);
+        let url = spawn_wav_server(wav.clone()).await;
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: url.clone(),
+                    egress: egress.clone(),
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                1_200,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::StateChanged(1, PlaybackState::Paused)) => break,
+                    Ok(BackendEvent::Error(1, e)) => panic!("unexpected mpv error: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for paused load at start_position_ms");
+
+        let pos = playhead.borrow().position_ms;
+        assert!(
+            pos >= 1_000,
+            "expected libmpv to start near 1200 ms, observed {pos} ms"
+        );
+
+        // Subsequent load with start_position_ms = 0 must reset `start` back to the beginning.
+        backend
+            .load(
+                2,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url,
+                    egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                0,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::StateChanged(2, PlaybackState::Paused)) => break,
+                    Ok(BackendEvent::Error(2, e)) => panic!("unexpected mpv error: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for second paused load at 0 ms");
+
+        let reset_pos = playhead.borrow().position_ms;
+        assert!(
+            reset_pos < 500,
+            "expected subsequent load with start_position_ms=0 to start near 0 ms, got {reset_pos} ms"
+        );
     }
 }

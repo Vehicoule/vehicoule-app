@@ -26,7 +26,13 @@ const MAX_REGISTERED_STREAMS: usize = 32;
 /// `PlaybackCoordinator` and reports transport state & playhead back via `VehicouleHost`.
 #[uniffi::export(callback_interface)]
 pub trait PlatformPlayerBridge: Send + Sync {
-    fn on_load(&self, load_id: u64, source: FfiPlaybackSource, start_paused: bool);
+    fn on_load(
+        &self,
+        load_id: u64,
+        source: FfiPlaybackSource,
+        start_paused: bool,
+        start_position_ms: u64,
+    );
     fn on_play(&self);
     fn on_pause(&self);
     fn on_stop(&self);
@@ -35,7 +41,7 @@ pub trait PlatformPlayerBridge: Send + Sync {
 }
 
 enum BridgeCmd {
-    Load(u64, FfiPlaybackSource, bool),
+    Load(u64, FfiPlaybackSource, bool, u64),
     Play,
     Pause,
     Stop,
@@ -209,6 +215,7 @@ impl PlaybackBackend for FfiPlaybackBackend {
         load_id: u64,
         source: PlaybackSource,
         start_paused: bool,
+        start_position_ms: u64,
     ) -> Result<(), CoreError> {
         let ffi_source = match source {
             PlaybackSource::RemoteStream {
@@ -249,9 +256,15 @@ impl PlaybackBackend for FfiPlaybackBackend {
         };
         self.playhead_tx.send_replace(PlayheadSnapshot {
             load_id,
+            position_ms: start_position_ms,
             ..PlayheadSnapshot::default()
         });
-        self.dispatch(BridgeCmd::Load(load_id, ffi_source, start_paused))
+        self.dispatch(BridgeCmd::Load(
+            load_id,
+            ffi_source,
+            start_paused,
+            start_position_ms,
+        ))
     }
 
     fn play(&self) -> Result<(), CoreError> {
@@ -287,7 +300,9 @@ impl PlaybackBackend for FfiPlaybackBackend {
 fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
     while let Ok(Some((bridge, cmd))) = rx.recv() {
         match cmd {
-            BridgeCmd::Load(id, src, start_paused) => bridge.on_load(id, src, start_paused),
+            BridgeCmd::Load(id, src, start_paused, start_position_ms) => {
+                bridge.on_load(id, src, start_paused, start_position_ms)
+            }
             BridgeCmd::Play => bridge.on_play(),
             BridgeCmd::Pause => bridge.on_pause(),
             BridgeCmd::Stop => bridge.on_stop(),

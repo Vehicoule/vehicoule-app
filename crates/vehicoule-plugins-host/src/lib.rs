@@ -878,4 +878,31 @@ mod tests {
             "expected rollback, got: {verify_err:?}"
         );
     }
+
+    #[test]
+    fn active_entries_returns_deterministic_sorted_order_by_plugin_id() {
+        let catalog = plugins_repo().join("catalog");
+        let anchor_bytes = std::fs::read(catalog.join("trust-anchor.json")).unwrap();
+        let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
+        let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
+        let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
+        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let (_new_state, verified) =
+            verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
+
+        let runtime = PluginRuntime::new(Limits::default());
+        // Activate in reverse alphabetical order (`ytm` before `lrclib`).
+        let mut entries = verified.payload().plugins.clone();
+        entries.sort_by(|a, b| b.id.cmp(&a.id));
+        for entry in &entries {
+            let wasm_bytes = std::fs::read(catalog.join(&entry.url)).unwrap();
+            runtime.activate(&verified, &entry.id, &wasm_bytes).unwrap();
+        }
+
+        let active_ids: Vec<String> = runtime.active_entries().into_iter().map(|e| e.id).collect();
+        let mut expected = active_ids.clone();
+        expected.sort();
+        assert_eq!(active_ids, expected);
+        assert!(active_ids.len() >= 2);
+    }
 }

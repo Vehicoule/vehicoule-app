@@ -29,6 +29,8 @@ pub use resolver::StreamUrlCache;
 pub use verify::{AudioExcerptDecoder, build_acoustic_audio_verifier};
 
 pub(crate) const DEFAULT_PRE_RESOLVE_DEBOUNCE: Duration = Duration::from_millis(1_200);
+/// Default interval for periodic playback resume progress checkpoints while playing.
+pub const DEFAULT_PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Policy-enforced playback input handed to a [`PlaybackBackend`].
 /// Players never receive raw unguarded URLs (`docs/PLAN.md` §4).
@@ -112,6 +114,7 @@ pub trait PlaybackBackend: Send + Sync {
         load_id: u64,
         source: PlaybackSource,
         start_paused: bool,
+        start_position_ms: u64,
     ) -> Result<(), CoreError>;
     fn play(&self) -> Result<(), CoreError>;
     fn pause(&self) -> Result<(), CoreError>;
@@ -228,6 +231,8 @@ impl std::fmt::Debug for AudioVerifier {
 #[derive(Debug, Clone)]
 pub struct CoordinatorConfig {
     pub pre_resolve_debounce: Duration,
+    /// Interval between periodic progress bookmark writes while actively playing (`Duration::ZERO` disables).
+    pub progress_persist_interval: Duration,
     /// Authorized local directories (downloads + watched folders). Local files outside these
     /// roots (or when this list is empty) are refused fail-closed before reaching the backend.
     pub allowed_local_roots: Vec<PathBuf>,
@@ -240,6 +245,7 @@ impl Default for CoordinatorConfig {
     fn default() -> Self {
         Self {
             pre_resolve_debounce: DEFAULT_PRE_RESOLVE_DEBOUNCE,
+            progress_persist_interval: DEFAULT_PROGRESS_PERSIST_INTERVAL,
             allowed_local_roots: Vec::new(),
             audio_verifier: None,
         }

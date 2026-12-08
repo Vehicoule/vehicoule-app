@@ -1,7 +1,7 @@
 //! Plugin slot management, contract version negotiation, manifest bootstrap verification,
 //! and revocable per-activation grants (`docs/PLAN.md` §4, `CONTRACT.md` §1–§2).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,7 +76,7 @@ pub struct PluginRuntime {
     engine: Engine,
     limits: Limits,
     trust: TrustStateStore,
-    slots: Mutex<HashMap<String, Arc<PluginSlot>>>,
+    slots: Mutex<BTreeMap<String, Arc<PluginSlot>>>,
 }
 
 impl PluginRuntime {
@@ -92,7 +92,7 @@ impl PluginRuntime {
             engine: new_engine(),
             limits,
             trust: TrustStateStore::new(trust_dir),
-            slots: Mutex::new(HashMap::new()),
+            slots: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -413,10 +413,11 @@ impl PluginRuntime {
         res
     }
 
+    /// Returns active plugin entries in deterministic `plugin_id` order.
     pub fn active_entries(&self) -> Vec<PluginEntry> {
         self.slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .values()
             .map(|s| s.entry.clone())
             .collect()

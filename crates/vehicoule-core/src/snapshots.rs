@@ -16,6 +16,14 @@ use crate::model::{
 };
 use crate::playback::PlaybackState;
 
+/// A catalog home shelf attributed to its originating catalog plugin so item provider IDs
+/// remain unambiguous when multiple catalog plugins are active.
+#[derive(Debug, Clone)]
+pub struct HomeCatalogShelf {
+    pub plugin_id: String,
+    pub shelf: CatalogShelf,
+}
+
 /// Scoped snapshot for the Home screen.
 #[derive(Debug, Clone)]
 pub struct HomeSnapshot {
@@ -23,7 +31,7 @@ pub struct HomeSnapshot {
     pub resume_items: Vec<(MediaItem, PlaybackProgress)>,
     pub random_pick: Option<MediaItem>,
     pub recent_items: Vec<MediaItem>,
-    pub catalog_shelves: Vec<CatalogShelf>,
+    pub catalog_shelves: Vec<HomeCatalogShelf>,
     pub version: u64,
 }
 
@@ -94,9 +102,10 @@ impl Default for PlayerSnapshot {
     }
 }
 
-/// Compact queue row entry exposed in [`QueueSnapshot`].
+/// Compact queue row entry exposed in [`QueueSnapshot`] with a stable per-entry ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueEntry {
+    pub entry_id: u64,
     pub media_id: MediaId,
     pub title: String,
     pub artists: Vec<String>,
@@ -105,9 +114,10 @@ pub struct QueueEntry {
     pub artwork_url: Option<String>,
 }
 
-impl From<&MediaItem> for QueueEntry {
-    fn from(item: &MediaItem) -> Self {
+impl QueueEntry {
+    pub fn from_item(entry_id: u64, item: &MediaItem) -> Self {
         Self {
+            entry_id,
             media_id: item.id.clone(),
             title: item.title.clone(),
             artists: item.artists.clone(),
@@ -118,11 +128,12 @@ impl From<&MediaItem> for QueueEntry {
     }
 }
 
-/// Scoped snapshot for the Up Next queue drawer/sheet.
+/// Scoped snapshot for the Up Next queue drawer/sheet in effective playback order.
 #[derive(Debug, Clone, Default)]
 pub struct QueueSnapshot {
     pub entries: Vec<QueueEntry>,
     pub current_index: Option<usize>,
+    pub current_entry_id: Option<u64>,
     pub pre_resolved_next: bool,
     pub version: u64,
 }
@@ -254,7 +265,7 @@ impl SnapshotHub {
         &self,
         store: &LibraryStore,
         universe: Universe,
-        catalog_shelves: Vec<CatalogShelf>,
+        catalog_shelves: Vec<HomeCatalogShelf>,
     ) -> Result<HomeSnapshot, CoreError> {
         let (version, _) = self.begin_home_refresh(None);
         self.finish_home_refresh(version, store, universe, catalog_shelves)
@@ -295,7 +306,7 @@ impl SnapshotHub {
         version: u64,
         store: &LibraryStore,
         universe: Universe,
-        catalog_shelves: Vec<CatalogShelf>,
+        catalog_shelves: Vec<HomeCatalogShelf>,
     ) -> Result<HomeSnapshot, CoreError> {
         {
             let state = self

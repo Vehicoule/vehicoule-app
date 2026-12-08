@@ -49,7 +49,12 @@ internal class Media3PlayerBridge(
         player.addListener(this)
     }
 
-    override fun onLoad(loadId: ULong, source: FfiPlaybackSource, startPaused: Boolean) = dispatch {
+    override fun onLoad(
+        loadId: ULong,
+        source: FfiPlaybackSource,
+        startPaused: Boolean,
+        startPositionMs: ULong,
+    ) = dispatch {
         val snapshot = host.playerSnapshot()
         if (snapshot.loadId != loadId) return@dispatch
         currentLoad = null
@@ -76,7 +81,12 @@ internal class Media3PlayerBridge(
             )
         }
         currentLoad = Load(loadId)
-        player.setMediaSource(media)
+        val startPos = startPositionMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong()
+        if (startPos > 0L) {
+            player.setMediaSource(media, startPos)
+        } else {
+            player.setMediaSource(media)
+        }
         player.prepare()
         player.playWhenReady = !startPaused
     }

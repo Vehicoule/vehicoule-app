@@ -44,6 +44,7 @@ struct FakeBackend {
     playhead_tx: watch::Sender<PlayheadSnapshot>,
     loaded_urls: Mutex<Vec<String>>,
     loaded_local_files: Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
+    loaded_start_positions_ms: Mutex<Vec<u64>>,
     load_count_tx: watch::Sender<usize>,
     fail_loads: AtomicUsize,
 }
@@ -58,6 +59,7 @@ impl FakeBackend {
             playhead_tx,
             loaded_urls: Mutex::new(Vec::new()),
             loaded_local_files: Mutex::new(Vec::new()),
+            loaded_start_positions_ms: Mutex::new(Vec::new()),
             load_count_tx,
             fail_loads: AtomicUsize::new(0),
         }
@@ -93,6 +95,12 @@ impl FakeBackend {
             CoreError::Playback(msg.into()),
         ));
     }
+
+    fn emit_core_error(&self, err: CoreError) {
+        let _ = self
+            .events_tx
+            .send(BackendEvent::Error(self.playhead_tx.borrow().load_id, err));
+    }
 }
 
 impl PlaybackBackend for FakeBackend {
@@ -101,7 +109,12 @@ impl PlaybackBackend for FakeBackend {
         load_id: u64,
         source: PlaybackSource,
         start_paused: bool,
+        start_position_ms: u64,
     ) -> Result<(), CoreError> {
+        self.loaded_start_positions_ms
+            .lock()
+            .unwrap()
+            .push(start_position_ms);
         match source {
             PlaybackSource::RemoteStream { url, .. } => {
                 self.loaded_urls.lock().unwrap().push(url);
@@ -115,6 +128,7 @@ impl PlaybackBackend for FakeBackend {
         }
         self.playhead_tx.send_replace(PlayheadSnapshot {
             load_id,
+            position_ms: start_position_ms,
             ..PlayheadSnapshot::default()
         });
         self.load_count_tx.send_modify(|n| *n += 1);
@@ -579,7 +593,7 @@ async fn coordinator_matcher_fallback_and_pinned_override() {
     let hub = SnapshotHub::new();
     let mut player_rx = hub.subscribe_player();
     let coord = PlaybackCoordinator::spawn(
-        store,
+        store.clone(),
         gateway.clone(),
         backend.clone(),
         hub,
@@ -1313,7 +1327,7 @@ async fn late_backend_error_after_stop_does_not_restart_playback() {
     let mut player_rx = hub.subscribe_player();
 
     let coord = PlaybackCoordinator::spawn(
-        store,
+        store.clone(),
         gateway.clone(),
         backend.clone(),
         hub,
@@ -2154,5 +2168,537 @@ async fn acoustic_verifier_surfaces_needs_review_without_resolving_when_no_refer
     assert!(matches!(snap.last_error, Some(CoreError::MatchNeedsReview)));
     assert!(gateway.resolve_calls.lock().unwrap().is_empty());
     assert_eq!(*backend.load_count_watch().borrow(), 0);
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn play_and_toggle_play_pause_recover_after_error_and_preserve_position() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "Recovery Track", Some("vid-recover"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let mut loads_rx = backend.load_count_watch();
+
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    // First load + auto-retry both fail -> PlaybackState::Error with loaded_track = None.
+    backend.fail_loads.store(2, Ordering::SeqCst);
+    coord.set_queue(vec![track.clone()], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    assert_eq!(*loads_rx.borrow(), 2);
+
+    // Pressing Play must reload the track instead of calling backend.play() on a stopped player.
+    coord.play().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n >= 3).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+
+    // Simulate mid-track failure on a non-retryable error at 47_500 ms -> Error.
+    backend.emit_playhead(47_500);
+    backend.emit_core_error(CoreError::Egress(EgressError::PolicyDenied(
+        "denied".into(),
+    )));
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    assert_eq!(
+        *loads_rx.borrow(),
+        3,
+        "non-retryable PolicyDenied must not auto-retry"
+    );
+
+    // Pressing TogglePlayPause after Error must reload and resume at 47_500 ms.
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n >= 4).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend
+            .loaded_start_positions_ms
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap(),
+        47_500
+    );
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_retry_preserves_mid_track_position_and_skips_revoked_errors() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "MidTrack Retry", Some("vid-mid"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let mut loads_rx = backend.load_count_watch();
+
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway.clone(),
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord.set_queue(vec![track], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(*backend.loaded_start_positions_ms.lock().unwrap(), vec![0]);
+
+    // Advance playhead to 83_000 ms, then emit a retryable mid-track playback error.
+    backend.emit_playhead(83_000);
+    backend.emit_error("HTTP 403 expired stream URL");
+    wait_watch(&mut loads_rx, |&n| n >= 2).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 83_000],
+        "automatic mid-track retry must resume at reached position"
+    );
+
+    // Now test Revoked on a fresh track: must NOT retry at all.
+    let resolves_before = gateway.resolve_calls.lock().unwrap().len();
+    let track2 = make_track(&store, "Revoked Track", Some("vid-rev"));
+    coord.set_queue(vec![track2], 0).await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n >= 3).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        gateway.resolve_calls.lock().unwrap().len(),
+        resolves_before + 1
+    );
+
+    backend.emit_core_error(CoreError::Revoked);
+    let snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    assert!(matches!(snap.last_error, Some(CoreError::Revoked)));
+    assert_eq!(
+        gateway.resolve_calls.lock().unwrap().len(),
+        resolves_before + 1,
+        "Revoked error must never trigger a futile stream retry"
+    );
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn periodic_progress_persistence_checkpoints_during_playback_without_duplicating_history() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "Long Podcast", Some("vid-pod"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            progress_persist_interval: Duration::from_millis(25),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord.set_queue(vec![track.clone()], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+
+    backend.emit_playhead(25_000);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            coord.flush_persistence().await;
+            let prog = store.recent_progress(Universe::Music, 5).unwrap();
+            if prog
+                .iter()
+                .any(|(m, p)| m.id == track.id && p.position_ms == 25_000)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for periodic progress checkpoint");
+
+    // Periodic bookmark must NOT insert premature play_history rows.
+    assert!(store.recent_history(Universe::Music, 5).unwrap().is_empty());
+
+    // Advance playhead and confirm a second periodic checkpoint overwrites position.
+    backend.emit_playhead(60_000);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            coord.flush_persistence().await;
+            let prog = store.recent_progress(Universe::Music, 5).unwrap();
+            if prog
+                .iter()
+                .any(|(m, p)| m.id == track.id && p.position_ms == 60_000)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for updated periodic progress checkpoint");
+
+    assert!(store.recent_history(Universe::Music, 5).unwrap().is_empty());
+
+    // Shutdown flushes exactly one play_history row.
+    coord.shutdown().await.unwrap();
+    let hist = store.recent_history(Universe::Music, 5).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].0.played_ms, 60_000);
+}
+
+#[tokio::test]
+async fn coordinator_shuffle_preserves_order_on_mutations_and_supports_entry_ids() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let tracks: Vec<MediaItem> = (0..6)
+        .map(|i| make_track(&store, &format!("Track {i}"), Some(&format!("vid-{i}"))))
+        .collect();
+    let urgent = make_track(&store, "Play Next Urgent", Some("vid-urgent"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let mut queue_rx = hub.subscribe_queue();
+    let mut loads_rx = backend.load_count_watch();
+
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend,
+        hub.clone(),
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+    coord.set_queue(tracks, 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+
+    coord.toggle_shuffle().await.unwrap();
+    wait_watch(&mut player_rx, |s| s.shuffle).await;
+    let shuffled = hub.queue_snapshot();
+    assert_eq!(shuffled.current_index, Some(0));
+    assert_eq!(
+        shuffled.current_entry_id,
+        Some(shuffled.entries[0].entry_id)
+    );
+    let tail_ids: Vec<u64> = shuffled.entries[1..].iter().map(|e| e.entry_id).collect();
+
+    // Enqueue Next in shuffle mode inserts at slot 1 without reshuffling tail_ids.
+    coord.enqueue_next(urgent.clone()).await.unwrap();
+    let after_enqueue = wait_watch(&mut queue_rx, |q| q.entries.len() == 7).await;
+    assert_eq!(after_enqueue.entries[1].media_id, urgent.id);
+    assert_eq!(
+        after_enqueue.entries[2..]
+            .iter()
+            .map(|e| e.entry_id)
+            .collect::<Vec<_>>(),
+        tail_ids
+    );
+
+    // Calling Next plays the enqueued-next track immediately!
+    let loads_before = *loads_rx.borrow();
+    coord.next().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    let playing_urgent = wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == urgent.id)
+    })
+    .await;
+    assert_eq!(playing_urgent.current_item.unwrap().id, urgent.id);
+
+    // Jump by stable entry_id jumps to the exact target even after queue mutations.
+    let target_entry_id = tail_ids[2];
+    let target_media_id = after_enqueue
+        .entries
+        .iter()
+        .find(|e| e.entry_id == target_entry_id)
+        .unwrap()
+        .media_id
+        .clone();
+    let loads_before = *loads_rx.borrow();
+    coord.jump_to_entry(target_entry_id).await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    let jumped = wait_watch(&mut queue_rx, |q| {
+        q.current_entry_id == Some(target_entry_id)
+    })
+    .await;
+    assert_eq!(
+        jumped.entries[jumped.current_index.unwrap()].media_id,
+        target_media_id
+    );
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn multi_provider_fallback_iterates_eligible_providers_deterministically() {
+    struct MultiProviderGateway {
+        egress: EgressClient,
+        grant: GrantToken,
+        first_mode: Mutex<&'static str>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl ProviderGateway for MultiProviderGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.alpha".into(),
+                    name: "Alpha".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["candidates".into(), "resolve-stream".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.beta".into(),
+                    name: "Beta".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["candidates".into(), "resolve-stream".into()],
+                },
+            ]
+        }
+
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: SearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_home<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogHomeInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogAlbumInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogArtistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn candidates<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: CandidatesInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+            self.calls.lock().unwrap().push(plugin_id.to_string());
+            let mode = *self.first_mode.lock().unwrap();
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                if pid == "org.vehicoule.alpha" {
+                    return match mode {
+                        "no_match" => Ok(CandidatesOutput {
+                            candidates: Vec::new(),
+                        }),
+                        "timeout" => Err(CoreError::Egress(EgressError::UpstreamTimeout(
+                            "alpha timed out".into(),
+                        ))),
+                        _ => Ok(CandidatesOutput {
+                            candidates: Vec::new(),
+                        }),
+                    };
+                }
+                Ok(CandidatesOutput {
+                    candidates: vec![TrackCandidate {
+                        provider_id: format!("beta-{}", input.title),
+                        title: input.title,
+                        artists: input.artists,
+                        album: input.album,
+                        duration_ms: input.duration_ms,
+                        isrc: input.isrc,
+                        artwork_url: None,
+                        edition_hints: EditionHints::default(),
+                    }],
+                })
+            })
+        }
+        fn resolve<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: ResolveInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                Ok(ResolveOutput {
+                    provider_id: input.provider_id.clone(),
+                    streams: vec![Stream {
+                        url: format!("https://example.com/{pid}/{}.opus", input.provider_id),
+                        mime: "audio/webm".into(),
+                        codec: Some("opus".into()),
+                        bitrate: Some(160_000),
+                        expires_at: Some((now_epoch_ms() / 1_000 + 3_600) as u64),
+                        content_length: Some(1_000_000),
+                        itag: None,
+                        is_progressive: Some(true),
+                    }],
+                    client_used: None,
+                })
+            })
+        }
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsSearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+            Some((self.egress.clone(), self.grant.clone()))
+        }
+    }
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let gw = Arc::new(MultiProviderGateway {
+        egress: EgressClient::new(HostAllowlist::parse(&["example.com"]).unwrap()).unwrap(),
+        grant: GrantToken::new(),
+        first_mode: Mutex::new("no_match"),
+        calls: Mutex::new(Vec::new()),
+    });
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gw.clone(),
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    // 1. Alpha returns NoMatch -> falls back cleanly to Beta.
+    let track1 = make_track(&store, "FallbackOne", None);
+    coord.set_queue(vec![track1], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *gw.calls.lock().unwrap(),
+        vec!["org.vehicoule.alpha", "org.vehicoule.beta"]
+    );
+    assert!(backend.loaded_urls.lock().unwrap()[0].contains("org.vehicoule.beta"));
+
+    // 2. Alpha fails transiently with UpstreamTimeout -> falls back cleanly to Beta.
+    *gw.first_mode.lock().unwrap() = "timeout";
+    gw.calls.lock().unwrap().clear();
+    let track2 = make_track(&store, "FallbackTwo", None);
+    coord.set_queue(vec![track2.clone()], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == track2.id)
+    })
+    .await;
+    assert_eq!(
+        *gw.calls.lock().unwrap(),
+        vec!["org.vehicoule.alpha", "org.vehicoule.beta"]
+    );
+    assert!(backend.loaded_urls.lock().unwrap()[1].contains("org.vehicoule.beta"));
+
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_catalog_track_with_preview_drives_end_to_end_acoustic_verification() {
+    use crate::catalog::CatalogService;
+    use vehicoule_contract::CatalogTrack;
+
+    let preview = synth_test_wav(0xCAFE_1111, 14.0, 2.0, 8.0);
+    let candidate_audio = synth_test_wav(0xCAFE_1111, 14.0, 0.0, 12.0);
+    let (origin, _) = spawn_wav_route_server(HashMap::from([
+        ("/preview.wav".into(), preview),
+        ("/cand.wav".into(), candidate_audio),
+    ]))
+    .await;
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let mut gateway = MockGateway::new();
+    gateway.egress =
+        EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+    let catalog = CatalogService::new(store.clone(), Arc::new(MockGateway::new()));
+    let track = catalog
+        .ingest_catalog_track_with_preview(
+            "org.vehicoule.ytm",
+            false,
+            &CatalogTrack {
+                provider_id: "cat-preview-1".into(),
+                title: "Preview Driven Track".into(),
+                artists: vec!["Daft Punk".into()],
+                album: Some("Discovery".into()),
+                album_id: None,
+                track_number: Some(1),
+                disc_number: Some(1),
+                duration_ms: Some(14_000),
+                isrc: None,
+                artwork_url: None,
+                edition_hints: None,
+            },
+            None,
+            Some(&format!("{origin}/preview.wav")),
+            1_000,
+        )
+        .unwrap();
+
+    gateway.set_candidates(vec![verification_required_candidate(
+        "cand-verified",
+        &track,
+    )]);
+    gateway.set_stream_url("cand-verified", format!("{origin}/cand.wav"));
+    let gateway = Arc::new(gateway);
+
+    let (coord, backend, mut player_rx) = spawn_acoustic_coordinator(&store, gateway);
+    coord.set_queue(vec![track], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_urls.lock().unwrap(),
+        vec![format!("{origin}/cand.wav")]
+    );
     coord.shutdown().await.unwrap();
 }

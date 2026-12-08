@@ -24,11 +24,11 @@ pub use types::{
     FfiAccentSeed, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
-    FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch, FfiMediaItem,
-    FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
-    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot,
-    FfiRemoteSearchHit, FfiRepeatMode, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
-    StreamIdentity,
+    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch,
+    FfiMediaItem, FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource,
+    FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry,
+    FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiUnifiedSearchResults, FfiUniverse,
+    PluginSummary, StreamIdentity,
 };
 
 use bridge::FfiPlaybackBackend;
@@ -647,7 +647,7 @@ impl VehicouleHost {
     pub fn refresh_home(
         &self,
         universe: FfiUniverse,
-        catalog_shelves: Vec<FfiCatalogShelf>,
+        catalog_shelves: Vec<FfiHomeCatalogShelf>,
     ) -> Result<FfiHomeSnapshot, FfiError> {
         let shelves = catalog_shelves.into_iter().map(Into::into).collect();
         let snap = self.tokio.block_on(self.snapshots.refresh_home(
@@ -768,11 +768,24 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn playback_remove_entry(&self, entry_id: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.remove_entry(entry_id))?;
+        Ok(())
+    }
+
     pub fn playback_move_item(&self, from: u64, to: u64) -> Result<(), FfiError> {
         let from_idx = checked_index(from)?;
         let to_idx = checked_index(to)?;
         self.tokio
             .block_on(self.coordinator.move_item(from_idx, to_idx))?;
+        Ok(())
+    }
+
+    pub fn playback_move_entry(&self, entry_id: u64, to: u64) -> Result<(), FfiError> {
+        let to_idx = checked_index(to)?;
+        self.tokio
+            .block_on(self.coordinator.move_entry(entry_id, to_idx))?;
         Ok(())
     }
 
@@ -814,6 +827,12 @@ impl VehicouleHost {
     pub fn playback_jump_to(&self, index: u64) -> Result<(), FfiError> {
         let idx = checked_index(index)?;
         self.tokio.block_on(self.coordinator.jump_to(idx))?;
+        Ok(())
+    }
+
+    pub fn playback_jump_to_entry(&self, entry_id: u64) -> Result<(), FfiError> {
+        self.tokio
+            .block_on(self.coordinator.jump_to_entry(entry_id))?;
         Ok(())
     }
 
@@ -1176,7 +1195,13 @@ mod tests {
     }
 
     impl PlatformPlayerBridge for RecordingBridge {
-        fn on_load(&self, _load_id: u64, _source: FfiPlaybackSource, _start_paused: bool) {
+        fn on_load(
+            &self,
+            _load_id: u64,
+            _source: FfiPlaybackSource,
+            _start_paused: bool,
+            _start_position_ms: u64,
+        ) {
             let _ = self.events_tx.lock().unwrap().send("load");
         }
         fn on_play(&self) {
@@ -1231,6 +1256,7 @@ mod tests {
                     allowed_root: None,
                 },
                 false,
+                0,
             )
             .unwrap();
         let tick = FfiPlayheadSnapshot {
@@ -1311,7 +1337,13 @@ mod tests {
         let (token_tx, token_rx) = mpsc::channel();
         struct TokenCaptureBridge(Mutex<mpsc::Sender<String>>);
         impl PlatformPlayerBridge for TokenCaptureBridge {
-            fn on_load(&self, _load_id: u64, source: FfiPlaybackSource, _start_paused: bool) {
+            fn on_load(
+                &self,
+                _load_id: u64,
+                source: FfiPlaybackSource,
+                _start_paused: bool,
+                _start_position_ms: u64,
+            ) {
                 if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
                     let _ = self.0.lock().unwrap().send(stream_token);
                 }
@@ -1339,6 +1371,7 @@ mod tests {
                     content_length: Some(1_024),
                 },
                 false,
+                0,
             )
             .expect("register backend stream token");
         let token = token_rx

@@ -28,8 +28,13 @@ pub(super) enum PlaybackCommand {
     EnqueueNext(MediaItem),
     EnqueueEnd(MediaItem),
     RemoveAt(usize),
+    RemoveEntry(u64),
     MoveItem {
         from: usize,
+        to: usize,
+    },
+    MoveEntry {
+        entry_id: u64,
         to: usize,
     },
     ClearQueue,
@@ -40,6 +45,7 @@ pub(super) enum PlaybackCommand {
     Next,
     Previous,
     JumpTo(usize),
+    JumpToEntry(u64),
     Seek {
         position_ms: u64,
         load_id: Option<u64>,
@@ -83,6 +89,7 @@ pub(super) struct LoadCompletion {
     pub(super) generation: u64,
     pub(super) media_id: MediaId,
     pub(super) duration_ms: Option<u64>,
+    pub(super) start_position_ms: u64,
     pub(super) result: Result<ResolvedTarget, CoreError>,
 }
 
@@ -164,8 +171,16 @@ impl PlaybackCoordinator {
         self.send(PlaybackCommand::RemoveAt(index)).await
     }
 
+    pub async fn remove_entry(&self, entry_id: u64) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::RemoveEntry(entry_id)).await
+    }
+
     pub async fn move_item(&self, from: usize, to: usize) -> Result<(), CoreError> {
         self.send(PlaybackCommand::MoveItem { from, to }).await
+    }
+
+    pub async fn move_entry(&self, entry_id: u64, to: usize) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::MoveEntry { entry_id, to }).await
     }
 
     pub async fn clear_queue(&self) -> Result<(), CoreError> {
@@ -198,6 +213,10 @@ impl PlaybackCoordinator {
 
     pub async fn jump_to(&self, index: usize) -> Result<(), CoreError> {
         self.send(PlaybackCommand::JumpTo(index)).await
+    }
+
+    pub async fn jump_to_entry(&self, entry_id: u64) -> Result<(), CoreError> {
+        self.send(PlaybackCommand::JumpToEntry(entry_id)).await
     }
 
     pub async fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
@@ -294,6 +313,8 @@ pub(super) struct CoordinatorActor {
     wants_pause: bool,
     active_remote: Option<(String, String)>,
     retried_current_stream: bool,
+    resume_position_on_error_ms: Option<u64>,
+    last_persisted_position: Option<(u64, u64)>,
 
     load_gen: u64,
     load_in_flight: bool,
@@ -334,6 +355,8 @@ impl CoordinatorActor {
             wants_pause: false,
             active_remote: None,
             retried_current_stream: false,
+            resume_position_on_error_ms: None,
+            last_persisted_position: None,
             load_gen: 0,
             load_in_flight: false,
             active_load_cancel: None,
@@ -352,6 +375,15 @@ impl CoordinatorActor {
     async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
         let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
         let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<(u64, MediaId)>(8);
+
+        let persist_enabled = !self.config.progress_persist_interval.is_zero();
+        let mut progress_tick = tokio::time::interval(
+            self.config
+                .progress_persist_interval
+                .max(std::time::Duration::from_millis(1)),
+        );
+        progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        progress_tick.tick().await;
 
         self.publish_all();
 
@@ -377,6 +409,9 @@ impl CoordinatorActor {
                 }
                 Some((pre_gen, resolved_media_id)) = pre_done_rx.recv() => {
                     self.handle_pre_resolve_completion(pre_gen, resolved_media_id);
+                }
+                _ = progress_tick.tick(), if persist_enabled && self.state == PlaybackState::Playing => {
+                    self.flush_periodic_progress();
                 }
             }
         };
@@ -440,6 +475,7 @@ impl CoordinatorActor {
                 self.flush_current_progress(false, true).await;
                 self.preload.cancel();
                 self.wants_pause = false;
+                self.resume_position_on_error_ms = None;
                 self.accent = AccentSeed::brand_fallback();
                 match self.queue.replace(items, start_index) {
                     None => {
@@ -451,7 +487,7 @@ impl CoordinatorActor {
                         self.publish_all();
                     }
                     Some(idx) => {
-                        self.start_load_index(idx, false, load_done_tx);
+                        self.start_load_index(idx, false, 0, load_done_tx);
                     }
                 }
             }
@@ -464,8 +500,16 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::EnqueueEnd(item) => {
+                let next_before = self
+                    .queue
+                    .next_index()
+                    .and_then(|i| self.queue.entry_id_at(i));
                 self.queue.enqueue_end(item);
-                if self.queue.shuffle() {
+                let next_after = self
+                    .queue
+                    .next_index()
+                    .and_then(|i| self.queue.entry_id_at(i));
+                if next_before != next_after {
                     self.preload.cancel();
                 }
                 self.publish_queue();
@@ -473,36 +517,28 @@ impl CoordinatorActor {
                     self.schedule_pre_resolve(pre_done_tx);
                 }
             }
-            PlaybackCommand::RemoveAt(index) => match self.queue.remove_at(index) {
-                RemoveOutcome::OutOfBounds => {}
-                RemoveOutcome::UnchangedCurrent => {
-                    self.preload.cancel();
-                    self.publish_all();
-                    if self.state == PlaybackState::Playing {
-                        self.schedule_pre_resolve(pre_done_tx);
-                    }
-                }
-                RemoveOutcome::CurrentRemovedEmpty => {
-                    self.flush_current_progress(false, true).await;
-                    self.loaded_track = None;
-                    self.accent = AccentSeed::brand_fallback();
-                    self.preload.cancel();
-                    self.cancel_active_load();
-                    self.active_remote = None;
-                    self.state = PlaybackState::Idle;
-                    let _ = self.backend.stop();
-                    self.publish_all();
-                }
-                RemoveOutcome::CurrentRemovedLoadNext(next) => {
-                    self.flush_current_progress(false, true).await;
-                    self.loaded_track = None;
-                    self.accent = AccentSeed::brand_fallback();
-                    self.preload.cancel();
-                    self.start_load_index(next, false, load_done_tx);
-                }
-            },
+            PlaybackCommand::RemoveAt(index) => {
+                let outcome = self.queue.remove_at(index);
+                self.handle_remove_outcome(outcome, load_done_tx, pre_done_tx)
+                    .await;
+            }
+            PlaybackCommand::RemoveEntry(entry_id) => {
+                let outcome = self.queue.remove_entry(entry_id);
+                self.handle_remove_outcome(outcome, load_done_tx, pre_done_tx)
+                    .await;
+            }
             PlaybackCommand::MoveItem { from, to } => {
                 if !self.queue.move_item(from, to) {
+                    return;
+                }
+                self.preload.cancel();
+                self.publish_queue();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::MoveEntry { entry_id, to } => {
+                if !self.queue.move_entry(entry_id, to) {
                     return;
                 }
                 self.preload.cancel();
@@ -519,6 +555,7 @@ impl CoordinatorActor {
                 self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
                 self.active_remote = None;
+                self.resume_position_on_error_ms = None;
                 self.state = PlaybackState::Idle;
                 self.last_error = None;
                 let _ = self.backend.stop();
@@ -526,16 +563,23 @@ impl CoordinatorActor {
             }
             PlaybackCommand::Play => {
                 self.wants_pause = false;
+                if self.load_in_flight {
+                    return;
+                }
                 if self.queue.current_index().is_none() && !self.queue.is_empty() {
-                    self.queue.rebuild_shuffle_order(Some(0));
-                    self.start_load_index(0, false, load_done_tx);
-                } else if self.state == PlaybackState::Idle
+                    self.start_load_index(0, false, 0, load_done_tx);
+                } else if (self.state == PlaybackState::Idle
+                    || self.state == PlaybackState::Error
+                    || self.loaded_track.is_none())
                     && let Some(idx) = self.queue.current_index()
                 {
-                    self.start_load_index(idx, false, load_done_tx);
-                } else if !self.load_in_flight
-                    && let Err(err) = self.backend.play()
-                {
+                    let resume_pos = if self.state == PlaybackState::Error {
+                        self.resume_position_on_error_ms.take().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.start_load_index(idx, false, resume_pos, load_done_tx);
+                } else if let Err(err) = self.backend.play() {
                     self.set_error(err);
                 }
             }
@@ -577,22 +621,26 @@ impl CoordinatorActor {
                     if let Err(err) = self.backend.pause() {
                         self.set_error(err);
                     }
-                } else if self.state == PlaybackState::Idle
+                } else if (self.state == PlaybackState::Idle
+                    || self.state == PlaybackState::Error
+                    || self.loaded_track.is_none())
                     && let Some(idx) = self.queue.current_index()
                 {
                     self.wants_pause = false;
-                    self.start_load_index(idx, false, load_done_tx);
+                    let resume_pos = if self.state == PlaybackState::Error {
+                        self.resume_position_on_error_ms.take().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    self.start_load_index(idx, false, resume_pos, load_done_tx);
                 } else if self.queue.current_index().is_some() {
                     self.wants_pause = false;
-                    if !self.load_in_flight
-                        && let Err(err) = self.backend.play()
-                    {
+                    if let Err(err) = self.backend.play() {
                         self.set_error(err);
                     }
                 } else if !self.queue.is_empty() {
                     self.wants_pause = false;
-                    self.queue.rebuild_shuffle_order(Some(0));
-                    self.start_load_index(0, false, load_done_tx);
+                    self.start_load_index(0, false, 0, load_done_tx);
                 }
             }
             PlaybackCommand::Stop => {
@@ -602,6 +650,7 @@ impl CoordinatorActor {
                 self.preload.cancel();
                 self.loaded_track = None;
                 self.active_remote = None;
+                self.resume_position_on_error_ms = None;
                 self.state = PlaybackState::Idle;
                 self.last_error = None;
                 let _ = self.backend.stop();
@@ -610,8 +659,9 @@ impl CoordinatorActor {
             PlaybackCommand::Next => {
                 self.flush_current_progress(false, true).await;
                 self.preload.cancel();
+                self.resume_position_on_error_ms = None;
                 if let Some(next_idx) = self.queue.next_index() {
-                    self.start_load_index(next_idx, false, load_done_tx);
+                    self.start_load_index(next_idx, false, 0, load_done_tx);
                 } else {
                     self.cancel_active_load();
                     self.loaded_track = None;
@@ -632,7 +682,8 @@ impl CoordinatorActor {
                 if let Some(prev_idx) = self.queue.prev_index() {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
-                    self.start_load_index(prev_idx, false, load_done_tx);
+                    self.resume_position_on_error_ms = None;
+                    self.start_load_index(prev_idx, false, 0, load_done_tx);
                 } else if self.loaded_track.is_some() {
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
@@ -642,7 +693,16 @@ impl CoordinatorActor {
                 if idx < self.queue.len() {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
-                    self.start_load_index(idx, false, load_done_tx);
+                    self.resume_position_on_error_ms = None;
+                    self.start_load_index(idx, false, 0, load_done_tx);
+                }
+            }
+            PlaybackCommand::JumpToEntry(entry_id) => {
+                if let Some(idx) = self.queue.position_of(entry_id) {
+                    self.flush_current_progress(false, true).await;
+                    self.preload.cancel();
+                    self.resume_position_on_error_ms = None;
+                    self.start_load_index(idx, false, 0, load_done_tx);
                 }
             }
             PlaybackCommand::Seek {
@@ -705,6 +765,7 @@ impl CoordinatorActor {
                     self.cancel_active_load();
                     self.loaded_track = None;
                     self.active_remote = None;
+                    self.resume_position_on_error_ms = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
@@ -728,6 +789,44 @@ impl CoordinatorActor {
                 let _ = self.persist_tx.send(PersistOp::Fence(ack)).await;
             }
             PlaybackCommand::Shutdown(_) => {}
+        }
+    }
+
+    async fn handle_remove_outcome(
+        &mut self,
+        outcome: RemoveOutcome,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+    ) {
+        match outcome {
+            RemoveOutcome::OutOfBounds => {}
+            RemoveOutcome::UnchangedCurrent => {
+                self.preload.cancel();
+                self.publish_all();
+                if self.state == PlaybackState::Playing {
+                    self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            RemoveOutcome::CurrentRemovedEmpty => {
+                self.flush_current_progress(false, true).await;
+                self.loaded_track = None;
+                self.accent = AccentSeed::brand_fallback();
+                self.preload.cancel();
+                self.cancel_active_load();
+                self.active_remote = None;
+                self.resume_position_on_error_ms = None;
+                self.state = PlaybackState::Idle;
+                let _ = self.backend.stop();
+                self.publish_all();
+            }
+            RemoveOutcome::CurrentRemovedLoadNext(next) => {
+                self.flush_current_progress(false, true).await;
+                self.loaded_track = None;
+                self.accent = AccentSeed::brand_fallback();
+                self.preload.cancel();
+                self.resume_position_on_error_ms = None;
+                self.start_load_index(next, false, 0, load_done_tx);
+            }
         }
     }
 
@@ -790,15 +889,26 @@ impl CoordinatorActor {
             Err(err) => {
                 self.loaded_track = None;
                 self.active_remote = None;
+                if done.start_position_ms > 0 {
+                    self.resume_position_on_error_ms = Some(done.start_position_ms);
+                }
                 let _ = self.backend.stop();
                 self.set_error(err);
                 return;
             }
         };
 
-        if let Err(err) = self.backend.load(done.generation, source, self.wants_pause) {
+        if let Err(err) = self.backend.load(
+            done.generation,
+            source,
+            self.wants_pause,
+            done.start_position_ms,
+        ) {
             self.loaded_track = None;
             self.active_remote = None;
+            if done.start_position_ms > 0 {
+                self.resume_position_on_error_ms = Some(done.start_position_ms);
+            }
             self.set_error(err);
             return;
         }
@@ -847,6 +957,7 @@ impl CoordinatorActor {
                 self.state = new_state;
                 if entered_playing {
                     self.last_error = None;
+                    self.resume_position_on_error_ms = None;
                     self.schedule_pre_resolve(pre_done_tx);
                 }
                 self.publish_player();
@@ -857,13 +968,14 @@ impl CoordinatorActor {
                 }
                 self.flush_current_progress(true, true).await;
                 self.loaded_track = None;
+                self.resume_position_on_error_ms = None;
                 self.preload.cancel();
                 if self.queue.repeat_mode() == RepeatMode::One
                     && let Some(cur) = self.queue.current_index()
                 {
-                    self.start_load_index(cur, false, load_done_tx);
+                    self.start_load_index(cur, false, 0, load_done_tx);
                 } else if let Some(next_idx) = self.queue.next_index() {
-                    self.start_load_index(next_idx, false, load_done_tx);
+                    self.start_load_index(next_idx, false, 0, load_done_tx);
                 } else {
                     self.active_remote = None;
                     self.state = PlaybackState::Idle;
@@ -871,18 +983,28 @@ impl CoordinatorActor {
                 }
             }
             BackendEvent::Error(_, err) => {
-                // Single automatic refresh retry if a cached stream URL expired or failed (e.g. 403/410).
+                let resume_pos = if playhead.load_id == track.load_id {
+                    playhead.position_ms
+                } else {
+                    0
+                };
+                // Single automatic refresh retry if a cached stream URL expired or failed
+                // transiently (e.g. HTTP 403/410), preserving the reached playback position.
+                // Never retry non-retryable security/policy errors (`Revoked`, `PolicyDenied`).
                 if self.state != PlaybackState::Idle
                     && !self.retried_current_stream
+                    && is_retryable_playback_error(&err)
                     && let (Some(cur), Some((pid, prov_id))) =
                         (self.queue.current_index(), self.active_remote.clone())
                 {
                     self.stream_cache.invalidate_item(&pid, &prov_id);
                     self.retried_current_stream = true;
-                    self.start_load_index(cur, true, load_done_tx);
+                    self.start_load_index(cur, true, resume_pos, load_done_tx);
                     return;
                 }
+                self.resume_position_on_error_ms = (resume_pos > 0).then_some(resume_pos);
                 self.loaded_track = None;
+                self.active_remote = None;
                 self.set_error(err);
             }
         }
@@ -893,6 +1015,7 @@ impl CoordinatorActor {
         &mut self,
         index: usize,
         is_retry: bool,
+        start_position_ms: u64,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
     ) {
         if self.queue.current_index() != Some(index) {
@@ -906,6 +1029,7 @@ impl CoordinatorActor {
         self.load_started_plugin_epoch = self.plugin_epoch;
         self.loaded_track = None;
         self.active_remote = None;
+        self.last_persisted_position = None;
         self.queue.set_current_index(Some(index));
         self.state = PlaybackState::Loading;
         self.last_error = None;
@@ -931,6 +1055,7 @@ impl CoordinatorActor {
                     generation,
                     media_id,
                     duration_ms,
+                    start_position_ms,
                     result,
                 })
                 .await;
@@ -980,6 +1105,35 @@ impl CoordinatorActor {
         );
     }
 
+    fn flush_periodic_progress(&mut self) {
+        let Some(loaded) = self.loaded_track.as_ref() else {
+            return;
+        };
+        let ph = *self.backend.playhead_watch().borrow();
+        if ph.load_id != loaded.load_id
+            || !(loaded.confirmed || ph.confirmed)
+            || ph.position_ms == 0
+        {
+            return;
+        }
+        if self.last_persisted_position == Some((loaded.load_id, ph.position_ms)) {
+            return;
+        }
+        let update = PersistOp::Playback {
+            progress: PlaybackProgress {
+                media_id: loaded.media_id.clone(),
+                position_ms: ph.position_ms,
+                duration_ms: ph.duration_ms.or(loaded.duration_ms),
+                completed: ph.ended,
+                updated_at_ms: now_epoch_ms(),
+            },
+            history_started_at_ms: None,
+        };
+        if self.persist_tx.try_send(update).is_ok() {
+            self.last_persisted_position = Some((loaded.load_id, ph.position_ms));
+        }
+    }
+
     async fn flush_current_progress(&mut self, completed: bool, record_history: bool) {
         let Some(loaded) = self.loaded_track.as_mut() else {
             return;
@@ -992,10 +1146,12 @@ impl CoordinatorActor {
         let history_started_at_ms =
             (record_history && !loaded.history_recorded && (ph.position_ms > 0 || completed))
                 .then_some(loaded.started_at_ms);
+        let load_id = loaded.load_id;
+        let position_ms = ph.position_ms;
         let update = PersistOp::Playback {
             progress: PlaybackProgress {
                 media_id: loaded.media_id.clone(),
-                position_ms: ph.position_ms,
+                position_ms,
                 duration_ms: ph.duration_ms.or(loaded.duration_ms),
                 completed,
                 updated_at_ms: now_epoch_ms(),
@@ -1004,11 +1160,14 @@ impl CoordinatorActor {
         };
         if record_history {
             // Only wait for a queue slot. SQLite runs on the persistence worker.
-            if self.persist_tx.send(update).await.is_ok() && history_started_at_ms.is_some() {
-                loaded.history_recorded = true;
+            if self.persist_tx.send(update).await.is_ok() {
+                if history_started_at_ms.is_some() {
+                    loaded.history_recorded = true;
+                }
+                self.last_persisted_position = Some((load_id, position_ms));
             }
-        } else {
-            let _ = self.persist_tx.try_send(update);
+        } else if self.persist_tx.try_send(update).is_ok() {
+            self.last_persisted_position = Some((load_id, position_ms));
         }
     }
 
@@ -1045,6 +1204,29 @@ impl CoordinatorActor {
     fn publish_queue(&self) {
         self.snapshots
             .publish_queue(self.queue.to_snapshot(self.preload.is_pre_resolved()));
+    }
+}
+
+fn is_retryable_playback_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Revoked
+        | CoreError::NoActiveProvider
+        | CoreError::NoMatch
+        | CoreError::MatchNeedsReview
+        | CoreError::InvalidInput(_)
+        | CoreError::NotFound(_)
+        | CoreError::BackupFormat(_)
+        | CoreError::Storage(_)
+        | CoreError::DownloadCancelled => false,
+        CoreError::Egress(egress) => !matches!(
+            egress,
+            vehicoule_egress::EgressError::Revoked
+                | vehicoule_egress::EgressError::PolicyDenied(_)
+                | vehicoule_egress::EgressError::TooManyRedirects
+                | vehicoule_egress::EgressError::Cancelled
+                | vehicoule_egress::EgressError::ResponseTooLarge { .. }
+        ),
+        CoreError::Playback(_) | CoreError::Io(_) | CoreError::Provider(_) => true,
     }
 }
 
