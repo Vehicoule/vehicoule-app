@@ -173,6 +173,16 @@ pub struct BackupImportStats {
     pub play_history: usize,
 }
 
+/// Encodes a catalog preview URL into the canonical `extra_json` metadata shape read by
+/// acoustic verification (`{"previewUrl": "..."}`). Returns `None` for empty/whitespace URLs.
+pub fn encode_preview_url_extra(preview_url: &str) -> Option<String> {
+    let trimmed = preview_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({ "previewUrl": trimmed }).to_string())
+}
+
 /// Thread-safe handle to the unified 3-universe SQLite library.
 #[derive(Clone)]
 pub struct LibraryStore {
@@ -316,6 +326,26 @@ impl LibraryStore {
         plugin_id: &str,
         provider_item_id: &str,
         attach_playback: bool,
+        item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        self.ingest_provider_item_with_extra(
+            plugin_id,
+            provider_item_id,
+            attach_playback,
+            None,
+            item,
+        )
+    }
+
+    /// Variant of [`Self::ingest_provider_item`] that also attaches or merges `catalog_extra_json`
+    /// (for example `{"previewUrl": "..."}` used by acoustic verification) onto the `RefRole::Catalog`
+    /// reference inside the same `BEGIN IMMEDIATE` transaction.
+    pub fn ingest_provider_item_with_extra(
+        &self,
+        plugin_id: &str,
+        provider_item_id: &str,
+        attach_playback: bool,
+        catalog_extra_json: Option<&str>,
         mut item: MediaItem,
     ) -> Result<MediaItem, CoreError> {
         let mut conn = self.lock();
@@ -338,6 +368,28 @@ impl LibraryStore {
 
         upsert_media_item_conn(&tx, &item)?;
 
+        let merged_extra = match catalog_extra_json {
+            Some(incoming) => {
+                let existing_extra: Option<String> = tx
+                    .query_row(
+                        "SELECT extra_json FROM provider_refs
+                         WHERE plugin_id = ?1 AND role = ?2 AND provider_item_id = ?3
+                           AND media_id = ?4",
+                        params![
+                            plugin_id,
+                            RefRole::Catalog.as_str(),
+                            provider_item_id,
+                            item.id.as_str()
+                        ],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                Some(merge_extra_json(existing_extra.as_deref(), incoming))
+            }
+            None => None,
+        };
+
         let now_ms = item.updated_at_ms;
         attach_provider_ref_conn(
             &tx,
@@ -347,7 +399,7 @@ impl LibraryStore {
                 role: RefRole::Catalog,
                 provider_item_id: provider_item_id.to_string(),
                 pinned_by_user: false,
-                extra_json: None,
+                extra_json: merged_extra,
                 updated_at_ms: now_ms,
             },
             false,
@@ -1213,6 +1265,20 @@ impl LibraryStore {
     }
 }
 
+fn merge_extra_json(existing: Option<&str>, incoming: &str) -> String {
+    if let (Some(prev), Ok(serde_json::Value::Object(inc_map))) = (
+        existing.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()),
+        serde_json::from_str::<serde_json::Value>(incoming),
+    ) && let serde_json::Value::Object(mut base_map) = prev
+    {
+        for (k, v) in inc_map {
+            base_map.insert(k, v);
+        }
+        return serde_json::Value::Object(base_map).to_string();
+    }
+    incoming.to_string()
+}
+
 fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), CoreError> {
     let artists_json = serde_json::to_string(&item.artists)
         .map_err(|e| CoreError::Storage(format!("serialize artists failed: {e}")))?;
@@ -1969,5 +2035,45 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ingest_provider_item_with_extra_merges_and_preserves_preview_url_metadata() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track = sample_track("Preview Track", "Artist", Universe::Music, MediaKind::Track);
+        let saved = store
+            .ingest_provider_item_with_extra(
+                "org.vehicoule.catalog",
+                "cat-1",
+                false,
+                Some(r#"{"genre":"electronic"}"#),
+                track.clone(),
+            )
+            .unwrap();
+
+        let preview_extra =
+            encode_preview_url_extra("  https://cdn.example/preview.mp3  ").unwrap();
+        store
+            .ingest_provider_item_with_extra(
+                "org.vehicoule.catalog",
+                "cat-1",
+                false,
+                Some(&preview_extra),
+                track.clone(),
+            )
+            .unwrap();
+
+        // Re-ingesting without extra_json preserves the merged catalog metadata.
+        store
+            .ingest_provider_item("org.vehicoule.catalog", "cat-1", false, track)
+            .unwrap();
+
+        let refs = store.refs_for_media(&saved.id).unwrap();
+        let cat = refs.iter().find(|r| r.role == RefRole::Catalog).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(cat.extra_json.as_deref().unwrap()).unwrap();
+        assert_eq!(parsed["genre"], "electronic");
+        assert_eq!(parsed["previewUrl"], "https://cdn.example/preview.mp3");
+        assert!(encode_preview_url_extra("   ").is_none());
     }
 }

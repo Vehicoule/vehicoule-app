@@ -257,43 +257,110 @@ pub(crate) async fn resolve_item(
             .iter()
             .any(|p| p.id == pid && p.has_capability("resolve-stream"))
     };
-    if let Some(pb_ref) = refs
+    let mut tried_direct: HashSet<&str> = HashSet::new();
+    let mut best_error: Option<CoreError> = None;
+    for pb_ref in refs
         .iter()
-        .find(|r| r.role == RefRole::Playback && active_playback(&r.plugin_id))
+        .filter(|r| r.role == RefRole::Playback && active_playback(&r.plugin_id))
     {
-        return resolve_with_cache(
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        match resolve_with_cache(
             &ctx.gateway,
             &ctx.stream_cache,
             &pb_ref.plugin_id,
             &pb_ref.provider_item_id,
-            cancel,
+            cancel.clone(),
         )
-        .await;
+        .await
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(err @ CoreError::Egress(EgressError::Cancelled)) => return Err(err),
+            Err(err) => {
+                tried_direct.insert(pb_ref.plugin_id.as_str());
+                best_error = merge_fallback_error(best_error, err);
+            }
+        }
     }
 
-    // 4. Multi-source / fallback matching via active `candidates` + `resolve-stream` plugin.
-    let provider = active
+    // 4. Multi-source / fallback matching across all eligible `candidates` + `resolve-stream`
+    // plugins in deterministic order (user-pinned providers first).
+    let mut eligible: Vec<_> = active
         .into_iter()
-        .find(|p| {
+        .filter(|p| {
             p.supports_universe(item.universe)
                 && p.has_capability("candidates")
                 && p.has_capability("resolve-stream")
+                && !tried_direct.contains(p.id.as_str())
         })
-        .ok_or(CoreError::NoActiveProvider)?;
+        .collect();
+    if eligible.is_empty() {
+        return Err(best_error.unwrap_or(CoreError::NoActiveProvider));
+    }
+    eligible.sort_by_key(|p| {
+        !refs
+            .iter()
+            .any(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == p.id)
+    });
 
-    let pinned_override = refs
-        .iter()
-        .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
-        .map(|r| r.provider_item_id.as_str());
+    let target = MatchTarget {
+        title: item.title.clone(),
+        artists: item.artists.clone(),
+        album: item.album.clone(),
+        duration_ms: item.duration_ms,
+        isrc: item.isrc.clone(),
+        explicit: Some(item.explicit),
+    };
+    let ref_cache = new_reference_cache();
 
+    for provider in &eligible {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        let pinned_override = refs
+            .iter()
+            .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
+            .map(|r| r.provider_item_id.as_str());
+        match resolve_via_provider(
+            ctx,
+            item,
+            &provider.id,
+            &target,
+            pinned_override,
+            &ref_cache,
+            &cancel,
+        )
+        .await
+        {
+            Ok(resolved) => return Ok(resolved),
+            Err(err @ CoreError::Egress(EgressError::Cancelled)) => return Err(err),
+            Err(err) => {
+                best_error = merge_fallback_error(best_error, err);
+            }
+        }
+    }
+
+    Err(best_error.unwrap_or(CoreError::NoMatch))
+}
+
+async fn resolve_via_provider(
+    ctx: &ResolveContext,
+    item: &MediaItem,
+    plugin_id: &str,
+    target: &MatchTarget,
+    pinned_override: Option<&str>,
+    ref_cache: &ReferenceFingerprintCache,
+    cancel: &CallCancel,
+) -> Result<ResolvedTarget, CoreError> {
     let (_, candidate_grant) = ctx
         .gateway
-        .egress_for(&provider.id)
+        .egress_for(plugin_id)
         .ok_or(CoreError::NoActiveProvider)?;
     let cand_out = ctx
         .gateway
         .candidates(
-            &provider.id,
+            plugin_id,
             CandidatesInput {
                 title: item.title.clone(),
                 artists: item.artists.clone(),
@@ -307,16 +374,7 @@ pub(crate) async fn resolve_item(
         )
         .await?;
 
-    let target = MatchTarget {
-        title: item.title.clone(),
-        artists: item.artists.clone(),
-        album: item.album.clone(),
-        duration_ms: item.duration_ms,
-        isrc: item.isrc.clone(),
-        explicit: Some(item.explicit),
-    };
-    let outcome = rank_candidates(&target, &cand_out.candidates, pinned_override);
-    let ref_cache = new_reference_cache();
+    let outcome = rank_candidates(target, &cand_out.candidates, pinned_override);
     let seen_ids: HashSet<&str> = cand_out
         .candidates
         .iter()
@@ -329,11 +387,11 @@ pub(crate) async fn resolve_item(
             let verdict = verify_candidate(
                 ctx,
                 item,
-                &provider.id,
+                plugin_id,
                 &cand_out.candidates[*candidate_index],
                 &candidate_grant,
-                &ref_cache,
-                &cancel,
+                ref_cache,
+                cancel,
             )
             .await?;
             apply_audio_verification(&outcome, verdict)
@@ -355,12 +413,12 @@ pub(crate) async fn resolve_item(
                 ctx,
                 &RecoverySession {
                     item,
-                    plugin_id: &provider.id,
+                    plugin_id,
                     candidate_grant: &candidate_grant,
-                    target: &target,
+                    target,
                     seen_ids: &seen_ids,
-                    reference_cache: &ref_cache,
-                    cancel: &cancel,
+                    reference_cache: ref_cache,
+                    cancel,
                 },
             )
             .await?
@@ -371,9 +429,9 @@ pub(crate) async fn resolve_item(
     let mut resolved = resolve_with_cache(
         &ctx.gateway,
         &ctx.stream_cache,
-        &provider.id,
+        plugin_id,
         &chosen_id,
-        cancel,
+        cancel.clone(),
     )
     .await?;
 
@@ -386,7 +444,7 @@ pub(crate) async fn resolve_item(
         }
         *matched_ref = Some(Box::new(ProviderRef {
             media_id: item.id.clone(),
-            plugin_id: provider.id.clone(),
+            plugin_id: plugin_id.to_string(),
             role: RefRole::Playback,
             provider_item_id: chosen_id,
             pinned_by_user: false,
@@ -396,6 +454,28 @@ pub(crate) async fn resolve_item(
     }
 
     Ok(resolved)
+}
+
+fn error_priority(err: &CoreError) -> u8 {
+    match err {
+        CoreError::MatchNeedsReview => 4,
+        CoreError::Revoked | CoreError::Egress(EgressError::Revoked) => 3,
+        CoreError::NoMatch => 1,
+        _ => 2,
+    }
+}
+
+fn merge_fallback_error(current: Option<CoreError>, next: CoreError) -> Option<CoreError> {
+    match current {
+        None => Some(next),
+        Some(prev) => {
+            if error_priority(&next) > error_priority(&prev) {
+                Some(next)
+            } else {
+                Some(prev)
+            }
+        }
+    }
 }
 
 pub(super) fn ensure_active(cancel: &CallCancel, grant: &GrantToken) -> Result<(), CoreError> {

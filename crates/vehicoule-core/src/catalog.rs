@@ -10,16 +10,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vehicoule_contract::{
     CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
-    CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogShelf,
-    CatalogTrack, LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
+    CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogTrack,
+    LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
 };
 use vehicoule_egress::{CallCancel, EgressError};
 
-use crate::db::LibraryStore;
+use crate::db::{LibraryStore, encode_preview_url_extra};
 use crate::error::CoreError;
 use crate::gateway::{ProviderDescriptor, ProviderGateway};
 use crate::model::{MediaId, MediaItem, MediaKind, RefRole, Universe};
-use crate::snapshots::{HomeSnapshot, SnapshotHub};
+use crate::snapshots::{HomeCatalogShelf, HomeSnapshot, SnapshotHub};
 
 /// A provider result that becomes a library entry only when explicitly selected.
 #[derive(Debug, Clone)]
@@ -27,6 +27,7 @@ pub struct RemoteSearchHit {
     pub plugin_id: String,
     pub provider_id: String,
     pub item: MediaItem,
+    pub preview_url: Option<String>,
 }
 
 /// Combined results from local FTS5 and active remote search / lyrics-search plugins.
@@ -108,6 +109,7 @@ impl CatalogService {
                             plugin_id: provider.id.clone(),
                             provider_id: item.provider_id.clone(),
                             item: search_media_item(&provider.id, universe, item, now_ms),
+                            preview_url: None,
                         });
                     }
                 }
@@ -190,7 +192,7 @@ impl CatalogService {
     }
 
     /// Collects Contract `1.1` `catalogHome` shelves across all active `catalog` plugins
-    /// supporting `universe`.
+    /// supporting `universe`, preserving each shelf's originating `plugin_id`.
     ///
     /// Local-first & fault-tolerant: returns an empty list when no catalog plugins are active,
     /// skips individual providers that are offline, revoked, or fail transiently, and aborts
@@ -200,7 +202,7 @@ impl CatalogService {
         universe: Universe,
         locale: Option<String>,
         cancel: CallCancel,
-    ) -> Result<Vec<CatalogShelf>, CoreError> {
+    ) -> Result<Vec<HomeCatalogShelf>, CoreError> {
         let providers = self.gateway.active_providers();
         let mut shelves = Vec::new();
         for provider in providers
@@ -220,7 +222,14 @@ impl CatalogService {
                 .catalog_home(&provider.id, input, cancel.clone())
                 .await
             {
-                Ok(output) => shelves.extend(output.shelves),
+                Ok(output) => {
+                    for shelf in output.shelves {
+                        shelves.push(HomeCatalogShelf {
+                            plugin_id: provider.id.clone(),
+                            shelf,
+                        });
+                    }
+                }
                 Err(CoreError::Egress(EgressError::Cancelled)) => {
                     return Err(CoreError::Egress(EgressError::Cancelled));
                 }
@@ -380,6 +389,27 @@ impl CatalogService {
         fallback_artwork_url: Option<&str>,
         now_ms: i64,
     ) -> Result<MediaItem, CoreError> {
+        self.ingest_catalog_track_with_preview(
+            plugin_id,
+            supports_resolve_stream,
+            track,
+            fallback_artwork_url,
+            None,
+            now_ms,
+        )
+    }
+
+    /// Variant of [`Self::ingest_catalog_track`] that also persists an optional catalog
+    /// `preview_url` in `RefRole::Catalog`'s `extra_json` for acoustic verification.
+    pub fn ingest_catalog_track_with_preview(
+        &self,
+        plugin_id: &str,
+        supports_resolve_stream: bool,
+        track: &CatalogTrack,
+        fallback_artwork_url: Option<&str>,
+        preview_url: Option<&str>,
+        now_ms: i64,
+    ) -> Result<MediaItem, CoreError> {
         let artwork_url = track
             .artwork_url
             .clone()
@@ -411,10 +441,12 @@ impl CatalogService {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        self.store.ingest_provider_item(
+        let extra = preview_url.and_then(encode_preview_url_extra);
+        self.store.ingest_provider_item_with_extra(
             plugin_id,
             &track.provider_id,
             supports_resolve_stream,
+            extra.as_deref(),
             item,
         )
     }
@@ -425,6 +457,7 @@ impl CatalogService {
             plugin_id,
             provider_id,
             mut item,
+            preview_url,
         } = hit;
         let provider = self
             .gateway
@@ -447,8 +480,14 @@ impl CatalogService {
         item.artwork_plugin_id = item.artwork_url.as_ref().map(|_| plugin_id.clone());
         item.created_at_ms = now_epoch_ms();
         item.updated_at_ms = item.created_at_ms;
-        self.store
-            .ingest_provider_item(&plugin_id, &provider_id, attach_playback, item)
+        let extra = preview_url.as_deref().and_then(encode_preview_url_extra);
+        self.store.ingest_provider_item_with_extra(
+            &plugin_id,
+            &provider_id,
+            attach_playback,
+            extra.as_deref(),
+            item,
+        )
     }
 
     fn resolve_catalog_provider(
@@ -522,8 +561,8 @@ mod tests {
     use crate::gateway::BoxFuture;
     use crate::model::{PlaybackProgress, ProviderRef, RefRole};
     use vehicoule_contract::{
-        CandidatesInput, CandidatesOutput, LyricsInput, LyricsOutput, LyricsSearchOutput,
-        ResolveInput, ResolveOutput, SearchOutput,
+        CandidatesInput, CandidatesOutput, CatalogShelf, LyricsInput, LyricsOutput,
+        LyricsSearchOutput, ResolveInput, ResolveOutput, SearchOutput,
     };
     use vehicoule_egress::{EgressClient, GrantToken};
 
@@ -1079,6 +1118,7 @@ mod tests {
                                 &si,
                                 1_000 + i as i64,
                             ),
+                            preview_url: None,
                         })
                         .expect("ingest search item")
                         .id
@@ -1244,7 +1284,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap.catalog_shelves.len(), 1);
-        assert_eq!(snap.catalog_shelves[0].title, "From org.vehicoule.ytm");
+        assert_eq!(snap.catalog_shelves[0].plugin_id, "org.vehicoule.ytm");
+        assert_eq!(
+            snap.catalog_shelves[0].shelf.title,
+            "From org.vehicoule.ytm"
+        );
 
         // Universe with no active catalog providers degrades cleanly to empty shelves.
         let video = svc

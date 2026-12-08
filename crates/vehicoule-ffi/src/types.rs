@@ -5,9 +5,10 @@ use thiserror::Error;
 use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, TrackCandidate};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
-    DownloadRecord, DownloadStatus, HomeSnapshot, LibrarySnapshot, MediaId, MediaItem, MediaKind,
-    PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot,
-    QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode, UnifiedSearchResults, Universe,
+    DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, MediaId,
+    MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot,
+    PlayheadSnapshot, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode, UnifiedSearchResults,
+    Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -668,6 +669,30 @@ impl From<FfiCatalogShelf> for CatalogShelf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiHomeCatalogShelf {
+    pub plugin_id: String,
+    pub shelf: FfiCatalogShelf,
+}
+
+impl From<HomeCatalogShelf> for FfiHomeCatalogShelf {
+    fn from(s: HomeCatalogShelf) -> Self {
+        Self {
+            plugin_id: s.plugin_id,
+            shelf: s.shelf.into(),
+        }
+    }
+}
+
+impl From<FfiHomeCatalogShelf> for HomeCatalogShelf {
+    fn from(s: FfiHomeCatalogShelf) -> Self {
+        Self {
+            plugin_id: s.plugin_id,
+            shelf: s.shelf.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiHomeResumeEntry {
     pub item: FfiMediaItem,
     pub progress: FfiPlaybackProgress,
@@ -679,7 +704,7 @@ pub struct FfiHomeSnapshot {
     pub resume_items: Vec<FfiHomeResumeEntry>,
     pub random_pick: Option<FfiMediaItem>,
     pub recent_items: Vec<FfiMediaItem>,
-    pub catalog_shelves: Vec<FfiCatalogShelf>,
+    pub catalog_shelves: Vec<FfiHomeCatalogShelf>,
     pub version: u64,
 }
 
@@ -813,6 +838,7 @@ impl From<PlayerSnapshot> for FfiPlayerSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiQueueEntry {
+    pub entry_id: u64,
     pub media_id: String,
     pub title: String,
     pub artists: Vec<String>,
@@ -824,6 +850,7 @@ pub struct FfiQueueEntry {
 impl From<QueueEntry> for FfiQueueEntry {
     fn from(q: QueueEntry) -> Self {
         Self {
+            entry_id: q.entry_id,
             media_id: q.media_id.0,
             title: q.title,
             artists: q.artists,
@@ -838,6 +865,7 @@ impl From<QueueEntry> for FfiQueueEntry {
 pub struct FfiQueueSnapshot {
     pub entries: Vec<FfiQueueEntry>,
     pub current_index: Option<u64>,
+    pub current_entry_id: Option<u64>,
     pub pre_resolved_next: bool,
     pub version: u64,
 }
@@ -847,6 +875,7 @@ impl From<QueueSnapshot> for FfiQueueSnapshot {
         Self {
             entries: s.entries.into_iter().map(Into::into).collect(),
             current_index: s.current_index.map(|i| i as u64),
+            current_entry_id: s.current_entry_id,
             pre_resolved_next: s.pre_resolved_next,
             version: s.version,
         }
@@ -963,6 +992,7 @@ pub struct FfiRemoteSearchHit {
     pub plugin_id: String,
     pub provider_id: String,
     pub item: FfiMediaItem,
+    pub preview_url: Option<String>,
 }
 
 impl From<RemoteSearchHit> for FfiRemoteSearchHit {
@@ -971,6 +1001,7 @@ impl From<RemoteSearchHit> for FfiRemoteSearchHit {
             plugin_id: hit.plugin_id,
             provider_id: hit.provider_id,
             item: hit.item.into(),
+            preview_url: hit.preview_url,
         }
     }
 }
@@ -981,6 +1012,7 @@ impl From<FfiRemoteSearchHit> for RemoteSearchHit {
             plugin_id: hit.plugin_id,
             provider_id: hit.provider_id,
             item: hit.item.into(),
+            preview_url: hit.preview_url,
         }
     }
 }

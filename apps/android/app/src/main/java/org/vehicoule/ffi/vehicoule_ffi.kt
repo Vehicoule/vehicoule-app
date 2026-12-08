@@ -709,7 +709,7 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
 internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod0 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`loadId`: Long,`source`: RustBuffer.ByValue,`startPaused`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`loadId`: Long,`source`: RustBuffer.ByValue,`startPaused`: Byte,`startPositionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod1 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
@@ -849,6 +849,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_jump_to(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_jump_to_entry(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_move_entry(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_move_item(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_next(
@@ -860,6 +864,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_previous(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_remove_at(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_remove_entry(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek(
     ): Int
@@ -1029,6 +1035,10 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_jump_to(`ptr`: Long,`index`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_jump_to_entry(`ptr`: Long,`entryId`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_move_entry(`ptr`: Long,`entryId`: Long,`to`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_move_item(`ptr`: Long,`from`: Long,`to`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_next(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1040,6 +1050,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_previous(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_remove_at(`ptr`: Long,`index`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_remove_entry(`ptr`: Long,`entryId`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_seek(`ptr`: Long,`positionMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1312,6 +1324,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_jump_to() and 0xFFFF) != 36259) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_jump_to_entry() and 0xFFFF) != 64211) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_move_entry() and 0xFFFF) != 45070) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_move_item() and 0xFFFF) != 40596) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1328,6 +1346,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_remove_at() and 0xFFFF) != 36945) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_remove_entry() and 0xFFFF) != 61056) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek() and 0xFFFF) != 44477) {
@@ -1366,7 +1387,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_queue_snapshot() and 0xFFFF) != 8636) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home() and 0xFFFF) != 2391) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home() and 0xFFFF) != 44864) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_library() and 0xFFFF) != 30856) {
@@ -1417,7 +1438,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open() and 0xFFFF) != 20947) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load() and 0xFFFF) != 38457) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load() and 0xFFFF) != 16202) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_play() and 0xFFFF) != 802) {
@@ -2394,6 +2415,10 @@ public interface VehicouleHostInterface {
     
     fun `playbackJumpTo`(`index`: kotlin.ULong)
     
+    fun `playbackJumpToEntry`(`entryId`: kotlin.ULong)
+    
+    fun `playbackMoveEntry`(`entryId`: kotlin.ULong, `to`: kotlin.ULong)
+    
     fun `playbackMoveItem`(`from`: kotlin.ULong, `to`: kotlin.ULong)
     
     fun `playbackNext`()
@@ -2405,6 +2430,8 @@ public interface VehicouleHostInterface {
     fun `playbackPrevious`()
     
     fun `playbackRemoveAt`(`index`: kotlin.ULong)
+    
+    fun `playbackRemoveEntry`(`entryId`: kotlin.ULong)
     
     fun `playbackSeek`(`positionMs`: kotlin.ULong)
     
@@ -2433,7 +2460,7 @@ public interface VehicouleHostInterface {
     
     fun `queueSnapshot`(): FfiQueueSnapshot
     
-    fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiCatalogShelf>): FfiHomeSnapshot
+    fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiHomeCatalogShelf>): FfiHomeSnapshot
     
     fun `refreshLibrary`(`universe`: FfiUniverse): FfiLibrarySnapshot
     
@@ -3041,6 +3068,35 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    @Throws(FfiException::class)override fun `playbackJumpToEntry`(`entryId`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_jump_to_entry(
+        it,
+        
+        FfiConverterULong.lower(`entryId`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `playbackMoveEntry`(`entryId`: kotlin.ULong, `to`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_move_entry(
+        it,
+        
+        FfiConverterULong.lower(`entryId`),
+        FfiConverterULong.lower(`to`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `playbackMoveItem`(`from`: kotlin.ULong, `to`: kotlin.ULong)
         = 
     callWithHandle {
@@ -3116,6 +3172,20 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterULong.lower(`index`),_status)
+}
+    }
+    
+    
+
+    
+    @Throws(FfiException::class)override fun `playbackRemoveEntry`(`entryId`: kotlin.ULong)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_remove_entry(
+        it,
+        
+        FfiConverterULong.lower(`entryId`),_status)
 }
     }
     
@@ -3288,7 +3358,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiCatalogShelf>): FfiHomeSnapshot {
+    @Throws(FfiException::class)override fun `refreshHome`(`universe`: FfiUniverse, `catalogShelves`: List<FfiHomeCatalogShelf>): FfiHomeSnapshot {
             return FfiConverterTypeFfiHomeSnapshot.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
@@ -3296,7 +3366,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
-        FfiConverterSequenceTypeFfiCatalogShelf.lower(`catalogShelves`),_status)
+        FfiConverterSequenceTypeFfiHomeCatalogShelf.lower(`catalogShelves`),_status)
 }
     }
     )
@@ -4212,6 +4282,44 @@ public object FfiConverterTypeFfiHistoryEntryWithItem: FfiConverterRustBuffer<Ff
 
 
 
+data class FfiHomeCatalogShelf (
+    var `pluginId`: kotlin.String
+    , 
+    var `shelf`: FfiCatalogShelf
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiHomeCatalogShelf: FfiConverterRustBuffer<FfiHomeCatalogShelf> {
+    override fun read(buf: ByteBuffer): FfiHomeCatalogShelf {
+        return FfiHomeCatalogShelf(
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiCatalogShelf.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiHomeCatalogShelf) = (
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterTypeFfiCatalogShelf.allocationSize(value.`shelf`)
+    )
+
+    override fun write(value: FfiHomeCatalogShelf, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterTypeFfiCatalogShelf.write(value.`shelf`, buf)
+    }
+}
+
+
+
 data class FfiHomeResumeEntry (
     var `item`: FfiMediaItem
     , 
@@ -4259,7 +4367,7 @@ data class FfiHomeSnapshot (
     , 
     var `recentItems`: List<FfiMediaItem>
     , 
-    var `catalogShelves`: List<FfiCatalogShelf>
+    var `catalogShelves`: List<FfiHomeCatalogShelf>
     , 
     var `version`: kotlin.ULong
     
@@ -4282,7 +4390,7 @@ public object FfiConverterTypeFfiHomeSnapshot: FfiConverterRustBuffer<FfiHomeSna
             FfiConverterSequenceTypeFfiHomeResumeEntry.read(buf),
             FfiConverterOptionalTypeFfiMediaItem.read(buf),
             FfiConverterSequenceTypeFfiMediaItem.read(buf),
-            FfiConverterSequenceTypeFfiCatalogShelf.read(buf),
+            FfiConverterSequenceTypeFfiHomeCatalogShelf.read(buf),
             FfiConverterULong.read(buf),
         )
     }
@@ -4292,7 +4400,7 @@ public object FfiConverterTypeFfiHomeSnapshot: FfiConverterRustBuffer<FfiHomeSna
             FfiConverterSequenceTypeFfiHomeResumeEntry.allocationSize(value.`resumeItems`) +
             FfiConverterOptionalTypeFfiMediaItem.allocationSize(value.`randomPick`) +
             FfiConverterSequenceTypeFfiMediaItem.allocationSize(value.`recentItems`) +
-            FfiConverterSequenceTypeFfiCatalogShelf.allocationSize(value.`catalogShelves`) +
+            FfiConverterSequenceTypeFfiHomeCatalogShelf.allocationSize(value.`catalogShelves`) +
             FfiConverterULong.allocationSize(value.`version`)
     )
 
@@ -4301,7 +4409,7 @@ public object FfiConverterTypeFfiHomeSnapshot: FfiConverterRustBuffer<FfiHomeSna
             FfiConverterSequenceTypeFfiHomeResumeEntry.write(value.`resumeItems`, buf)
             FfiConverterOptionalTypeFfiMediaItem.write(value.`randomPick`, buf)
             FfiConverterSequenceTypeFfiMediaItem.write(value.`recentItems`, buf)
-            FfiConverterSequenceTypeFfiCatalogShelf.write(value.`catalogShelves`, buf)
+            FfiConverterSequenceTypeFfiHomeCatalogShelf.write(value.`catalogShelves`, buf)
             FfiConverterULong.write(value.`version`, buf)
     }
 }
@@ -4785,6 +4893,8 @@ public object FfiConverterTypeFfiPlayheadSnapshot: FfiConverterRustBuffer<FfiPla
 
 
 data class FfiQueueEntry (
+    var `entryId`: kotlin.ULong
+    , 
     var `mediaId`: kotlin.String
     , 
     var `title`: kotlin.String
@@ -4812,6 +4922,7 @@ data class FfiQueueEntry (
 public object FfiConverterTypeFfiQueueEntry: FfiConverterRustBuffer<FfiQueueEntry> {
     override fun read(buf: ByteBuffer): FfiQueueEntry {
         return FfiQueueEntry(
+            FfiConverterULong.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
@@ -4822,6 +4933,7 @@ public object FfiConverterTypeFfiQueueEntry: FfiConverterRustBuffer<FfiQueueEntr
     }
 
     override fun allocationSize(value: FfiQueueEntry) = (
+            FfiConverterULong.allocationSize(value.`entryId`) +
             FfiConverterString.allocationSize(value.`mediaId`) +
             FfiConverterString.allocationSize(value.`title`) +
             FfiConverterSequenceString.allocationSize(value.`artists`) +
@@ -4831,6 +4943,7 @@ public object FfiConverterTypeFfiQueueEntry: FfiConverterRustBuffer<FfiQueueEntr
     )
 
     override fun write(value: FfiQueueEntry, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`entryId`, buf)
             FfiConverterString.write(value.`mediaId`, buf)
             FfiConverterString.write(value.`title`, buf)
             FfiConverterSequenceString.write(value.`artists`, buf)
@@ -4846,6 +4959,8 @@ data class FfiQueueSnapshot (
     var `entries`: List<FfiQueueEntry>
     , 
     var `currentIndex`: kotlin.ULong?
+    , 
+    var `currentEntryId`: kotlin.ULong?
     , 
     var `preResolvedNext`: kotlin.Boolean
     , 
@@ -4868,6 +4983,7 @@ public object FfiConverterTypeFfiQueueSnapshot: FfiConverterRustBuffer<FfiQueueS
         return FfiQueueSnapshot(
             FfiConverterSequenceTypeFfiQueueEntry.read(buf),
             FfiConverterOptionalULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterULong.read(buf),
         )
@@ -4876,6 +4992,7 @@ public object FfiConverterTypeFfiQueueSnapshot: FfiConverterRustBuffer<FfiQueueS
     override fun allocationSize(value: FfiQueueSnapshot) = (
             FfiConverterSequenceTypeFfiQueueEntry.allocationSize(value.`entries`) +
             FfiConverterOptionalULong.allocationSize(value.`currentIndex`) +
+            FfiConverterOptionalULong.allocationSize(value.`currentEntryId`) +
             FfiConverterBoolean.allocationSize(value.`preResolvedNext`) +
             FfiConverterULong.allocationSize(value.`version`)
     )
@@ -4883,6 +5000,7 @@ public object FfiConverterTypeFfiQueueSnapshot: FfiConverterRustBuffer<FfiQueueS
     override fun write(value: FfiQueueSnapshot, buf: ByteBuffer) {
             FfiConverterSequenceTypeFfiQueueEntry.write(value.`entries`, buf)
             FfiConverterOptionalULong.write(value.`currentIndex`, buf)
+            FfiConverterOptionalULong.write(value.`currentEntryId`, buf)
             FfiConverterBoolean.write(value.`preResolvedNext`, buf)
             FfiConverterULong.write(value.`version`, buf)
     }
@@ -4896,6 +5014,8 @@ data class FfiRemoteSearchHit (
     var `providerId`: kotlin.String
     , 
     var `item`: FfiMediaItem
+    , 
+    var `previewUrl`: kotlin.String?
     
 ){
     
@@ -4915,19 +5035,22 @@ public object FfiConverterTypeFfiRemoteSearchHit: FfiConverterRustBuffer<FfiRemo
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterTypeFfiMediaItem.read(buf),
+            FfiConverterOptionalString.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiRemoteSearchHit) = (
             FfiConverterString.allocationSize(value.`pluginId`) +
             FfiConverterString.allocationSize(value.`providerId`) +
-            FfiConverterTypeFfiMediaItem.allocationSize(value.`item`)
+            FfiConverterTypeFfiMediaItem.allocationSize(value.`item`) +
+            FfiConverterOptionalString.allocationSize(value.`previewUrl`)
     )
 
     override fun write(value: FfiRemoteSearchHit, buf: ByteBuffer) {
             FfiConverterString.write(value.`pluginId`, buf)
             FfiConverterString.write(value.`providerId`, buf)
             FfiConverterTypeFfiMediaItem.write(value.`item`, buf)
+            FfiConverterOptionalString.write(value.`previewUrl`, buf)
     }
 }
 
@@ -6145,7 +6268,7 @@ public object FfiConverterTypeFfiUniverse: FfiConverterRustBuffer<FfiUniverse> {
  */
 public interface PlatformPlayerBridge {
     
-    fun `onLoad`(`loadId`: kotlin.ULong, `source`: FfiPlaybackSource, `startPaused`: kotlin.Boolean)
+    fun `onLoad`(`loadId`: kotlin.ULong, `source`: FfiPlaybackSource, `startPaused`: kotlin.Boolean, `startPositionMs`: kotlin.ULong)
     
     fun `onPlay`()
     
@@ -6165,13 +6288,14 @@ public interface PlatformPlayerBridge {
 // Put the implementation in an object so we don't pollute the top-level namespace
 internal object uniffiCallbackInterfacePlatformPlayerBridge {
     internal object `onLoad`: UniffiCallbackInterfacePlatformPlayerBridgeMethod0 {
-        override fun callback(`uniffiHandle`: Long,`loadId`: Long,`source`: RustBuffer.ByValue,`startPaused`: Byte,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`loadId`: Long,`source`: RustBuffer.ByValue,`startPaused`: Byte,`startPositionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformPlayerBridge.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`onLoad`(
                     FfiConverterULong.lift(`loadId`),
                     FfiConverterTypeFfiPlaybackSource.lift(`source`),
                     FfiConverterBoolean.lift(`startPaused`),
+                    FfiConverterULong.lift(`startPositionMs`),
                 )
             }
             val writeReturn = { _: Unit -> Unit }
@@ -6789,6 +6913,34 @@ public object FfiConverterSequenceTypeFfiHistoryEntryWithItem: FfiConverterRustB
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiHistoryEntryWithItem.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiHomeCatalogShelf: FfiConverterRustBuffer<List<FfiHomeCatalogShelf>> {
+    override fun read(buf: ByteBuffer): List<FfiHomeCatalogShelf> {
+        val len = buf.getInt()
+        return List<FfiHomeCatalogShelf>(len) {
+            FfiConverterTypeFfiHomeCatalogShelf.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiHomeCatalogShelf>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiHomeCatalogShelf.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiHomeCatalogShelf>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiHomeCatalogShelf.write(it, buf)
         }
     }
 }

@@ -1536,6 +1536,7 @@ mod tests {
             load_id: u64,
             source: crate::playback::PlaybackSource,
             _start_paused: bool,
+            _start_position_ms: u64,
         ) -> Result<(), CoreError> {
             if let crate::playback::PlaybackSource::LocalFile { path, allowed_root } = source {
                 self.loaded_local_files

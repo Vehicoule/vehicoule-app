@@ -304,6 +304,18 @@ impl DesktopHost {
         self.tokio.block_on(self.playback.jump_to(index))
     }
 
+    pub fn jump_to_entry(&self, entry_id: u64) -> Result<(), CoreError> {
+        self.tokio.block_on(self.playback.jump_to_entry(entry_id))
+    }
+
+    pub fn remove_entry(&self, entry_id: u64) -> Result<(), CoreError> {
+        self.tokio.block_on(self.playback.remove_entry(entry_id))
+    }
+
+    pub fn move_entry(&self, entry_id: u64, to: usize) -> Result<(), CoreError> {
+        self.tokio.block_on(self.playback.move_entry(entry_id, to))
+    }
+
     pub fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
         self.tokio.block_on(self.playback.seek(position_ms))
     }
@@ -903,7 +915,8 @@ mod tests {
 
         let home = host.refresh_home(Universe::Music).unwrap();
         assert_eq!(home.catalog_shelves.len(), 1);
-        assert_eq!(home.catalog_shelves[0].title, "Quick Picks");
+        assert_eq!(home.catalog_shelves[0].plugin_id, "org.vehicoule.ytm");
+        assert_eq!(home.catalog_shelves[0].shelf.title, "Quick Picks");
         let calls_after_refresh = gw.home_calls.load(Ordering::SeqCst);
         assert_eq!(calls_after_refresh, 2);
 

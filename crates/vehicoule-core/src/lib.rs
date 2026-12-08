@@ -22,7 +22,7 @@ pub use vehicoule_egress::CallCancel;
 
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
 pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
-pub use db::{BackupDocument, BackupImportStats, LibraryStore};
+pub use db::{BackupDocument, BackupImportStats, LibraryStore, encode_preview_url_extra};
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;
 pub use fingerprint::{
@@ -45,9 +45,10 @@ pub use palette::{
 };
 pub use playback::{
     AudioExcerptDecoder, AudioVerificationRequest, AudioVerifier, BackendEvent, CoordinatorConfig,
-    PlaybackBackend, PlaybackCoordinator, PlaybackSource, PlaybackState, PlayheadSnapshot,
-    StreamUrlCache, build_acoustic_audio_verifier,
+    DEFAULT_PROGRESS_PERSIST_INTERVAL, PlaybackBackend, PlaybackCoordinator, PlaybackSource,
+    PlaybackState, PlayheadSnapshot, StreamUrlCache, build_acoustic_audio_verifier,
 };
 pub use snapshots::{
-    HomeSnapshot, LibrarySnapshot, PlayerSnapshot, QueueEntry, QueueSnapshot, SnapshotHub,
+    HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, PlayerSnapshot, QueueEntry, QueueSnapshot,
+    SnapshotHub,
 };
