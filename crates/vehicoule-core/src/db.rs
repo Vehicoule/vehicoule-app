@@ -14,6 +14,9 @@ use crate::model::{
 
 const SCHEMA_VERSION: i32 = 2;
 const BACKUP_SCHEMA_VERSION: u32 = 1;
+/// Maximum JSON backup payload size accepted by [`LibraryStore::import_backup_json`] (32 MiB)
+/// to bound memory usage against untrusted or corrupted backup files.
+pub const MAX_BACKUP_JSON_BYTES: usize = 32 * 1024 * 1024;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS media_items (
@@ -609,6 +612,39 @@ impl LibraryStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
+    /// Deletes a collection by ID, cascading to `collection_items`.
+    /// Returns `true` if a collection was deleted.
+    pub fn delete_collection(&self, collection_id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM collections WHERE id = ?1",
+            params![collection_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Renames an existing collection to a non-empty trimmed `title`.
+    /// Returns `true` if the collection existed and was updated.
+    pub fn rename_collection(
+        &self,
+        collection_id: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "collection title must not be empty".into(),
+            ));
+        }
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE collections SET title = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![trimmed, now_ms, collection_id],
+        )?;
+        Ok(updated > 0)
+    }
+
     /// Creates or updates a user collection (playlist, album, series, reading list, watched folder).
     pub fn upsert_collection(&self, collection: &Collection) -> Result<(), CoreError> {
         let conn = self.lock();
@@ -818,6 +854,35 @@ impl LibraryStore {
                 completed: r.get::<_, i64>(22)? != 0,
             };
             Ok((entry, item))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    /// Lists top-played items for a universe ordered by play count, total played duration,
+    /// and most recent play (backing Library Personal Top 50).
+    pub fn top_played(
+        &self,
+        universe: Universe,
+        limit: usize,
+    ) -> Result<Vec<(MediaItem, u64)>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms,
+                    COUNT(h.id) AS play_count
+             FROM play_history h
+             INNER JOIN media_items m ON m.id = h.media_id
+             WHERE m.universe = ?1
+             GROUP BY m.id
+             ORDER BY play_count DESC, SUM(h.played_ms) DESC, MAX(h.started_at_ms) DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![universe.as_str(), limit as i64], |r| {
+            let item = row_to_media_item(r)?;
+            let count = r.get::<_, i64>(19)?.max(0) as u64;
+            Ok((item, count))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
@@ -1181,7 +1246,13 @@ impl LibraryStore {
     }
 
     /// Atomically imports a JSON backup without rebinding references or rolling back progress.
+    /// Rejects payloads larger than [`MAX_BACKUP_JSON_BYTES`] before deserialization.
     pub fn import_backup_json(&self, json: &str) -> Result<BackupImportStats, CoreError> {
+        if json.len() > MAX_BACKUP_JSON_BYTES {
+            return Err(CoreError::BackupFormat(format!(
+                "backup JSON exceeds maximum size of {MAX_BACKUP_JSON_BYTES} bytes"
+            )));
+        }
         let doc: BackupDocument =
             serde_json::from_str(json).map_err(|e| CoreError::BackupFormat(e.to_string()))?;
         if doc.schema_version != BACKUP_SCHEMA_VERSION {
@@ -2075,5 +2146,77 @@ mod tests {
         assert_eq!(parsed["genre"], "electronic");
         assert_eq!(parsed["previewUrl"], "https://cdn.example/preview.mp3");
         assert!(encode_preview_url_extra("   ").is_none());
+    }
+
+    #[test]
+    fn collection_rename_delete_and_top_played_queries() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = sample_track("Alpha", "Artist A", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Beta", "Artist B", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&t1).unwrap();
+        store.upsert_media_item(&t2).unwrap();
+
+        let col = Collection {
+            id: "col-manage".into(),
+            universe: Universe::Music,
+            kind: CollectionKind::Playlist,
+            title: "Original".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.upsert_collection(&col).unwrap();
+        store.add_to_collection(&col.id, &t1.id, 110).unwrap();
+
+        // Empty rename is rejected.
+        assert!(matches!(
+            store.rename_collection(&col.id, "   ", 120),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(
+            store
+                .rename_collection(&col.id, "  Renamed  ", 120)
+                .unwrap()
+        );
+        assert!(!store.rename_collection("missing", "X", 120).unwrap());
+        let cols = store.list_collections(Universe::Music, None).unwrap();
+        assert_eq!(cols[0].title, "Renamed");
+        assert_eq!(cols[0].updated_at_ms, 120);
+
+        assert!(store.delete_collection(&col.id).unwrap());
+        assert!(!store.delete_collection(&col.id).unwrap());
+        assert!(
+            store
+                .list_collections(Universe::Music, None)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.collection_items(&col.id).unwrap().is_empty());
+
+        // Top played orders by play count then total played_ms.
+        store
+            .record_play_history(&t1.id, 1_000, 30_000, false)
+            .unwrap();
+        store
+            .record_play_history(&t2.id, 2_000, 120_000, true)
+            .unwrap();
+        store
+            .record_play_history(&t2.id, 3_000, 120_000, true)
+            .unwrap();
+        let top = store.top_played(Universe::Music, 10).unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0].0.id, t2.id);
+        assert_eq!(top[0].1, 2);
+        assert_eq!(top[1].0.id, t1.id);
+        assert_eq!(top[1].1, 1);
+    }
+
+    #[test]
+    fn import_backup_json_rejects_oversized_payload_before_parsing() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let oversized = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
+        let err = store.import_backup_json(&oversized).unwrap_err();
+        assert!(matches!(err, CoreError::BackupFormat(_)));
     }
 }

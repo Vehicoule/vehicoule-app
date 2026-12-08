@@ -8,10 +8,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::task::JoinSet;
 use vehicoule_contract::{
     CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
     CatalogHomeInput, CatalogHomeOutput, CatalogPlaylistInput, CatalogPlaylistOutput, CatalogTrack,
-    LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
+    LyricsInput, LyricsOutput, LyricsSearchInput, SearchInput, SearchItem, TrackCandidate,
 };
 use vehicoule_egress::{CallCancel, EgressError};
 
@@ -52,8 +53,8 @@ impl CatalogService {
         Self { store, gateway }
     }
 
-    /// Runs a unified search across local FTS5, active `search` plugins, and (optionally)
-    /// `lyrics-search` plugins.
+    /// Runs a unified search concurrently across local FTS5, active `search` plugins, and
+    /// (optionally) `lyrics-search` plugins, merging results in deterministic provider order.
     pub async fn search_unified(
         &self,
         query: &str,
@@ -62,21 +63,39 @@ impl CatalogService {
         include_lyrics_search: bool,
         cancel: CallCancel,
     ) -> Result<UnifiedSearchResults, CoreError> {
-        let local_items = self.store.search_fts(query, Some(universe), limit)?;
-        let local_ids: HashSet<_> = local_items.iter().map(|item| &item.id).collect();
-        let providers = self.gateway.active_providers();
-        let now_ms = now_epoch_ms();
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        let store_for_fts = self.store.clone();
+        let fts_query = query.to_string();
+        let local_task = tokio::task::spawn_blocking(move || {
+            store_for_fts.search_fts(&fts_query, Some(universe), limit)
+        });
 
-        let mut remote_items = Vec::new();
-        let mut seen_refs = HashSet::new();
-        let mut failed_providers = Vec::new();
-        for provider in providers
+        let providers = self.gateway.active_providers();
+        let search_providers: Vec<String> = providers
             .iter()
             .filter(|p| p.supports_universe(universe) && p.has_capability("search"))
-        {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Egress(EgressError::Cancelled));
-            }
+            .map(|p| p.id.clone())
+            .collect();
+        let lyric_providers: Vec<String> = if include_lyrics_search {
+            providers
+                .iter()
+                .filter(|p| p.supports_universe(universe) && p.has_capability("lyrics-search"))
+                .map(|p| p.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        enum ProviderTaskResult {
+            Search(usize, Result<Vec<SearchItem>, CoreError>),
+            Lyrics(usize, Result<Vec<TrackCandidate>, CoreError>),
+        }
+
+        let mut tasks = JoinSet::new();
+        for (idx, plugin_id) in search_providers.iter().cloned().enumerate() {
+            let gateway = Arc::clone(&self.gateway);
             let input = SearchInput {
                 query: query.to_string(),
                 universe: Some(universe.as_str().to_string()),
@@ -84,72 +103,135 @@ impl CatalogService {
                 limit,
                 locale: None,
             };
-            match self
-                .gateway
-                .search(&provider.id, input, cancel.clone())
-                .await
-            {
-                Ok(output) => {
-                    for item in &output.items {
-                        if !seen_refs.insert((provider.id.clone(), item.provider_id.clone())) {
-                            continue;
-                        }
-                        if self
-                            .store
-                            .find_by_provider_ref(
-                                &provider.id,
-                                RefRole::Catalog,
-                                &item.provider_id,
-                            )?
-                            .is_some_and(|existing| local_ids.contains(&existing.id))
-                        {
-                            continue;
-                        }
-                        remote_items.push(RemoteSearchHit {
-                            plugin_id: provider.id.clone(),
-                            provider_id: item.provider_id.clone(),
-                            item: search_media_item(&provider.id, universe, item, now_ms),
-                            preview_url: None,
-                        });
+            let task_cancel = cancel.clone();
+            tasks.spawn(async move {
+                let res = gateway
+                    .search(&plugin_id, input, task_cancel)
+                    .await
+                    .map(|out| out.items);
+                ProviderTaskResult::Search(idx, res)
+            });
+        }
+        for (idx, plugin_id) in lyric_providers.iter().cloned().enumerate() {
+            let gateway = Arc::clone(&self.gateway);
+            let input = LyricsSearchInput {
+                lyric_query: query.to_string(),
+                limit: limit.min(10),
+            };
+            let task_cancel = cancel.clone();
+            tasks.spawn(async move {
+                let res = gateway
+                    .lyrics_search(&plugin_id, input, task_cancel)
+                    .await
+                    .map(|out| out.candidates);
+                ProviderTaskResult::Lyrics(idx, res)
+            });
+        }
+
+        let mut search_results: Vec<Option<Result<Vec<SearchItem>, CoreError>>> =
+            (0..search_providers.len()).map(|_| None).collect();
+        let mut lyric_results: Vec<Option<Result<Vec<TrackCandidate>, CoreError>>> =
+            (0..lyric_providers.len()).map(|_| None).collect();
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tasks.abort_all();
+                    return Err(CoreError::Egress(EgressError::Cancelled));
+                }
+                res = tasks.join_next() => res,
+            };
+            let Some(joined) = next else {
+                break;
+            };
+            match joined {
+                Ok(ProviderTaskResult::Search(idx, res)) => {
+                    if let Err(
+                        err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled)),
+                    ) = &res
+                    {
+                        tasks.abort_all();
+                        return Err(err.clone());
                     }
+                    search_results[idx] = Some(res);
                 }
-                Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
-                    return Err(err);
+                Ok(ProviderTaskResult::Lyrics(idx, res)) => {
+                    if let Err(
+                        err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled)),
+                    ) = &res
+                    {
+                        tasks.abort_all();
+                        return Err(err.clone());
+                    }
+                    lyric_results[idx] = Some(res);
                 }
-                Err(_) => failed_providers.push(provider.id.clone()),
+                Err(_) => {}
             }
         }
 
-        let mut lyric_matches = Vec::new();
-        if include_lyrics_search {
-            for provider in providers
-                .iter()
-                .filter(|p| p.supports_universe(universe) && p.has_capability("lyrics-search"))
-            {
-                if cancel.is_cancelled() {
-                    return Err(CoreError::Egress(EgressError::Cancelled));
-                }
-                let input = LyricsSearchInput {
-                    lyric_query: query.to_string(),
-                    limit: limit.min(10),
-                };
-                match self
-                    .gateway
-                    .lyrics_search(&provider.id, input, cancel.clone())
-                    .await
-                {
-                    Ok(output) => {
-                        for cand in output.candidates {
-                            lyric_matches.push((provider.id.clone(), cand));
+        if cancel.is_cancelled() {
+            return Err(EgressError::Cancelled.into());
+        }
+
+        let local_items = local_task
+            .await
+            .map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))??;
+        let local_ids: HashSet<MediaId> = local_items.iter().map(|item| item.id.clone()).collect();
+        let now_ms = now_epoch_ms();
+
+        let mut failed_providers = Vec::new();
+        let mut raw_hits: Vec<(String, SearchItem)> = Vec::new();
+        let mut seen_refs = HashSet::new();
+        for (idx, plugin_id) in search_providers.iter().enumerate() {
+            match search_results[idx].take() {
+                Some(Ok(items)) => {
+                    for item in items {
+                        if seen_refs.insert((plugin_id.clone(), item.provider_id.clone())) {
+                            raw_hits.push((plugin_id.clone(), item));
                         }
                     }
-                    Err(err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled))) => {
-                        return Err(err);
+                }
+                Some(Err(_)) | None => failed_providers.push(plugin_id.clone()),
+            }
+        }
+
+        let store_for_dedup = self.store.clone();
+        let remote_items =
+            tokio::task::spawn_blocking(move || -> Result<Vec<RemoteSearchHit>, CoreError> {
+                let mut hits = Vec::with_capacity(raw_hits.len());
+                for (plugin_id, item) in raw_hits {
+                    if store_for_dedup
+                        .find_by_provider_ref(&plugin_id, RefRole::Catalog, &item.provider_id)?
+                        .is_some_and(|existing| local_ids.contains(&existing.id))
+                    {
+                        continue;
                     }
-                    Err(_) if !failed_providers.contains(&provider.id) => {
-                        failed_providers.push(provider.id.clone());
+                    let media_item = search_media_item(&plugin_id, universe, &item, now_ms);
+                    hits.push(RemoteSearchHit {
+                        plugin_id,
+                        provider_id: item.provider_id,
+                        item: media_item,
+                        preview_url: None,
+                    });
+                }
+                Ok(hits)
+            })
+            .await
+            .map_err(|e| CoreError::Storage(format!("search dedup task panicked: {e}")))??;
+
+        let mut lyric_matches = Vec::new();
+        for (idx, plugin_id) in lyric_providers.iter().enumerate() {
+            match lyric_results[idx].take() {
+                Some(Ok(candidates)) => {
+                    for cand in candidates {
+                        lyric_matches.push((plugin_id.clone(), cand));
                     }
-                    Err(_) => {}
+                }
+                Some(Err(_)) | None => {
+                    if !failed_providers.contains(plugin_id) {
+                        failed_providers.push(plugin_id.clone());
+                    }
                 }
             }
         }
@@ -164,6 +246,80 @@ impl CatalogService {
             lyric_matches,
             failed_providers,
         })
+    }
+
+    /// Fetches synced/plain lyrics for `input` from a specific or active `lyrics` plugin,
+    /// falling back deterministically across active `lyrics` plugins when `plugin_id` is `None`.
+    pub async fn fetch_lyrics(
+        &self,
+        plugin_id: Option<&str>,
+        universe: Universe,
+        input: LyricsInput,
+        cancel: CallCancel,
+    ) -> Result<(String, LyricsOutput), CoreError> {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        let active = self.gateway.active_providers();
+        let candidates: Vec<String> = if let Some(id) = plugin_id {
+            active
+                .into_iter()
+                .filter(|p| p.id == id && p.has_capability("lyrics"))
+                .map(|p| p.id)
+                .collect()
+        } else {
+            active
+                .into_iter()
+                .filter(|p| p.supports_universe(universe) && p.has_capability("lyrics"))
+                .map(|p| p.id)
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Err(CoreError::NoActiveProvider);
+        }
+
+        let mut last_err: Option<CoreError> = None;
+        for pid in candidates {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Egress(EgressError::Cancelled));
+            }
+            match self
+                .gateway
+                .lyrics(&pid, input.clone(), cancel.clone())
+                .await
+            {
+                Ok(output) => return Ok((pid, output)),
+                Err(err @ CoreError::Egress(EgressError::Cancelled)) => return Err(err),
+                Err(err) => {
+                    if last_err.is_none() || matches!(last_err, Some(CoreError::NoMatch)) {
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or(CoreError::NoMatch))
+    }
+
+    /// Convenience wrapper fetching lyrics directly for a stored [`MediaItem`].
+    pub async fn lyrics_for_item(
+        &self,
+        item: &MediaItem,
+        plugin_id: Option<&str>,
+        cancel: CallCancel,
+    ) -> Result<(String, LyricsOutput), CoreError> {
+        self.fetch_lyrics(
+            plugin_id,
+            item.universe,
+            LyricsInput {
+                title: item.title.clone(),
+                artists: item.artists.clone(),
+                album: item.album.clone(),
+                duration_ms: item.duration_ms,
+                isrc: item.isrc.clone(),
+            },
+            cancel,
+        )
+        .await
     }
 
     /// Fetches Contract `1.1` `catalogHome` shelves from a specific or default catalog plugin.
@@ -191,8 +347,9 @@ impl CatalogService {
         Ok((provider.id, out))
     }
 
-    /// Collects Contract `1.1` `catalogHome` shelves across all active `catalog` plugins
-    /// supporting `universe`, preserving each shelf's originating `plugin_id`.
+    /// Collects Contract `1.1` `catalogHome` shelves concurrently across all active `catalog`
+    /// plugins supporting `universe`, preserving each shelf's originating `plugin_id` and
+    /// deterministic provider ordering.
     ///
     /// Local-first & fault-tolerant: returns an empty list when no catalog plugins are active,
     /// skips individual providers that are offline, revoked, or fail transiently, and aborts
@@ -203,43 +360,71 @@ impl CatalogService {
         locale: Option<String>,
         cancel: CallCancel,
     ) -> Result<Vec<HomeCatalogShelf>, CoreError> {
-        let providers = self.gateway.active_providers();
-        let mut shelves = Vec::new();
-        for provider in providers
-            .iter()
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
+        let catalog_providers: Vec<String> = self
+            .gateway
+            .active_providers()
+            .into_iter()
             .filter(|p| p.supports_universe(universe) && p.has_capability("catalog"))
-        {
-            if cancel.is_cancelled() {
-                return Err(CoreError::Egress(EgressError::Cancelled));
-            }
+            .map(|p| p.id)
+            .collect();
+        if catalog_providers.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = JoinSet::new();
+        for (idx, plugin_id) in catalog_providers.iter().cloned().enumerate() {
+            let gateway = Arc::clone(&self.gateway);
             let input = CatalogHomeInput {
                 universe: Some(universe.as_str().to_string()),
                 locale: locale.clone(),
                 continuation: None,
             };
-            match self
-                .gateway
-                .catalog_home(&provider.id, input, cancel.clone())
-                .await
-            {
-                Ok(output) => {
-                    for shelf in output.shelves {
-                        shelves.push(HomeCatalogShelf {
-                            plugin_id: provider.id.clone(),
-                            shelf,
-                        });
-                    }
-                }
-                Err(CoreError::Egress(EgressError::Cancelled)) => {
+            let task_cancel = cancel.clone();
+            tasks.spawn(async move {
+                let res = gateway.catalog_home(&plugin_id, input, task_cancel).await;
+                (idx, plugin_id, res)
+            });
+        }
+
+        let mut ordered: Vec<Vec<HomeCatalogShelf>> =
+            (0..catalog_providers.len()).map(|_| Vec::new()).collect();
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    tasks.abort_all();
                     return Err(CoreError::Egress(EgressError::Cancelled));
                 }
-                Err(_) => {}
+                res = tasks.join_next() => res,
+            };
+            let Some(joined) = next else {
+                break;
+            };
+            match joined {
+                Ok((idx, plugin_id, Ok(output))) => {
+                    ordered[idx] = output
+                        .shelves
+                        .into_iter()
+                        .map(|shelf| HomeCatalogShelf {
+                            plugin_id: plugin_id.clone(),
+                            shelf,
+                        })
+                        .collect();
+                }
+                Ok((_, _, Err(CoreError::Egress(EgressError::Cancelled)))) => {
+                    tasks.abort_all();
+                    return Err(CoreError::Egress(EgressError::Cancelled));
+                }
+                Ok((_, _, Err(_))) | Err(_) => {}
             }
         }
         if cancel.is_cancelled() {
             return Err(CoreError::Egress(EgressError::Cancelled));
         }
-        Ok(shelves)
+        Ok(ordered.into_iter().flatten().collect())
     }
 
     /// Rebuilds and publishes [`HomeSnapshot`] combining SQLite local sections with shelves
@@ -1346,5 +1531,215 @@ mod tests {
         ));
         assert_eq!(hub.home_snapshot().universe, Universe::Video);
         assert!(hub.home_snapshot().catalog_shelves.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_unified_and_collect_home_shelves_query_providers_concurrently_in_deterministic_order()
+     {
+        use tokio::sync::Barrier;
+
+        struct ConcurrentGateway {
+            search_barrier: Arc<Barrier>,
+            home_barrier: Arc<Barrier>,
+        }
+
+        impl ProviderGateway for ConcurrentGateway {
+            fn active_providers(&self) -> Vec<ProviderDescriptor> {
+                vec![
+                    ProviderDescriptor {
+                        id: "org.vehicoule.a".into(),
+                        name: "A".into(),
+                        version: "1.0.0".into(),
+                        universes: vec![Universe::Music],
+                        capabilities: vec!["search".into(), "catalog".into(), "lyrics".into()],
+                    },
+                    ProviderDescriptor {
+                        id: "org.vehicoule.b".into(),
+                        name: "B".into(),
+                        version: "1.0.0".into(),
+                        universes: vec![Universe::Music],
+                        capabilities: vec!["search".into(), "catalog".into(), "lyrics".into()],
+                    },
+                ]
+            }
+            fn search<'a>(
+                &'a self,
+                plugin_id: &'a str,
+                input: SearchInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+                let barrier = Arc::clone(&self.search_barrier);
+                let pid = plugin_id.to_string();
+                Box::pin(async move {
+                    // Barrier requires BOTH providers to execute concurrently; sequential execution would time out.
+                    barrier.wait().await;
+                    Ok(SearchOutput {
+                        query: input.query,
+                        items: vec![SearchItem {
+                            provider_id: format!("id-{pid}"),
+                            kind: "track".into(),
+                            title: format!("Hit {pid}"),
+                            artists: vec!["Artist".into()],
+                            album: None,
+                            duration_ms: Some(120_000),
+                            isrc: None,
+                            artwork_url: None,
+                            edition_hints: None,
+                        }],
+                    })
+                })
+            }
+            fn catalog_home<'a>(
+                &'a self,
+                plugin_id: &'a str,
+                _: CatalogHomeInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+                let barrier = Arc::clone(&self.home_barrier);
+                let pid = plugin_id.to_string();
+                Box::pin(async move {
+                    barrier.wait().await;
+                    Ok(CatalogHomeOutput {
+                        shelves: vec![CatalogShelf {
+                            id: Some(format!("s-{pid}")),
+                            title: format!("Shelf {pid}"),
+                            subtitle: None,
+                            items: Vec::new(),
+                        }],
+                        continuation: None,
+                    })
+                })
+            }
+            fn catalog_album<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogAlbumInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn catalog_artist<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogArtistInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn catalog_playlist<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogPlaylistInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn candidates<'a>(
+                &'a self,
+                _: &'a str,
+                _: CandidatesInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn resolve<'a>(
+                &'a self,
+                _: &'a str,
+                _: ResolveInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn lyrics<'a>(
+                &'a self,
+                plugin_id: &'a str,
+                input: LyricsInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+                let pid = plugin_id.to_string();
+                Box::pin(async move {
+                    if pid == "org.vehicoule.a" {
+                        return Err(CoreError::NoMatch);
+                    }
+                    Ok(LyricsOutput {
+                        provider_id: "lrc-b".into(),
+                        track_name: input.title,
+                        artist_name: input.artists.join(", "),
+                        album_name: input.album,
+                        duration_ms: input.duration_ms,
+                        instrumental: false,
+                        plain_lyrics: Some("Hello lyrics".into()),
+                        synced_lyrics: Some("[00:01.00] Hello lyrics".into()),
+                        has_word_sync: Some(false),
+                    })
+                })
+            }
+            fn lyrics_search<'a>(
+                &'a self,
+                _: &'a str,
+                _: LyricsSearchInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+                None
+            }
+        }
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let svc = CatalogService::new(
+            store,
+            Arc::new(ConcurrentGateway {
+                search_barrier: Arc::new(Barrier::new(2)),
+                home_barrier: Arc::new(Barrier::new(2)),
+            }),
+        );
+
+        let search_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            svc.search_unified("query", Universe::Music, 10, false, CallCancel::new()),
+        )
+        .await
+        .expect("search_unified must query providers concurrently")
+        .unwrap();
+        let search_plugins: Vec<&str> = search_res
+            .remote_items
+            .iter()
+            .map(|h| h.plugin_id.as_str())
+            .collect();
+        assert_eq!(search_plugins, vec!["org.vehicoule.a", "org.vehicoule.b"]);
+
+        let shelves = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            svc.collect_home_shelves(Universe::Music, None, CallCancel::new()),
+        )
+        .await
+        .expect("collect_home_shelves must query providers concurrently")
+        .unwrap();
+        let shelf_plugins: Vec<&str> = shelves.iter().map(|s| s.plugin_id.as_str()).collect();
+        assert_eq!(shelf_plugins, vec!["org.vehicoule.a", "org.vehicoule.b"]);
+
+        // Lyrics falls back cleanly from provider A (NoMatch) to provider B.
+        let (lyrics_pid, lyrics) = svc
+            .fetch_lyrics(
+                None,
+                Universe::Music,
+                LyricsInput {
+                    title: "Aerodynamic".into(),
+                    artists: vec!["Daft Punk".into()],
+                    album: Some("Discovery".into()),
+                    duration_ms: Some(212_000),
+                    isrc: None,
+                },
+                CallCancel::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lyrics_pid, "org.vehicoule.b");
+        assert_eq!(
+            lyrics.synced_lyrics.as_deref(),
+            Some("[00:01.00] Hello lyrics")
+        );
     }
 }

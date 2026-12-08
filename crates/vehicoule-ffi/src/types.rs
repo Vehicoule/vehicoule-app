@@ -2,7 +2,7 @@
 //! and foreign mobile bindings (Android Kotlin / future iOS Swift).
 
 use thiserror::Error;
-use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, TrackCandidate};
+use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput, TrackCandidate};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, MediaId,
@@ -1083,4 +1083,50 @@ pub struct FfiCatalogCollectionPage {
     pub tracks: Vec<FfiMediaItem>,
     pub shelves: Vec<FfiCatalogShelf>,
     pub continuation: Option<String>,
+}
+
+/// Identifies which scoped snapshot channel updated for [`crate::SnapshotObserver`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSnapshotKind {
+    Home,
+    Library,
+    Player,
+    Queue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLyrics {
+    pub plugin_id: String,
+    pub provider_id: String,
+    pub track_name: String,
+    pub artist_name: String,
+    pub album_name: Option<String>,
+    pub duration_ms: Option<u64>,
+    pub instrumental: bool,
+    pub plain_lyrics: Option<String>,
+    pub synced_lyrics: Option<String>,
+    pub has_word_sync: Option<bool>,
+}
+
+impl FfiLyrics {
+    pub fn from_pair((plugin_id, out): (String, LyricsOutput)) -> Self {
+        Self {
+            plugin_id,
+            provider_id: out.provider_id,
+            track_name: out.track_name,
+            artist_name: out.artist_name,
+            album_name: out.album_name,
+            duration_ms: out.duration_ms,
+            instrumental: out.instrumental,
+            plain_lyrics: out.plain_lyrics,
+            synced_lyrics: out.synced_lyrics,
+            has_word_sync: out.has_word_sync,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiTopPlayedEntry {
+    pub item: FfiMediaItem,
+    pub play_count: u64,
 }

@@ -22,7 +22,10 @@ pub use vehicoule_egress::CallCancel;
 
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
 pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
-pub use db::{BackupDocument, BackupImportStats, LibraryStore, encode_preview_url_extra};
+pub use db::{
+    BackupDocument, BackupImportStats, LibraryStore, MAX_BACKUP_JSON_BYTES,
+    encode_preview_url_extra,
+};
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;
 pub use fingerprint::{

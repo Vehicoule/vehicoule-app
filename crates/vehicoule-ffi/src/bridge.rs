@@ -14,12 +14,156 @@ use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 use vehicoule_core::{
     BackendEvent, CoreError, PlaybackBackend, PlaybackSource, PlaybackState, PlayheadSnapshot,
+    SnapshotHub,
 };
 use vehicoule_egress::{EgressClient, GrantToken};
 
-use crate::types::FfiPlaybackSource;
+use crate::types::{FfiPlaybackSource, FfiSnapshotKind};
 
 const MAX_REGISTERED_STREAMS: usize = 32;
+
+/// Reactive observer callback implemented by native mobile/desktop shells (CMP / Kotlin / Swift)
+/// so views can react to scoped snapshot updates without polling.
+///
+/// Dispatched on a dedicated off-Tokio OS thread (separate from [`PlatformPlayerBridge`]) so
+/// UI observer callbacks never stall audio transport commands and can safely re-enter host getters.
+#[uniffi::export(callback_interface)]
+pub trait SnapshotObserver: Send + Sync {
+    fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64);
+}
+
+type ObserverEvent = (Arc<dyn SnapshotObserver>, FfiSnapshotKind, u64);
+
+pub struct SnapshotObserverRelay {
+    active: Arc<Mutex<Option<Arc<dyn SnapshotObserver>>>>,
+    watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    tx: mpsc::Sender<Option<ObserverEvent>>,
+    dispatcher: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SnapshotObserverRelay {
+    pub fn new() -> Self {
+        let active: Arc<Mutex<Option<Arc<dyn SnapshotObserver>>>> = Arc::new(Mutex::new(None));
+        let active_bg = Arc::clone(&active);
+        let (tx, rx) = mpsc::channel::<Option<ObserverEvent>>();
+        let dispatcher = std::thread::Builder::new()
+            .name("vehicoule-ffi-snapshots".into())
+            .spawn(move || {
+                while let Ok(Some((observer, kind, version))) = rx.recv() {
+                    let still_active = active_bg
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &observer));
+                    if still_active {
+                        observer.on_snapshot_changed(kind, version);
+                    }
+                }
+            })
+            .expect("spawn ffi snapshot observer dispatcher thread");
+        Self {
+            active,
+            watcher: Mutex::new(None),
+            tx,
+            dispatcher: Mutex::new(Some(dispatcher)),
+        }
+    }
+
+    pub fn attach(
+        &self,
+        snapshots: &SnapshotHub,
+        tokio: &tokio::runtime::Handle,
+        observer: Box<dyn SnapshotObserver>,
+    ) {
+        let obs: Arc<dyn SnapshotObserver> = Arc::from(observer);
+        {
+            let mut cur = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cur = Some(Arc::clone(&obs));
+        }
+
+        let mut home_rx = snapshots.subscribe_home();
+        let mut library_rx = snapshots.subscribe_library();
+        let mut player_rx = snapshots.subscribe_player();
+        let mut queue_rx = snapshots.subscribe_queue();
+        let tx = self.tx.clone();
+
+        let handle = tokio.spawn(async move {
+            loop {
+                let evt = tokio::select! {
+                    res = home_rx.changed() => {
+                        if res.is_err() { break; }
+                        (FfiSnapshotKind::Home, home_rx.borrow_and_update().version)
+                    }
+                    res = library_rx.changed() => {
+                        if res.is_err() { break; }
+                        (FfiSnapshotKind::Library, library_rx.borrow_and_update().version)
+                    }
+                    res = player_rx.changed() => {
+                        if res.is_err() { break; }
+                        (FfiSnapshotKind::Player, player_rx.borrow_and_update().version)
+                    }
+                    res = queue_rx.changed() => {
+                        if res.is_err() { break; }
+                        (FfiSnapshotKind::Queue, queue_rx.borrow_and_update().version)
+                    }
+                };
+                if tx.send(Some((Arc::clone(&obs), evt.0, evt.1))).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut slot = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = slot.replace(handle) {
+            prev.abort();
+        }
+    }
+
+    pub fn detach(&self) {
+        {
+            let mut cur = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *cur = None;
+        }
+        if let Some(handle) = self
+            .watcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Default for SnapshotObserverRelay {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SnapshotObserverRelay {
+    fn drop(&mut self) {
+        self.detach();
+        let _ = self.tx.send(None);
+        if let Some(handle) = self
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
 
 /// Platform player callback interface implemented in Kotlin (Media3) or Swift (AVPlayer).
 /// Zero business logic lives on the platform side; it executes commands emitted by
@@ -59,6 +203,59 @@ pub struct RegisteredRemoteStream {
     pub grant: GrantToken,
 }
 
+struct RegisteredStreamEntry {
+    stream: RegisteredRemoteStream,
+    last_used_seq: u64,
+}
+
+#[derive(Default)]
+struct StreamTokenRegistry {
+    entries: HashMap<String, RegisteredStreamEntry>,
+    seq: u64,
+}
+
+impl StreamTokenRegistry {
+    fn insert(&mut self, token: String, stream: RegisteredRemoteStream) {
+        self.entries.retain(|_, e| !e.stream.grant.is_revoked());
+        while self.entries.len() >= MAX_REGISTERED_STREAMS {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_used_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(
+            token,
+            RegisteredStreamEntry {
+                stream,
+                last_used_seq: self.seq,
+            },
+        );
+    }
+
+    fn resolve(&mut self, token: &str) -> Option<RegisteredRemoteStream> {
+        let is_revoked = self.entries.get(token)?.stream.grant.is_revoked();
+        if is_revoked {
+            self.entries.remove(token);
+            return None;
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let entry = self.entries.get_mut(token)?;
+        entry.last_used_seq = seq;
+        Some(entry.stream.clone())
+    }
+
+    fn invalidate_plugin(&mut self, plugin_id: &str) {
+        self.entries.retain(|_, e| e.stream.plugin_id != plugin_id);
+    }
+}
+
 /// [`PlaybackBackend`] adapter forwarding coordinator commands to an attached
 /// [`PlatformPlayerBridge`] off Tokio worker threads and routing platform events back
 /// to `PlaybackCoordinator`.
@@ -66,7 +263,7 @@ pub struct FfiPlaybackBackend {
     bridge: Mutex<Option<Arc<dyn PlatformPlayerBridge>>>,
     cmd_tx: mpsc::Sender<Option<BridgeCall>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
-    streams: Mutex<HashMap<String, RegisteredRemoteStream>>,
+    streams: Mutex<StreamTokenRegistry>,
     event_tx: broadcast::Sender<BackendEvent>,
     playhead_tx: watch::Sender<PlayheadSnapshot>,
 }
@@ -85,7 +282,7 @@ impl FfiPlaybackBackend {
             bridge: Mutex::new(None),
             cmd_tx,
             dispatcher: Mutex::new(Some(dispatcher)),
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::new(StreamTokenRegistry::default()),
             event_tx,
             playhead_tx,
         }
@@ -111,16 +308,14 @@ impl FfiPlaybackBackend {
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(token)
-            .cloned()
+            .resolve(token)
     }
 
     pub fn invalidate_plugin_streams(&self, plugin_id: &str) {
-        let mut map = self
-            .streams
+        self.streams
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.retain(|_, s| s.plugin_id != plugin_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_plugin(plugin_id);
     }
 
     pub fn emit_loaded(&self, load_id: u64) {
@@ -227,22 +422,18 @@ impl PlaybackBackend for FfiPlaybackBackend {
                 content_length,
             } => {
                 let token = Uuid::new_v4().to_string();
-                let mut map = self
-                    .streams
+                self.streams
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if map.len() >= MAX_REGISTERED_STREAMS {
-                    map.clear();
-                }
-                map.insert(
-                    token.clone(),
-                    RegisteredRemoteStream {
-                        plugin_id: plugin_id.clone(),
-                        url,
-                        egress,
-                        grant,
-                    },
-                );
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        token.clone(),
+                        RegisteredRemoteStream {
+                            plugin_id: plugin_id.clone(),
+                            url,
+                            egress,
+                            grant,
+                        },
+                    );
                 FfiPlaybackSource::RemoteStream {
                     stream_token: token,
                     plugin_id,

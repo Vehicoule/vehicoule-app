@@ -2211,6 +2211,7 @@ dependencies = [
 name = "vehicoule-desktop"
 version = "0.1.0"
 dependencies = [
+ "time",
  "tokio",
  "vehicoule-core",
  "vehicoule-egress",

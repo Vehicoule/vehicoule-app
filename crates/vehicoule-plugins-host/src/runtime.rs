@@ -23,6 +23,7 @@ use crate::preflight::{Limits, preflight};
 use crate::trust::{CommitCheck, TrustStateStore};
 
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_POOLED_INSTANCES: usize = 4;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +35,9 @@ struct WireInvokeRequest<'a, P: Serialize> {
 
 /// Active verified plugin slot. Shares ONE `EgressClient` across foreground & background lanes
 /// while isolating per-call cancellation from slot-level grant revocation (`PLAN.md` §4).
+///
+/// Maintains a bounded warm pool of [`PluginInstance`]s and releases the pool mutex BEFORE
+/// executing Wasm/HTTP so a slow background call never head-of-line blocks interactive calls.
 struct PluginSlot {
     repository: String,
     channel: String,
@@ -42,7 +46,7 @@ struct PluginSlot {
     module: Module,
     egress: EgressClient,
     grant: GrantToken,
-    instance: Mutex<Option<PluginInstance>>,
+    instances: Mutex<Vec<PluginInstance>>,
     limits: Limits,
 }
 
@@ -294,7 +298,7 @@ impl PluginRuntime {
             module,
             egress,
             grant: GrantToken::new(),
-            instance: Mutex::new(Some(instance)),
+            instances: Mutex::new(vec![instance]),
             limits: self.limits,
         });
         Ok((manifest, slot))
@@ -390,8 +394,16 @@ impl PluginRuntime {
             return Err(HostError::Revoked);
         }
 
-        let mut guard = slot.instance.lock().unwrap();
-        let mut instance = match guard.take() {
+        // Pop a warm instance under a brief lock and release it BEFORE running Wasm/HTTP
+        // so concurrent calls on the same plugin never head-of-line block each other.
+        let pooled = {
+            let mut pool = slot
+                .instances
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pool.pop()
+        };
+        let mut instance = match pooled {
             Some(inst) => inst,
             None => PluginInstance::instantiate(&self.engine, &slot.module, slot.limits)?,
         };
@@ -405,10 +417,17 @@ impl PluginRuntime {
             transport,
         );
 
-        // Discard instance on trap/timeout/policy/malformed; keep warm on success or domain error.
+        // Discard instance on trap/timeout/policy/malformed or revoked grant; return warm
+        // instance to bounded pool otherwise.
         let keep_instance = matches!(&res, Ok(_) | Err(HostError::Domain(_)));
         if keep_instance && !slot.grant.is_revoked() {
-            *guard = Some(instance);
+            let mut pool = slot
+                .instances
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pool.len() < MAX_POOLED_INSTANCES {
+                pool.push(instance);
+            }
         }
         res
     }
