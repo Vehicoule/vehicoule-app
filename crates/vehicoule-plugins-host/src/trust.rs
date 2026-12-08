@@ -55,22 +55,23 @@ impl TrustStateStore {
         index_bytes: &[u8],
         now: OffsetDateTime,
     ) -> Result<VerifiedIndex, HostError> {
-        let (verified, ()) =
-            self.verify_catalog_with_hook(anchor_bytes, keys_docs, index_bytes, now, |_, _, _| ())?;
-        Ok(verified)
+        self.verify_catalog_with_hook(anchor_bytes, keys_docs, index_bytes, now, |_, _, _| {})
     }
 
     /// Verifies `index_bytes`, persists monotonic [`TrustState`] under both the in-process mutex
     /// and cross-process file lock, and runs `on_verified` while still holding the lock (maintaining
     /// strict lock order `trust.inner` -> `runtime.slots`).
-    pub(crate) fn verify_catalog_with_hook<R>(
+    ///
+    /// `on_verified` may be called twice if another host advanced disk state prior to verifying
+    /// `index_bytes` — first with the synced disk state, then with the newly verified state.
+    pub(crate) fn verify_catalog_with_hook(
         &self,
         anchor_bytes: &[u8],
         keys_docs: &[&[u8]],
         index_bytes: &[u8],
         now: OffsetDateTime,
-        mut on_verified: impl FnMut(&str, &str, &TrustState) -> R,
-    ) -> Result<(VerifiedIndex, R), HostError> {
+        mut on_verified: impl FnMut(&str, &str, &TrustState),
+    ) -> Result<VerifiedIndex, HostError> {
         let parsed = parse_index_document(index_bytes).map_err(trust_err)?;
         let repository = parsed.signed.repository.clone();
         let channel = parsed.signed.channel.clone();
@@ -110,7 +111,7 @@ impl TrustStateStore {
         // If another host advanced disk state, sync memory and enforce revocations even if
         // `index_bytes` below fails as a stale rollback.
         if disk_advanced {
-            let _ = on_verified(&repository, &channel, &current);
+            on_verified(&repository, &channel, &current);
             inner.anchors.insert(key.clone(), anchor_bytes.to_vec());
             inner.states.insert(key.clone(), current.clone());
         }
@@ -138,19 +139,23 @@ impl TrustStateStore {
             persist_atomic(dir, path, &next_state)?;
         }
 
-        let hook_out = on_verified(&repository, &channel, &next_state);
+        on_verified(&repository, &channel, &next_state);
         inner.anchors.insert(key.clone(), anchor_bytes.to_vec());
         inner.states.insert(key, next_state);
-        Ok((verified, hook_out))
+        Ok(verified)
     }
 
     /// Atomically verifies under the trust-state lock (and cross-process file lock when persisted)
     /// that `(repository, channel)` has not moved past `verified_revision` and still authorizes
     /// `(plugin_id, version, sha256)`, then runs `on_authorized` while holding the lock
     /// (maintaining lock order `trust.inner` -> `runtime.slots`).
+    ///
+    /// If another host advanced disk state, `on_disk_advanced` runs under the lock first so
+    /// newly revoked or delisted slots are evicted immediately even if authorization fails.
     pub(crate) fn run_if_still_authorized<R>(
         &self,
         check: CommitCheck<'_>,
+        on_disk_advanced: impl FnOnce(&str, &str, &TrustState),
         on_authorized: impl FnOnce() -> R,
     ) -> Result<R, HostError> {
         let mut inner = self
@@ -171,19 +176,16 @@ impl TrustStateStore {
             (Some(path), Some(anchor)) => load_saved_state(path, anchor, check.channel)?,
             _ => None,
         };
-        let Some(current) = (match (inner.states.get(&key).cloned(), on_disk) {
+        let (current, disk_advanced) = match (inner.states.get(&key).cloned(), on_disk) {
             (Some(mem), Some(disk)) => {
-                let newest = newest_trust_state(mem, disk);
-                inner.states.insert(key.clone(), newest.clone());
-                Some(newest)
+                let advanced = is_newer_trust_state(&disk, &mem);
+                (Some(newest_trust_state(mem, disk)), advanced)
             }
-            (Some(mem), None) => Some(mem),
-            (None, Some(disk)) => {
-                inner.states.insert(key.clone(), disk.clone());
-                Some(disk)
-            }
-            (None, None) => None,
-        }) else {
+            (Some(mem), None) => (Some(mem), false),
+            (None, Some(disk)) => (Some(disk), true),
+            (None, None) => (None, false),
+        };
+        let Some(current) = current else {
             return Err(HostError::Trust {
                 code: vehicoule_trust::code::CORRUPT_STATE.into(),
                 detail: format!(
@@ -192,6 +194,10 @@ impl TrustStateStore {
                 ),
             });
         };
+        if disk_advanced {
+            on_disk_advanced(check.repository, check.channel, &current);
+            inner.states.insert(key, current.clone());
+        }
         if check.verified_revision < current.index_revision {
             return Err(HostError::Trust {
                 code: vehicoule_trust::code::ROLLBACK.into(),

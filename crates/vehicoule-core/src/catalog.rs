@@ -148,7 +148,8 @@ impl CatalogService {
             match joined {
                 Ok(ProviderTaskResult::Search(idx, res)) => {
                     if let Err(
-                        err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled)),
+                        err @ (CoreError::Revoked
+                        | CoreError::Egress(EgressError::Revoked | EgressError::Cancelled)),
                     ) = &res
                     {
                         tasks.abort_all();
@@ -158,7 +159,8 @@ impl CatalogService {
                 }
                 Ok(ProviderTaskResult::Lyrics(idx, res)) => {
                     if let Err(
-                        err @ (CoreError::Revoked | CoreError::Egress(EgressError::Cancelled)),
+                        err @ (CoreError::Revoked
+                        | CoreError::Egress(EgressError::Revoked | EgressError::Cancelled)),
                     ) = &res
                     {
                         tasks.abort_all();

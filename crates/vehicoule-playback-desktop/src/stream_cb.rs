@@ -29,8 +29,58 @@ use crate::ffi::{
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Shared terminal error channel connecting one registered `vehicoule://` source to its
+/// `MpvPlaybackBackend` load so `libmpv` integer error codes or FFmpeg EOF truncation never
+/// erase security/policy errors (`Revoked`, `IdentityMismatch`, `PolicyDenied`, etc.).
+#[derive(Debug, Default)]
+pub(crate) struct StreamOutcome {
+    grant: Option<GrantToken>,
+    failure: Mutex<Option<CoreError>>,
+}
+
+impl StreamOutcome {
+    pub(crate) fn for_source(source: &PlaybackSource) -> Arc<Self> {
+        let grant = match source {
+            PlaybackSource::RemoteStream { grant, .. } => Some(grant.clone()),
+            PlaybackSource::LocalFile { .. } => None,
+        };
+        Arc::new(Self {
+            grant,
+            failure: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn record_error(&self, err: &StreamCbError) {
+        let Some(core_err) = err.to_terminal_core_error() else {
+            return;
+        };
+        let mut slot = self
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() || matches!(core_err, CoreError::Revoked) {
+            *slot = Some(core_err);
+        }
+    }
+
+    pub(crate) fn terminal_error(&self) -> Option<CoreError> {
+        if self.grant.as_ref().is_some_and(GrantToken::is_revoked) {
+            return Some(CoreError::Revoked);
+        }
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+struct RegisteredSource {
+    source: PlaybackSource,
+    outcome: Arc<StreamOutcome>,
+}
+
 struct RegistryState {
-    sources: HashMap<String, PlaybackSource>,
+    sources: HashMap<String, RegisteredSource>,
     in_flight_cancels: Vec<CallCancel>,
     cancelled: bool,
 }
@@ -59,29 +109,63 @@ impl StreamRegistry {
     pub fn register(&self, source: PlaybackSource) -> String {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = format!("stream-{id}");
+        let outcome = StreamOutcome::for_source(&source);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !state.cancelled {
-            state.sources.insert(token.clone(), source);
+            state
+                .sources
+                .insert(token.clone(), RegisteredSource { source, outcome });
         }
         format!("vehicoule://{token}")
     }
 
-    /// Replaces any previously un-opened URI tokens so rapid `load()` calls never leak entries.
+    /// Replaces any previously un-opened URI tokens and cancels superseded in-flight opens/reads
+    /// so rapid `load()` calls never leak entries or block behind a stalled `mpv_open_ro_cb`.
     pub fn register_replacing(&self, source: PlaybackSource) -> String {
+        self.register_replacing_with_outcome(source).0
+    }
+
+    pub(crate) fn register_replacing_with_outcome(
+        &self,
+        source: PlaybackSource,
+    ) -> (String, Arc<StreamOutcome>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let token = format!("stream-{id}");
+        let outcome = StreamOutcome::for_source(&source);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.sources.clear();
-        if !state.cancelled {
-            state.sources.insert(token.clone(), source);
+        for c in state.in_flight_cancels.drain(..) {
+            c.cancel();
         }
-        format!("vehicoule://{token}")
+        if !state.cancelled {
+            state.sources.insert(
+                token.clone(),
+                RegisteredSource {
+                    source,
+                    outcome: Arc::clone(&outcome),
+                },
+            );
+        }
+        (format!("vehicoule://{token}"), outcome)
+    }
+
+    /// Clears pending sources and cancels all currently in-flight opens/reads without
+    /// permanently closing the registry (used by `MpvPlaybackBackend::stop()`).
+    pub fn cancel_in_flight(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.sources.clear();
+        for c in state.in_flight_cancels.drain(..) {
+            c.cancel();
+        }
     }
 
     /// Removes a previously registered URI (e.g. if `loadfile` failed before `open_cb`).
@@ -112,7 +196,7 @@ impl StreamRegistry {
     fn take_source_and_track_cancel(
         &self,
         uri: &str,
-    ) -> Result<(PlaybackSource, CallCancel), StreamCbError> {
+    ) -> Result<(PlaybackSource, Arc<StreamOutcome>, CallCancel), StreamCbError> {
         let token = uri
             .strip_prefix("vehicoule://")
             .ok_or(StreamCbError::NotFound)?;
@@ -123,23 +207,42 @@ impl StreamRegistry {
         if state.cancelled {
             return Err(StreamCbError::Cancelled);
         }
-        let source = state.sources.remove(token).ok_or(StreamCbError::NotFound)?;
+        let reg = state.sources.remove(token).ok_or(StreamCbError::NotFound)?;
         let cancel = CallCancel::new();
         state.in_flight_cancels.retain(|c| !c.is_cancelled());
         state.in_flight_cancels.push(cancel.clone());
-        Ok((source, cancel))
+        Ok((reg.source, reg.outcome, cancel))
     }
 }
 
 /// Typed internal error for [`VehicouleStream`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamCbError {
     NotFound,
     Revoked,
     Cancelled,
     IdentityMismatch,
+    Egress(EgressError),
     Unsupported,
     Io(String),
+}
+
+impl StreamCbError {
+    pub(crate) fn to_terminal_core_error(&self) -> Option<CoreError> {
+        match self {
+            Self::Revoked => Some(CoreError::Revoked),
+            Self::IdentityMismatch => Some(CoreError::Egress(EgressError::IdentityMismatch)),
+            Self::Egress(err) => match err {
+                EgressError::Revoked => Some(CoreError::Revoked),
+                EgressError::PolicyDenied(_)
+                | EgressError::TooManyRedirects
+                | EgressError::ResponseTooLarge { .. }
+                | EgressError::IdentityMismatch => Some(CoreError::Egress(err.clone())),
+                _ => None,
+            },
+            Self::NotFound | Self::Cancelled | Self::Unsupported | Self::Io(_) => None,
+        }
+    }
 }
 
 impl From<EgressError> for StreamCbError {
@@ -148,7 +251,7 @@ impl From<EgressError> for StreamCbError {
             EgressError::Revoked => Self::Revoked,
             EgressError::Cancelled => Self::Cancelled,
             EgressError::IdentityMismatch => Self::IdentityMismatch,
-            other => Self::Io(other.to_string()),
+            other => Self::Egress(other),
         }
     }
 }
@@ -176,13 +279,27 @@ enum StreamInner {
 /// Active stream backing one `mpv_stream_cb` cookie.
 pub struct VehicouleStream {
     inner: StreamInner,
+    outcome: Arc<StreamOutcome>,
     cancel: CallCancel,
 }
 
 impl VehicouleStream {
     /// Opens a registered `vehicoule://<token>` stream from `registry`.
     pub fn open(uri: &str, registry: &StreamRegistry) -> Result<Self, StreamCbError> {
-        let (source, cancel) = registry.take_source_and_track_cancel(uri)?;
+        let (source, outcome, cancel) = registry.take_source_and_track_cancel(uri)?;
+        let res = Self::open_registered(source, Arc::clone(&outcome), cancel, &registry.tokio);
+        if let Err(ref err) = res {
+            outcome.record_error(err);
+        }
+        res
+    }
+
+    fn open_registered(
+        source: PlaybackSource,
+        outcome: Arc<StreamOutcome>,
+        cancel: CallCancel,
+        tokio: &tokio::runtime::Handle,
+    ) -> Result<Self, StreamCbError> {
         match source {
             PlaybackSource::RemoteStream {
                 url,
@@ -194,7 +311,7 @@ impl VehicouleStream {
                 if grant.is_revoked() {
                     return Err(StreamCbError::Revoked);
                 }
-                let stream = registry.tokio.block_on(egress.open_range(
+                let stream = tokio.block_on(egress.open_range(
                     &url,
                     0,
                     None,
@@ -206,7 +323,7 @@ impl VehicouleStream {
                 let total_len = pinned_identity.total_len.or(content_length);
                 Ok(Self {
                     inner: StreamInner::Remote {
-                        tokio: registry.tokio.clone(),
+                        tokio: tokio.clone(),
                         url,
                         egress,
                         grant,
@@ -217,6 +334,7 @@ impl VehicouleStream {
                         pos: 0,
                         total_len,
                     },
+                    outcome,
                     cancel,
                 })
             }
@@ -234,6 +352,7 @@ impl VehicouleStream {
                         pos: 0,
                         total_len,
                     },
+                    outcome,
                     cancel,
                 })
             }
@@ -243,6 +362,14 @@ impl VehicouleStream {
     /// Reads bytes into `dst` (returning `0` on EOF).
     /// Always checks revocation before and after reading, zero-filling `dst` on revocation/cancel.
     pub fn read(&mut self, dst: &mut [u8]) -> Result<usize, StreamCbError> {
+        let res = self.read_inner(dst);
+        if let Err(ref err) = res {
+            self.outcome.record_error(err);
+        }
+        res
+    }
+
+    fn read_inner(&mut self, dst: &mut [u8]) -> Result<usize, StreamCbError> {
         if dst.is_empty() {
             return Ok(0);
         }
@@ -330,6 +457,14 @@ impl VehicouleStream {
     /// `seek(0)` without reopening HTTP). Enforces `ResourceIdentity` on every remote reopen
     /// and preserves buffered state if the seek fails.
     pub fn seek(&mut self, offset: u64) -> Result<u64, StreamCbError> {
+        let res = self.seek_inner(offset);
+        if let Err(ref err) = res {
+            self.outcome.record_error(err);
+        }
+        res
+    }
+
+    fn seek_inner(&mut self, offset: u64) -> Result<u64, StreamCbError> {
         if self.cancel.is_cancelled() {
             return Err(StreamCbError::Cancelled);
         }
@@ -930,5 +1065,76 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_in_flight_aborts_stalled_open_without_poisoning_registry() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                let _ = hold_rx.await;
+            }
+        });
+
+        let registry = StreamRegistry::new(tokio::runtime::Handle::current());
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let (uri, outcome) =
+            registry.register_replacing_with_outcome(PlaybackSource::RemoteStream {
+                plugin_id: "org.vehicoule.ytm".into(),
+                url: format!("http://{stall_addr}/stall.wav"),
+                egress: egress.clone(),
+                grant: GrantToken::new(),
+                mime: "audio/wav".into(),
+                content_length: None,
+            });
+
+        let reg_open = registry.clone();
+        let open_task = tokio::task::spawn_blocking(move || VehicouleStream::open(&uri, &reg_open));
+
+        tokio::time::timeout(Duration::from_secs(2), accepted_rx)
+            .await
+            .expect("open must connect to stalled server")
+            .unwrap();
+
+        registry.cancel_in_flight();
+
+        let open_err = tokio::time::timeout(Duration::from_secs(2), open_task)
+            .await
+            .expect("cancel_in_flight must abort stalled open immediately")
+            .unwrap()
+            .err();
+        assert_eq!(open_err, Some(StreamCbError::Cancelled));
+        assert!(
+            outcome.terminal_error().is_none(),
+            "intentional cancel_in_flight should not record a terminal security error"
+        );
+
+        // Registry must still accept new registrations and open cleanly afterwards.
+        let payload = b"REUSABLE_STREAM".to_vec();
+        let (ok_url, _) = spawn_range_server(payload.clone(), vec!["ok"]).await;
+        let next_uri = registry.register_replacing(PlaybackSource::RemoteStream {
+            plugin_id: "org.vehicoule.ytm".into(),
+            url: ok_url,
+            egress,
+            grant: GrantToken::new(),
+            mime: "audio/wav".into(),
+            content_length: Some(payload.len() as u64),
+        });
+        let reg_next = registry.clone();
+        let read_bytes = tokio::task::spawn_blocking(move || {
+            let mut stream = VehicouleStream::open(&next_uri, &reg_next).unwrap();
+            let mut buf = vec![0u8; payload.len()];
+            let n = stream.read(&mut buf).unwrap();
+            buf.truncate(n);
+            buf
+        })
+        .await
+        .unwrap();
+        assert_eq!(read_bytes, b"REUSABLE_STREAM");
     }
 }

@@ -4,10 +4,27 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use vehicoule_egress::CallCancel;
+use vehicoule_egress::{CallCancel, GrantToken};
 
-use super::resolver::{ResolveContext, resolve_item};
+use super::resolver::{ResolveContext, ResolvedTarget, resolve_item};
 use crate::model::{MediaId, MediaItem};
+
+pub(super) enum PreResolvedSource {
+    Local,
+    Remote(GrantToken),
+}
+
+impl PreResolvedSource {
+    fn is_revoked(&self) -> bool {
+        matches!(self, Self::Remote(grant) if grant.is_revoked())
+    }
+}
+
+pub(super) struct PreResolveCompletion {
+    pub generation: u64,
+    pub media_id: MediaId,
+    pub source: PreResolvedSource,
+}
 
 /// Manages the single in-flight debounced pre-resolve task and its generation fencing.
 #[derive(Default)]
@@ -15,7 +32,7 @@ pub(crate) struct PreResolver {
     generation: u64,
     task: Option<JoinHandle<()>>,
     cancel: Option<CallCancel>,
-    pre_resolved_next: bool,
+    pre_resolved_next: Option<PreResolvedSource>,
 }
 
 impl PreResolver {
@@ -24,7 +41,13 @@ impl PreResolver {
     }
 
     pub(crate) fn is_pre_resolved(&self) -> bool {
+        self.pre_resolved_next.is_some() && !self.has_revoked_resolution()
+    }
+
+    pub(super) fn has_revoked_resolution(&self) -> bool {
         self.pre_resolved_next
+            .as_ref()
+            .is_some_and(PreResolvedSource::is_revoked)
     }
 
     #[cfg(test)]
@@ -38,7 +61,7 @@ impl PreResolver {
         next_item: MediaItem,
         debounce: Duration,
         ctx: ResolveContext,
-        done_tx: mpsc::Sender<(u64, MediaId)>,
+        done_tx: mpsc::Sender<PreResolveCompletion>,
     ) {
         self.cancel();
         self.generation = self.generation.wrapping_add(1);
@@ -54,9 +77,16 @@ impl PreResolver {
             if cancel.is_cancelled() {
                 return;
             }
-            if resolve_item(&ctx, &next_item, cancel).await.is_ok() {
-                let _ = done_tx.try_send((pre_gen, next_item.id));
-            }
+            let source = match resolve_item(&ctx, &next_item, cancel).await {
+                Ok(ResolvedTarget::LocalFile { .. }) => PreResolvedSource::Local,
+                Ok(ResolvedTarget::Remote { grant, .. }) => PreResolvedSource::Remote(grant),
+                Err(_) => return,
+            };
+            let _ = done_tx.try_send(PreResolveCompletion {
+                generation: pre_gen,
+                media_id: next_item.id,
+                source,
+            });
         }));
     }
 
@@ -69,21 +99,23 @@ impl PreResolver {
         if let Some(handle) = self.task.take() {
             handle.abort();
         }
-        self.pre_resolved_next = false;
+        self.pre_resolved_next = None;
     }
 
-    /// Marks the next track as pre-resolved iff `pre_gen` matches the active generation and
-    /// `resolved_media_id` still matches the expected next track.
+    /// Marks the expected next track as pre-resolved for the current generation if the source
+    /// is still authorized.
     pub(crate) fn mark_completed(
         &mut self,
-        pre_gen: u64,
+        completion: PreResolveCompletion,
         expected_next: Option<&MediaId>,
-        resolved_media_id: &MediaId,
     ) -> bool {
-        if pre_gen != self.generation || expected_next != Some(resolved_media_id) {
+        if completion.generation != self.generation
+            || expected_next != Some(&completion.media_id)
+            || completion.source.is_revoked()
+        {
             return false;
         }
-        self.pre_resolved_next = true;
+        self.pre_resolved_next = Some(completion.source);
         true
     }
 }

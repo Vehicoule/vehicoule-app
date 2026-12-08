@@ -247,19 +247,40 @@ impl PluginRuntime {
         index_bytes: &[u8],
         now: OffsetDateTime,
     ) -> Result<CatalogVerification, HostError> {
-        let (index, evicted_plugins) = self.trust.verify_catalog_with_hook(
+        let mut evicted_plugins = Vec::new();
+        let index = self.verify_catalog_collecting(
             anchor_bytes,
             keys_docs,
             index_bytes,
             now,
-            |repository, channel, next_state| {
-                self.evict_unauthorized_slots(repository, channel, next_state)
-            },
+            &mut evicted_plugins,
         )?;
         Ok(CatalogVerification {
             index,
             evicted_plugins,
         })
+    }
+
+    /// Like [`Self::verify_catalog`], but appends all evicted plugin IDs into `evicted_out`
+    /// (including evictions triggered when syncing newer cross-host disk state, even if the
+    /// incoming catalog subsequently fails as a rollback).
+    pub fn verify_catalog_collecting(
+        &self,
+        anchor_bytes: &[u8],
+        keys_docs: &[&[u8]],
+        index_bytes: &[u8],
+        now: OffsetDateTime,
+        evicted_out: &mut Vec<String>,
+    ) -> Result<VerifiedIndex, HostError> {
+        self.trust.verify_catalog_with_hook(
+            anchor_bytes,
+            keys_docs,
+            index_bytes,
+            now,
+            |repository, channel, next_state| {
+                evicted_out.extend(self.evict_unauthorized_slots(repository, channel, next_state));
+            },
+        )
     }
 
     /// Runs digest/preflight checks, parses Wasm, and bootstraps `manifest` for `plugin_id`
@@ -312,6 +333,17 @@ impl PluginRuntime {
     /// Commits a [`PreparedPlugin`] into the live slot table iff the channel's monotonic
     /// [`TrustStateStore`] has not superseded its catalog revision or revoked the plugin.
     pub fn commit_prepared_plugin(&self, prepared: PreparedPlugin) -> Result<Manifest, HostError> {
+        let mut _evicted = Vec::new();
+        self.commit_prepared_plugin_collecting(prepared, &mut _evicted)
+    }
+
+    /// Like [`Self::commit_prepared_plugin`], also appending any plugin IDs evicted if a newer
+    /// cross-host disk trust state was synced before checking authorization.
+    pub fn commit_prepared_plugin_collecting(
+        &self,
+        prepared: PreparedPlugin,
+        evicted_out: &mut Vec<String>,
+    ) -> Result<Manifest, HostError> {
         let PreparedPlugin {
             repository,
             channel,
@@ -326,6 +358,9 @@ impl PluginRuntime {
                 channel: &channel,
                 verified_revision: index_revision,
                 entry: &slot.entry,
+            },
+            |repo, chan, synced_state| {
+                evicted_out.extend(self.evict_unauthorized_slots(repo, chan, synced_state));
             },
             move || {
                 let mut slots = self
@@ -557,8 +592,12 @@ impl PluginRuntime {
 
         // Discard instance on trap/timeout/policy/malformed or revoked grant; return warm
         // instance to bounded pool otherwise.
+        if slot.grant.is_revoked() {
+            permit.release(None);
+            return Err(HostError::Revoked);
+        }
         let keep_instance = matches!(&res, Ok(_) | Err(HostError::Domain(_)));
-        permit.release((keep_instance && !slot.grant.is_revoked()).then_some(instance));
+        permit.release(keep_instance.then_some(instance));
         res
     }
 

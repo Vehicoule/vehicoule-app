@@ -170,6 +170,12 @@ fn decode_excerpt_blocking(
 
         if let Err(err) = run_command(&api, guard.handle, &["loadfile", &uri, "replace"]) {
             cancel_watcher.abort();
+            if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
+                return Err(CoreError::Revoked);
+            }
+            if cancel.is_cancelled() {
+                return Err(CoreError::Egress(EgressError::Cancelled));
+            }
             return Err(err);
         }
 
@@ -222,15 +228,29 @@ fn decode_excerpt_blocking(
                     match end.reason {
                         MPV_END_FILE_REASON_EOF => break Ok(()),
                         MPV_END_FILE_REASON_ERROR => {
+                            if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
+                                break Err(CoreError::Revoked);
+                            }
+                            if cancel.is_cancelled() {
+                                break Err(CoreError::Egress(EgressError::Cancelled));
+                            }
                             break Err(CoreError::Playback(format!(
                                 "mpv verification decode error code {}",
                                 end.error
                             )));
                         }
-                        _ => break Err(CoreError::Egress(EgressError::Cancelled)),
+                        _ => {
+                            if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
+                                break Err(CoreError::Revoked);
+                            }
+                            break Err(CoreError::Egress(EgressError::Cancelled));
+                        }
                     }
                 }
                 MPV_EVENT_SHUTDOWN => {
+                    if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
+                        break Err(CoreError::Revoked);
+                    }
                     break Err(CoreError::Egress(EgressError::Cancelled));
                 }
                 _ => {}
@@ -240,18 +260,18 @@ fn decode_excerpt_blocking(
         cancel_watcher.abort();
         // Drop `guard` BEFORE reading the WAV file so `ao_pcm` flushes and finalizes its header.
         drop(guard);
+        // Mandatory post-decode revocation/cancellation check (`docs/PLAN.md` §4) BEFORE
+        // propagating `decode_result?` so mid-decode grant withdrawal or cancellation never
+        // degrades into a soft-failed `CoreError::Playback`.
+        if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
+            return Err(CoreError::Revoked);
+        }
+        if cancel.is_cancelled() {
+            return Err(CoreError::Egress(EgressError::Cancelled));
+        }
         decode_result?;
         container_duration_ms
     };
-
-    // Mandatory post-decode revocation/cancellation check (`docs/PLAN.md` §4): even if FFmpeg
-    // mapped a mid-stream read error to EOF, never return PCM decoded from a revoked grant.
-    if remote_grant.as_ref().is_some_and(GrantToken::is_revoked) {
-        return Err(CoreError::Revoked);
-    }
-    if cancel.is_cancelled() {
-        return Err(CoreError::Egress(EgressError::Cancelled));
-    }
     let meta = std::fs::metadata(temp_wav.path())?;
     if meta.len() > MAX_DECODED_WAV_BYTES {
         return Err(CoreError::Playback(
@@ -457,5 +477,127 @@ mod tests {
             "expected full ~8000 ms container duration, got {:?}",
             decoded.total_duration_ms
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_decoder_returns_revoked_and_cancelled_when_aborted_mid_decode() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let Some(decoder) = init_live_decoder() else {
+            return;
+        };
+
+        // Helper that serves a 3-second WAV header + tiny prefix, signals `stalled_tx`, then
+        // holds the connection open so mid-stream revoke/cancel hits an active decode.
+        async fn spawn_stalling_wav_server(
+            wav: Vec<u8>,
+        ) -> (
+            String,
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let total = wav.len();
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{total}\r\nETag: \"mid-abort\"\r\nContent-Length: {total}\r\n\r\n",
+                        total - 1
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    let prefix_len = 512.min(total);
+                    let _ = sock.write_all(&wav[..prefix_len]).await;
+                    let _ = sock.flush().await;
+                    let _ = stalled_tx.send(());
+                    let _ = release_rx.await;
+                }
+            });
+            (format!("http://{addr}/mid.wav"), stalled_rx, release_tx)
+        }
+
+        let wav = synth_stereo_44k_wav(42, 3.0);
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        // Case 1: grant revoked mid-decode must return `CoreError::Revoked` (never `Playback`).
+        {
+            let (url, stalled_rx, _release_tx) = spawn_stalling_wav_server(wav.clone()).await;
+            let grant = GrantToken::new();
+            let grant_bg = grant.clone();
+            let source = PlaybackSource::RemoteStream {
+                plugin_id: "org.vehicoule.ytm".into(),
+                url,
+                egress: egress.clone(),
+                grant,
+                mime: "audio/wav".into(),
+                content_length: Some(wav.len() as u64),
+            };
+            let decode_task = tokio::spawn({
+                let dec = decoder.clone();
+                async move {
+                    dec.decode_8khz_mono(source, Duration::from_secs(5), CallCancel::new())
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), stalled_rx)
+                .await
+                .expect("decoder must read initial prefix")
+                .unwrap();
+            grant_bg.retire();
+            let err = tokio::time::timeout(Duration::from_secs(5), decode_task)
+                .await
+                .expect("mid-decode revoke must terminate decode promptly")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(err, CoreError::Revoked),
+                "mid-decode grant revocation must return CoreError::Revoked, got {err:?}"
+            );
+        }
+
+        // Case 2: call cancelled mid-decode must return `EgressError::Cancelled`.
+        {
+            let (url, stalled_rx, _release_tx) = spawn_stalling_wav_server(wav.clone()).await;
+            let cancel = CallCancel::new();
+            let cancel_bg = cancel.clone();
+            let source = PlaybackSource::RemoteStream {
+                plugin_id: "org.vehicoule.ytm".into(),
+                url,
+                egress,
+                grant: GrantToken::new(),
+                mime: "audio/wav".into(),
+                content_length: Some(wav.len() as u64),
+            };
+            let decode_task = tokio::spawn({
+                let dec = decoder.clone();
+                async move {
+                    dec.decode_8khz_mono(source, Duration::from_secs(5), cancel)
+                        .await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(3), stalled_rx)
+                .await
+                .expect("decoder must read initial prefix")
+                .unwrap();
+            cancel_bg.cancel();
+            let err = tokio::time::timeout(Duration::from_secs(5), decode_task)
+                .await
+                .expect("mid-decode cancel must terminate decode promptly")
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CoreError::Egress(vehicoule_egress::EgressError::Cancelled)
+                ),
+                "mid-decode cancel must return EgressError::Cancelled, got {err:?}"
+            );
+        }
     }
 }

@@ -243,26 +243,35 @@ impl VehicouleHost {
             .plugin_changes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let verified = self.plugins.verify_catalog(
+        let mut evicted = Vec::new();
+        let verify_res = self.plugins.verify_catalog_collecting(
             CATALOG_TRUST_ANCHOR.as_bytes(),
             keys_chain,
             index_json,
             now,
-        )?;
+            &mut evicted,
+        );
         // Immediately invalidate backend tokens, cached stream URLs, and active playback for
-        // any active plugin evicted by revocations or delistings in this verified catalog
+        // any active plugin evicted by revocations, delistings, or cross-host disk syncs
         // even if activating `plugin_id` itself subsequently fails.
-        for evicted_id in &verified.evicted_plugins {
-            self.invalidate_plugin_state(evicted_id);
+        for evicted_id in evicted.drain(..) {
+            self.invalidate_plugin_state(&evicted_id);
         }
+        let verified_index = verify_res?;
         let prepared =
             self.plugins
-                .prepare_from_verified(&verified.index, plugin_id, wasm_bytes)?;
-        // Evict stale stream URLs, tokens, and active playback for the previous activation
-        // BEFORE committing the replacement slot so grant-retirement errors cannot race into
-        // an auto-retry on the new slot.
-        self.invalidate_plugin_state(prepared.plugin_id());
-        let manifest = self.plugins.commit_prepared_plugin(prepared)?;
+                .prepare_from_verified(&verified_index, plugin_id, wasm_bytes)?;
+        let prepared_id = prepared.plugin_id().to_string();
+        let commit_res = self
+            .plugins
+            .commit_prepared_plugin_collecting(prepared, &mut evicted);
+        for evicted_id in evicted.drain(..) {
+            self.invalidate_plugin_state(&evicted_id);
+        }
+        let manifest = commit_res?;
+        // Invalidate only revoked stream URLs, tokens, and playback AFTER committing the
+        // replacement slot so concurrent streams created under the fresh grant survive.
+        self.invalidate_revoked_plugin_state(&prepared_id);
         Ok(PluginSummary {
             id: manifest.id,
             name: manifest.name,
@@ -276,6 +285,14 @@ impl VehicouleHost {
         let _ = self
             .tokio
             .block_on(self.coordinator.invalidate_plugin(plugin_id.to_string()));
+    }
+
+    fn invalidate_revoked_plugin_state(&self, plugin_id: &str) {
+        self.backend.invalidate_revoked_plugin_streams(plugin_id);
+        let _ = self.tokio.block_on(
+            self.coordinator
+                .invalidate_revoked_plugin(plugin_id.to_string()),
+        );
     }
 }
 
@@ -407,22 +424,22 @@ impl VehicouleHost {
         expected_identity: Option<StreamIdentity>,
         timeout_ms: u64,
     ) -> Result<Arc<EgressStreamHandle>, FfiError> {
-        let reg = self
-            .backend
-            .resolve_stream_token(&stream_token)
-            .ok_or_else(|| FfiError::NotFound {
-                detail: format!("unknown stream token: {stream_token}"),
-            })?;
-        let cancel = CallCancel::new();
+        let (reg, cancel) = self.backend.resolve_stream_token(&stream_token)?;
         let expected_res = expected_identity.as_ref().map(ResourceIdentity::from);
-        let stream = self.tokio.block_on(reg.egress.open_range(
+        let stream = match self.tokio.block_on(reg.egress.open_range(
             &reg.url,
             offset,
             expected_res.as_ref(),
             Duration::from_millis(timeout_ms),
             reg.grant.clone(),
             cancel.clone(),
-        ))?;
+        )) {
+            Ok(stream) => stream,
+            Err(err) => {
+                cancel.cancel();
+                return Err(err.into());
+            }
+        };
         Ok(Arc::new(EgressStreamHandle::new(
             stream,
             self.tokio.handle().clone(),
@@ -811,28 +828,29 @@ impl VehicouleHost {
     }
 
     pub fn report_playback_error(&self, load_id: u64, error: FfiError) {
-        let egress = match error {
-            FfiError::Revoked => {
-                self.backend.emit_error(load_id, CoreError::Revoked);
-                return;
+        let core_err = match error {
+            FfiError::Revoked => CoreError::Revoked,
+            FfiError::NotFound { detail } => CoreError::NotFound(detail),
+            FfiError::NotInstalled { .. } => CoreError::NoActiveProvider,
+            FfiError::Cancelled => CoreError::Egress(EgressError::Cancelled),
+            FfiError::Offline { detail } => CoreError::Egress(EgressError::Offline(detail)),
+            FfiError::UpstreamTimeout { detail } => {
+                CoreError::Egress(EgressError::UpstreamTimeout(detail))
             }
-            FfiError::Cancelled => EgressError::Cancelled,
-            FfiError::Offline { detail } => EgressError::Offline(detail),
-            FfiError::UpstreamTimeout { detail } => EgressError::UpstreamTimeout(detail),
-            FfiError::DeadlineExceeded => EgressError::DeadlineExceeded,
-            FfiError::PolicyDenied { detail } => EgressError::PolicyDenied(detail),
-            FfiError::IdentityMismatch => EgressError::IdentityMismatch,
-            FfiError::HttpStatus { status } => EgressError::HttpStatus(status),
-            FfiError::ResponseTooLarge { limit } => EgressError::ResponseTooLarge {
-                limit: limit.min(usize::MAX as u64) as usize,
-            },
-            other => {
-                self.backend
-                    .emit_error(load_id, CoreError::Playback(other.to_string()));
-                return;
+            FfiError::DeadlineExceeded => CoreError::Egress(EgressError::DeadlineExceeded),
+            FfiError::PolicyDenied { detail } => {
+                CoreError::Egress(EgressError::PolicyDenied(detail))
             }
+            FfiError::IdentityMismatch => CoreError::Egress(EgressError::IdentityMismatch),
+            FfiError::HttpStatus { status } => CoreError::Egress(EgressError::HttpStatus(status)),
+            FfiError::ResponseTooLarge { limit } => {
+                CoreError::Egress(EgressError::ResponseTooLarge {
+                    limit: limit.min(usize::MAX as u64) as usize,
+                })
+            }
+            other => CoreError::Playback(other.to_string()),
         };
-        self.backend.emit_error(load_id, CoreError::Egress(egress));
+        self.backend.emit_error(load_id, core_err);
     }
 
     pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
@@ -1484,7 +1502,7 @@ mod tests {
             "prov-1",
             now_ms
         ));
-        assert!(host.backend.resolve_stream_token(&token).is_some());
+        assert!(host.backend.resolve_stream_token(&token).is_ok());
 
         // Re-activating / replacing the plugin must evict its cached stream URLs and tokens.
         host.activate_signed_plugin(
@@ -1505,7 +1523,10 @@ mod tests {
             "cached stream URL for replaced plugin must be evicted"
         );
         assert!(
-            host.backend.resolve_stream_token(&token).is_none(),
+            matches!(
+                host.backend.resolve_stream_token(&token),
+                Err(FfiError::NotFound { .. })
+            ),
             "registered stream token for replaced plugin must be invalidated"
         );
         assert!(
@@ -1570,26 +1591,29 @@ mod tests {
             tokens.push(tok);
             // Touch token 0 right before the cap boundary so LRU keeps it alive!
             if i == 31 {
-                assert!(host.backend.resolve_stream_token(&tokens[0]).is_some());
+                assert!(host.backend.resolve_stream_token(&tokens[0]).is_ok());
             }
         }
 
         // Token 0 was refreshed via resolve_stream_token, so it MUST still be live!
         assert!(
-            host.backend.resolve_stream_token(&tokens[0]).is_some(),
+            host.backend.resolve_stream_token(&tokens[0]).is_ok(),
             "actively accessed token must survive bounded LRU eviction"
         );
         // The most recent 31 tokens (indices 9..40) must remain live — never wiped by map.clear().
         for (idx, tok) in tokens.iter().enumerate().skip(9) {
             assert!(
-                host.backend.resolve_stream_token(tok).is_some(),
+                host.backend.resolve_stream_token(tok).is_ok(),
                 "recent token {idx} must remain registered"
             );
         }
         // Unaccessed oldest tokens (indices 1..9) must have been evicted to stay within the 32 cap.
         for (idx, tok) in tokens.iter().enumerate().take(9).skip(1) {
             assert!(
-                host.backend.resolve_stream_token(tok).is_none(),
+                matches!(
+                    host.backend.resolve_stream_token(tok),
+                    Err(FfiError::NotFound { .. })
+                ),
                 "stale unaccessed token {idx} should have been evicted"
             );
         }
@@ -1915,6 +1939,349 @@ mod tests {
                 .expect("bridge dispatcher must remain alive after panic"),
             "play"
         );
+        host.detach_player_bridge();
+    }
+
+    #[test]
+    fn stream_token_distinguishes_revoked_from_not_found_and_cancels_in_flight_streams() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+        use vehicoule_core::{BackendEvent, PlaybackBackend, PlaybackSource};
+        use vehicoule_egress::{EgressClient, GrantToken, HostAllowlist};
+
+        let host = Arc::new(VehicouleHost::new().expect("host init"));
+        let (token_tx, token_rx) = mpsc::channel();
+        struct CaptureBridge(Mutex<mpsc::Sender<String>>);
+        impl PlatformPlayerBridge for CaptureBridge {
+            fn on_load(&self, _: u64, source: FfiPlaybackSource, _: bool, _: u64) {
+                if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
+                    let _ = self.0.lock().unwrap().send(stream_token);
+                }
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _: u64) {}
+            fn on_set_volume(&self, _: f32) {}
+        }
+        host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
+
+        // 1. Unknown token returns FfiError::NotFound, whereas revoked grant returns FfiError::Revoked.
+        assert!(matches!(
+            host.open_playback_stream("does-not-exist".into(), 0, None, 5_000),
+            Err(FfiError::NotFound { .. })
+        ));
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let retired = GrantToken::new();
+        host.backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.test".into(),
+                    url: "http://127.0.0.1:1/revoked.opus".into(),
+                    egress: egress.clone(),
+                    grant: retired.clone(),
+                    mime: "audio/webm".into(),
+                    content_length: None,
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let revoked_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        retired.retire();
+        assert!(matches!(
+            host.backend.resolve_stream_token(&revoked_token),
+            Err(FfiError::Revoked)
+        ));
+        assert!(matches!(
+            host.open_playback_stream(revoked_token, 0, None, 5_000),
+            Err(FfiError::Revoked)
+        ));
+
+        // 2. Typed non-retryable mappings in report_playback_error for NotFound and NotInstalled.
+        let mut events_rx = host.backend.subscribe_events();
+        host.report_playback_error(
+            11,
+            FfiError::NotFound {
+                detail: "token expired".into(),
+            },
+        );
+        assert!(matches!(
+            events_rx.try_recv().expect("NotFound event"),
+            BackendEvent::Error(11, CoreError::NotFound(_))
+        ));
+        host.report_playback_error(
+            12,
+            FfiError::NotInstalled {
+                plugin_id: "org.vehicoule.test".into(),
+            },
+        );
+        assert!(matches!(
+            events_rx.try_recv().expect("NotInstalled event"),
+            BackendEvent::Error(12, CoreError::NoActiveProvider)
+        ));
+
+        // 3. Active in-flight open_playback_stream stalled on upstream is cancelled by stop()
+        //    and by a superseding load().
+        for trigger_load in [false, true] {
+            let (addr, accepted_rx, _hold_tx) = host.tokio.block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+                let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::spawn(async move {
+                    if let Ok((mut sock, _)) = listener.accept().await {
+                        let mut req_buf = [0u8; 512];
+                        let _ = sock.read(&mut req_buf).await;
+                        let _ = accepted_tx.send(());
+                        let _ = hold_rx.await;
+                    }
+                });
+                (addr, accepted_rx, hold_tx)
+            });
+
+            host.backend
+                .load(
+                    if trigger_load { 21 } else { 20 },
+                    PlaybackSource::RemoteStream {
+                        plugin_id: "org.vehicoule.test".into(),
+                        url: format!("http://{addr}/stall.opus"),
+                        egress: egress.clone(),
+                        grant: GrantToken::new(),
+                        mime: "audio/webm".into(),
+                        content_length: None,
+                    },
+                    false,
+                    0,
+                )
+                .unwrap();
+            let stall_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let host_bg = Arc::clone(&host);
+            let open_thread = std::thread::spawn(move || {
+                host_bg.open_playback_stream(stall_token, 0, None, 10_000)
+            });
+
+            host.tokio
+                .block_on(async { tokio::time::timeout(Duration::from_secs(2), accepted_rx).await })
+                .expect("open_playback_stream must connect to stalling server")
+                .unwrap();
+
+            if trigger_load {
+                host.backend
+                    .load(
+                        22,
+                        PlaybackSource::RemoteStream {
+                            plugin_id: "org.vehicoule.test".into(),
+                            url: "http://127.0.0.1:1/next.opus".into(),
+                            egress: egress.clone(),
+                            grant: GrantToken::new(),
+                            mime: "audio/webm".into(),
+                            content_length: None,
+                        },
+                        false,
+                        0,
+                    )
+                    .unwrap();
+                let _ = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            } else {
+                host.backend.stop().unwrap();
+            }
+
+            let open_err = open_thread.join().unwrap().err();
+            assert!(
+                matches!(open_err, Some(FfiError::Cancelled)),
+                "stalled open_playback_stream must be cancelled (trigger_load={trigger_load}), got: {open_err:?}"
+            );
+        }
+
+        host.detach_player_bridge();
+    }
+
+    #[test]
+    fn failed_plugin_replacement_preserves_live_grant_and_caches() {
+        use vehicoule_core::contract::Stream;
+
+        let host = VehicouleHost::new().expect("host init");
+        let catalog = catalog_dir();
+        let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
+        let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
+        let lrclib_wasm =
+            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
+        )
+        .expect("initial activation");
+        let original_grant = host
+            .plugins
+            .grant_for("org.vehicoule.lrclib")
+            .expect("live grant");
+
+        let now_ms = now.unix_timestamp() * 1_000;
+        host.coordinator.stream_cache().insert(
+            "org.vehicoule.lrclib".into(),
+            "prov-live".into(),
+            vec![Stream {
+                url: "https://example.com/live.opus".into(),
+                mime: "audio/webm".into(),
+                codec: Some("opus".into()),
+                bitrate: Some(128_000),
+                expires_at: Some((now_ms / 1_000 + 3_600) as u64),
+                content_length: None,
+                itag: None,
+                is_progressive: Some(true),
+            }],
+            now_ms,
+            original_grant.clone(),
+        );
+
+        // Failed replacement (tampered wasm) must leave the live plugin grant and cache untouched.
+        let mut tampered = lrclib_wasm.clone();
+        tampered[0] ^= 0xFF;
+        assert!(matches!(
+            host.activate_signed_plugin(
+                &[keys.as_bytes()],
+                index.as_bytes(),
+                now,
+                "org.vehicoule.lrclib",
+                &tampered,
+            ),
+            Err(FfiError::BadSignature { .. })
+        ));
+        assert!(
+            !original_grant.is_revoked(),
+            "failed replacement must not retire the live plugin grant"
+        );
+        assert!(
+            host.coordinator.stream_cache().contains_valid(
+                "org.vehicoule.lrclib",
+                "prov-live",
+                now_ms
+            ),
+            "failed replacement must not evict live plugin caches"
+        );
+
+        // Successful replacement commits the new slot first (retiring old grant) and then invalidates caches.
+        host.activate_signed_plugin(
+            &[keys.as_bytes()],
+            index.as_bytes(),
+            now,
+            "org.vehicoule.lrclib",
+            &lrclib_wasm,
+        )
+        .expect("valid replacement");
+        assert!(
+            original_grant.is_revoked(),
+            "successful replacement must retire the superseded grant"
+        );
+        let replacement_grant = host
+            .plugins
+            .grant_for("org.vehicoule.lrclib")
+            .expect("replacement grant");
+        assert!(!replacement_grant.is_revoked());
+        assert!(!original_grant.same_activation(&replacement_grant));
+        assert!(
+            !host.coordinator.stream_cache().contains_valid(
+                "org.vehicoule.lrclib",
+                "prov-live",
+                now_ms
+            ),
+            "successful replacement must evict stale plugin caches"
+        );
+    }
+
+    #[test]
+    fn invalidate_revoked_plugin_streams_preserves_live_replacement_token() {
+        use vehicoule_core::{PlaybackBackend, PlaybackSource};
+        use vehicoule_egress::{EgressClient, HostAllowlist};
+
+        let host = VehicouleHost::new().expect("host init");
+        let (token_tx, token_rx) = mpsc::channel();
+        struct CaptureBridge(Mutex<mpsc::Sender<String>>);
+        impl PlatformPlayerBridge for CaptureBridge {
+            fn on_load(
+                &self,
+                _load_id: u64,
+                source: FfiPlaybackSource,
+                _start_paused: bool,
+                _start_position_ms: u64,
+            ) {
+                if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
+                    let _ = self.0.lock().unwrap().send(stream_token);
+                }
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _position_ms: u64) {}
+            fn on_set_volume(&self, _volume: f32) {}
+        }
+        host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let old_grant = GrantToken::new();
+        let new_grant = GrantToken::new();
+
+        host.backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    url: "https://example.com/old.opus".into(),
+                    egress: egress.clone(),
+                    grant: old_grant.clone(),
+                    mime: "audio/webm".into(),
+                    content_length: Some(1024),
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let old_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        host.backend
+            .load(
+                2,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    url: "https://example.com/new.opus".into(),
+                    egress,
+                    grant: new_grant,
+                    mime: "audio/webm".into(),
+                    content_length: Some(2048),
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let new_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        old_grant.retire();
+        host.backend
+            .invalidate_revoked_plugin_streams("org.vehicoule.lrclib");
+
+        assert!(
+            matches!(
+                host.backend.resolve_stream_token(&old_token),
+                Err(FfiError::NotFound { .. })
+            ),
+            "revoked stream token must be evicted"
+        );
+        assert!(
+            host.backend.resolve_stream_token(&new_token).is_ok(),
+            "live replacement stream token must remain resolvable"
+        );
+
         host.detach_player_bridge();
     }
 }

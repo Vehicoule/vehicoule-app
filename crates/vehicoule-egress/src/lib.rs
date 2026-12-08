@@ -305,4 +305,41 @@ mod tests {
             .await;
         assert!(matches!(bad_start, Err(EgressError::IdentityMismatch)));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grant_and_cancel_waiters_never_lose_concurrent_wakeups() {
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        for _ in 0..500 {
+            let grant = GrantToken::new();
+            let cancel = CallCancel::new();
+            let barrier = Arc::new(Barrier::new(3));
+
+            let b1 = Arc::clone(&barrier);
+            let g1 = grant.clone();
+            let c1 = cancel.clone();
+            let waiter_grant = tokio::spawn(async move {
+                b1.wait().await;
+                g1.revoked().await;
+            });
+
+            let b2 = Arc::clone(&barrier);
+            let waiter_cancel = tokio::spawn(async move {
+                b2.wait().await;
+                c1.cancelled().await;
+            });
+
+            barrier.wait().await;
+            grant.retire();
+            cancel.cancel();
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                waiter_grant.await.unwrap();
+                waiter_cancel.await.unwrap();
+            })
+            .await
+            .expect("revoked/cancelled waiters must never lose concurrent wakeups");
+        }
+    }
 }

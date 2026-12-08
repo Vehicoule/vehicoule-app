@@ -36,7 +36,7 @@ impl GrantToken {
     }
 
     pub fn retire(&self) {
-        if !self.revoked.swap(true, Ordering::AcqRel) {
+        if !self.revoked.swap(true, Ordering::SeqCst) {
             self.notify.notify_waiters();
         }
     }
@@ -54,7 +54,9 @@ impl GrantToken {
             return;
         }
         let notified = self.notify.notified();
-        if self.is_revoked() {
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.revoked.load(Ordering::SeqCst) {
             return;
         }
         notified.await;
@@ -75,7 +77,7 @@ impl CallCancel {
     }
 
     pub fn cancel(&self) {
-        if !self.cancelled.swap(true, Ordering::AcqRel) {
+        if !self.cancelled.swap(true, Ordering::SeqCst) {
             self.notify.notify_waiters();
         }
     }
@@ -89,7 +91,9 @@ impl CallCancel {
             return;
         }
         let notified = self.notify.notified();
-        if self.is_cancelled() {
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.cancelled.load(Ordering::SeqCst) {
             return;
         }
         notified.await;
