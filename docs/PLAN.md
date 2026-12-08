@@ -19,7 +19,7 @@ Local files require no provider. Every remote provider is a Wasm plugin. Keep th
 
 A library item has one stable `MediaId`. Likes, playlists, history and progress attach to that ID. A `ProviderRef` identifies an item at a particular source. Remote search hits stay transient until saved. Catalog shelves keep their provider attribution.
 
-A plugin with both catalog and playback capabilities can resolve its own item directly. For fallback, the core tries eligible providers in deterministic order, with user-pinned providers first. It ranks candidates within each provider using identifiers, metadata, edition and duration, honors user overrides, and stops at the first successful resolution. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
+The core tries attached playback references on active providers directly, starting with user-pinned overrides in deterministic order. When no direct reference succeeds, fallback matching tries remaining eligible providers in deterministic plugin-ID order, ranks candidates using identifiers, metadata, edition and duration, and stops at the first successful resolution. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
 
 ## 3. Crate ownership
 
@@ -28,7 +28,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | Crate | Responsibility | Workspace dependencies | Sibling crates |
 | --- | --- | --- | --- |
 | `egress` | HTTP, DNS/IP policy and revocable range streams | — | — |
-| `plugins-host` | Signed activation, Wasm preflight, metered wasmi execution and a bounded warm instance pool | egress | contract, trust |
+| `plugins-host` | Signed activation, Wasm preflight, metered wasmi execution and bounded instance pooling | egress | contract, trust |
 | `core` | SQLite library, matching, catalog, playback coordination, downloads, artwork and snapshots | egress | contract |
 | `plugin-gateway` | Connects the core provider interface to the active plugin runtime | core, plugins-host, egress | — |
 | `playback-desktop` | libmpv stream callbacks, transport events and verification audio decoding | core, egress | — |
