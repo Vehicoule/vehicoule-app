@@ -12,18 +12,28 @@ if [[ $(git -C ../vehicoule-plugins rev-parse HEAD) != "$pinned_revision" ]]; th
     exit 1
 fi
 
-if [[ $(uname -s) != Darwin || $(uname -m) != arm64 ]]; then
-    echo "The desktop FFI probe currently targets macOS on Apple Silicon" >&2
-    exit 1
-fi
+case "$(uname -s):$(uname -m)" in
+    Darwin:arm64)
+        library_name=libvehicoule_ffi.dylib
+        resource_platform=darwin-aarch64
+        ;;
+    Linux:x86_64)
+        library_name=libvehicoule_ffi.so
+        resource_platform=linux-x86-64
+        ;;
+    *)
+        echo "Desktop FFI builds support macOS arm64 and Linux x86-64" >&2
+        exit 1
+        ;;
+esac
 
 target_dir="$PWD/target"
-library="$target_dir/release/libvehicoule_ffi.dylib"
+library="$target_dir/release/$library_name"
 cargo build --target-dir "$target_dir" --locked --release -p vehicoule-ffi
 rm -rf -- "$output_dir/kotlin" "$output_dir/resources"
 cargo run --target-dir "$target_dir" --locked -p vehicoule-ffi --features bindgen-cli --bin uniffi-bindgen -- generate \
     --library "$library" --language kotlin --no-format --out-dir "$output_dir/kotlin"
 
-resources_dir="$output_dir/resources/darwin-aarch64"
+resources_dir="$output_dir/resources/$resource_platform"
 mkdir -p "$resources_dir"
 cp "$library" "$resources_dir/"

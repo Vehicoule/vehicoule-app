@@ -298,6 +298,7 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
+      security-events: write
     steps:
       - name: Checkout vehicoule-app
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -357,9 +358,26 @@ jobs:
           workspaces: vehicoule-app -> target
           key: android-arm64
 
+      - name: Initialize CodeQL for Kotlin
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          source-root: vehicoule-app
+
       - name: Run Android JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/apps/android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --no-build-cache -Pkotlin.compiler.execution.strategy=in-process
+
+      - name: Compile Desktop Kotlin for CodeQL
+        working-directory: vehicoule-app/apps/desktop
+        run: gradle -PffiProbe classes --no-daemon --no-build-cache -Pkotlin.compiler.execution.strategy=in-process
+
+      - name: Analyze Android and Desktop Kotlin
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:java-kotlin
+          checkout_path: ${{ github.workspace }}/vehicoule-app
 
       - name: Verify Android native library and UniFFI bindings
         working-directory: vehicoule-app
