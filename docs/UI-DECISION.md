@@ -1,6 +1,6 @@
 # Shared UI and desktop packaging
 
-**Decision recorded 7–8 December 2026.** Use Compose Multiplatform 1.13.0 and Material 3 Expressive for shared screens. Package the desktop shell with Nucleus 3.0.4 (Tao windowing) and GraalVM Community Edition 25 Native Image. The Rust desktop host and Android Media3 shell exist. The shared UI module and native desktop package are M2 deliverables.
+**Decision recorded 7–8 December 2026.** Use Compose Multiplatform 1.13.0 and Material 3 Expressive for shared screens. Package the desktop shell with Nucleus 3.0.4 (Tao windowing) and GraalVM Community Edition 25 Native Image. The Rust desktop host and Android Media3 shell exist. M2 delivers the shared UI foundation, native-image FFI proof and Shell & Player; M3 completes Music v1 screens and OS release packaging.
 
 ## Platform boundary
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | Android | Compose on Android | Media3 `MediaSessionService`, file access through SAF, system bars, Android Auto and widgets |
 | Desktop | Compose with Nucleus Tao | Native windows and file picker, LGPL libmpv, OS media controls through `nucleus.media-control` (Now Playing, MPRIS, SMTC) |
-| iOS (M3) | Compose on Kotlin/Native with Skiko Metal | AVAudioSession, MPNowPlayingInfoCenter and system pickers |
+| iOS (M4) | Compose on Kotlin/Native with Skiko Metal | AVAudioSession, MPNowPlayingInfoCenter and system pickers |
 
 Music needs background playback and OS transport controls on mobile. Compose keeps the first-party Android media integration while allowing all three targets to reuse the screen code. Keep packaging, windowing and player integration outside `commonMain`. The Rust engine owns the database, provider runtime, caches, network I/O and queue.
 
@@ -34,6 +34,6 @@ Flutter sustained 120 Hz but used 225.8 MB PSS on the same Android workload. Qt 
 1. **Prove the FFI path first.** Package the generated UniFFI 0.33 Kotlin/JNA bindings and native library in a minimal Nucleus native image. Open the host and attach a snapshot observer. Call `refreshLibrary(FfiUniverse.MUSIC)` and wait with a timeout for a Library notification with the returned snapshot version. Detach the observer and dispose the host. A JVM-only run does not exercise native-image reachability or library loading.
 2. **Configure desktop packaging.** Use Java 25, explicit Compose UI, Foundation and Material 3 dependencies, Nucleus Tao and its GraalVM reachability support. Select Community Edition, size optimization (`-Os`) and `maxHeapSize = "128m"`. The prototype used a 32 MB Skiko GPU cache. Leave the Serial GC young generation at its default: forcing `-Xmn12m` increased measured jank from 0.1% to 0.7%.
 3. **Measure the first real slice.** Build Shell & Player with Android Media3 and desktop libmpv. Aim for a 3–20 MB live Kotlin heap, near-zero idle CPU and roughly 1 ms frame work at 120 Hz. Consume scoped snapshots, defer animated reads to draw, key lazy lists by stable IDs and supply content types. Stop animation clocks while paused or idle.
-4. **Package per OS.** Use the JVM for development and build native release packages on their target runners (DMG, NSIS, Deb). Include dynamic LGPL libraries with notices and corresponding source. A JDK AOT desktop bundle is the fallback if a future Compose version breaks native-image support.
+4. **Package per OS (M3).** Use the JVM for development and build native release packages on their target runners (DMG, NSIS, Deb). Include dynamic LGPL libraries with notices and corresponding source. A JDK AOT desktop bundle is the fallback if a future Compose version breaks native-image support.
 
 The [milestone plan](PLAN.md#6-milestones) tracks delivery. The [design guide](DESIGN.md) defines the visual acceptance criteria.
