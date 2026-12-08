@@ -9,6 +9,7 @@ use vehicoule_contract::{CandidatesInput, ResolveInput, Stream};
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken};
 
 use super::coordinator::{CoordinatorActor, PlaybackCommand};
+use super::preload::{PreResolveCompletion, PreResolvedSource};
 use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::gateway::ProviderGateway;
@@ -217,7 +218,7 @@ type ResolveGate = (watch::Sender<bool>, Arc<tokio::sync::Notify>);
 struct MockGateway {
     egress: EgressClient,
     stream_origin: String,
-    grant: GrantToken,
+    grant: Mutex<GrantToken>,
     resolve_calls: Mutex<Vec<String>>,
     candidate_calls: AtomicUsize,
     blocked_resolves: Mutex<HashMap<String, ResolveGate>>,
@@ -231,7 +232,7 @@ impl MockGateway {
         Self {
             egress: EgressClient::new(HostAllowlist::parse(&["example.com"]).unwrap()).unwrap(),
             stream_origin: "https://example.com".into(),
-            grant: GrantToken::new(),
+            grant: Mutex::new(GrantToken::new()),
             resolve_calls: Mutex::new(Vec::new()),
             candidate_calls: AtomicUsize::new(0),
             blocked_resolves: Mutex::new(HashMap::new()),
@@ -425,7 +426,7 @@ impl ProviderGateway for MockGateway {
     }
 
     fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
-        Some((self.egress.clone(), self.grant.clone()))
+        Some((self.egress.clone(), self.grant.lock().unwrap().clone()))
     }
 }
 
@@ -1329,7 +1330,11 @@ async fn invalidate_plugin_rejects_in_flight_load_and_stale_pre_resolve() {
     assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
 
     // Delivering a stale pre-resolve completion from before invalidation must be ignored.
-    actor.handle_pre_resolve_completion(stale_pre_gen, t2.id);
+    actor.handle_pre_resolve_completion(PreResolveCompletion {
+        generation: stale_pre_gen,
+        media_id: t2.id,
+        source: PreResolvedSource::Local,
+    });
     assert!(!hub.queue_snapshot().pre_resolved_next);
 }
 
@@ -3271,7 +3276,7 @@ async fn revoked_grant_on_active_remote_and_identity_mismatch_fail_without_retry
         wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
         assert_eq!(gateway.resolve_calls.lock().unwrap().len(), 1);
 
-        gateway.grant.retire();
+        gateway.grant.lock().unwrap().retire();
         backend.emit_ended();
         let err_snap = wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
         assert!(
@@ -3462,6 +3467,82 @@ async fn previous_before_confirmation_navigates_even_with_start_position_above_t
 }
 
 #[tokio::test]
+async fn previous_reloads_first_track_at_zero_before_retry_confirms() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "First Track", Some("vid-prev-first"));
+    let backend = Arc::new(FakeBackend::new());
+    let mut load_count_rx = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+
+    coord.set_queue(vec![track], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    backend.emit_playhead(45_000);
+    backend.set_auto_confirm_loads(false);
+    backend.emit_error("transient stream drop");
+    wait_watch(&mut load_count_rx, |&n| n == 2).await;
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 45_000);
+    assert!(!backend.playhead_watch().borrow().confirmed);
+
+    coord.previous().await.unwrap();
+    wait_watch(&mut load_count_rx, |&n| n == 3).await;
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 0);
+    assert!(backend.seeks().is_empty());
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plugin_replacement_clears_pre_resolve_after_revoked_cache_entry_was_pruned() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let current = make_track(&store, "Current Track", Some("vid-current-live"));
+    let next = make_track(&store, "Next Track", Some("vid-next-revoked"));
+    let gateway = Arc::new(MockGateway::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let mut queue_rx = hub.subscribe_queue();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway.clone(),
+        Arc::new(FakeBackend::new()),
+        hub.clone(),
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::ZERO,
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord.set_queue(vec![current], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    let next_grant = GrantToken::new();
+    *gateway.grant.lock().unwrap() = next_grant.clone();
+    coord.enqueue_next(next).await.unwrap();
+    wait_watch(&mut queue_rx, |q| q.pre_resolved_next).await;
+
+    next_grant.retire();
+    let plugin_id = "org.vehicoule.ytm";
+    assert!(
+        !coord
+            .stream_cache()
+            .contains_valid(plugin_id, "vid-next-revoked", now_epoch_ms())
+    );
+    assert!(hub.queue_snapshot().pre_resolved_next);
+    coord
+        .invalidate_revoked_plugin(plugin_id.into())
+        .await
+        .unwrap();
+    assert!(!hub.queue_snapshot().pre_resolved_next);
+    assert_eq!(hub.player_snapshot().state, PlaybackState::Playing);
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() {
     let store = LibraryStore::open_in_memory().unwrap();
     let track = make_track(&store, "Replacement Track", Some("vid-live-repl"));
@@ -3490,9 +3571,8 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
     })
     .await;
 
-    // Seed an additional stale cache entry backed by a retired grant for the same plugin.
+    // Seed an additional cache entry, then retire its grant as on plugin replacement.
     let revoked_grant = GrantToken::new();
-    revoked_grant.retire();
     let now_ms = now_epoch_ms();
     coord.stream_cache().insert(
         "org.vehicoule.ytm".into(),
@@ -3508,8 +3588,14 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
             is_progressive: Some(true),
         }],
         now_ms,
-        revoked_grant,
+        revoked_grant.clone(),
     );
+    assert!(
+        coord
+            .stream_cache()
+            .contains_valid("org.vehicoule.ytm", "vid-stale-revoked", now_ms)
+    );
+    revoked_grant.retire();
 
     // Post-replacement cleanup must evict the revoked cache entry while preserving the
     // already-playing live grant and its valid cache entry.
@@ -3520,7 +3606,7 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
     assert!(
         !coord
             .stream_cache()
-            .contains_valid("org.vehicoule.ytm", "vid-stale-revoked", now_ms),
+            .invalidate_revoked_plugin("org.vehicoule.ytm"),
         "revoked cache entry must be evicted"
     );
     assert!(

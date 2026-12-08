@@ -45,6 +45,12 @@ struct ActiveDownloadGuard {
     download_id: String,
 }
 
+struct DownloadExecution {
+    grant: GrantToken,
+    cancel: CallCancel,
+    active_guard: Arc<ActiveDownloadGuard>,
+}
+
 impl Drop for ActiveDownloadGuard {
     fn drop(&mut self) {
         let mut map = self
@@ -235,18 +241,32 @@ impl DownloadManager {
             {
                 continue;
             }
-            let result = self.store.finish_download_removal(&path, || {
-                if let Some((final_path, part_path)) = validated {
-                    for file in [final_path, part_path] {
-                        if let Err(error) = std::fs::remove_file(file)
-                            && error.kind() != ErrorKind::NotFound
-                        {
-                            return Err(error.into());
+            let result = self.store.finish_download_removal(
+                &path,
+                |other| {
+                    validated.as_ref().is_some_and(|(final_path, _)| {
+                        Path::new(other).file_name() == final_path.file_name()
+                            && validated_paths_in_dir(
+                                &self.downloads_dir,
+                                &self.canonical_downloads_dir,
+                                other,
+                            )
+                            .is_some_and(|(other_final, _)| other_final == *final_path)
+                    })
+                },
+                || {
+                    if let Some((final_path, part_path)) = &validated {
+                        for file in [final_path, part_path] {
+                            if let Err(error) = std::fs::remove_file(file)
+                                && error.kind() != ErrorKind::NotFound
+                            {
+                                return Err(error.into());
+                            }
                         }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                },
+            );
             if let Err(error) = result {
                 eprintln!("Download removal will be retried: {error}");
             }
@@ -356,8 +376,12 @@ impl DownloadManager {
                 params.download_id
             )));
         };
-        let active_guard = Arc::new(active_guard);
-        let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
+        let execution = DownloadExecution {
+            grant,
+            cancel,
+            active_guard: Arc::new(active_guard),
+        };
+        let mut cancel_on_drop = CancelOnDrop::new(execution.cancel.clone());
 
         let store = self.store.clone();
         let downloads_dir = self.downloads_dir.clone();
@@ -365,7 +389,7 @@ impl DownloadManager {
         let active = Arc::clone(&self.active);
         let check_params = params.clone();
         let check_final = final_path.clone();
-        let check_guard = Arc::clone(&active_guard);
+        let check_guard = Arc::clone(&execution.active_guard);
         let start_check = tokio::task::spawn_blocking(move || -> Result<StartCheck, CoreError> {
             let _guard = check_guard;
             let prior_record = store.get_download(&check_params.download_id)?;
@@ -423,9 +447,7 @@ impl DownloadManager {
                 prior_record.as_ref(),
                 (&final_path, &part_path),
                 egress,
-                grant,
-                cancel,
-                &active_guard,
+                &execution,
             )
             .await;
         if result.is_ok() {
@@ -434,16 +456,17 @@ impl DownloadManager {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn run_download(
         &self,
         params: &DownloadParams,
         prior_record: Option<&DownloadRecord>,
         (final_path, part_path): (&Path, &Path),
         egress: &EgressClient,
-        grant: GrantToken,
-        cancel: CallCancel,
-        active_guard: &Arc<ActiveDownloadGuard>,
+        DownloadExecution {
+            grant,
+            cancel,
+            active_guard,
+        }: &DownloadExecution,
     ) -> Result<DownloadRecord, CoreError> {
         let stat_part = part_path.to_path_buf();
         let stat_guard = Arc::clone(active_guard);
@@ -2722,7 +2745,7 @@ mod tests {
             })
             .unwrap();
 
-        let _guard = reserve_active(
+        let guard = reserve_active(
             &mgr.active,
             "dl-live",
             &media_active,
@@ -2745,6 +2768,20 @@ mod tests {
             active_final.exists(),
             "cross-ID recovery must detect canonical path collision and skip"
         );
+
+        // The pending path still uses the symlink spelling. Once the other download owns
+        // the canonical path, a sweep must discard the obsolete removal and keep the file.
+        let mut completed = store.get_download("dl-other-id").unwrap().unwrap();
+        completed.status = DownloadStatus::Completed;
+        store.upsert_download(&completed).unwrap();
+        drop(guard);
+        assert!(mgr.delete_media_item(&insert_dummy_track(&store)).unwrap());
+        assert_eq!(std::fs::read(&active_final).unwrap(), b"active-final");
+        assert!(store.pending_download_removals().unwrap().is_empty());
+
+        assert!(mgr.delete_media_item(&completed.media_id).unwrap());
+        assert!(!active_final.exists());
+        assert!(!active_part.exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

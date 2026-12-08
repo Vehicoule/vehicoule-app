@@ -8,7 +8,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use vehicoule_egress::{CallCancel, GrantToken};
 
-use super::preload::PreResolver;
+use super::preload::{PreResolveCompletion, PreResolver};
 use super::queue::{PlaybackQueue, RemoveOutcome};
 use super::resolver::{ResolveContext, ResolvedTarget, StreamUrlCache, resolve_item};
 use super::{
@@ -59,7 +59,6 @@ pub(super) enum PlaybackCommand {
     },
     InvalidateRevokedPlugin {
         plugin_id: String,
-        evicted_cache: bool,
         ack: oneshot::Sender<()>,
     },
     SetCurrentAccent {
@@ -266,14 +265,10 @@ impl PlaybackCoordinator {
     /// revoked grant, preserving streams and in-flight loads created by a newly committed
     /// replacement activation.
     pub async fn invalidate_revoked_plugin(&self, plugin_id: String) -> Result<(), CoreError> {
-        let evicted_cache = self.stream_cache.invalidate_revoked_plugin(&plugin_id);
+        self.stream_cache.invalidate_revoked_plugin(&plugin_id);
         let (ack, ack_rx) = oneshot::channel();
-        self.send(PlaybackCommand::InvalidateRevokedPlugin {
-            plugin_id,
-            evicted_cache,
-            ack,
-        })
-        .await?;
+        self.send(PlaybackCommand::InvalidateRevokedPlugin { plugin_id, ack })
+            .await?;
         let _ = ack_rx.await;
         Ok(())
     }
@@ -403,7 +398,7 @@ impl CoordinatorActor {
 
     async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
         let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
-        let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<(u64, MediaId)>(8);
+        let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<PreResolveCompletion>(8);
 
         let persist_enabled = !self.config.progress_persist_interval.is_zero();
         let mut progress_tick = tokio::time::interval(
@@ -436,8 +431,8 @@ impl CoordinatorActor {
                         Err(broadcast::error::RecvError::Closed) => break None,
                     }
                 }
-                Some((pre_gen, resolved_media_id)) = pre_done_rx.recv() => {
-                    self.handle_pre_resolve_completion(pre_gen, resolved_media_id);
+                Some(completion) = pre_done_rx.recv() => {
+                    self.handle_pre_resolve_completion(completion);
                 }
                 _ = progress_tick.tick(), if persist_enabled && self.state == PlaybackState::Playing => {
                     self.flush_periodic_progress();
@@ -472,11 +467,7 @@ impl CoordinatorActor {
         }
     }
 
-    pub(super) fn handle_pre_resolve_completion(
-        &mut self,
-        pre_gen: u64,
-        resolved_media_id: MediaId,
-    ) {
+    pub(super) fn handle_pre_resolve_completion(&mut self, completion: PreResolveCompletion) {
         if self.state != PlaybackState::Playing {
             return;
         }
@@ -485,10 +476,7 @@ impl CoordinatorActor {
             .next_index()
             .and_then(|i| self.queue.get(i))
             .map(|m| &m.id);
-        if self
-            .preload
-            .mark_completed(pre_gen, expected_next, &resolved_media_id)
-        {
+        if self.preload.mark_completed(completion, expected_next) {
             self.publish_queue();
         }
     }
@@ -497,7 +485,7 @@ impl CoordinatorActor {
         &mut self,
         cmd: PlaybackCommand,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
-        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+        pre_done_tx: &mpsc::Sender<PreResolveCompletion>,
     ) {
         match cmd {
             PlaybackCommand::SetQueue { items, start_index } => {
@@ -702,26 +690,34 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Previous => {
-                let restart_current = self.loaded_track.as_ref().is_some_and(|track| {
+                let confirmed_position = self.loaded_track.as_ref().and_then(|track| {
                     let ph = self
                         .backend
                         .playhead_watch()
                         .borrow()
                         .for_load(Some(track.load_id));
-                    (track.confirmed || ph.confirmed) && ph.position_ms > 3_000
+                    (track.confirmed || ph.confirmed).then_some(ph.position_ms)
                 });
-                if !self.load_in_flight && restart_current {
+                if !self.load_in_flight && confirmed_position.is_some_and(|pos| pos > 3_000) {
                     // Restart current track without discarding pre-resolved next track.
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
                     return;
                 }
-                if let Some(prev_idx) = self.queue.prev_index() {
+                let previous_or_unconfirmed = self.queue.prev_index().or_else(|| {
+                    self.loaded_track.as_ref()?;
+                    if confirmed_position.is_none() {
+                        self.queue.current_index()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(index) = previous_or_unconfirmed {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
                     self.resume_position_on_error_ms = None;
-                    self.start_load_index(prev_idx, false, 0, load_done_tx);
-                } else if self.loaded_track.is_some() {
+                    self.start_load_index(index, false, 0, load_done_tx);
+                } else if confirmed_position.is_some() {
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
                 }
@@ -811,13 +807,8 @@ impl CoordinatorActor {
                 }
                 let _ = ack.send(());
             }
-            PlaybackCommand::InvalidateRevokedPlugin {
-                plugin_id,
-                evicted_cache,
-                ack,
-            } => {
-                let evicted_any =
-                    evicted_cache | self.stream_cache.invalidate_revoked_plugin(&plugin_id);
+            PlaybackCommand::InvalidateRevokedPlugin { plugin_id, ack } => {
+                self.stream_cache.invalidate_revoked_plugin(&plugin_id);
                 if self.active_remote.as_ref().is_some_and(|remote| {
                     remote.plugin_id == plugin_id && remote.grant.is_revoked()
                 }) {
@@ -830,7 +821,7 @@ impl CoordinatorActor {
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
-                } else if evicted_any {
+                } else if self.preload.has_revoked_resolution() {
                     self.preload.cancel();
                     self.publish_queue();
                 }
@@ -858,7 +849,7 @@ impl CoordinatorActor {
         &mut self,
         outcome: RemoveOutcome,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
-        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+        pre_done_tx: &mpsc::Sender<PreResolveCompletion>,
     ) {
         match outcome {
             RemoveOutcome::OutOfBounds => {}
@@ -995,7 +986,7 @@ impl CoordinatorActor {
         &mut self,
         event: BackendEvent,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
-        pre_done_tx: &mpsc::Sender<(u64, MediaId)>,
+        pre_done_tx: &mpsc::Sender<PreResolveCompletion>,
     ) {
         let Some(track_load_id) = self.loaded_track.as_ref().map(|track| track.load_id) else {
             return;
@@ -1171,7 +1162,7 @@ impl CoordinatorActor {
         }
     }
 
-    fn schedule_pre_resolve(&mut self, pre_done_tx: &mpsc::Sender<(u64, MediaId)>) {
+    fn schedule_pre_resolve(&mut self, pre_done_tx: &mpsc::Sender<PreResolveCompletion>) {
         self.preload.cancel();
         let Some(next_idx) = self.queue.next_index() else {
             return;

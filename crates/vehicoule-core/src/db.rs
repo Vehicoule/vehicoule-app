@@ -296,6 +296,7 @@ impl LibraryStore {
     pub(crate) fn finish_download_removal(
         &self,
         local_path: &str,
+        is_alias: impl Fn(&str) -> bool,
         remove_files: impl FnOnce() -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let mut conn = self.lock();
@@ -306,7 +307,19 @@ impl LibraryStore {
             params![local_path],
         )?;
         if pending != 0 {
-            remove_files()?;
+            // Path aliases must be checked while the transaction also excludes new owners.
+            let mut statement = tx.prepare("SELECT local_path FROM downloads")?;
+            let mut paths = statement.query([])?;
+            let mut owned_by_alias = false;
+            while let Some(row) = paths.next()? {
+                if is_alias(&row.get::<_, String>(0)?) {
+                    owned_by_alias = true;
+                    break;
+                }
+            }
+            if !owned_by_alias {
+                remove_files()?;
+            }
         }
         tx.commit()?;
         Ok(())
