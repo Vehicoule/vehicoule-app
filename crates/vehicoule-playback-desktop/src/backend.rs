@@ -16,7 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{broadcast, watch};
 use vehicoule_core::{
-    BackendEvent, CoreError, PlaybackBackend, PlaybackSource, PlaybackState, PlayheadSnapshot,
+    AudioVerifier, BackendEvent, CoreError, FingerprintConfig, PlaybackBackend, PlaybackSource,
+    PlaybackState, PlayheadSnapshot, build_acoustic_audio_verifier,
 };
 
 use crate::ffi::{
@@ -168,6 +169,17 @@ pub struct MpvPlaybackBackend {
 }
 
 impl MpvPlaybackBackend {
+    /// Opens the hardened player and shares its libmpv API with the acoustic verifier.
+    pub fn with_audio_verifier(
+        runtime: tokio::runtime::Handle,
+        config: MpvConfig,
+    ) -> Result<(Self, AudioVerifier), CoreError> {
+        let backend = Self::new(runtime.clone(), config)?;
+        let decoder = Arc::new(crate::MpvAudioDecoder::from_api(backend.api(), runtime));
+        let verifier = build_acoustic_audio_verifier(decoder, FingerprintConfig::default());
+        Ok((backend, verifier))
+    }
+
     /// Initializes a hardened LGPL `libmpv 0.42` instance bound to `tokio_handle`.
     pub fn new(tokio_handle: tokio::runtime::Handle, config: MpvConfig) -> Result<Self, CoreError> {
         let api = MpvApi::load()?;

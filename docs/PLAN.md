@@ -33,7 +33,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `plugin-gateway` | Connects the core provider interface to the active plugin runtime | core, plugins-host, egress | — |
 | `playback-desktop` | libmpv stream callbacks, transport events and verification audio decoding | core, egress | — |
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
-| `ffi` | UniFFI host API, scoped observations, platform callbacks and stream handles | core, plugins-host, plugin-gateway, egress | — |
+| `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
 `apps/android` contains the current Compose bootstrap activity and Media3 shell. Shared Compose screens will render immutable Rust state and dispatch user intents. Platform shells own OS integration. The [UI decision record](UI-DECISION.md) describes the desktop packaging target.
 

@@ -6,17 +6,21 @@
 mod bridge;
 mod types;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use time::OffsetDateTime;
+use tokio::sync::watch;
 use uuid::Uuid;
 use vehicoule_core::{
     ArtworkCache, CatalogService, Collection, CoordinatorConfig, CoreError, DownloadManager,
-    DownloadParams, LibraryStore, MediaId, MediaItem, PlaybackCoordinator, SnapshotHub,
+    DownloadParams, LibraryStore, MediaId, MediaItem, PlaybackBackend, PlaybackCoordinator,
+    PlayheadSnapshot, SnapshotHub,
 };
 use vehicoule_egress::{CallCancel, EgressError, EgressRangeStream, GrantToken, ResourceIdentity};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use vehicoule_playback_desktop::{MpvConfig, MpvPlaybackBackend};
 use vehicoule_plugins_host::{Limits, PluginRuntime};
 
 pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
@@ -160,24 +164,40 @@ pub struct VehicouleHost {
     active_search: Mutex<Option<CallCancel>>,
     snapshots: SnapshotHub,
     observer_relay: SnapshotObserverRelay,
-    backend: Arc<FfiPlaybackBackend>,
+    platform_player: Option<Arc<FfiPlaybackBackend>>,
     coordinator: PlaybackCoordinator,
+    playhead_rx: watch::Receiver<PlayheadSnapshot>,
     artwork: ArtworkCache,
     downloads: DownloadManager,
     ephemeral_root: Option<PathBuf>,
-    // Declared last so `observer_relay`, `backend`, `coordinator`, and `gateway` always drop
+    // Declared last so the observer, playback backend, coordinator, and gateway drop
     // and join dispatcher threads before the Tokio runtime shuts down.
     tokio: tokio::runtime::Runtime,
 }
 
+struct HostStorage {
+    store: LibraryStore,
+    artwork_dir: PathBuf,
+    downloads_dir: PathBuf,
+    trust_dir: Option<PathBuf>,
+    ephemeral_root: Option<PathBuf>,
+}
+
+enum HostPlayer {
+    PlatformBridge,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    Desktop(MpvConfig),
+}
+
 impl VehicouleHost {
-    fn build(
-        store: LibraryStore,
-        artwork_dir: &Path,
-        downloads_dir: &Path,
-        trust_dir: Option<PathBuf>,
-        ephemeral_root: Option<PathBuf>,
-    ) -> Result<Arc<Self>, FfiError> {
+    fn build(storage: HostStorage, player: HostPlayer) -> Result<Arc<Self>, FfiError> {
+        let HostStorage {
+            store,
+            artwork_dir,
+            downloads_dir,
+            trust_dir,
+            ephemeral_root,
+        } = storage;
         let tokio = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("vehicoule-rt")
@@ -194,12 +214,25 @@ impl VehicouleHost {
         let catalog = CatalogService::new(store.clone(), gateway.clone());
         let snapshots = SnapshotHub::new();
         let observer_relay = SnapshotObserverRelay::new();
-        let backend = Arc::new(FfiPlaybackBackend::new());
+        let (backend, platform_player, audio_verifier): (Arc<dyn PlaybackBackend>, _, _) =
+            match player {
+                HostPlayer::PlatformBridge => {
+                    let bridge = Arc::new(FfiPlaybackBackend::new());
+                    (bridge.clone(), Some(bridge), None)
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                HostPlayer::Desktop(config) => {
+                    let (backend, verifier) =
+                        MpvPlaybackBackend::with_audio_verifier(tokio.handle().clone(), config)?;
+                    (Arc::new(backend), None, Some(verifier))
+                }
+            };
         let artwork = ArtworkCache::new(artwork_dir, DEFAULT_ARTWORK_CACHE_BYTES)?;
-        let downloads = DownloadManager::new(store.clone(), downloads_dir)?;
+        let downloads = DownloadManager::new(store.clone(), &downloads_dir)?;
 
         let coord_config = CoordinatorConfig {
-            allowed_local_roots: vec![downloads_dir.to_path_buf()],
+            allowed_local_roots: vec![downloads_dir],
+            audio_verifier,
             ..CoordinatorConfig::default()
         };
         let coordinator = {
@@ -207,11 +240,12 @@ impl VehicouleHost {
             PlaybackCoordinator::spawn(
                 store.clone(),
                 gateway.clone(),
-                backend.clone(),
+                backend,
                 snapshots.clone(),
                 coord_config,
             )
         };
+        let playhead_rx = coordinator.playhead_watch();
 
         Ok(Arc::new(Self {
             plugins,
@@ -222,13 +256,42 @@ impl VehicouleHost {
             active_search: Mutex::new(None),
             snapshots,
             observer_relay,
-            backend,
+            platform_player,
             coordinator,
+            playhead_rx,
             artwork,
             downloads,
             ephemeral_root,
             tokio,
         }))
+    }
+
+    fn open_persistent(
+        data: PathBuf,
+        cache: PathBuf,
+        player: HostPlayer,
+    ) -> Result<Arc<Self>, FfiError> {
+        std::fs::create_dir_all(&data).map_err(|e| FfiError::Init {
+            detail: format!("failed to create data_dir: {e}"),
+        })?;
+        std::fs::create_dir_all(&cache).map_err(|e| FfiError::Init {
+            detail: format!("failed to create cache_dir: {e}"),
+        })?;
+        let library_name = match player {
+            HostPlayer::PlatformBridge => "library.sqlite",
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            HostPlayer::Desktop(_) => "library.db",
+        };
+        Self::build(
+            HostStorage {
+                store: LibraryStore::open(data.join(library_name))?,
+                artwork_dir: cache.join("artwork"),
+                downloads_dir: data.join("downloads"),
+                trust_dir: Some(data.join("trust")),
+                ephemeral_root: None,
+            },
+            player,
+        )
     }
 
     fn activate_signed_plugin(
@@ -281,14 +344,18 @@ impl VehicouleHost {
     }
 
     fn invalidate_plugin_state(&self, plugin_id: &str) {
-        self.backend.invalidate_plugin_streams(plugin_id);
+        if let Some(player) = &self.platform_player {
+            player.invalidate_plugin_streams(plugin_id);
+        }
         let _ = self
             .tokio
             .block_on(self.coordinator.invalidate_plugin(plugin_id.to_string()));
     }
 
     fn invalidate_revoked_plugin_state(&self, plugin_id: &str) {
-        self.backend.invalidate_revoked_plugin_streams(plugin_id);
+        if let Some(player) = &self.platform_player {
+            player.invalidate_revoked_plugin_streams(plugin_id);
+        }
         let _ = self.tokio.block_on(
             self.coordinator
                 .invalidate_revoked_plugin(plugin_id.to_string()),
@@ -309,6 +376,20 @@ impl Drop for VehicouleHost {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[uniffi::export]
+impl VehicouleHost {
+    /// Opens the existing Desktop library and initializes the hardened libmpv backend.
+    #[uniffi::constructor]
+    pub fn open_desktop(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FfiError> {
+        Self::open_persistent(
+            data_dir.into(),
+            cache_dir.into(),
+            HostPlayer::Desktop(MpvConfig::default()),
+        )
+    }
+}
+
 #[uniffi::export]
 impl VehicouleHost {
     /// Initializes an ephemeral Rust host runtime (in-memory SQLite + temp cache/downloads).
@@ -316,28 +397,27 @@ impl VehicouleHost {
     pub fn new() -> Result<Arc<Self>, FfiError> {
         let store = LibraryStore::open_in_memory()?;
         let root = std::env::temp_dir().join(format!("vehicoule-host-{}", Uuid::new_v4()));
-        let artwork_dir = root.join("artwork");
-        let downloads_dir = root.join("downloads");
-        Self::build(store, &artwork_dir, &downloads_dir, None, Some(root))
+        Self::build(
+            HostStorage {
+                store,
+                artwork_dir: root.join("artwork"),
+                downloads_dir: root.join("downloads"),
+                trust_dir: None,
+                ephemeral_root: Some(root),
+            },
+            HostPlayer::PlatformBridge,
+        )
     }
 
     /// Initializes a persistent Rust host runtime rooted at `data_dir` (SQLite + downloads +
     /// crash-safe `TrustState`) and `cache_dir` (64 MiB LRU artwork cache).
     #[uniffi::constructor]
     pub fn open(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FfiError> {
-        let data = PathBuf::from(&data_dir);
-        let cache = PathBuf::from(&cache_dir);
-        std::fs::create_dir_all(&data).map_err(|e| FfiError::Init {
-            detail: format!("failed to create data_dir: {e}"),
-        })?;
-        std::fs::create_dir_all(&cache).map_err(|e| FfiError::Init {
-            detail: format!("failed to create cache_dir: {e}"),
-        })?;
-        let store = LibraryStore::open(data.join("library.sqlite"))?;
-        let artwork_dir = cache.join("artwork");
-        let downloads_dir = data.join("downloads");
-        let trust_dir = data.join("trust");
-        Self::build(store, &artwork_dir, &downloads_dir, Some(trust_dir), None)
+        Self::open_persistent(
+            data_dir.into(),
+            cache_dir.into(),
+            HostPlayer::PlatformBridge,
+        )
     }
 
     /// Returns the crate version of the native host library.
@@ -424,7 +504,10 @@ impl VehicouleHost {
         expected_identity: Option<StreamIdentity>,
         timeout_ms: u64,
     ) -> Result<Arc<EgressStreamHandle>, FfiError> {
-        let (reg, cancel) = self.backend.resolve_stream_token(&stream_token)?;
+        let player = self.platform_player.as_ref().ok_or_else(|| FfiError::NotFound {
+            detail: format!("unknown stream token: {stream_token}"),
+        })?;
+        let (reg, cancel) = player.resolve_stream_token(&stream_token)?;
         let expected_res = expected_identity.as_ref().map(ResourceIdentity::from);
         let stream = match self.tokio.block_on(reg.egress.open_range(
             &reg.url,
@@ -797,8 +880,7 @@ impl VehicouleHost {
     }
 
     pub fn playhead_snapshot(&self) -> FfiPlayheadSnapshot {
-        self.backend
-            .current_playhead()
+        (*self.playhead_rx.borrow())
             .for_load(self.snapshots.player_load_id())
             .into()
     }
@@ -808,26 +890,39 @@ impl VehicouleHost {
     // -------------------------------------------------------------------------
 
     pub fn attach_player_bridge(&self, bridge: Box<dyn PlatformPlayerBridge>) {
-        self.backend.attach_bridge(bridge);
+        if let Some(player) = &self.platform_player {
+            player.attach_bridge(bridge);
+        }
     }
 
     pub fn detach_player_bridge(&self) {
-        self.backend.detach_bridge();
+        if let Some(player) = &self.platform_player {
+            player.detach_bridge();
+        }
     }
 
     pub fn report_playback_loaded(&self, load_id: u64) {
-        self.backend.emit_loaded(load_id);
+        if let Some(player) = &self.platform_player {
+            player.emit_loaded(load_id);
+        }
     }
 
     pub fn report_playback_state(&self, load_id: u64, state: FfiPlaybackState) {
-        self.backend.emit_state(load_id, state.into());
+        if let Some(player) = &self.platform_player {
+            player.emit_state(load_id, state.into());
+        }
     }
 
     pub fn report_playback_ended(&self, load_id: u64) {
-        self.backend.emit_ended(load_id);
+        if let Some(player) = &self.platform_player {
+            player.emit_ended(load_id);
+        }
     }
 
     pub fn report_playback_error(&self, load_id: u64, error: FfiError) {
+        let Some(player) = &self.platform_player else {
+            return;
+        };
         let core_err = match error {
             FfiError::Revoked => CoreError::Revoked,
             FfiError::NotFound { detail } => CoreError::NotFound(detail),
@@ -850,11 +945,13 @@ impl VehicouleHost {
             }
             other => CoreError::Playback(other.to_string()),
         };
-        self.backend.emit_error(load_id, core_err);
+        player.emit_error(load_id, core_err);
     }
 
     pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
-        self.backend.update_playhead(playhead.into());
+        if let Some(player) = &self.platform_player {
+            player.update_playhead(playhead.into());
+        }
     }
 
     pub fn playback_set_queue(
@@ -1079,7 +1176,7 @@ fn checked_index(idx: u64) -> Result<usize, FfiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc;
 
     use super::*;
@@ -1239,6 +1336,94 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn desktop_host_reopens_its_library_and_plays_local_audio_with_libmpv() {
+        let root = TempDirGuard::new("vehicoule-ffi-desktop");
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        let downloads = data.join("downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let wav_path = downloads.join("track.wav");
+        let pcm_bytes = 8_000u32 * 2 * 10;
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
+        // PCM, mono, 8 kHz, 16 bits per sample.
+        wav.extend_from_slice(
+            b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data",
+        );
+        wav.extend_from_slice(&pcm_bytes.to_le_bytes());
+        wav.resize(wav.len() + pcm_bytes as usize, 0);
+        std::fs::write(&wav_path, wav).unwrap();
+
+        let playlist = FfiCollection {
+            id: "desktop-playlist".into(),
+            universe: FfiUniverse::Music,
+            kind: FfiCollectionKind::Playlist,
+            title: "Desktop playlist".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 2_000,
+            updated_at_ms: 2_000,
+        };
+        let mut track = sample_ffi_item("desktop-track", "Local track");
+        track.duration_ms = Some(10_000);
+        {
+            let store = LibraryStore::open(data.join("library.db")).unwrap();
+            let canonical = std::fs::canonicalize(&wav_path).unwrap();
+            let track = store
+                .ingest_local_file_item(canonical.to_str().unwrap(), track.clone().into())
+                .unwrap();
+            store.set_liked(&track.id, true, 2_000).unwrap();
+            store.upsert_collection(&playlist.clone().into()).unwrap();
+            store
+                .add_to_collection(&playlist.id, &track.id, 2_000)
+                .unwrap();
+        }
+
+        let host = match VehicouleHost::open_persistent(
+            data.clone(),
+            cache,
+            HostPlayer::Desktop(MpvConfig { audio_null: true }),
+        ) {
+            Ok(host) => host,
+            Err(FfiError::Playback { detail })
+                if detail.starts_with("failed to load libmpv:")
+                    && std::env::var_os("LIBMPV_LGPL_DIR").is_none()
+                    && !matches!(
+                        std::env::var("VEHICOULE_REQUIRE_LIVE_LIBMPV").as_deref(),
+                        Ok("1" | "true" | "TRUE")
+                    ) =>
+            {
+                return;
+            }
+            Err(error) => panic!("open desktop host: {error}"),
+        };
+        assert!(!data.join("library.sqlite").exists());
+        assert!(host.platform_player.is_none());
+        let library = host.refresh_library(FfiUniverse::Music).unwrap();
+        let [liked] = library.liked_items.as_slice() else {
+            panic!("expected exactly one liked track");
+        };
+        assert_eq!(liked.id, track.id);
+        assert_eq!(library.collections, [playlist.clone()]);
+        assert_eq!(host.collection_items(playlist.id).unwrap(), [liked.clone()]);
+
+        let mut playhead = host.playhead_rx.clone();
+        host.playback_set_queue(vec![liked.clone()], 0).unwrap();
+        let load_id = host.tokio.block_on(async {
+            let sample = tokio::time::timeout(
+                Duration::from_secs(3),
+                playhead.wait_for(|sample| sample.load_id != 0 && sample.confirmed),
+            )
+            .await
+            .expect("libmpv confirmed the load")
+            .unwrap();
+            sample.load_id
+        });
+        assert_eq!(host.playhead_snapshot().load_id, load_id);
+    }
+
+    #[test]
     fn open_persists_trust_state_and_rejects_unknown_stream_token() {
         let root = TempDirGuard::new("vehicoule-ffi-trust");
         let data_dir = root.path().join("data");
@@ -1344,6 +1529,7 @@ mod tests {
         use vehicoule_core::{PlaybackBackend, PlaybackSource};
 
         let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let (tx, rx) = mpsc::channel();
 
         host.attach_player_bridge(Box::new(RecordingBridge {
@@ -1367,7 +1553,7 @@ mod tests {
         let lib_ver_before = host.library_snapshot().version;
         let queue_ver_before = host.queue_snapshot().version;
 
-        host.backend
+        backend
             .load(
                 1,
                 PlaybackSource::LocalFile {
@@ -1393,7 +1579,7 @@ mod tests {
             ..tick
         });
 
-        let ph = host.backend.current_playhead();
+        let ph = backend.current_playhead();
         assert_eq!(ph.position_ms, 42_000);
         assert!(ph.is_playing);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
@@ -1410,6 +1596,7 @@ mod tests {
         use vehicoule_core::{PlaybackBackend, PlaybackSource};
 
         let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let catalog = catalog_dir();
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
@@ -1478,7 +1665,7 @@ mod tests {
             .plugins
             .egress_and_grant_for("org.vehicoule.lrclib")
             .expect("active plugin egress");
-        host.backend
+        backend
             .load(
                 1,
                 PlaybackSource::RemoteStream {
@@ -1502,7 +1689,7 @@ mod tests {
             "prov-1",
             now_ms
         ));
-        assert!(host.backend.resolve_stream_token(&token).is_ok());
+        assert!(backend.resolve_stream_token(&token).is_ok());
 
         // Re-activating / replacing the plugin must evict its cached stream URLs and tokens.
         host.activate_signed_plugin(
@@ -1524,7 +1711,7 @@ mod tests {
         );
         assert!(
             matches!(
-                host.backend.resolve_stream_token(&token),
+                backend.resolve_stream_token(&token),
                 Err(FfiError::NotFound { .. })
             ),
             "registered stream token for replaced plugin must be invalidated"
@@ -1545,6 +1732,7 @@ mod tests {
         use vehicoule_egress::{EgressClient, HostAllowlist};
 
         let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let (token_tx, token_rx) = mpsc::channel();
         struct CaptureBridge(Mutex<mpsc::Sender<String>>);
         impl PlatformPlayerBridge for CaptureBridge {
@@ -1572,7 +1760,7 @@ mod tests {
 
         let mut tokens = Vec::new();
         for i in 1..=40u64 {
-            host.backend
+            backend
                 .load(
                     i,
                     PlaybackSource::RemoteStream {
@@ -1591,19 +1779,19 @@ mod tests {
             tokens.push(tok);
             // Touch token 0 right before the cap boundary so LRU keeps it alive!
             if i == 31 {
-                assert!(host.backend.resolve_stream_token(&tokens[0]).is_ok());
+                assert!(backend.resolve_stream_token(&tokens[0]).is_ok());
             }
         }
 
         // Token 0 was refreshed via resolve_stream_token, so it MUST still be live!
         assert!(
-            host.backend.resolve_stream_token(&tokens[0]).is_ok(),
+            backend.resolve_stream_token(&tokens[0]).is_ok(),
             "actively accessed token must survive bounded LRU eviction"
         );
         // The most recent 31 tokens (indices 9..40) must remain live — never wiped by map.clear().
         for (idx, tok) in tokens.iter().enumerate().skip(9) {
             assert!(
-                host.backend.resolve_stream_token(tok).is_ok(),
+                backend.resolve_stream_token(tok).is_ok(),
                 "recent token {idx} must remain registered"
             );
         }
@@ -1611,7 +1799,7 @@ mod tests {
         for (idx, tok) in tokens.iter().enumerate().take(9).skip(1) {
             assert!(
                 matches!(
-                    host.backend.resolve_stream_token(tok),
+                    backend.resolve_stream_token(tok),
                     Err(FfiError::NotFound { .. })
                 ),
                 "stale unaccessed token {idx} should have been evicted"
@@ -1860,12 +2048,12 @@ mod tests {
         use vehicoule_egress::{EgressClient, EgressError, GrantToken, HostAllowlist};
 
         let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let egress = EgressClient::new(HostAllowlist::parse(&["cdn.example"]).unwrap()).unwrap();
         let grant = GrantToken::new();
 
         // Loading with no platform bridge attached must fail before mutating playhead state.
-        let err = host
-            .backend
+        let err = backend
             .load(
                 77,
                 PlaybackSource::RemoteStream {
@@ -1881,12 +2069,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, CoreError::Playback(_)));
-        let ph = host.backend.current_playhead();
+        let ph = backend.current_playhead();
         assert_eq!(ph.load_id, 0);
         assert_eq!(ph.position_ms, 0);
 
         // `ResponseTooLarge` error must map to typed `EgressError::ResponseTooLarge` (non-retryable).
-        let mut events_rx = host.backend.subscribe_events();
+        let mut events_rx = backend.subscribe_events();
         host.report_playback_error(9, FfiError::ResponseTooLarge { limit: 4096 });
         let evt = events_rx.try_recv().expect("error event emitted");
         assert!(
@@ -1915,7 +2103,7 @@ mod tests {
             fn on_set_volume(&self, _: f32) {}
         }
         host.attach_player_bridge(Box::new(PanickingBridge));
-        host.backend.play().unwrap();
+        backend.play().unwrap();
         std::thread::sleep(Duration::from_millis(30));
 
         let (tx, rx) = mpsc::channel();
@@ -1933,7 +2121,7 @@ mod tests {
             fn on_set_volume(&self, _: f32) {}
         }
         host.attach_player_bridge(Box::new(HealthyBridge { tx: Mutex::new(tx) }));
-        host.backend.play().unwrap();
+        backend.play().unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("bridge dispatcher must remain alive after panic"),
@@ -1949,7 +2137,8 @@ mod tests {
         use vehicoule_core::{BackendEvent, PlaybackBackend, PlaybackSource};
         use vehicoule_egress::{EgressClient, GrantToken, HostAllowlist};
 
-        let host = Arc::new(VehicouleHost::new().expect("host init"));
+        let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let (token_tx, token_rx) = mpsc::channel();
         struct CaptureBridge(Mutex<mpsc::Sender<String>>);
         impl PlatformPlayerBridge for CaptureBridge {
@@ -1975,7 +2164,7 @@ mod tests {
         let egress =
             EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
         let retired = GrantToken::new();
-        host.backend
+        backend
             .load(
                 1,
                 PlaybackSource::RemoteStream {
@@ -1993,7 +2182,7 @@ mod tests {
         let revoked_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         retired.retire();
         assert!(matches!(
-            host.backend.resolve_stream_token(&revoked_token),
+            backend.resolve_stream_token(&revoked_token),
             Err(FfiError::Revoked)
         ));
         assert!(matches!(
@@ -2002,7 +2191,7 @@ mod tests {
         ));
 
         // 2. Typed non-retryable mappings in report_playback_error for NotFound and NotInstalled.
-        let mut events_rx = host.backend.subscribe_events();
+        let mut events_rx = backend.subscribe_events();
         host.report_playback_error(
             11,
             FfiError::NotFound {
@@ -2043,7 +2232,7 @@ mod tests {
                 (addr, accepted_rx, hold_tx)
             });
 
-            host.backend
+            backend
                 .load(
                     if trigger_load { 21 } else { 20 },
                     PlaybackSource::RemoteStream {
@@ -2071,7 +2260,7 @@ mod tests {
                 .unwrap();
 
             if trigger_load {
-                host.backend
+                backend
                     .load(
                         22,
                         PlaybackSource::RemoteStream {
@@ -2088,7 +2277,7 @@ mod tests {
                     .unwrap();
                 let _ = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             } else {
-                host.backend.stop().unwrap();
+                backend.stop().unwrap();
             }
 
             let open_err = open_thread.join().unwrap().err();
@@ -2205,6 +2394,7 @@ mod tests {
         use vehicoule_egress::{EgressClient, HostAllowlist};
 
         let host = VehicouleHost::new().expect("host init");
+        let backend = host.platform_player.as_ref().unwrap();
         let (token_tx, token_rx) = mpsc::channel();
         struct CaptureBridge(Mutex<mpsc::Sender<String>>);
         impl PlatformPlayerBridge for CaptureBridge {
@@ -2232,7 +2422,7 @@ mod tests {
         let old_grant = GrantToken::new();
         let new_grant = GrantToken::new();
 
-        host.backend
+        backend
             .load(
                 1,
                 PlaybackSource::RemoteStream {
@@ -2249,7 +2439,7 @@ mod tests {
             .unwrap();
         let old_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-        host.backend
+        backend
             .load(
                 2,
                 PlaybackSource::RemoteStream {
@@ -2267,18 +2457,18 @@ mod tests {
         let new_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         old_grant.retire();
-        host.backend
+        backend
             .invalidate_revoked_plugin_streams("org.vehicoule.lrclib");
 
         assert!(
             matches!(
-                host.backend.resolve_stream_token(&old_token),
+                backend.resolve_stream_token(&old_token),
                 Err(FfiError::NotFound { .. })
             ),
             "revoked stream token must be evicted"
         );
         assert!(
-            host.backend.resolve_stream_token(&new_token).is_ok(),
+            backend.resolve_stream_token(&new_token).is_ok(),
             "live replacement stream token must remain resolvable"
         );
 

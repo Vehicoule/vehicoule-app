@@ -1,7 +1,7 @@
 //! Pure-Rust desktop host library orchestrating `vehicoule-core`, `vehicoule-plugins-host`,
 //! `vehicoule-plugin-gateway`, and LGPL `vehicoule-playback-desktop` (`libmpv 0.42`).
 //!
-//! Consumed by native Desktop shells and the shared `nsh` content layer.
+//! Provides the original Rust desktop API alongside the shared UniFFI host.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -12,12 +12,11 @@ use tokio::sync::watch;
 use vehicoule_core::contract::{LyricsOutput, Manifest};
 use vehicoule_core::{
     AccentPalette, AccentSeed, ArtworkCache, CallCancel, CatalogService, CoordinatorConfig,
-    CoreError, DEFAULT_MAX_ARTWORK_BYTES, FingerprintConfig, HomeSnapshot, LibraryStore, MediaId,
-    MediaItem, MediaKind, PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot,
-    ProviderDescriptor, ProviderGateway, QueueSnapshot, RepeatMode, SnapshotHub, Universe,
-    build_acoustic_audio_verifier,
+    CoreError, DEFAULT_MAX_ARTWORK_BYTES, HomeSnapshot, LibraryStore, MediaId, MediaItem,
+    MediaKind, PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot, ProviderDescriptor,
+    ProviderGateway, QueueSnapshot, RepeatMode, SnapshotHub, Universe,
 };
-use vehicoule_playback_desktop::{MpvAudioDecoder, MpvConfig, MpvPlaybackBackend};
+use vehicoule_playback_desktop::{MpvConfig, MpvPlaybackBackend};
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
 use vehicoule_plugins_host::{HostError, Limits, PluginRuntime};
 
@@ -140,16 +139,10 @@ impl DesktopHost {
         #[cfg(not(test))]
         let audio_null = false;
 
-        let backend = Arc::new(MpvPlaybackBackend::new(
+        let (backend, audio_verifier) = MpvPlaybackBackend::with_audio_verifier(
             tokio.handle().clone(),
             MpvConfig { audio_null },
-        )?);
-        let audio_decoder = Arc::new(MpvAudioDecoder::from_api(
-            backend.api(),
-            tokio.handle().clone(),
-        ));
-        let audio_verifier =
-            build_acoustic_audio_verifier(audio_decoder, FingerprintConfig::default());
+        )?;
 
         let coord_cfg = CoordinatorConfig {
             allowed_local_roots: config.allowed_local_roots,
@@ -161,7 +154,7 @@ impl DesktopHost {
             PlaybackCoordinator::spawn(
                 store.clone(),
                 Arc::clone(&gateway),
-                backend,
+                Arc::new(backend),
                 snapshots.clone(),
                 coord_cfg,
             )

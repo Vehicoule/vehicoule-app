@@ -15,7 +15,7 @@ A Tokio watch channel must retain its latest value even with zero receivers. Use
 
 ## Desktop playback
 
-The Rust host loads LGPL libmpv 0.42 at runtime. The Nix shell sets `LIBMPV_LGPL_DIR`. Propagate initialization failures from `DesktopHost::open` so missing libraries or rejected options are visible. Both hosts use the shared plugin gateway. [Desktop host](../crates/vehicoule-desktop/src/lib.rs) · [Backend initialization](../crates/vehicoule-playback-desktop/src/backend.rs)
+The Rust host loads LGPL libmpv 0.42 at runtime. The Nix shell sets `LIBMPV_LGPL_DIR`. `VehicouleHost::open_desktop` opens the existing Desktop `library.db` and propagates libmpv initialization failures. Both Rust desktop entrypoints use the same libmpv and acoustic verification setup. [UniFFI host](../crates/vehicoule-ffi/src/lib.rs) · [Backend initialization](../crates/vehicoule-playback-desktop/src/backend.rs)
 
 Set `protocol_whitelist=vehicoule` through **both** `stream-lavf-o` and `demuxer-lavf-o`. libmpv 0.42 rejects it as a top-level option. Disable config, scripts, external references, unsafe playlists and automatic subtitle, audio or cover-art discovery. The stripped build can lack the optional `osc` and `ytdl` options. Keep mandatory restrictions fatal. [Stream callback](../crates/vehicoule-playback-desktop/src/stream_cb.rs)
 

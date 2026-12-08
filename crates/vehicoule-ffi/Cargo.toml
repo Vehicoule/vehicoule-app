@@ -28,3 +28,6 @@ vehicoule-core.workspace = true
 vehicoule-egress.workspace = true
 vehicoule-plugin-gateway.workspace = true
 vehicoule-plugins-host.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+vehicoule-playback-desktop.workspace = true
