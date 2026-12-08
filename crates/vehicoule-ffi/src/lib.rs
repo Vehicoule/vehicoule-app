@@ -152,7 +152,6 @@ impl Drop for EgressStreamHandle {
 /// `vehicoule-core` domain services, and delegated `vehicoule-plugins-host` trust persistence.
 #[derive(uniffi::Object)]
 pub struct VehicouleHost {
-    tokio: tokio::runtime::Runtime,
     plugins: Arc<PluginRuntime>,
     plugin_changes: Mutex<()>,
     gateway: Arc<PluginRuntimeGateway>,
@@ -166,6 +165,9 @@ pub struct VehicouleHost {
     artwork: ArtworkCache,
     downloads: DownloadManager,
     ephemeral_root: Option<PathBuf>,
+    // Declared last so `observer_relay`, `backend`, `coordinator`, and `gateway` always drop
+    // and join dispatcher threads before the Tokio runtime shuts down.
+    tokio: tokio::runtime::Runtime,
 }
 
 impl VehicouleHost {
@@ -212,7 +214,6 @@ impl VehicouleHost {
         };
 
         Ok(Arc::new(Self {
-            tokio,
             plugins,
             plugin_changes: Mutex::new(()),
             gateway,
@@ -226,6 +227,7 @@ impl VehicouleHost {
             artwork,
             downloads,
             ephemeral_root,
+            tokio,
         }))
     }
 
@@ -237,7 +239,10 @@ impl VehicouleHost {
         plugin_id: &str,
         wasm_bytes: &[u8],
     ) -> Result<PluginSummary, FfiError> {
-        let _operation = self.plugin_changes.lock().unwrap();
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let verified = self.plugins.verify_catalog(
             CATALOG_TRUST_ANCHOR.as_bytes(),
             keys_chain,
@@ -354,7 +359,10 @@ impl VehicouleHost {
     /// Deactivates a plugin, immediately retires its grant (aborting all active streams),
     /// invalidates its registered playback tokens, and evicts its cached stream URLs.
     pub fn deactivate_plugin(&self, plugin_id: String) {
-        let _operation = self.plugin_changes.lock().unwrap();
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.plugins.deactivate(&plugin_id);
         self.invalidate_plugin_state(&plugin_id);
     }
@@ -560,7 +568,12 @@ impl VehicouleHost {
         include_lyrics_search: bool,
     ) -> Result<FfiUnifiedSearchResults, FfiError> {
         let cancel = CallCancel::new();
-        if let Some(previous) = self.active_search.lock().unwrap().replace(cancel.clone()) {
+        if let Some(previous) = self
+            .active_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(cancel.clone())
+        {
             previous.cancel();
         }
         let res = self.tokio.block_on(self.catalog.search_unified(
@@ -574,7 +587,12 @@ impl VehicouleHost {
     }
 
     pub fn cancel_search(&self) {
-        if let Some(search) = self.active_search.lock().unwrap().take() {
+        if let Some(search) = self
+            .active_search
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
             search.cancel();
         }
     }
@@ -805,6 +823,9 @@ impl VehicouleHost {
             FfiError::PolicyDenied { detail } => EgressError::PolicyDenied(detail),
             FfiError::IdentityMismatch => EgressError::IdentityMismatch,
             FfiError::HttpStatus { status } => EgressError::HttpStatus(status),
+            FfiError::ResponseTooLarge { limit } => EgressError::ResponseTooLarge {
+                limit: limit.min(usize::MAX as u64) as usize,
+            },
             other => {
                 self.backend
                     .emit_error(load_id, CoreError::Playback(other.to_string()));
@@ -1665,5 +1686,235 @@ mod tests {
         assert!(seen.contains(&FfiSnapshotKind::Queue), "seen={seen:?}");
 
         host.detach_snapshot_observer();
+    }
+
+    #[test]
+    fn snapshot_observer_coalesces_bursts_and_survives_observer_panic() {
+        use std::sync::Condvar;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let host = VehicouleHost::new().expect("host init");
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let delivered = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        struct GatedObserver {
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+            delivered: Arc<Mutex<Vec<u64>>>,
+            first_seen: AtomicBool,
+        }
+        impl SnapshotObserver for GatedObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                if kind != FfiSnapshotKind::Player {
+                    return;
+                }
+                self.delivered.lock().unwrap().push(version);
+                if !self.first_seen.swap(true, Ordering::SeqCst) {
+                    let (lock, cv) = &*self.gate;
+                    let mut st = lock.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+            }
+        }
+
+        host.attach_snapshot_observer(Box::new(GatedObserver {
+            gate: Arc::clone(&gate),
+            delivered: Arc::clone(&delivered),
+            first_seen: AtomicBool::new(false),
+        }));
+
+        // Trigger the initial player update so the dispatcher blocks inside `on_snapshot_changed`.
+        host.snapshots
+            .publish_player(vehicoule_core::PlayerSnapshot {
+                volume: 0.1,
+                ..vehicoule_core::PlayerSnapshot::default()
+            });
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !st.0 {
+                let rem = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .max(Duration::from_millis(1));
+                let (guard, timeout) = cv.wait_timeout(st, rem).unwrap();
+                st = guard;
+                assert!(!timeout.timed_out(), "timed out waiting for first callback");
+            }
+        }
+
+        // Flood 50 rapid updates while the observer is blocked.
+        for i in 1..=50u32 {
+            host.snapshots
+                .publish_player(vehicoule_core::PlayerSnapshot {
+                    volume: (i as f32) / 50.0,
+                    ..vehicoule_core::PlayerSnapshot::default()
+                });
+        }
+        let latest_version = host.player_snapshot().version;
+
+        // Allow watcher task a brief moment to push updates into the coalescing mailbox, then release.
+        std::thread::sleep(Duration::from_millis(30));
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let cur = delivered.lock().unwrap().clone();
+            if cur.last().copied().is_some_and(|v| v >= latest_version) {
+                assert!(
+                    cur.len() <= 5,
+                    "expected burst of 50 updates to coalesce, got {} deliveries: {cur:?}",
+                    cur.len()
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for coalesced latest version >= {latest_version}, saw {cur:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A panicking observer callback must not kill the dispatcher thread.
+        struct PanickingObserver;
+        impl SnapshotObserver for PanickingObserver {
+            fn on_snapshot_changed(&self, _kind: FfiSnapshotKind, _version: u64) {
+                panic!("simulated foreign observer panic");
+            }
+        }
+        host.attach_snapshot_observer(Box::new(PanickingObserver));
+        host.snapshots
+            .publish_player(vehicoule_core::PlayerSnapshot {
+                volume: 0.77,
+                ..vehicoule_core::PlayerSnapshot::default()
+            });
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Attaching a healthy observer afterwards must still receive updates cleanly.
+        let (tx, rx) = mpsc::channel();
+        struct HealthyObserver {
+            tx: Mutex<mpsc::Sender<(FfiSnapshotKind, u64)>>,
+        }
+        impl SnapshotObserver for HealthyObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                let _ = self.tx.lock().unwrap().send((kind, version));
+            }
+        }
+        host.attach_snapshot_observer(Box::new(HealthyObserver { tx: Mutex::new(tx) }));
+        host.snapshots
+            .publish_player(vehicoule_core::PlayerSnapshot {
+                volume: 0.88,
+                ..vehicoule_core::PlayerSnapshot::default()
+            });
+        let expected_ver = host.player_snapshot().version;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rem = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_millis(1));
+            let (kind, ver) = rx
+                .recv_timeout(rem)
+                .expect("dispatcher thread must survive earlier observer panic");
+            if kind == FfiSnapshotKind::Player && ver >= expected_ver {
+                break;
+            }
+        }
+        host.detach_snapshot_observer();
+    }
+
+    #[test]
+    fn load_without_bridge_has_no_side_effects_and_bridge_dispatcher_survives_panic() {
+        use vehicoule_core::{BackendEvent, PlaybackBackend, PlaybackSource};
+        use vehicoule_egress::{EgressClient, EgressError, GrantToken, HostAllowlist};
+
+        let host = VehicouleHost::new().expect("host init");
+        let egress = EgressClient::new(HostAllowlist::parse(&["cdn.example"]).unwrap()).unwrap();
+        let grant = GrantToken::new();
+
+        // Loading with no platform bridge attached must fail before mutating playhead state.
+        let err = host
+            .backend
+            .load(
+                77,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: "https://cdn.example/no-bridge.opus".into(),
+                    egress,
+                    grant,
+                    mime: "audio/webm".into(),
+                    content_length: None,
+                },
+                false,
+                12_345,
+            )
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Playback(_)));
+        let ph = host.backend.current_playhead();
+        assert_eq!(ph.load_id, 0);
+        assert_eq!(ph.position_ms, 0);
+
+        // `ResponseTooLarge` error must map to typed `EgressError::ResponseTooLarge` (non-retryable).
+        let mut events_rx = host.backend.subscribe_events();
+        host.report_playback_error(9, FfiError::ResponseTooLarge { limit: 4096 });
+        let evt = events_rx.try_recv().expect("error event emitted");
+        assert!(
+            matches!(
+                evt,
+                BackendEvent::Error(
+                    9,
+                    CoreError::Egress(EgressError::ResponseTooLarge { limit: 4096 })
+                )
+            ),
+            "unexpected event: {evt:?}"
+        );
+
+        // A panicking PlatformPlayerBridge callback must not terminate the bridge dispatcher thread.
+        struct PanickingBridge;
+        impl PlatformPlayerBridge for PanickingBridge {
+            fn on_load(&self, _: u64, _: FfiPlaybackSource, _: bool, _: u64) {
+                panic!("simulated foreign bridge panic");
+            }
+            fn on_play(&self) {
+                panic!("simulated play panic");
+            }
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _: u64) {}
+            fn on_set_volume(&self, _: f32) {}
+        }
+        host.attach_player_bridge(Box::new(PanickingBridge));
+        host.backend.play().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (tx, rx) = mpsc::channel();
+        struct HealthyBridge {
+            tx: Mutex<mpsc::Sender<&'static str>>,
+        }
+        impl PlatformPlayerBridge for HealthyBridge {
+            fn on_load(&self, _: u64, _: FfiPlaybackSource, _: bool, _: u64) {}
+            fn on_play(&self) {
+                let _ = self.tx.lock().unwrap().send("play");
+            }
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _: u64) {}
+            fn on_set_volume(&self, _: f32) {}
+        }
+        host.attach_player_bridge(Box::new(HealthyBridge { tx: Mutex::new(tx) }));
+        host.backend.play().unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("bridge dispatcher must remain alive after panic"),
+            "play"
+        );
+        host.detach_player_bridge();
     }
 }

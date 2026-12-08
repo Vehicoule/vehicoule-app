@@ -78,6 +78,7 @@ pub(super) enum PersistOp {
 struct LoadedTrack {
     load_id: u64,
     confirmed: bool,
+    start_position_ms: u64,
     matched_ref: Option<(Box<ProviderRef>, vehicoule_egress::GrantToken)>,
     media_id: MediaId,
     duration_ms: Option<u64>,
@@ -580,7 +581,7 @@ impl CoordinatorActor {
                     };
                     self.start_load_index(idx, false, resume_pos, load_done_tx);
                 } else if let Err(err) = self.backend.play() {
-                    self.set_error(err);
+                    self.fail_loaded_with_error(err).await;
                 }
             }
             PlaybackCommand::Pause => {
@@ -588,15 +589,16 @@ impl CoordinatorActor {
                 // Save resume progress only; do not duplicate play_history rows on pause.
                 self.flush_current_progress(false, false).await;
                 if let Err(err) = self.backend.pause() {
-                    self.set_error(err);
+                    self.fail_loaded_with_error(err).await;
                 }
             }
             PlaybackCommand::TogglePlayPause => {
                 if self.load_in_flight
-                    || self
-                        .loaded_track
-                        .as_ref()
-                        .is_some_and(|track| !track.confirmed)
+                    || (self.state != PlaybackState::Error
+                        && self
+                            .loaded_track
+                            .as_ref()
+                            .is_some_and(|track| !track.confirmed))
                 {
                     self.wants_pause = !self.wants_pause;
                     if self
@@ -610,7 +612,7 @@ impl CoordinatorActor {
                             self.backend.play()
                         };
                         if let Err(error) = result {
-                            self.set_error(error);
+                            self.fail_loaded_with_error(error).await;
                         }
                     }
                     return;
@@ -619,7 +621,7 @@ impl CoordinatorActor {
                     self.wants_pause = true;
                     self.flush_current_progress(false, false).await;
                     if let Err(err) = self.backend.pause() {
-                        self.set_error(err);
+                        self.fail_loaded_with_error(err).await;
                     }
                 } else if (self.state == PlaybackState::Idle
                     || self.state == PlaybackState::Error
@@ -636,7 +638,7 @@ impl CoordinatorActor {
                 } else if self.queue.current_index().is_some() {
                     self.wants_pause = false;
                     if let Err(err) = self.backend.play() {
-                        self.set_error(err);
+                        self.fail_loaded_with_error(err).await;
                     }
                 } else if !self.queue.is_empty() {
                     self.wants_pause = false;
@@ -721,7 +723,7 @@ impl CoordinatorActor {
                     return;
                 }
                 if let Err(err) = self.backend.seek(position_ms) {
-                    self.set_error(err);
+                    self.fail_loaded_with_error(err).await;
                 } else {
                     self.flush_current_progress(false, false).await;
                 }
@@ -916,6 +918,7 @@ impl CoordinatorActor {
         self.loaded_track = Some(LoadedTrack {
             load_id: done.generation,
             confirmed: false,
+            start_position_ms: done.start_position_ms,
             matched_ref,
             media_id: done.media_id,
             duration_ms: done.duration_ms,
@@ -983,10 +986,12 @@ impl CoordinatorActor {
                 }
             }
             BackendEvent::Error(_, err) => {
-                let resume_pos = if playhead.load_id == track.load_id {
+                let resume_pos = if playhead.load_id == track.load_id
+                    && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
+                {
                     playhead.position_ms
                 } else {
-                    0
+                    track.start_position_ms
                 };
                 // Single automatic refresh retry if a cached stream URL expired or failed
                 // transiently (e.g. HTTP 403/410), preserving the reached playback position.
@@ -1002,6 +1007,7 @@ impl CoordinatorActor {
                     self.start_load_index(cur, true, resume_pos, load_done_tx);
                     return;
                 }
+                self.flush_current_progress(false, false).await;
                 self.resume_position_on_error_ms = (resume_pos > 0).then_some(resume_pos);
                 self.loaded_track = None;
                 self.active_remote = None;
@@ -1169,6 +1175,29 @@ impl CoordinatorActor {
         } else if self.persist_tx.try_send(update).is_ok() {
             self.last_persisted_position = Some((load_id, position_ms));
         }
+    }
+
+    fn current_error_resume_position_ms(&self) -> Option<u64> {
+        let track = self.loaded_track.as_ref()?;
+        let playhead = *self.backend.playhead_watch().borrow();
+        let pos = if playhead.load_id == track.load_id
+            && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
+        {
+            playhead.position_ms
+        } else {
+            track.start_position_ms
+        };
+        (pos > 0).then_some(pos)
+    }
+
+    async fn fail_loaded_with_error(&mut self, err: CoreError) {
+        self.flush_current_progress(false, false).await;
+        if let Some(pos) = self.current_error_resume_position_ms() {
+            self.resume_position_on_error_ms = Some(pos);
+        }
+        self.loaded_track = None;
+        self.active_remote = None;
+        self.set_error(err);
     }
 
     fn set_error(&mut self, err: CoreError) {

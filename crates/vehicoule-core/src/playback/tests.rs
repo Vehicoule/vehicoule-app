@@ -2702,3 +2702,469 @@ async fn ingest_catalog_track_with_preview_drives_end_to_end_acoustic_verificati
     );
     coord.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn coordinator_preserves_start_position_on_unconfirmed_zero_playhead_and_recovers_from_command_errors()
+ {
+    use std::sync::atomic::AtomicBool;
+
+    struct HardeningBackend {
+        events_tx: broadcast::Sender<BackendEvent>,
+        playhead_tx: watch::Sender<PlayheadSnapshot>,
+        loaded_start_positions_ms: Mutex<Vec<u64>>,
+        load_count_tx: watch::Sender<usize>,
+        next_load_unconfirmed_zero_error: AtomicBool,
+        next_load_hold_unconfirmed: AtomicBool,
+        fail_next_seek: AtomicBool,
+        fail_next_pause: AtomicBool,
+    }
+
+    impl HardeningBackend {
+        fn new() -> Self {
+            let (events_tx, _) = broadcast::channel(32);
+            let (playhead_tx, _) = watch::channel(PlayheadSnapshot::default());
+            let (load_count_tx, _) = watch::channel(0);
+            Self {
+                events_tx,
+                playhead_tx,
+                loaded_start_positions_ms: Mutex::new(Vec::new()),
+                load_count_tx,
+                next_load_unconfirmed_zero_error: AtomicBool::new(false),
+                next_load_hold_unconfirmed: AtomicBool::new(false),
+                fail_next_seek: AtomicBool::new(false),
+                fail_next_pause: AtomicBool::new(false),
+            }
+        }
+
+        fn emit_playhead(&self, position_ms: u64) {
+            self.playhead_tx.send_modify(|cur| {
+                cur.position_ms = position_ms;
+                cur.duration_ms = Some(180_000);
+                cur.is_playing = true;
+                cur.updated_at_ms = now_epoch_ms();
+            });
+        }
+
+        fn emit_error(&self, msg: &str) {
+            let _ = self.events_tx.send(BackendEvent::Error(
+                self.playhead_tx.borrow().load_id,
+                CoreError::Playback(msg.into()),
+            ));
+        }
+
+        fn emit_core_error(&self, err: CoreError) {
+            let _ = self
+                .events_tx
+                .send(BackendEvent::Error(self.playhead_tx.borrow().load_id, err));
+        }
+    }
+
+    impl PlaybackBackend for HardeningBackend {
+        fn load(
+            &self,
+            load_id: u64,
+            _source: PlaybackSource,
+            start_paused: bool,
+            start_position_ms: u64,
+        ) -> Result<(), CoreError> {
+            self.loaded_start_positions_ms
+                .lock()
+                .unwrap()
+                .push(start_position_ms);
+            self.load_count_tx.send_modify(|n| *n += 1);
+
+            if self
+                .next_load_unconfirmed_zero_error
+                .swap(false, Ordering::SeqCst)
+            {
+                // Simulate a backend whose playhead reports 0 before confirmation and then errors.
+                self.playhead_tx.send_replace(PlayheadSnapshot {
+                    load_id,
+                    position_ms: 0,
+                    confirmed: false,
+                    ..PlayheadSnapshot::default()
+                });
+                let _ = self.events_tx.send(BackendEvent::Error(
+                    load_id,
+                    CoreError::Playback("HTTP 410 before ready".into()),
+                ));
+                return Ok(());
+            }
+
+            if self
+                .next_load_hold_unconfirmed
+                .swap(false, Ordering::SeqCst)
+            {
+                self.playhead_tx.send_replace(PlayheadSnapshot {
+                    load_id,
+                    position_ms: 0,
+                    confirmed: false,
+                    ..PlayheadSnapshot::default()
+                });
+                return Ok(());
+            }
+
+            self.playhead_tx.send_replace(PlayheadSnapshot {
+                load_id,
+                position_ms: start_position_ms,
+                confirmed: true,
+                is_playing: !start_paused,
+                duration_ms: Some(180_000),
+                ..PlayheadSnapshot::default()
+            });
+            let _ = self.events_tx.send(BackendEvent::Loaded(load_id));
+            let state = if start_paused {
+                PlaybackState::Paused
+            } else {
+                PlaybackState::Playing
+            };
+            let _ = self
+                .events_tx
+                .send(BackendEvent::StateChanged(load_id, state));
+            Ok(())
+        }
+
+        fn play(&self) -> Result<(), CoreError> {
+            let _ = self.events_tx.send(BackendEvent::StateChanged(
+                self.playhead_tx.borrow().load_id,
+                PlaybackState::Playing,
+            ));
+            Ok(())
+        }
+
+        fn pause(&self) -> Result<(), CoreError> {
+            if self.fail_next_pause.swap(false, Ordering::SeqCst) {
+                return Err(CoreError::Playback("pause ipc failed".into()));
+            }
+            let _ = self.events_tx.send(BackendEvent::StateChanged(
+                self.playhead_tx.borrow().load_id,
+                PlaybackState::Paused,
+            ));
+            Ok(())
+        }
+
+        fn stop(&self) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
+            if self.fail_next_seek.swap(false, Ordering::SeqCst) {
+                return Err(CoreError::Playback("seek ipc failed".into()));
+            }
+            self.emit_playhead(position_ms);
+            Ok(())
+        }
+
+        fn set_volume(&self, _volume: f32) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn playhead_watch(&self) -> watch::Receiver<PlayheadSnapshot> {
+            self.playhead_tx.subscribe()
+        }
+    }
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "Hardening Song", Some("vid-hard"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(HardeningBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let mut loads_rx = backend.load_count_tx.subscribe();
+
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    // 1. Play to 42_000 ms, then trigger a transient error whose automatic retry fails BEFORE
+    // confirmation with an unconfirmed playhead at 0 ms.
+    coord.set_queue(vec![track.clone()], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    backend.emit_playhead(42_000);
+    backend
+        .next_load_unconfirmed_zero_error
+        .store(true, Ordering::SeqCst);
+    backend.emit_error("HTTP 403 expired");
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+
+    // Manual recovery via TogglePlayPause must STILL resume at 42_000 ms (from start_position_ms).
+    let loads_before = *loads_rx.borrow();
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 42_000, 42_000]
+    );
+
+    // 2. Synchronous seek() error must flush progress to SQLite, clear loaded_track, enter Error,
+    // and let TogglePlayPause recover cleanly at the reached 55_000 ms position.
+    backend.emit_playhead(55_000);
+    backend.fail_next_seek.store(true, Ordering::SeqCst);
+    coord.seek(70_000).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    coord.flush_persistence().await;
+    let prog = store.recent_progress(Universe::Music, 5).unwrap();
+    assert!(
+        prog.iter()
+            .any(|(m, p)| m.id == track.id && p.position_ms == 55_000),
+        "expected progress 55_000 flushed on sync backend error, got {prog:?}"
+    );
+
+    // 3. During recovery, hold load unconfirmed and fail pause() via TogglePlayPause: must enter
+    // Error while still preserving 55_000 ms, and next TogglePlayPause must recover cleanly!
+    backend
+        .next_load_hold_unconfirmed
+        .store(true, Ordering::SeqCst);
+    let loads_before = *loads_rx.borrow();
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    backend.fail_next_pause.store(true, Ordering::SeqCst);
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+
+    let loads_before = *loads_rx.borrow();
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 42_000, 42_000, 55_000, 55_000]
+    );
+
+    // 4. Confirmed seek to 0 followed by error must NOT revert to an earlier start_position_ms.
+    coord.seek(0).await.unwrap();
+    backend.emit_core_error(CoreError::Revoked);
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Error).await;
+    let loads_before = *loads_rx.borrow();
+    coord.play().await.unwrap();
+    wait_watch(&mut loads_rx, |&n| n > loads_before).await;
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 42_000, 42_000, 55_000, 55_000, 0]
+    );
+
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn resolver_sorts_unsorted_providers_deterministically_and_honors_pinned_playback_ref() {
+    struct UnsortedProvidersGateway {
+        egress: EgressClient,
+        grant: GrantToken,
+        candidate_calls: Mutex<Vec<String>>,
+        resolve_calls: Mutex<Vec<(String, String)>>,
+    }
+
+    impl ProviderGateway for UnsortedProvidersGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            // Deliberately unsorted (`zebra` before `alpha`) to verify resolver sorts by `plugin_id`.
+            vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.zebra".into(),
+                    name: "Zebra".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["candidates".into(), "resolve-stream".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.alpha".into(),
+                    name: "Alpha".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["candidates".into(), "resolve-stream".into()],
+                },
+            ]
+        }
+
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: SearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_home<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogHomeInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogAlbumInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogArtistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn candidates<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: CandidatesInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+            self.candidate_calls
+                .lock()
+                .unwrap()
+                .push(plugin_id.to_string());
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                Ok(CandidatesOutput {
+                    candidates: vec![TrackCandidate {
+                        provider_id: format!("{pid}-{}", input.title),
+                        title: input.title,
+                        artists: input.artists,
+                        album: input.album,
+                        duration_ms: input.duration_ms,
+                        isrc: input.isrc,
+                        artwork_url: None,
+                        edition_hints: EditionHints::default(),
+                    }],
+                })
+            })
+        }
+        fn resolve<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: ResolveInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+            self.resolve_calls
+                .lock()
+                .unwrap()
+                .push((plugin_id.to_string(), input.provider_id.clone()));
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                Ok(ResolveOutput {
+                    provider_id: input.provider_id.clone(),
+                    streams: vec![Stream {
+                        url: format!("https://example.com/{pid}/{}.opus", input.provider_id),
+                        mime: "audio/webm".into(),
+                        codec: Some("opus".into()),
+                        bitrate: Some(160_000),
+                        expires_at: Some((now_epoch_ms() / 1_000 + 3_600) as u64),
+                        content_length: Some(1_000_000),
+                        itag: None,
+                        is_progressive: Some(true),
+                    }],
+                    client_used: None,
+                })
+            })
+        }
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: LyricsSearchInput,
+            _: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+        fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+            Some((self.egress.clone(), self.grant.clone()))
+        }
+    }
+
+    let store = LibraryStore::open_in_memory().unwrap();
+    let t_unpinned = make_track(&store, "SortedMatch", None);
+    let t_pinned = make_track(&store, "PinnedZebra", None);
+    store
+        .set_playback_override(&t_pinned.id, "org.vehicoule.zebra", "zebra-pinned-id", 10)
+        .unwrap();
+
+    let gw = Arc::new(UnsortedProvidersGateway {
+        egress: EgressClient::new(HostAllowlist::parse(&["example.com"]).unwrap()).unwrap(),
+        grant: GrantToken::new(),
+        candidate_calls: Mutex::new(Vec::new()),
+        resolve_calls: Mutex::new(Vec::new()),
+    });
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gw.clone(),
+        backend,
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    // Unpinned item must try `org.vehicoule.alpha` first despite gateway returning `zebra` first.
+    coord
+        .set_queue(vec![t_unpinned, t_pinned], 0)
+        .await
+        .unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item
+                .as_ref()
+                .is_some_and(|i| i.title == "SortedMatch")
+    })
+    .await;
+    assert_eq!(
+        *gw.candidate_calls.lock().unwrap(),
+        vec!["org.vehicoule.alpha"]
+    );
+
+    // Pinned item on `zebra` resolves directly in Step 3 with zero `candidates` calls.
+    coord.next().await.unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item
+                .as_ref()
+                .is_some_and(|i| i.title == "PinnedZebra")
+    })
+    .await;
+    assert_eq!(
+        *gw.candidate_calls.lock().unwrap(),
+        vec!["org.vehicoule.alpha"]
+    );
+    assert_eq!(
+        gw.resolve_calls.lock().unwrap().last().cloned(),
+        Some(("org.vehicoule.zebra".into(), "zebra-pinned-id".into()))
+    );
+
+    coord.shutdown().await.unwrap();
+}

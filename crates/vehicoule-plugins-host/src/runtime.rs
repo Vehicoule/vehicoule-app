@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,7 +23,130 @@ use crate::preflight::{Limits, preflight};
 use crate::trust::{CommitCheck, TrustStateStore};
 
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_POOLED_INSTANCES: usize = 4;
+const MAX_CONCURRENT_INSTANCES: usize = 4;
+const MAX_POOLED_INSTANCES: usize = 2;
+const POOL_WAIT_POLL: Duration = Duration::from_millis(25);
+
+struct InstancePoolState {
+    idle: Vec<PluginInstance>,
+    in_use: usize,
+    retired: bool,
+}
+
+struct InstancePool {
+    state: Mutex<InstancePoolState>,
+    available: Condvar,
+}
+
+impl InstancePool {
+    fn with_warm(instance: PluginInstance) -> Self {
+        Self {
+            state: Mutex::new(InstancePoolState {
+                idle: vec![instance],
+                in_use: 0,
+                retired: false,
+            }),
+            available: Condvar::new(),
+        }
+    }
+
+    fn retire(&self) {
+        let drained = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.retired = true;
+            let drained = std::mem::take(&mut st.idle);
+            self.available.notify_all();
+            drained
+        };
+        drop(drained);
+    }
+
+    fn acquire(
+        &self,
+        grant: &GrantToken,
+        cancel: Option<&CallCancel>,
+        deadline: Instant,
+    ) -> Result<(CheckedOutPermit<'_>, Option<PluginInstance>), HostError> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if st.retired || grant.is_revoked() {
+                return Err(HostError::Revoked);
+            }
+            if cancel.is_some_and(CallCancel::is_cancelled) {
+                return Err(HostError::Cancelled);
+            }
+            if st.in_use < MAX_CONCURRENT_INSTANCES {
+                st.in_use += 1;
+                let pooled = st.idle.pop();
+                return Ok((
+                    CheckedOutPermit {
+                        pool: self,
+                        released: false,
+                    },
+                    pooled,
+                ));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(HostError::Timeout);
+            };
+            let wait = remaining.min(POOL_WAIT_POLL);
+            let (guard, _) = self
+                .available
+                .wait_timeout(st, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st = guard;
+        }
+    }
+}
+
+struct CheckedOutPermit<'a> {
+    pool: &'a InstancePool,
+    released: bool,
+}
+
+impl CheckedOutPermit<'_> {
+    fn release(mut self, warm_instance: Option<PluginInstance>) {
+        self.released = true;
+        let mut discarded = None;
+        {
+            let mut st = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.in_use = st.in_use.saturating_sub(1);
+            if let Some(instance) = warm_instance {
+                if !st.retired && st.idle.len() < MAX_POOLED_INSTANCES {
+                    st.idle.push(instance);
+                } else {
+                    discarded = Some(instance);
+                }
+            }
+            self.pool.available.notify_one();
+        }
+        drop(discarded);
+    }
+}
+
+impl Drop for CheckedOutPermit<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            let mut st = self
+                .pool
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.in_use = st.in_use.saturating_sub(1);
+            self.pool.available.notify_one();
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,8 +169,15 @@ struct PluginSlot {
     module: Module,
     egress: EgressClient,
     grant: GrantToken,
-    instances: Mutex<Vec<PluginInstance>>,
+    pool: InstancePool,
     limits: Limits,
+}
+
+impl PluginSlot {
+    fn retire(&self) {
+        self.grant.retire();
+        self.pool.retire();
+    }
 }
 
 /// Result of verifying a signed catalog and immediately enforcing any revocations or delistings
@@ -173,7 +303,7 @@ impl PluginRuntime {
             .collect();
         for id in &to_evict {
             if let Some(slot) = slots.remove(id) {
-                slot.grant.retire();
+                slot.retire();
             }
         }
         to_evict
@@ -204,7 +334,7 @@ impl PluginRuntime {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(prev) = slots.insert(slot_to_install.entry.id.clone(), slot_to_install)
                 {
-                    prev.grant.retire();
+                    prev.retire();
                 }
             },
         )?;
@@ -245,7 +375,7 @@ impl PluginRuntime {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(prev) = slots.insert(slot.entry.id.clone(), slot) {
-            prev.grant.retire();
+            prev.retire();
         }
         Ok(manifest)
     }
@@ -298,7 +428,7 @@ impl PluginRuntime {
             module,
             egress,
             grant: GrantToken::new(),
-            instances: Mutex::new(vec![instance]),
+            pool: InstancePool::with_warm(instance),
             limits: self.limits,
         });
         Ok((manifest, slot))
@@ -306,8 +436,13 @@ impl PluginRuntime {
 
     /// Retires and removes a plugin slot, immediately cancelling all in-flight HTTP calls & streams.
     pub fn deactivate(&self, plugin_id: &str) {
-        if let Some(slot) = self.slots.lock().unwrap().remove(plugin_id) {
-            slot.grant.retire();
+        if let Some(slot) = self
+            .slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(plugin_id)
+        {
+            slot.retire();
         }
     }
 
@@ -315,7 +450,7 @@ impl PluginRuntime {
     pub fn grant_for(&self, plugin_id: &str) -> Option<GrantToken> {
         self.slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(plugin_id)
             .map(|s| s.grant.clone())
     }
@@ -324,7 +459,7 @@ impl PluginRuntime {
     pub fn egress_for(&self, plugin_id: &str) -> Option<EgressClient> {
         self.slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(plugin_id)
             .map(|s| s.egress.clone())
     }
@@ -334,7 +469,7 @@ impl PluginRuntime {
     pub fn egress_and_grant_for(&self, plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
         self.slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(plugin_id)
             .map(|s| (s.egress.clone(), s.grant.clone()))
     }
@@ -351,17 +486,24 @@ impl PluginRuntime {
         let slot = self
             .slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| HostError::NotInstalled(plugin_id.to_string()))?;
         let transport: Arc<dyn HttpTransport> = Arc::new(EgressTransport::new(
             slot.egress.clone(),
             slot.grant.clone(),
-            cancel,
+            cancel.clone(),
             tokio_handle,
         ));
-        self.invoke_with_transport(&slot, method, params, DEFAULT_CALL_TIMEOUT, transport)
+        self.invoke_with_transport(
+            &slot,
+            method,
+            params,
+            DEFAULT_CALL_TIMEOUT,
+            Some(&cancel),
+            transport,
+        )
     }
 
     /// Invokes a contract method with a caller-supplied `HttpTransport` (e.g. recorded fixtures).
@@ -375,11 +517,11 @@ impl PluginRuntime {
         let slot = self
             .slots
             .lock()
-            .unwrap()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(plugin_id)
             .cloned()
             .ok_or_else(|| HostError::NotInstalled(plugin_id.to_string()))?;
-        self.invoke_with_transport(&slot, method, params, DEFAULT_CALL_TIMEOUT, transport)
+        self.invoke_with_transport(&slot, method, params, DEFAULT_CALL_TIMEOUT, None, transport)
     }
 
     fn invoke_with_transport<P: Serialize, R: DeserializeOwned>(
@@ -388,47 +530,35 @@ impl PluginRuntime {
         method: &str,
         params: &P,
         timeout: Duration,
+        cancel: Option<&CallCancel>,
         transport: Arc<dyn HttpTransport>,
     ) -> Result<R, HostError> {
-        if slot.grant.is_revoked() {
-            return Err(HostError::Revoked);
-        }
-
-        // Pop a warm instance under a brief lock and release it BEFORE running Wasm/HTTP
-        // so concurrent calls on the same plugin never head-of-line block each other.
-        let pooled = {
-            let mut pool = slot
-                .instances
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            pool.pop()
-        };
+        let deadline = Instant::now() + timeout;
+        // Acquire a bounded concurrency permit and pop a warm instance under a brief lock
+        // so concurrent calls on the same plugin never head-of-line block each other while
+        // total simultaneous Wasm linear memories stay capped at `MAX_CONCURRENT_INSTANCES`.
+        let (permit, pooled) = slot.pool.acquire(&slot.grant, cancel, deadline)?;
         let mut instance = match pooled {
             Some(inst) => inst,
             None => PluginInstance::instantiate(&self.engine, &slot.module, slot.limits)?,
         };
 
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(HostError::Timeout);
+        };
         let res = invoke_typed_on_instance(
             &mut instance,
             &slot.negotiated_contract,
             method,
             params,
-            timeout,
+            remaining,
             transport,
         );
 
         // Discard instance on trap/timeout/policy/malformed or revoked grant; return warm
         // instance to bounded pool otherwise.
         let keep_instance = matches!(&res, Ok(_) | Err(HostError::Domain(_)));
-        if keep_instance && !slot.grant.is_revoked() {
-            let mut pool = slot
-                .instances
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if pool.len() < MAX_POOLED_INSTANCES {
-                pool.push(instance);
-            }
-        }
+        permit.release((keep_instance && !slot.grant.is_revoked()).then_some(instance));
         res
     }
 
@@ -587,5 +717,120 @@ pub fn host_error_to_contract(err: &HostError) -> ContractError {
         HostError::Revoked | HostError::Cancelled | HostError::NotInstalled(_) => {
             ContractError::unavailable("plugin unavailable")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_plugin_instance() -> PluginInstance {
+        // Minimal valid Wasm module exporting `vehicoule_invoke: () -> i32 { 0 }`.
+        const MINIMAL_WASM: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // type 0: () -> i32
+            0x03, 0x02, 0x01, 0x00, // func 0: type 0
+            0x07, 0x14, 0x01, 0x10, b'v', b'e', b'h', b'i', b'c', b'o', b'u', b'l', b'e', b'_',
+            b'i', b'n', b'v', b'o', b'k', b'e', 0x00, 0x00, // export func 0
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b, // body: i32.const 0; end
+        ];
+        let engine = new_engine();
+        let module = Module::new(&engine, MINIMAL_WASM).expect("compile minimal wasm");
+        PluginInstance::instantiate(&engine, &module, Limits::default())
+            .expect("instantiate minimal wasm")
+    }
+
+    #[test]
+    fn instance_pool_enforces_concurrency_cap_idle_cap_cancel_timeout_and_retire() {
+        let pool = Arc::new(InstancePool::with_warm(minimal_plugin_instance()));
+        let grant = GrantToken::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        // Acquire all `MAX_CONCURRENT_INSTANCES` permits: first pops warm, rest return None.
+        let mut permits = Vec::new();
+        for idx in 0..MAX_CONCURRENT_INSTANCES {
+            let (permit, warm) = pool
+                .acquire(&grant, None, deadline)
+                .expect("permit within cap");
+            assert_eq!(warm.is_some(), idx == 0);
+            permits.push(permit);
+        }
+
+        // Next acquire beyond cap times out once deadline passes.
+        let timeout_err = pool
+            .acquire(&grant, None, Instant::now() + Duration::from_millis(40))
+            .err()
+            .expect("must time out at concurrency cap");
+        assert!(matches!(timeout_err, HostError::Timeout));
+
+        // Next acquire beyond cap wakes promptly when its `CallCancel` is triggered.
+        let cancel = CallCancel::new();
+        let cancel_bg = cancel.clone();
+        let pool_bg = Arc::clone(&pool);
+        let grant_bg = grant.clone();
+        let waiter = std::thread::spawn(move || {
+            pool_bg
+                .acquire(
+                    &grant_bg,
+                    Some(&cancel_bg),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .err()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        cancel.cancel();
+        assert!(matches!(waiter.join().unwrap(), Some(HostError::Cancelled)));
+
+        // Drop one permit without calling `release` (simulating early return / panic) and
+        // verify `in_use` is decremented so a new caller can immediately acquire.
+        let dropped = permits.pop().unwrap();
+        drop(dropped);
+        let (reacquired, warm_after_drop) = pool
+            .acquire(&grant, None, Instant::now() + Duration::from_secs(1))
+            .expect("permit freed on drop");
+        assert!(warm_after_drop.is_none());
+        permits.push(reacquired);
+
+        // Releasing all 4 with warm instances caps idle pool size at `MAX_POOLED_INSTANCES`.
+        for permit in permits {
+            permit.release(Some(minimal_plugin_instance()));
+        }
+        {
+            let st = pool.state.lock().unwrap();
+            assert_eq!(st.in_use, 0);
+            assert_eq!(st.idle.len(), MAX_POOLED_INSTANCES);
+        }
+
+        // Fill permits again, queue a waiter, then retire the pool: waiter must fail with Revoked
+        // and any in-flight permit released afterwards must NOT leave warm instances in idle.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_INSTANCES {
+            held.push(
+                pool.acquire(&grant, None, Instant::now() + Duration::from_secs(5))
+                    .unwrap()
+                    .0,
+            );
+        }
+        let pool_retire = Arc::clone(&pool);
+        let grant_retire = grant.clone();
+        let retire_waiter = std::thread::spawn(move || {
+            pool_retire
+                .acquire(&grant_retire, None, Instant::now() + Duration::from_secs(5))
+                .err()
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        grant.retire();
+        pool.retire();
+        assert!(matches!(
+            retire_waiter.join().unwrap(),
+            Some(HostError::Revoked)
+        ));
+        for permit in held {
+            permit.release(Some(minimal_plugin_instance()));
+        }
+        let st = pool.state.lock().unwrap();
+        assert_eq!(st.in_use, 0);
+        assert!(st.idle.is_empty());
+        assert!(st.retired);
     }
 }

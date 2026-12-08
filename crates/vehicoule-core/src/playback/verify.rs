@@ -252,16 +252,11 @@ async fn resolve_catalog_preview_source(
 
 fn extract_preview_url(extra_json: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(extra_json).ok()?;
-    let url = val
-        .get("preview_url")
-        .or_else(|| val.get("previewUrl"))
-        .and_then(|v| v.as_str())?
-        .trim();
-    if url.is_empty() {
-        None
-    } else {
-        Some(url.to_string())
-    }
+    ["previewUrl", "preview_url"]
+        .into_iter()
+        .filter_map(|key| val.get(key).and_then(|v| v.as_str()).map(str::trim))
+        .find(|url| !url.is_empty())
+        .map(str::to_string)
 }
 
 /// Pure-Rust WAV [`AudioExcerptDecoder`] for unit/integration tests.
@@ -350,4 +345,35 @@ impl AudioExcerptDecoder for WavAudioExcerptDecoder {
 /// Ensures `AudioVerificationRequest` carries a fresh reference cache per resolution session.
 pub(crate) fn new_reference_cache() -> ReferenceFingerprintCache {
     Arc::new(OnceCell::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_preview_url;
+
+    #[test]
+    fn extract_preview_url_prefers_canonical_camel_case_and_falls_back_when_empty() {
+        assert_eq!(
+            extract_preview_url(
+                r#"{"preview_url":"https://old.example/a.mp3","previewUrl":" https://new.example/b.mp3 "}"#
+            )
+            .as_deref(),
+            Some("https://new.example/b.mp3")
+        );
+        assert_eq!(
+            extract_preview_url(
+                r#"{"previewUrl":"   ","preview_url":"https://legacy.example/c.mp3"}"#
+            )
+            .as_deref(),
+            Some("https://legacy.example/c.mp3")
+        );
+        assert_eq!(
+            extract_preview_url(
+                r#"{"previewUrl":null,"preview_url":"https://legacy.example/d.mp3"}"#
+            )
+            .as_deref(),
+            Some("https://legacy.example/d.mp3")
+        );
+        assert_eq!(extract_preview_url(r#"{"previewUrl":"   "}"#), None);
+    }
 }

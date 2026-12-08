@@ -170,6 +170,7 @@ impl PlaybackQueue {
                     RemoveOutcome::CurrentRemovedEmpty
                 } else {
                     let next = cur.min(self.slots.len() - 1);
+                    self.current_pos = Some(next);
                     RemoveOutcome::CurrentRemovedLoadNext(next)
                 }
             }
@@ -522,5 +523,23 @@ mod tests {
         let after = q.to_snapshot(false);
         assert_eq!(after.entries.len(), 1);
         assert_eq!(after.entries[0].entry_id, snap.entries[0].entry_id);
+    }
+
+    #[test]
+    fn removing_last_current_slot_keeps_current_pos_in_bounds() {
+        let mut q = PlaybackQueue::new();
+        let a = dummy_item("A");
+        let b = dummy_item("B");
+        q.replace(vec![a.clone(), b.clone()], 1);
+        q.set_current_index(Some(1));
+
+        // Removing the tail slot when it is current must immediately clamp `current_pos`
+        // to the remaining valid index so `current_item()` / `to_snapshot()` never see OOB.
+        assert_eq!(q.remove_at(1), RemoveOutcome::CurrentRemovedLoadNext(0));
+        assert_eq!(q.current_index(), Some(0));
+        assert_eq!(q.current_item().map(|i| i.id.clone()), Some(a.id.clone()));
+        let snap = q.to_snapshot(false);
+        assert_eq!(snap.current_index, Some(0));
+        assert_eq!(snap.current_entry_id, Some(snap.entries[0].entry_id));
     }
 }

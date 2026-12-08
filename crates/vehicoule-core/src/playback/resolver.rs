@@ -285,7 +285,7 @@ pub(crate) async fn resolve_item(
     }
 
     // 4. Multi-source / fallback matching across all eligible `candidates` + `resolve-stream`
-    // plugins in deterministic order (user-pinned providers first).
+    // plugins in deterministic `plugin_id` order.
     let mut eligible: Vec<_> = active
         .into_iter()
         .filter(|p| {
@@ -298,11 +298,7 @@ pub(crate) async fn resolve_item(
     if eligible.is_empty() {
         return Err(best_error.unwrap_or(CoreError::NoActiveProvider));
     }
-    eligible.sort_by_key(|p| {
-        !refs
-            .iter()
-            .any(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == p.id)
-    });
+    eligible.sort_by(|a, b| a.id.cmp(&b.id));
 
     let target = MatchTarget {
         title: item.title.clone(),
@@ -318,21 +314,7 @@ pub(crate) async fn resolve_item(
         if cancel.is_cancelled() {
             return Err(CoreError::Egress(EgressError::Cancelled));
         }
-        let pinned_override = refs
-            .iter()
-            .find(|r| r.role == RefRole::Playback && r.pinned_by_user && r.plugin_id == provider.id)
-            .map(|r| r.provider_item_id.as_str());
-        match resolve_via_provider(
-            ctx,
-            item,
-            &provider.id,
-            &target,
-            pinned_override,
-            &ref_cache,
-            &cancel,
-        )
-        .await
-        {
+        match resolve_via_provider(ctx, item, &provider.id, &target, &ref_cache, &cancel).await {
             Ok(resolved) => return Ok(resolved),
             Err(err @ CoreError::Egress(EgressError::Cancelled)) => return Err(err),
             Err(err) => {
@@ -349,7 +331,6 @@ async fn resolve_via_provider(
     item: &MediaItem,
     plugin_id: &str,
     target: &MatchTarget,
-    pinned_override: Option<&str>,
     ref_cache: &ReferenceFingerprintCache,
     cancel: &CallCancel,
 ) -> Result<ResolvedTarget, CoreError> {
@@ -374,7 +355,7 @@ async fn resolve_via_provider(
         )
         .await?;
 
-    let outcome = rank_candidates(target, &cand_out.candidates, pinned_override);
+    let outcome = rank_candidates(target, &cand_out.candidates, None);
     let seen_ids: HashSet<&str> = cand_out
         .candidates
         .iter()
@@ -408,7 +389,7 @@ async fn resolve_via_provider(
         // Contract 1.1 `verificationOnly` web recovery: when standard candidates yield `NoMatch`
         // and an acoustic verifier is configured, ask the provider for untrusted web-recovery
         // candidates and auto-accept only one that passes audio verification.
-        MatchDecision::NoMatch if pinned_override.is_none() && ctx.audio_verifier.is_some() => {
+        MatchDecision::NoMatch if ctx.audio_verifier.is_some() => {
             resolve_web_recovery(
                 ctx,
                 &RecoverySession {
