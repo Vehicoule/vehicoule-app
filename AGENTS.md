@@ -16,6 +16,15 @@ Write repository content, identifiers, commits and agent-to-agent work in Englis
 - Use one shared theme, route set, row, section header, state component and formatter per concept. The domain emits typed events and errors. Localize every visible string in English (default) and French. Add keys when a screen uses them.
 - Deliver Shell & Player first, then one or two screens per slice. Get explicit user approval of real Zinc and Graphite screenshots before starting the next slice. Use local media or signed plugin artwork in previews. Consult [UI references](docs/UI-REFERENCES.md) as needed. Upstream samples do not authorize installers, publishing or architecture changes.
 
+## Project skills
+
+Use the relevant skill in `.agents/skills/` when its task applies. Open supporting references only as needed.
+
+- [adaptive](.agents/skills/adaptive/SKILL.md) — Adapt Compose layouts and input to window size and device changes.
+- [jetpack-compose-performance](.agents/skills/jetpack-compose-performance/SKILL.md) — Diagnose recomposition, missed frames or idle CPU.
+- [android-jni-security](.agents/skills/android-jni-security/SKILL.md) — Review Android native interop, buffer ownership and callback lifetimes.
+- [code-review](.agents/skills/code-review/SKILL.md) — Review a branch or PR against a fixed base using independent reviewers.
+
 ## Pull requests and verification
 
 Branch from `origin/main`, keep each change focused on an end-to-end flow, push the branch and open a PR against `main`. Never commit or push directly to `main`. Test each invariant deterministically with channels, timeouts and RAII cleanup. Cover each changed cross-module seam with an end-to-end test. Avoid fixed sleeps.
