@@ -1,11 +1,12 @@
 //! Pure queue state machine: effective playback ordering, stable per-entry IDs,
 //! non-destructive Fisher-Yates shuffle, repeat modes, and index/entry updates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::model::{MediaItem, RepeatMode};
+use crate::error::CoreError;
+use crate::model::{MediaId, MediaItem, PlaybackSession, RepeatMode, SessionQueueEntry};
 use crate::snapshots::{QueueEntry, QueueSnapshot};
 
 /// Outcome of removing an item from [`PlaybackQueue`].
@@ -41,6 +42,71 @@ pub(crate) struct PlaybackQueue {
 impl PlaybackQueue {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn restore(
+        session: &PlaybackSession,
+        mut lookup: impl FnMut(&MediaId) -> Result<Option<MediaItem>, CoreError>,
+    ) -> Result<Self, CoreError> {
+        let mut slots = Vec::new();
+        let mut entry_ids = HashSet::new();
+        for entry in &session.entries {
+            if entry.entry_id != 0
+                && let Some(item) = lookup(&entry.media_id)?
+                && entry_ids.insert(entry.entry_id)
+            {
+                slots.push(QueueSlot {
+                    entry_id: entry.entry_id,
+                    item,
+                });
+            }
+        }
+        let current_pos = session
+            .current_entry_id
+            .and_then(|id| slots.iter().position(|slot| slot.entry_id == id));
+        let next_entry_id = entry_ids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(session.next_entry_id);
+        let unshuffled_order = if session.shuffle {
+            session
+                .unshuffled_order
+                .iter()
+                .copied()
+                .filter(|id| entry_ids.remove(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            slots,
+            unshuffled_order,
+            current_pos,
+            repeat_mode: session.repeat_mode,
+            shuffle: session.shuffle,
+            next_entry_id,
+        })
+    }
+
+    pub(crate) fn session(&self, position_ms: u64) -> PlaybackSession {
+        PlaybackSession {
+            entries: self
+                .slots
+                .iter()
+                .map(|slot| SessionQueueEntry {
+                    entry_id: slot.entry_id,
+                    media_id: slot.item.id.clone(),
+                })
+                .collect(),
+            unshuffled_order: self.unshuffled_order.clone(),
+            current_entry_id: self.current_entry_id(),
+            repeat_mode: self.repeat_mode,
+            shuffle: self.shuffle,
+            next_entry_id: self.next_entry_id,
+            position_ms,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {

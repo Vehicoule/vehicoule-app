@@ -3537,6 +3537,129 @@ async fn previous_reloads_first_track_at_zero_while_retry_is_resolving() {
 }
 
 #[tokio::test]
+async fn playback_session_restores_duplicate_entries_and_reversible_shuffle() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let repeated = make_track(&store, "Repeated", Some("vid-session-repeat"));
+    let other = make_track(&store, "Other", Some("vid-session-other"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut queue = hub.subscribe_queue();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway.clone(),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![repeated.clone(), other, repeated], 2)
+        .await
+        .unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let original = wait_watch(&mut queue, |q| q.current_index == Some(2)).await;
+    assert_ne!(original.entries[0].entry_id, original.entries[2].entry_id);
+    coord.toggle_shuffle().await.unwrap();
+    coord.set_repeat_mode(RepeatMode::One).await.unwrap();
+    wait_watch(&mut player, |s| {
+        s.shuffle && s.repeat_mode == RepeatMode::One
+    })
+    .await;
+    let shuffled = wait_watch(&mut queue, |q| q.current_index == Some(0)).await;
+    backend.emit_playhead(45_000);
+    coord.shutdown().await.unwrap();
+
+    let backend = Arc::new(FakeBackend::new());
+    let mut loads = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut queue = hub.subscribe_queue();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    let paused = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert!(paused.shuffle);
+    assert_eq!(paused.repeat_mode, RepeatMode::One);
+    assert_eq!(paused.load_id, None);
+    assert_eq!(
+        hub.scope_playhead(*backend.playhead_watch().borrow())
+            .position_ms,
+        45_000
+    );
+    let restored = wait_watch(&mut queue, |q| q.entries.len() == 3).await;
+    assert_eq!(restored.entries, shuffled.entries);
+    assert_eq!(restored.current_entry_id, original.current_entry_id);
+    assert_eq!(*loads.borrow(), 0);
+
+    coord.toggle_shuffle().await.unwrap();
+    let unshuffled = wait_watch(&mut queue, |q| q.current_index == Some(2)).await;
+    assert_eq!(unshuffled.entries, original.entries);
+    assert_eq!(unshuffled.current_entry_id, original.current_entry_id);
+    coord.toggle_play_pause().await.unwrap();
+    wait_watch(&mut loads, |&count| count == 1).await;
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 45_000);
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn playback_session_discards_a_deleted_selection_and_keeps_the_remaining_queue() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let deleted = make_track(&store, "Deleted", Some("vid-session-deleted"));
+    let survivor = make_track(&store, "Remaining", Some("vid-session-remaining"));
+    let gateway = Arc::new(MockGateway::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let backend = Arc::new(FakeBackend::new());
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway.clone(),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![deleted.clone(), survivor.clone()], 0)
+        .await
+        .unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    backend.emit_playhead(45_000);
+    coord.shutdown().await.unwrap();
+    assert!(store.delete_media_item(&deleted.id).unwrap());
+
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut queue = hub.subscribe_queue();
+    let backend = Arc::new(FakeBackend::new());
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    let restored = wait_watch(&mut queue, |q| q.entries.len() == 1).await;
+    assert_eq!(restored.entries[0].media_id, survivor.id);
+    assert_eq!(restored.current_entry_id, None);
+    assert_eq!(hub.player_snapshot().state, PlaybackState::Idle);
+    assert_eq!(
+        hub.scope_playhead(*backend.playhead_watch().borrow())
+            .position_ms,
+        0
+    );
+
+    coord.play().await.unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(playing.current_item.unwrap().id, survivor.id);
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 0);
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn plugin_replacement_clears_pre_resolve_after_revoked_cache_entry_was_pruned() {
     let store = LibraryStore::open_in_memory().unwrap();
     let current = make_track(&store, "Current Track", Some("vid-current-live"));

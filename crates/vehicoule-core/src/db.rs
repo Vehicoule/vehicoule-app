@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::model::{
     Collection, CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem,
-    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, Universe,
+    MediaKind, PlayHistoryEntry, PlaybackProgress, PlaybackSession, ProviderRef, RefRole, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 /// Maximum JSON backup payload size accepted by [`LibraryStore::import_backup_json`] (32 MiB)
 /// to bound memory usage against untrusted or corrupted backup files.
@@ -229,9 +229,17 @@ impl LibraryStore {
             if current_version < 1 {
                 tx.execute_batch(SCHEMA_V1_SQL)?;
             }
+            if current_version < 2 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS pending_download_removals (
+                        local_path TEXT PRIMARY KEY NOT NULL
+                    );",
+                )?;
+            }
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS pending_download_removals (
-                    local_path TEXT PRIMARY KEY NOT NULL
+                "CREATE TABLE IF NOT EXISTS playback_session (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state_json TEXT NOT NULL
                 );",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -260,6 +268,36 @@ impl LibraryStore {
     pub fn get_media_item(&self, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
         let conn = self.lock();
         get_media_item_conn(&conn, id)
+    }
+
+    pub(crate) fn load_playback_session(&self) -> Result<Option<PlaybackSession>, CoreError> {
+        let payload = self
+            .lock()
+            .query_row(
+                "SELECT state_json FROM playback_session WHERE id = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        payload
+            .map(|payload| {
+                serde_json::from_str(&payload).map_err(|error| {
+                    CoreError::Storage(format!("invalid playback session: {error}"))
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn save_playback_session(&self, session: &PlaybackSession) -> Result<(), CoreError> {
+        let payload = serde_json::to_string(session).map_err(|error| {
+            CoreError::Storage(format!("cannot serialize playback session: {error}"))
+        })?;
+        self.lock().execute(
+            "INSERT INTO playback_session (id, state_json) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json",
+            params![payload],
+        )?;
+        Ok(())
     }
 
     /// Deletes a [`MediaItem`] by ID, cascading to refs, collection entries, progress,
@@ -1732,6 +1770,26 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn migrating_v2_keeps_library_rows_and_initializes_playback_session_storage() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        let track = sample_track("Track", "Artist", Universe::Music, MediaKind::Track);
+        upsert_media_item_conn(&conn, &track).unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        assert_eq!(
+            store.get_media_item(&track.id).unwrap().unwrap().title,
+            track.title
+        );
+        assert!(store.load_playback_session().unwrap().is_none());
     }
 
     #[test]

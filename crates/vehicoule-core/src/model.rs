@@ -314,6 +314,24 @@ pub enum RepeatMode {
     One,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SessionQueueEntry {
+    pub entry_id: u64,
+    pub media_id: MediaId,
+}
+
+/// Local resume state. Source URLs and playback grants are resolved again for each load.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlaybackSession {
+    pub entries: Vec<SessionQueueEntry>,
+    pub unshuffled_order: Vec<u64>,
+    pub current_entry_id: Option<u64>,
+    pub repeat_mode: RepeatMode,
+    pub shuffle: bool,
+    pub next_entry_id: u64,
+    pub position_ms: u64,
+}
+
 /// Dynamic OkLab accent seed computed in Rust (`docs/DESIGN.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccentSeed {

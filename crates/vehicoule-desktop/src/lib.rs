@@ -300,13 +300,13 @@ impl DesktopHost {
 
     /// Reads the latest decoupled 4 Hz playhead state without locking the command actor.
     pub fn playhead_snapshot(&self) -> PlayheadSnapshot {
-        (*self.playhead_rx.borrow()).for_load(self.snapshots.player_load_id())
+        self.snapshots.scope_playhead(*self.playhead_rx.borrow())
     }
 
     /// Returns the current player state with fresh SQLite `liked` status and WCAG accent palette.
     pub fn player_state(&self) -> DesktopPlayerState {
         let mut snapshot = self.snapshots.player_snapshot();
-        let playhead = (*self.playhead_rx.borrow()).for_load(snapshot.load_id);
+        let playhead = snapshot.scope_playhead(*self.playhead_rx.borrow());
 
         // Always read mutable `liked` from SQLite, never from a stale queue clone (`docs/NOTES.md`).
         let current_liked = snapshot
