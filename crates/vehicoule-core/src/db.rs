@@ -520,7 +520,7 @@ impl LibraryStore {
             "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
              FROM provider_refs
              WHERE media_id = ?1
-             ORDER BY pinned_by_user DESC, updated_at_ms DESC",
+             ORDER BY pinned_by_user DESC, updated_at_ms DESC, plugin_id ASC, provider_item_id ASC",
         )?;
         let rows = stmt.query_map(params![media_id.as_str()], row_to_provider_ref)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
@@ -678,27 +678,79 @@ impl LibraryStore {
         Ok(next_pos)
     }
 
-    /// Removes the item at `position` from a collection.
+    /// Removes the item at 0-based ordered index `position` from a collection and compacts
+    /// remaining positions to contiguous `0..N-1` so indices always match [`Self::collection_items`].
     pub fn remove_from_collection(
         &self,
         collection_id: &str,
         position: i64,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
+        if position < 0 {
+            return Ok(false);
+        }
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let deleted = tx.execute(
+        let target_pos: Option<i64> = tx
+            .query_row(
+                "SELECT position FROM collection_items
+                 WHERE collection_id = ?1
+                 ORDER BY position ASC
+                 LIMIT 1 OFFSET ?2",
+                params![collection_id, position],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(target_pos) = target_pos else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        tx.execute(
             "DELETE FROM collection_items WHERE collection_id = ?1 AND position = ?2",
-            params![collection_id, position],
+            params![collection_id, target_pos],
         )?;
-        if deleted > 0 {
-            tx.execute(
-                "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
-                params![now_ms, collection_id],
+        let remaining_positions: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT position FROM collection_items
+                 WHERE collection_id = ?1
+                 ORDER BY position ASC",
             )?;
+            let rows = stmt.query_map(params![collection_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if remaining_positions
+            .iter()
+            .enumerate()
+            .any(|(idx, &pos)| pos != idx as i64)
+        {
+            let rows: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT media_id, added_at_ms FROM collection_items
+                     WHERE collection_id = ?1
+                     ORDER BY position ASC",
+                )?;
+                let iter =
+                    stmt.query_map(params![collection_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            };
+            tx.execute(
+                "DELETE FROM collection_items WHERE collection_id = ?1",
+                params![collection_id],
+            )?;
+            let mut insert_stmt = tx.prepare(
+                "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (idx, (media_id, added_at_ms)) in rows.into_iter().enumerate() {
+                insert_stmt.execute(params![collection_id, media_id, idx as i64, added_at_ms])?;
+            }
         }
+        tx.execute(
+            "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, collection_id],
+        )?;
         tx.commit()?;
-        Ok(deleted > 0)
+        Ok(true)
     }
 
     /// Lists collections in a universe ordered by most recently updated.
@@ -1342,6 +1394,11 @@ fn merge_extra_json(existing: Option<&str>, incoming: &str) -> String {
         serde_json::from_str::<serde_json::Value>(incoming),
     ) && let serde_json::Value::Object(mut base_map) = prev
     {
+        if inc_map.contains_key("previewUrl") {
+            base_map.remove("preview_url");
+        } else if inc_map.contains_key("preview_url") {
+            base_map.remove("previewUrl");
+        }
         for (k, v) in inc_map {
             base_map.insert(k, v);
         }
@@ -2218,5 +2275,145 @@ mod tests {
         let oversized = " ".repeat(MAX_BACKUP_JSON_BYTES + 1);
         let err = store.import_backup_json(&oversized).unwrap_err();
         assert!(matches!(err, CoreError::BackupFormat(_)));
+    }
+
+    #[test]
+    fn remove_from_collection_compacts_positions_and_handles_sparse_legacy_rows() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = sample_track("One", "A", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Two", "B", Universe::Music, MediaKind::Track);
+        let t3 = sample_track("Three", "C", Universe::Music, MediaKind::Track);
+        let t4 = sample_track("Four", "D", Universe::Music, MediaKind::Track);
+        for t in [&t1, &t2, &t3, &t4] {
+            store.upsert_media_item(t).unwrap();
+        }
+
+        let col = Collection {
+            id: "col-compact".into(),
+            universe: Universe::Music,
+            kind: CollectionKind::Playlist,
+            title: "Compact Test".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.upsert_collection(&col).unwrap();
+        assert_eq!(store.add_to_collection(&col.id, &t1.id, 110).unwrap(), 0);
+        assert_eq!(store.add_to_collection(&col.id, &t2.id, 120).unwrap(), 1);
+        assert_eq!(store.add_to_collection(&col.id, &t3.id, 130).unwrap(), 2);
+
+        // Out-of-bounds and negative positions are safe no-ops.
+        assert!(!store.remove_from_collection(&col.id, -1, 135).unwrap());
+        assert!(!store.remove_from_collection(&col.id, 3, 136).unwrap());
+
+        // Removing index 0 compacts remaining items to contiguous 0..N-1 so a second remove(0) works.
+        assert!(store.remove_from_collection(&col.id, 0, 140).unwrap());
+        let after_first = store.collection_items(&col.id).unwrap();
+        assert_eq!(
+            after_first.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            vec![t2.id.clone(), t3.id.clone()]
+        );
+        assert!(store.remove_from_collection(&col.id, 0, 150).unwrap());
+        let after_second = store.collection_items(&col.id).unwrap();
+        assert_eq!(
+            after_second
+                .iter()
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>(),
+            vec![t3.id.clone()]
+        );
+        assert_eq!(store.add_to_collection(&col.id, &t4.id, 160).unwrap(), 1);
+
+        // Legacy sparse positions (2, 5, 9): removing 0-based index 1 deletes position 5 and compacts.
+        let legacy = Collection {
+            id: "col-sparse".into(),
+            ..col
+        };
+        store.upsert_collection(&legacy).unwrap();
+        {
+            let conn = store.lock();
+            conn.execute(
+                "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                 VALUES (?1, ?2, 2, 10), (?1, ?3, 5, 20), (?1, ?4, 9, 30)",
+                params![&legacy.id, t1.id.as_str(), t2.id.as_str(), t3.id.as_str()],
+            )
+            .unwrap();
+        }
+        assert!(store.remove_from_collection(&legacy.id, 1, 200).unwrap());
+        let remaining = store.collection_items(&legacy.id).unwrap();
+        assert_eq!(
+            remaining.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+            vec![t1.id.clone(), t3.id.clone()]
+        );
+        let stored_positions: Vec<i64> = {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare("SELECT position FROM collection_items WHERE collection_id = ?1 ORDER BY position ASC")
+                .unwrap();
+            stmt.query_map(params![&legacy.id], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(stored_positions, vec![0, 1]);
+    }
+
+    #[test]
+    fn merge_extra_json_normalizes_preview_url_aliases_symmetrically() {
+        let merged_camel = merge_extra_json(
+            Some(r#"{"preview_url":"https://old.example/a.mp3","keep":42}"#),
+            r#"{"previewUrl":"https://new.example/b.mp3"}"#,
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&merged_camel).unwrap();
+        assert_eq!(parsed["previewUrl"], "https://new.example/b.mp3");
+        assert!(parsed.get("preview_url").is_none());
+        assert_eq!(parsed["keep"], 42);
+
+        let merged_snake = merge_extra_json(
+            Some(r#"{"previewUrl":"https://old.example/a.mp3","keep":42}"#),
+            r#"{"preview_url":"https://legacy.example/c.mp3"}"#,
+        );
+        let parsed_snake: serde_json::Value = serde_json::from_str(&merged_snake).unwrap();
+        assert_eq!(parsed_snake["preview_url"], "https://legacy.example/c.mp3");
+        assert!(parsed_snake.get("previewUrl").is_none());
+        assert_eq!(parsed_snake["keep"], 42);
+    }
+
+    #[test]
+    fn refs_for_media_orders_ties_deterministically() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let track = sample_track("Tie Break", "Artist", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&track).unwrap();
+        for (plugin, item_id) in [
+            ("org.vehicoule.zeta", "z-1"),
+            ("org.vehicoule.alpha", "a-2"),
+            ("org.vehicoule.alpha", "a-1"),
+        ] {
+            store
+                .attach_provider_ref(&ProviderRef {
+                    media_id: track.id.clone(),
+                    plugin_id: plugin.into(),
+                    role: RefRole::Playback,
+                    provider_item_id: item_id.into(),
+                    pinned_by_user: false,
+                    extra_json: None,
+                    updated_at_ms: 500,
+                })
+                .unwrap();
+        }
+        let refs = store.refs_for_media(&track.id).unwrap();
+        let pairs: Vec<(&str, &str)> = refs
+            .iter()
+            .map(|r| (r.plugin_id.as_str(), r.provider_item_id.as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("org.vehicoule.alpha", "a-1"),
+                ("org.vehicoule.alpha", "a-2"),
+                ("org.vehicoule.zeta", "z-1"),
+            ]
+        );
     }
 }

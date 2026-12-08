@@ -9,6 +9,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import java.io.File
 import org.vehicoule.ffi.FfiException
@@ -23,8 +24,9 @@ import org.vehicoule.ffi.VehicouleHostInterface
 internal class Media3PlayerBridge(
     private val host: VehicouleHostInterface,
     private val player: ExoPlayer,
+    private val handler: Handler = Handler(player.applicationLooper),
+    private val mediaSourceBuilder: ((MediaItem.Builder, FfiPlaybackSource) -> MediaSource)? = null,
 ) : PlatformPlayerBridge, Player.Listener {
-    private val handler = Handler(player.applicationLooper)
     private val remoteMedia = ProgressiveMediaSource.Factory(
         VehicouleDataSource.Factory(VehicouleDataSource.openerForPlayback(host)),
     )
@@ -70,7 +72,7 @@ internal class Media3PlayerBridge(
                     .build(),
             )
         }
-        val media = when (source) {
+        val media = mediaSourceBuilder?.invoke(builder, source) ?: when (source) {
             is FfiPlaybackSource.RemoteStream -> remoteMedia.createMediaSource(
                 builder.setUri(VehicouleDataSource.playbackUri(source.streamToken))
                     .setMimeType(source.mime.substringBefore(';'))
@@ -161,6 +163,7 @@ internal class Media3PlayerBridge(
 
     private fun reportPlayhead() {
         val load = matchingLoad()?.takeUnless { it.finished } ?: return
+        if (!load.confirmed) return
         host.reportPlayhead(
             FfiPlayheadSnapshot(
                 loadId = load.id,

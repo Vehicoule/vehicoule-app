@@ -442,6 +442,18 @@ fn run_event_loop(
                 paused = read_flag_property(&api, handle, c"pause").unwrap_or(paused);
                 buffering =
                     read_flag_property(&api, handle, c"paused-for-cache").unwrap_or(buffering);
+                if let Some(secs) = read_double_property(&api, handle, c"time-pos")
+                    && secs.is_finite()
+                    && secs >= 0.0
+                {
+                    playhead.position_ms = (secs * 1_000.0) as u64;
+                }
+                if let Some(secs) = read_double_property(&api, handle, c"duration")
+                    && secs.is_finite()
+                    && secs >= 0.0
+                {
+                    playhead.duration_ms = Some((secs * 1_000.0) as u64);
+                }
                 playhead.confirmed = true;
                 playhead_tx.send_replace(playhead);
                 let _ = events_tx.send(BackendEvent::Loaded(playhead.load_id));
@@ -526,7 +538,7 @@ fn run_event_loop(
                             );
                         }
                     }
-                    PROP_TIME_POS if prop.format == MPV_FORMAT_DOUBLE => {
+                    PROP_TIME_POS if prop.format == MPV_FORMAT_DOUBLE && file_loaded => {
                         // SAFETY: `MPV_FORMAT_DOUBLE` stores an `f64`.
                         let secs = unsafe { *(prop.data as *const f64) };
                         if secs.is_finite() && secs >= 0.0 {
@@ -535,7 +547,7 @@ fn run_event_loop(
                             playhead_tx.send_replace(playhead);
                         }
                     }
-                    PROP_DURATION if prop.format == MPV_FORMAT_DOUBLE => {
+                    PROP_DURATION if prop.format == MPV_FORMAT_DOUBLE && file_loaded => {
                         // SAFETY: `MPV_FORMAT_DOUBLE` stores an `f64`.
                         let secs = unsafe { *(prop.data as *const f64) };
                         if secs.is_finite() && secs >= 0.0 {
@@ -544,7 +556,7 @@ fn run_event_loop(
                             playhead_tx.send_replace(playhead);
                         }
                     }
-                    PROP_CACHE_DURATION if prop.format == MPV_FORMAT_DOUBLE => {
+                    PROP_CACHE_DURATION if prop.format == MPV_FORMAT_DOUBLE && file_loaded => {
                         // SAFETY: `MPV_FORMAT_DOUBLE` stores an `f64`.
                         let secs = unsafe { *(prop.data as *const f64) };
                         if secs.is_finite() && secs >= 0.0 {
@@ -574,6 +586,20 @@ fn read_flag_property(api: &MpvApi, handle: SendMpvHandle, name: &std::ffi::CStr
         )
     };
     (result >= MPV_ERROR_SUCCESS).then_some(flag != 0)
+}
+
+fn read_double_property(api: &MpvApi, handle: SendMpvHandle, name: &std::ffi::CStr) -> Option<f64> {
+    let mut value = 0.0f64;
+    // SAFETY: the live mpv handle accepts an f64 output slot for MPV_FORMAT_DOUBLE.
+    let result = unsafe {
+        (api.get_property)(
+            handle.0,
+            name.as_ptr(),
+            MPV_FORMAT_DOUBLE,
+            (&mut value as *mut f64).cast(),
+        )
+    };
+    (result >= MPV_ERROR_SUCCESS).then_some(value)
 }
 
 pub(crate) fn set_required_option(
@@ -1019,9 +1045,12 @@ pub(crate) mod tests {
         .expect("timed out waiting for paused load at start_position_ms");
 
         let pos = playhead.borrow().position_ms;
+        let mpv_time_pos =
+            read_double_property(&backend.guard.api, backend.guard.handle, c"time-pos")
+                .expect("libmpv must report live time-pos after file load");
         assert!(
-            pos >= 1_000,
-            "expected libmpv to start near 1200 ms, observed {pos} ms"
+            pos >= 1_000 && mpv_time_pos >= 1.0,
+            "expected libmpv to start near 1200 ms, observed playhead={pos} ms, mpv time-pos={mpv_time_pos:.3} s"
         );
 
         // Subsequent load with start_position_ms = 0 must reset `start` back to the beginning.
@@ -1054,9 +1083,92 @@ pub(crate) mod tests {
         .expect("timed out waiting for second paused load at 0 ms");
 
         let reset_pos = playhead.borrow().position_ms;
+        let mpv_reset_pos =
+            read_double_property(&backend.guard.api, backend.guard.handle, c"time-pos")
+                .expect("libmpv must report live time-pos after second file load");
         assert!(
-            reset_pos < 500,
-            "expected subsequent load with start_position_ms=0 to start near 0 ms, got {reset_pos} ms"
+            reset_pos < 500 && mpv_reset_pos < 0.5,
+            "expected subsequent load with start_position_ms=0 to start near 0 ms, got playhead={reset_pos} ms, mpv time-pos={mpv_reset_pos:.3} s"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_pre_load_failure_preserves_start_position_without_confirming() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let playhead = backend.playhead_watch();
+
+        let samples: Vec<i16> = (0..8_000)
+            .map(|i| if (i / 10) % 2 == 0 { 1000 } else { -1000 })
+            .collect();
+        let wav = encode_pcm16_wav(&samples, 8_000, 1);
+        let ok_url = spawn_wav_server(wav.clone()).await;
+        let corrupt_url = spawn_wav_server(b"not-a-valid-audio-stream".to_vec()).await;
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        // 1. Load a valid track at 0 ms so libmpv has an active demuxer/time-pos property.
+        backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: ok_url,
+                    egress: egress.clone(),
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                0,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::Loaded(1)) => break,
+                    Ok(BackendEvent::Error(1, e)) => panic!("unexpected error on load 1: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial wav load");
+
+        // 2. Load a corrupt stream with non-zero start_position_ms: failure before
+        // MPV_EVENT_FILE_LOADED must NOT clobber start_position_ms or mark confirmed.
+        backend
+            .load(
+                2,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url: corrupt_url,
+                    egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(24),
+                },
+                false,
+                34_500,
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::Error(2, _)) => break,
+                    Ok(BackendEvent::Loaded(2)) => panic!("corrupt stream must not confirm load"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for corrupt stream error");
+
+        let snap = *playhead.borrow();
+        assert_eq!(snap.load_id, 2);
+        assert!(!snap.confirmed);
+        assert_eq!(snap.position_ms, 34_500);
     }
 }

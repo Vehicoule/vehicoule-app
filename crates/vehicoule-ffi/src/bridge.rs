@@ -7,7 +7,8 @@
 //! host-minted tokens so raw URLs never cross FFI into platform players (`docs/PLAN.md` §4.4).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, mpsc};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use tokio::sync::{broadcast, watch};
@@ -32,39 +33,47 @@ pub trait SnapshotObserver: Send + Sync {
     fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64);
 }
 
-type ObserverEvent = (Arc<dyn SnapshotObserver>, FfiSnapshotKind, u64);
+const SNAPSHOT_KINDS: [FfiSnapshotKind; 4] = [
+    FfiSnapshotKind::Home,
+    FfiSnapshotKind::Library,
+    FfiSnapshotKind::Player,
+    FfiSnapshotKind::Queue,
+];
+
+fn snapshot_kind_index(kind: FfiSnapshotKind) -> usize {
+    match kind {
+        FfiSnapshotKind::Home => 0,
+        FfiSnapshotKind::Library => 1,
+        FfiSnapshotKind::Player => 2,
+        FfiSnapshotKind::Queue => 3,
+    }
+}
+
+#[derive(Default)]
+struct ObserverMailbox {
+    generation: u64,
+    active: Option<Arc<dyn SnapshotObserver>>,
+    pending: [Option<u64>; 4],
+    shutdown: bool,
+}
 
 pub struct SnapshotObserverRelay {
-    active: Arc<Mutex<Option<Arc<dyn SnapshotObserver>>>>,
+    mailbox: Arc<(Mutex<ObserverMailbox>, Condvar)>,
     watcher: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    tx: mpsc::Sender<Option<ObserverEvent>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SnapshotObserverRelay {
     pub fn new() -> Self {
-        let active: Arc<Mutex<Option<Arc<dyn SnapshotObserver>>>> = Arc::new(Mutex::new(None));
-        let active_bg = Arc::clone(&active);
-        let (tx, rx) = mpsc::channel::<Option<ObserverEvent>>();
+        let mailbox = Arc::new((Mutex::new(ObserverMailbox::default()), Condvar::new()));
+        let mailbox_bg = Arc::clone(&mailbox);
         let dispatcher = std::thread::Builder::new()
             .name("vehicoule-ffi-snapshots".into())
-            .spawn(move || {
-                while let Ok(Some((observer, kind, version))) = rx.recv() {
-                    let still_active = active_bg
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .as_ref()
-                        .is_some_and(|cur| Arc::ptr_eq(cur, &observer));
-                    if still_active {
-                        observer.on_snapshot_changed(kind, version);
-                    }
-                }
-            })
+            .spawn(move || run_observer_dispatcher(mailbox_bg))
             .expect("spawn ffi snapshot observer dispatcher thread");
         Self {
-            active,
+            mailbox,
             watcher: Mutex::new(None),
-            tx,
             dispatcher: Mutex::new(Some(dispatcher)),
         }
     }
@@ -76,70 +85,125 @@ impl SnapshotObserverRelay {
         observer: Box<dyn SnapshotObserver>,
     ) {
         let obs: Arc<dyn SnapshotObserver> = Arc::from(observer);
-        {
-            let mut cur = self
-                .active
+        let (_previous_observer, _previous_watcher) = {
+            // Serialize attach/detach under `watcher` so concurrent callers cannot race and leave
+            // a stale Tokio watcher paired with a newer observer.
+            let mut slot = self
+                .watcher
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *cur = Some(Arc::clone(&obs));
-        }
+            let (generation, previous_observer) = {
+                let (lock, _) = &*self.mailbox;
+                let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.generation = st.generation.wrapping_add(1);
+                let prev = st.active.replace(obs);
+                st.pending = [None; 4];
+                (st.generation, prev)
+            };
 
-        let mut home_rx = snapshots.subscribe_home();
-        let mut library_rx = snapshots.subscribe_library();
-        let mut player_rx = snapshots.subscribe_player();
-        let mut queue_rx = snapshots.subscribe_queue();
-        let tx = self.tx.clone();
+            let mut home_rx = snapshots.subscribe_home();
+            let mut library_rx = snapshots.subscribe_library();
+            let mut player_rx = snapshots.subscribe_player();
+            let mut queue_rx = snapshots.subscribe_queue();
+            let mailbox = Arc::clone(&self.mailbox);
 
-        let handle = tokio.spawn(async move {
-            loop {
-                let evt = tokio::select! {
-                    res = home_rx.changed() => {
-                        if res.is_err() { break; }
-                        (FfiSnapshotKind::Home, home_rx.borrow_and_update().version)
+            let handle = tokio.spawn(async move {
+                loop {
+                    let (kind, version) = tokio::select! {
+                        res = home_rx.changed() => {
+                            if res.is_err() { break; }
+                            (FfiSnapshotKind::Home, home_rx.borrow_and_update().version)
+                        }
+                        res = library_rx.changed() => {
+                            if res.is_err() { break; }
+                            (FfiSnapshotKind::Library, library_rx.borrow_and_update().version)
+                        }
+                        res = player_rx.changed() => {
+                            if res.is_err() { break; }
+                            (FfiSnapshotKind::Player, player_rx.borrow_and_update().version)
+                        }
+                        res = queue_rx.changed() => {
+                            if res.is_err() { break; }
+                            (FfiSnapshotKind::Queue, queue_rx.borrow_and_update().version)
+                        }
+                    };
+                    let (lock, cv) = &*mailbox;
+                    let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if st.shutdown || st.generation != generation || st.active.is_none() {
+                        break;
                     }
-                    res = library_rx.changed() => {
-                        if res.is_err() { break; }
-                        (FfiSnapshotKind::Library, library_rx.borrow_and_update().version)
-                    }
-                    res = player_rx.changed() => {
-                        if res.is_err() { break; }
-                        (FfiSnapshotKind::Player, player_rx.borrow_and_update().version)
-                    }
-                    res = queue_rx.changed() => {
-                        if res.is_err() { break; }
-                        (FfiSnapshotKind::Queue, queue_rx.borrow_and_update().version)
-                    }
-                };
-                if tx.send(Some((Arc::clone(&obs), evt.0, evt.1))).is_err() {
-                    break;
+                    st.pending[snapshot_kind_index(kind)] = Some(version);
+                    cv.notify_one();
                 }
-            }
-        });
+            });
 
-        let mut slot = self
-            .watcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(prev) = slot.replace(handle) {
-            prev.abort();
-        }
+            let previous_watcher = slot.replace(handle);
+            if let Some(prev) = previous_watcher.as_ref() {
+                prev.abort();
+            }
+            (previous_observer, previous_watcher)
+        };
     }
 
     pub fn detach(&self) {
-        {
-            let mut cur = self
-                .active
+        let _previous_observer = {
+            let mut slot = self
+                .watcher
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *cur = None;
-        }
-        if let Some(handle) = self
-            .watcher
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            handle.abort();
+            if let Some(handle) = slot.take() {
+                handle.abort();
+            }
+            let (lock, _) = &*self.mailbox;
+            let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.generation = st.generation.wrapping_add(1);
+            st.pending = [None; 4];
+            st.active.take()
+        };
+    }
+}
+
+fn run_observer_dispatcher(mailbox: Arc<(Mutex<ObserverMailbox>, Condvar)>) {
+    let (lock, cv) = &*mailbox;
+    loop {
+        let next = {
+            let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            loop {
+                if st.shutdown {
+                    return;
+                }
+                if st.pending.iter().any(Option::is_some)
+                    && let Some(observer) = st.active.as_ref().map(Arc::clone)
+                {
+                    let mut batch: Vec<(FfiSnapshotKind, u64)> = Vec::new();
+                    for (idx, kind) in SNAPSHOT_KINDS.into_iter().enumerate() {
+                        if let Some(version) = st.pending[idx].take() {
+                            batch.push((kind, version));
+                        }
+                    }
+                    break (st.generation, observer, batch);
+                }
+                st = cv.wait(st).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+
+        let (generation, observer, batch) = next;
+        for (kind, version) in batch {
+            let still_active = {
+                let st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                !st.shutdown
+                    && st.generation == generation
+                    && st
+                        .active
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &observer))
+            };
+            if !still_active {
+                break;
+            }
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                observer.on_snapshot_changed(kind, version);
+            }));
         }
     }
 }
@@ -153,12 +217,18 @@ impl Default for SnapshotObserverRelay {
 impl Drop for SnapshotObserverRelay {
     fn drop(&mut self) {
         self.detach();
-        let _ = self.tx.send(None);
+        {
+            let (lock, cv) = &*self.mailbox;
+            let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.shutdown = true;
+            cv.notify_all();
+        }
         if let Some(handle) = self
             .dispatcher
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+            && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }
@@ -211,16 +281,23 @@ struct RegisteredStreamEntry {
 #[derive(Default)]
 struct StreamTokenRegistry {
     entries: HashMap<String, RegisteredStreamEntry>,
+    active_token: Option<String>,
     seq: u64,
 }
 
 impl StreamTokenRegistry {
     fn insert(&mut self, token: String, stream: RegisteredRemoteStream) {
         self.entries.retain(|_, e| !e.stream.grant.is_revoked());
+        if let Some(active) = &self.active_token
+            && !self.entries.contains_key(active)
+        {
+            self.active_token = None;
+        }
         while self.entries.len() >= MAX_REGISTERED_STREAMS {
             let Some(oldest_key) = self
                 .entries
                 .iter()
+                .filter(|(k, _)| self.active_token.as_deref() != Some(k.as_str()))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone())
             else {
@@ -229,6 +306,7 @@ impl StreamTokenRegistry {
             self.entries.remove(&oldest_key);
         }
         self.seq = self.seq.wrapping_add(1);
+        self.active_token = Some(token.clone());
         self.entries.insert(
             token,
             RegisteredStreamEntry {
@@ -238,10 +316,17 @@ impl StreamTokenRegistry {
         );
     }
 
+    fn clear_active(&mut self) {
+        self.active_token = None;
+    }
+
     fn resolve(&mut self, token: &str) -> Option<RegisteredRemoteStream> {
         let is_revoked = self.entries.get(token)?.stream.grant.is_revoked();
         if is_revoked {
             self.entries.remove(token);
+            if self.active_token.as_deref() == Some(token) {
+                self.active_token = None;
+            }
             return None;
         }
         self.seq = self.seq.wrapping_add(1);
@@ -253,6 +338,11 @@ impl StreamTokenRegistry {
 
     fn invalidate_plugin(&mut self, plugin_id: &str) {
         self.entries.retain(|_, e| e.stream.plugin_id != plugin_id);
+        if let Some(active) = &self.active_token
+            && !self.entries.contains_key(active)
+        {
+            self.active_token = None;
+        }
     }
 }
 
@@ -289,19 +379,19 @@ impl FfiPlaybackBackend {
     }
 
     pub fn attach_bridge(&self, bridge: Box<dyn PlatformPlayerBridge>) {
-        let mut guard = self
+        let _previous = self
             .bridge
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(Arc::from(bridge));
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .replace(Arc::from(bridge));
     }
 
     pub fn detach_bridge(&self) {
-        let mut guard = self
+        let _previous = self
             .bridge
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = None;
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
     }
 
     pub fn resolve_stream_token(&self, token: &str) -> Option<RegisteredRemoteStream> {
@@ -398,6 +488,7 @@ impl Drop for FfiPlaybackBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
+            && handle.thread().id() != std::thread::current().id()
         {
             let _ = handle.join();
         }
@@ -412,6 +503,14 @@ impl PlaybackBackend for FfiPlaybackBackend {
         start_paused: bool,
         start_position_ms: u64,
     ) -> Result<(), CoreError> {
+        // Verify a platform player bridge is attached BEFORE mutating stream registry or playhead.
+        let target = self
+            .bridge
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| CoreError::Playback("no platform player attached".into()))?;
         let ffi_source = match source {
             PlaybackSource::RemoteStream {
                 plugin_id,
@@ -441,21 +540,27 @@ impl PlaybackBackend for FfiPlaybackBackend {
                     content_length,
                 }
             }
-            PlaybackSource::LocalFile { path, .. } => FfiPlaybackSource::LocalFile {
-                path: path.to_string_lossy().to_string(),
-            },
+            PlaybackSource::LocalFile { path, .. } => {
+                self.streams
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clear_active();
+                FfiPlaybackSource::LocalFile {
+                    path: path.to_string_lossy().to_string(),
+                }
+            }
         };
         self.playhead_tx.send_replace(PlayheadSnapshot {
             load_id,
             position_ms: start_position_ms,
             ..PlayheadSnapshot::default()
         });
-        self.dispatch(BridgeCmd::Load(
-            load_id,
-            ffi_source,
-            start_paused,
-            start_position_ms,
-        ))
+        self.cmd_tx
+            .send(Some((
+                target,
+                BridgeCmd::Load(load_id, ffi_source, start_paused, start_position_ms),
+            )))
+            .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))
     }
 
     fn play(&self) -> Result<(), CoreError> {
@@ -467,6 +572,10 @@ impl PlaybackBackend for FfiPlaybackBackend {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        self.streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear_active();
         self.playhead_tx.send_replace(PlayheadSnapshot::default());
         self.dispatch(BridgeCmd::Stop)
     }
@@ -490,7 +599,7 @@ impl PlaybackBackend for FfiPlaybackBackend {
 
 fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
     while let Ok(Some((bridge, cmd))) = rx.recv() {
-        match cmd {
+        let _ = catch_unwind(AssertUnwindSafe(|| match cmd {
             BridgeCmd::Load(id, src, start_paused, start_position_ms) => {
                 bridge.on_load(id, src, start_paused, start_position_ms)
             }
@@ -499,6 +608,6 @@ fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
             BridgeCmd::Stop => bridge.on_stop(),
             BridgeCmd::Seek(pos) => bridge.on_seek(pos),
             BridgeCmd::SetVolume(vol) => bridge.on_set_volume(vol),
-        }
+        }));
     }
 }
