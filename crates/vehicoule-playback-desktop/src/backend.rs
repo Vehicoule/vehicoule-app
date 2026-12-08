@@ -245,7 +245,7 @@ impl MpvPlaybackBackend {
     }
 
     /// Loads a URI strictly validated to use the custom `vehicoule://` protocol.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn load_uri_raw(
         &self,
         uri: &str,

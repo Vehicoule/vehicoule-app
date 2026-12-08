@@ -2752,9 +2752,9 @@ mod tests {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
         let dir = TempDirGuard::new("vehicoule-dl-drop-cancel");
-        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+        let mgr = Arc::new(DownloadManager::new(store, dir.path()).unwrap());
+        let (_, part_path) = mgr.paths_for("dl-drop-cancel", "slow.opus");
 
-        let (first_chunk_sent_tx, first_chunk_sent_rx) = tokio::sync::oneshot::channel();
         let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2767,7 +2767,6 @@ mod tests {
                 let _ = sock.write_all(header.as_bytes()).await;
                 let _ = sock.write_all(&[0xABu8; 4096]).await;
                 let _ = sock.flush().await;
-                let _ = first_chunk_sent_tx.send(());
                 let _ = hold_rx.await;
             }
         });
@@ -2796,38 +2795,40 @@ mod tests {
                 .await
         });
 
-        first_chunk_sent_rx.await.unwrap();
-        // Wait until the active entry is registered and grab its CallCancel handle.
-        let cancel_handle = loop {
-            if let Some(cancel) = mgr
-                .active
-                .lock()
-                .unwrap()
-                .get("dl-drop-cancel")
-                .map(|e| e.cancel.clone())
-            {
-                break cancel;
+        // The server holds the response open. A nonempty partial file proves the
+        // writer is running and has processed a chunk before the abort.
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, async {
+            while !std::fs::metadata(&part_path).is_ok_and(|metadata| metadata.len() > 0) {
+                assert!(
+                    !handle.is_finished(),
+                    "download finished before writing a chunk"
+                );
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        };
+        })
+        .await
+        .expect("writer must write a chunk before the response closes");
+        let cancel_handle = mgr.active.lock().unwrap()["dl-drop-cancel"].cancel.clone();
 
-        // Abort/drop the download future mid-stream.
         handle.abort();
-        let _ = handle.await;
+        let join_error = tokio::time::timeout(timeout, handle)
+            .await
+            .expect("download task must exit after abort")
+            .expect_err("download task must be aborted");
+        assert!(join_error.is_cancelled());
 
         assert!(
             cancel_handle.is_cancelled(),
             "dropping download_stream must trigger CancelOnDrop immediately"
         );
-        // Once the detached writer exits, the active reservation must be released cleanly.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while mgr.active.lock().unwrap().contains_key("dl-drop-cancel") {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "active reservation must clear once detached blocking tasks exit"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let _ = hold_tx.send(());
+        tokio::time::timeout(timeout, async {
+            while mgr.active.lock().unwrap().contains_key("dl-drop-cancel") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("active reservation must clear once the writer exits");
+        drop(hold_tx);
     }
 }
