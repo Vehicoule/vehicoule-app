@@ -4,7 +4,7 @@ Write repository content, identifiers, commits and agent-to-agent work in Englis
 
 ## Sources and boundaries
 
-- Follow the [plan](docs/PLAN.md) for product scope, crate dependency directions, security invariants (§4) and milestone order. Update it when any of these changes. The [design guide](docs/DESIGN.md) owns UI tokens and behavior. The [UI decision record](docs/UI-DECISION.md) owns the shared UI stack and desktop packaging choice.
+- Follow the [plan](docs/PLAN.md) for product scope, crate dependency directions, security invariants (§4) and milestone order. Keep it current and never weaken the security invariants. The [design guide](docs/DESIGN.md) owns UI tokens and behavior. The [UI decision record](docs/UI-DECISION.md) owns the shared UI stack and desktop packaging choice.
 - Use only the development shell in the [README](README.md). Keep `.nix/dev` as its GC root and add toolchain dependencies in `flake.nix`.
 - `../vehicoule-plugins` owns the contract, schemas, trust crates, signed catalog and Wasm plugins. Consume the pinned revision. Never copy its kernel, trust or contract code into this repository.
 - Never inspect, open, reference or copy archived v1 code, layouts or screenshots. Only the domain test data already imported here may be used.

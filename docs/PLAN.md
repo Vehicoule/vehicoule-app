@@ -2,24 +2,24 @@
 
 ## 1. Product
 
-Vehicoule organizes local files and optional remote sources into three universes. Music ships first. Video covers films, series and anime with ASS subtitles. Books covers novels, newspapers, manga and comics. All three share a library model, support file import and watched folders, and work without an account or app backend. Distribution targets include GitHub Releases, Obtainium and F-Droid.
+Vehicoule organizes local files and optional remote sources into three universes. Music ships first. Video covers films, series and anime with ASS subtitles. Books covers novels, newspapers, manga and comics. The three universes share a library model. The product goal is file import and watched folders in each universe, without an account or app backend. Distribution targets include GitHub Releases, Obtainium and F-Droid.
 
-Each universe has Home, Explore and Library. Downloads and Settings are shared. Settings houses Sources & Plugins, including updates that need user consent.
+The planned shell has a compact universe switcher with Home, Explore and Library in each universe. Downloads and Settings are shared. Sources & Plugins lives in Settings and shows a badge when an update needs consent.
 
 | Music destination | Intended user flow |
 | --- | --- |
 | Home | Resume listening, discover music on device, pick a random library item, browse artists or open a shelf attributed to its catalog plugin. |
 | Explore | Browse genres, themes and charts, then search tracks, albums, artists, playlists or lyrics in one field across active sources. |
-| Library | Find likes, downloads, history, personal Top 50 and local files. Create, rename and edit playlists. Open the same album, artist or playlist detail view as in Explore. |
+| Library | Find liked tracks and albums, favorite artists, downloads, history, personal Top 50, local files and watched folders. Create, rename, edit or delete playlists. Open the same album, artist or playlist detail view as in Explore. |
 | Player | Play, seek, like, view the effective queue and read synced or plain lyrics, including full-screen lyrics. |
 
 ## 2. Sources and identity
 
-Local files require no provider. Remote access is opt-in. First-run setup offers to install the signed plugins or continue offline. Catalog browsing, metadata, lyrics and stream resolution use capabilities defined in the sibling plugin contract.
+Local files require no provider. Every remote provider is a Wasm plugin. Keep the network idle until the user chooses to install a plugin. The planned first-run setup offers Install all or Not now, so users can continue offline. Catalog browsing, metadata, lyrics and stream resolution use capabilities defined in the sibling plugin contract (v1.1).
 
 A library item has one stable `MediaId`. Likes, playlists, history and progress attach to that ID. A `ProviderRef` identifies an item at a particular source. Remote search hits stay transient until saved. Catalog shelves keep their provider attribution.
 
-A plugin with both catalog and playback capabilities can resolve its own item directly. For cross-provider matching, local enrichment or fallback, the core ranks eligible providers deterministically using identifiers, metadata, editions, duration and user overrides. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
+A plugin with both catalog and playback capabilities can resolve its own item directly. For fallback, the core tries eligible providers in deterministic order, with user-pinned providers first. It ranks candidates within each provider using identifiers, metadata, edition and duration, honors user overrides, and stops at the first successful resolution. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
 
 ## 3. Crate ownership
 
@@ -41,7 +41,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 
 1. **Verify before activation.** The offline pinned root signs `keys.json`. An authorized catalog key signs `index.json`. Verify canonical JSON with strict Ed25519 verification, enforce expiry and monotonic revisions, and persist the three-step crash-safe trust state. Contract, schemas, keys and signed artifacts belong to the independent plugins repository.
 2. **Bound Wasm execution.** Before instantiation, reject start sections, undeclared imports, WASI, SIMD, threads, GC, exceptions and oversized memories or tables. Enforce fuel and wall-clock deadlines.
-3. **Mediate every remote request.** Plugins, players, downloads, verification audio and artwork use the same HTTP/1.1 egress policy with proxies disabled. Check each redirect against the activation's exact or wildcard host allowlist. Reject loopback, private and link-local addresses and dial the verified IP. Strip sensitive headers across origins and refuse cross-origin 307/308 body replay.
+3. **Mediate every remote request.** Plugins, players, downloads, verification audio and artwork use the same HTTP/1.1 egress policy with proxies disabled. Check each redirect against the activation's exact or wildcard host allowlist. Reject loopback, private and link-local addresses and dial the verified IP. Forward only cross-origin-safe headers when the origin changes and refuse cross-origin 307/308 body replay.
 4. **Give players opaque sources.** libmpv uses the restricted `vehicoule://` stream callback. Media3 opens host-issued stream tokens through `VehicouleDataSource`. Neither opens remote URLs or sockets. Bind streams to revocable activation grants, check `ResourceIdentity` on range reopens, and zero bytes read across a revocation. Keep libmpv script loading and external references disabled. See the [backend options](NOTES.md#desktop-playback).
 
 ## 5. Runtime behavior

@@ -22,7 +22,7 @@ Map these roles once in the shared theme. Components consume the semantic role e
 | `track.inactive` | `#B8BFC9` | `#5D6270` | `surfaceContainerHighest` · scrub rail, ring track, drag handle |
 | `backdrop.veil` | `bg.canvas` at 68% | `bg.canvas` at 72% | Full-screen drawer over a 56 dp blur, with the veil feathered across 90% of the swipe width |
 
-Preserve the visible steps between canvas, surface and tonal fills. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
+Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#E9ECF1` and the tonal fill at or below `#D3D8E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
 ## Player and selection
 

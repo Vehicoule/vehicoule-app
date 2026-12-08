@@ -4,7 +4,7 @@
 
 A load ID ties a backend confirmation, transport event and playhead sample to one item. Reject delayed events after a skip or stop. Keep the playhead independent of Home, Library, Player and Queue updates. Read mutable library fields such as likes from SQLite or a current snapshot. [Playback coordinator](../crates/vehicoule-core/src/playback/coordinator.rs) · [Snapshot hub](../crates/vehicoule-core/src/snapshots.rs)
 
-A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Dispatch platform callbacks through the FIFO OS thread outside Tokio. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
+A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands and snapshot notifications each use a dedicated FIFO dispatcher outside Tokio. Ordering is local to each dispatcher. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
 
 ## Activation, persistence and cancellation
 
