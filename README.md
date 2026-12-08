@@ -24,11 +24,11 @@ With an existing sibling checkout, verify its HEAD against [the pinned revision]
 On Apple Silicon, use the same pinned Nix shell and plugins checkout:
 
 ```sh
-gradle -p apps/desktop createGraalvmNativeDistributable --no-daemon
-apps/desktop/build/compose/binaries/main/graalvm-app/Vehicoule.app/Contents/MacOS/Vehicoule --verify-ffi
+gradle -p apps/desktop -PffiProbe createGraalvmNativeDistributable --no-daemon
+apps/desktop/build/compose/binaries/main/graalvm-app/VehicouleFfiProbe.app/Contents/MacOS/VehicouleFfiProbe --verify-ffi
 ```
 
-The probe builds the host library and generates its Kotlin bindings together. The packaged executable opens an ephemeral Rust host and checks that a Library snapshot published by Rust reaches the Kotlin observer with the expected version.
+The opt-in probe builds the host library and generates its Kotlin bindings together. The packaged executable opens an ephemeral Rust host and checks that a Library snapshot published by Rust reaches the Kotlin observer with the expected version.
 
 ## Project guide
 
