@@ -16,17 +16,37 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  analyze:
-    name: Analyze (${{ matrix.language }})
+  analyze-actions:
+    name: Analyze (actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: actions
+          build-mode: none
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:actions
+
+  analyze-rust:
+    name: Analyze (rust)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
       security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [actions, rust]
     steps:
       - name: Checkout vehicoule-app
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,12 +55,10 @@ jobs:
           persist-credentials: false
 
       - name: Read pinned vehicoule-plugins revision
-        if: matrix.language == 'rust'
         id: plugins_pin
         run: echo "rev=$(tr -d '[:space:]' < vehicoule-app/VEHICOULE_PLUGINS_REV)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout sibling vehicoule-plugins
-        if: matrix.language == 'rust'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Vehicoule/vehicoule-plugins
@@ -51,14 +69,14 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          languages: ${{ matrix.language }}
+          languages: rust
           build-mode: none
           source-root: vehicoule-app
 
       - name: Analyze
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          category: /language:${{ matrix.language }}
+          category: /language:rust
           checkout_path: ${{ github.workspace }}/vehicoule-app
 
   analyze-kotlin:
