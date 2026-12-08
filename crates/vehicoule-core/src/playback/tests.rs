@@ -15,7 +15,7 @@ use crate::gateway::ProviderGateway;
 use crate::matcher::{AudioVerificationOutcome, MatchDecision, MatchTarget, rank_candidates};
 use crate::model::{MediaId, MediaItem, ProviderRef, RefRole, RepeatMode};
 use crate::snapshots::SnapshotHub;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use vehicoule_contract::{
     CandidatesOutput, CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput,
@@ -45,8 +45,10 @@ struct FakeBackend {
     loaded_urls: Mutex<Vec<String>>,
     loaded_local_files: Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
     loaded_start_positions_ms: Mutex<Vec<u64>>,
+    seeks: Mutex<Vec<u64>>,
     load_count_tx: watch::Sender<usize>,
     fail_loads: AtomicUsize,
+    auto_confirm: AtomicBool,
 }
 
 impl FakeBackend {
@@ -60,9 +62,19 @@ impl FakeBackend {
             loaded_urls: Mutex::new(Vec::new()),
             loaded_local_files: Mutex::new(Vec::new()),
             loaded_start_positions_ms: Mutex::new(Vec::new()),
+            seeks: Mutex::new(Vec::new()),
             load_count_tx,
             fail_loads: AtomicUsize::new(0),
+            auto_confirm: AtomicBool::new(true),
         }
+    }
+
+    fn set_auto_confirm_loads(&self, auto_confirm: bool) {
+        self.auto_confirm.store(auto_confirm, Ordering::SeqCst);
+    }
+
+    fn seeks(&self) -> Vec<u64> {
+        self.seeks.lock().unwrap().clone()
     }
 
     fn load_count_watch(&self) -> watch::Receiver<usize> {
@@ -140,6 +152,9 @@ impl PlaybackBackend for FakeBackend {
             ));
             return Ok(());
         }
+        if !self.auto_confirm.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let _ = self.events_tx.send(BackendEvent::Loaded(load_id));
         self.playhead_tx
             .send_modify(|playhead| playhead.confirmed = true);
@@ -179,6 +194,7 @@ impl PlaybackBackend for FakeBackend {
     }
 
     fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
+        self.seeks.lock().unwrap().push(position_ms);
         self.emit_playhead(position_ms);
         Ok(())
     }
@@ -3389,5 +3405,136 @@ async fn acoustic_verifier_propagates_egress_revoked_without_swallowing() {
         "EgressError::Revoked from acoustic decoder must abort resolution, not degrade to Unavailable (got {:?})",
         err_snap.last_error
     );
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn previous_before_confirmation_navigates_even_with_start_position_above_threshold() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track_a = make_track(&store, "Track A", Some("vid-prev-a"));
+    let track_b = make_track(&store, "Track B", Some("vid-prev-b"));
+
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let mut load_count_rx = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    coord
+        .set_queue(vec![track_a.clone(), track_b.clone()], 1)
+        .await
+        .unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == track_b.id)
+    })
+    .await;
+
+    // Advance track B past the 3 s threshold, then trigger an automatic retry that remains
+    // unconfirmed while carrying `start_position_ms = 45_000`.
+    backend.emit_playhead(45_000);
+    backend.set_auto_confirm_loads(false);
+    backend.emit_error("transient stream drop");
+    wait_watch(&mut load_count_rx, |&n| n >= 2).await;
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 45_000);
+    assert!(!backend.playhead_watch().borrow().confirmed);
+
+    // Pressing Previous before the retried load confirms must step back to track A rather than
+    // issuing a seek(0) that libmpv drops prior to MPV_EVENT_FILE_LOADED.
+    coord.previous().await.unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.current_item.as_ref().is_some_and(|i| i.id == track_a.id)
+    })
+    .await;
+    assert_eq!(backend.seeks(), Vec::<u64>::new());
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "Replacement Track", Some("vid-live-repl"));
+
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway.clone(),
+        backend,
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+
+    // Start playing using the current live grant.
+    coord.set_queue(vec![track.clone()], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|i| i.id == track.id)
+    })
+    .await;
+
+    // Seed an additional stale cache entry backed by a retired grant for the same plugin.
+    let revoked_grant = GrantToken::new();
+    revoked_grant.retire();
+    let now_ms = now_epoch_ms();
+    coord.stream_cache().insert(
+        "org.vehicoule.ytm".into(),
+        "vid-stale-revoked".into(),
+        vec![vehicoule_contract::Stream {
+            url: "https://example.com/revoked.opus".into(),
+            mime: "audio/webm".into(),
+            codec: Some("opus".into()),
+            bitrate: Some(128_000),
+            expires_at: Some(((now_ms / 1_000) + 3_600) as u64),
+            content_length: Some(1024),
+            itag: None,
+            is_progressive: Some(true),
+        }],
+        now_ms,
+        revoked_grant,
+    );
+
+    // Post-replacement cleanup must evict the revoked cache entry while preserving the
+    // already-playing live grant and its valid cache entry.
+    coord
+        .invalidate_revoked_plugin("org.vehicoule.ytm".to_string())
+        .await
+        .unwrap();
+    assert!(
+        !coord
+            .stream_cache()
+            .contains_valid("org.vehicoule.ytm", "vid-stale-revoked", now_ms),
+        "revoked cache entry must be evicted"
+    );
+    assert!(
+        coord
+            .stream_cache()
+            .contains_valid("org.vehicoule.ytm", "vid-live-repl", now_ms),
+        "live replacement cache entry must be preserved"
+    );
+    let snap = player_rx.borrow().clone();
+    assert_eq!(
+        snap.state,
+        PlaybackState::Playing,
+        "live replacement playback must not be stopped by post-replacement cleanup"
+    );
+
     coord.shutdown().await.unwrap();
 }

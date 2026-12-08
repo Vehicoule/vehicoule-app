@@ -82,6 +82,32 @@ fn reserve_active(
     })
 }
 
+struct CancelOnDrop {
+    cancel: CallCancel,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(cancel: CallCancel) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+        }
+    }
+}
+
 enum StartCheck {
     AlreadyCompleted(DownloadRecord),
     Ready(Option<DownloadRecord>),
@@ -100,12 +126,14 @@ enum WriterOutcome {
 enum FinalizeError {
     Core(CoreError),
     Io(std::io::Error),
+    Egress(EgressError),
 }
 
 /// Manages offline media downloads strictly through `vehicoule-egress::EgressRangeStream`.
 pub struct DownloadManager {
     store: LibraryStore,
     downloads_dir: PathBuf,
+    canonical_downloads_dir: PathBuf,
     active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
 }
 
@@ -113,12 +141,14 @@ impl DownloadManager {
     pub fn new(store: LibraryStore, downloads_dir: impl AsRef<Path>) -> Result<Self, CoreError> {
         let dir = downloads_dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        let canonical_downloads_dir = std::fs::canonicalize(&dir)?;
         let manager = Self {
             store,
             downloads_dir: dir,
+            canonical_downloads_dir,
             active: Arc::new(Mutex::new(HashMap::new())),
         };
-        manager.remove_pending_download_files()?;
+        manager.remove_pending_download_files(&[])?;
         manager.recover_interrupted_finalizations()?;
         Ok(manager)
     }
@@ -130,7 +160,6 @@ impl DownloadManager {
     /// corrupted, symlinked, or untrusted final files are removed and marked [`DownloadStatus::Failed`].
     /// Calling this method repeatedly is idempotent. Returns the number of recovered downloads.
     pub fn recover_interrupted_finalizations(&self) -> Result<usize, CoreError> {
-        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
         let records = self.store.list_incomplete_downloads()?;
         let mut recovered = 0usize;
         for record in &records {
@@ -139,7 +168,7 @@ impl DownloadManager {
                 &self.downloads_dir,
                 &self.active,
                 record,
-                &canonical_dir,
+                &self.canonical_downloads_dir,
                 None,
             )?
             .is_some()
@@ -155,6 +184,11 @@ impl DownloadManager {
         let final_path = self.downloads_dir.join(&scoped);
         let part_path = self.downloads_dir.join(format!("{scoped}.part"));
         (final_path, part_path)
+    }
+
+    fn canonical_final_path_for(&self, download_id: &str, file_name: &str) -> PathBuf {
+        let scoped = scoped_file_name(download_id, file_name);
+        self.canonical_downloads_dir.join(scoped)
     }
 
     /// Immediately cancels an active download by ID. Returns `true` if one was active.
@@ -183,18 +217,26 @@ impl DownloadManager {
             ));
         }
         let deleted = self.store.delete_media_item(media_id)?;
-        self.remove_pending_download_files()?;
+        let active_paths: Vec<PathBuf> = active
+            .values()
+            .map(|entry| entry.final_path.clone())
+            .collect();
+        self.remove_pending_download_files(&active_paths)?;
         drop(active);
         Ok(deleted)
     }
 
-    fn remove_pending_download_files(&self) -> Result<(), CoreError> {
-        let canonical_dir = std::fs::canonicalize(&self.downloads_dir)?;
+    fn remove_pending_download_files(&self, active_paths: &[PathBuf]) -> Result<(), CoreError> {
         for path in self.store.pending_download_removals()? {
+            let validated =
+                validated_paths_in_dir(&self.downloads_dir, &self.canonical_downloads_dir, &path);
+            if let Some((ref final_path, _)) = validated
+                && active_paths.iter().any(|active| active == final_path)
+            {
+                continue;
+            }
             let result = self.store.finish_download_removal(&path, || {
-                if let Some((final_path, part_path)) =
-                    validated_paths_in_dir(&self.downloads_dir, &canonical_dir, &path)
-                {
+                if let Some((final_path, part_path)) = validated {
                     for file in [final_path, part_path] {
                         if let Err(error) = std::fs::remove_file(file)
                             && error.kind() != ErrorKind::NotFound
@@ -298,13 +340,15 @@ impl DownloadManager {
         }
 
         let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
+        let canonical_final_path =
+            self.canonical_final_path_for(&params.download_id, &params.file_name);
 
         let cancel = CallCancel::new();
-        let Some(_active_guard) = reserve_active(
+        let Some(active_guard) = reserve_active(
             &self.active,
             &params.download_id,
             &params.media_id,
-            &final_path,
+            &canonical_final_path,
             cancel.clone(),
         ) else {
             return Err(CoreError::InvalidInput(format!(
@@ -312,13 +356,18 @@ impl DownloadManager {
                 params.download_id
             )));
         };
+        let active_guard = Arc::new(active_guard);
+        let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
 
         let store = self.store.clone();
         let downloads_dir = self.downloads_dir.clone();
+        let canonical_downloads_dir = self.canonical_downloads_dir.clone();
         let active = Arc::clone(&self.active);
         let check_params = params.clone();
         let check_final = final_path.clone();
+        let check_guard = Arc::clone(&active_guard);
         let start_check = tokio::task::spawn_blocking(move || -> Result<StartCheck, CoreError> {
+            let _guard = check_guard;
             let prior_record = store.get_download(&check_params.download_id)?;
             if let Some(record) = &prior_record
                 && (record.media_id != check_params.media_id
@@ -346,6 +395,7 @@ impl DownloadManager {
             if let Some(recovered) = recover_interrupted_for_media_blocking(
                 &store,
                 &downloads_dir,
+                &canonical_downloads_dir,
                 &active,
                 &check_params.media_id,
                 Some(&check_params.download_id),
@@ -360,21 +410,31 @@ impl DownloadManager {
         .map_err(|e| CoreError::Storage(format!("download preflight task failed: {e}")))??;
 
         let prior_record = match start_check {
-            StartCheck::AlreadyCompleted(record) => return Ok(record),
+            StartCheck::AlreadyCompleted(record) => {
+                cancel_on_drop.disarm();
+                return Ok(record);
+            }
             StartCheck::Ready(prior) => prior,
         };
 
-        self.run_download(
-            &params,
-            prior_record.as_ref(),
-            (&final_path, &part_path),
-            egress,
-            grant,
-            cancel,
-        )
-        .await
+        let result = self
+            .run_download(
+                &params,
+                prior_record.as_ref(),
+                (&final_path, &part_path),
+                egress,
+                grant,
+                cancel,
+                &active_guard,
+            )
+            .await;
+        if result.is_ok() {
+            cancel_on_drop.disarm();
+        }
+        result
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_download(
         &self,
         params: &DownloadParams,
@@ -383,19 +443,23 @@ impl DownloadManager {
         egress: &EgressClient,
         grant: GrantToken,
         cancel: CallCancel,
+        active_guard: &Arc<ActiveDownloadGuard>,
     ) -> Result<DownloadRecord, CoreError> {
         let stat_part = part_path.to_path_buf();
-        let part_len =
-            tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&stat_part) {
+        let stat_guard = Arc::clone(active_guard);
+        let part_len = tokio::task::spawn_blocking(move || {
+            let _guard = stat_guard;
+            match std::fs::symlink_metadata(&stat_part) {
                 Ok(meta) if meta.is_file() => Ok(meta.len()),
                 Ok(_) => Err(CoreError::InvalidInput(
                     "partial download is not a file".into(),
                 )),
                 Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
                 Err(error) => Err(error.into()),
-            })
-            .await
-            .map_err(|e| CoreError::Storage(format!("download stat task failed: {e}")))??;
+            }
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download stat task failed: {e}")))??;
 
         // Only the validator recorded for the partial file can authorize appending to it.
         let resume_identity = prior_record
@@ -437,7 +501,7 @@ impl DownloadManager {
             error_code: None,
             updated_at_ms: now_epoch_ms(),
         };
-        self.upsert_download_async(&record).await?;
+        self.upsert_download_async(&record, active_guard).await?;
 
         let mut stream = match egress
             .open_range(
@@ -453,7 +517,7 @@ impl DownloadManager {
             Ok(s) => s,
             Err(err) => {
                 return Err(self
-                    .record_egress_failure_async(&mut record, part_path, err)
+                    .record_egress_failure_async(&mut record, part_path, err, active_guard)
                     .await);
             }
         };
@@ -471,7 +535,12 @@ impl DownloadManager {
                 .is_some_and(|expected| !expected.matches(&stream.identity))
         {
             return Err(self
-                .record_egress_failure_async(&mut record, part_path, EgressError::IdentityMismatch)
+                .record_egress_failure_async(
+                    &mut record,
+                    part_path,
+                    EgressError::IdentityMismatch,
+                    active_guard,
+                )
                 .await);
         }
         record.source_url.clone_from(&stream.final_url);
@@ -486,7 +555,17 @@ impl DownloadManager {
         let open_part = part_path.to_path_buf();
         let store = self.store.clone();
         let record_for_upsert = record.clone();
+        let open_guard = Arc::clone(active_guard);
+        let open_grant = grant.clone();
+        let open_cancel = cancel.clone();
         let open_res = tokio::task::spawn_blocking(move || {
+            let _guard = open_guard;
+            if open_grant.is_revoked() {
+                return Err(FinalizeError::Egress(EgressError::Revoked));
+            }
+            if open_cancel.is_cancelled() {
+                return Err(FinalizeError::Egress(EgressError::Cancelled));
+            }
             let pair =
                 open_part_and_hash_prefix(&open_part, resume_from).map_err(FinalizeError::Io)?;
             store
@@ -501,7 +580,12 @@ impl DownloadManager {
             Ok(pair) => pair,
             Err(FinalizeError::Io(io_err)) => {
                 return Err(self
-                    .record_io_failure_async(&mut record, part_path, io_err)
+                    .record_io_failure_async(&mut record, part_path, io_err, active_guard)
+                    .await);
+            }
+            Err(FinalizeError::Egress(err)) => {
+                return Err(self
+                    .record_egress_failure_async(&mut record, part_path, err, active_guard)
                     .await);
             }
             Err(FinalizeError::Core(err)) => return Err(err),
@@ -510,11 +594,19 @@ impl DownloadManager {
         // Stream chunk writes, SHA-256 updates, and `sync_all` on a dedicated blocking task
         // fed by a bounded channel so Tokio worker threads never block on disk I/O.
         let (writer_tx, mut writer_rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        let writer_guard = Arc::clone(active_guard);
+        let writer_cancel = cancel.clone();
+        let writer_grant = grant.clone();
         let writer_task = tokio::task::spawn_blocking(move || {
+            let _guard = writer_guard;
             let mut file = file;
             let mut hasher = hasher;
             let mut written_bytes = resume_from;
             while let Some(cmd) = writer_rx.blocking_recv() {
+                if writer_cancel.is_cancelled() || writer_grant.is_revoked() {
+                    drop(file);
+                    return Ok(WriterOutcome::Aborted { written_bytes });
+                }
                 match cmd {
                     WriterCommand::Chunk(chunk) => {
                         file.write_all(&chunk)?;
@@ -570,7 +662,7 @@ impl DownloadManager {
                 record.downloaded_bytes = written_bytes;
             }
             return Err(self
-                .record_egress_failure_async(&mut record, part_path, err)
+                .record_egress_failure_async(&mut record, part_path, err, active_guard)
                 .await);
         }
 
@@ -579,18 +671,40 @@ impl DownloadManager {
                 written_bytes,
                 digest,
             }) => (written_bytes, digest),
-            Ok(WriterOutcome::Aborted { .. }) => {
+            Ok(WriterOutcome::Aborted { written_bytes }) => {
+                record.downloaded_bytes = written_bytes;
+                if grant.is_revoked() {
+                    return Err(self
+                        .record_egress_failure_async(
+                            &mut record,
+                            part_path,
+                            EgressError::Revoked,
+                            active_guard,
+                        )
+                        .await);
+                }
+                if cancel.is_cancelled() {
+                    return Err(self
+                        .record_egress_failure_async(
+                            &mut record,
+                            part_path,
+                            EgressError::Cancelled,
+                            active_guard,
+                        )
+                        .await);
+                }
                 return Err(self
                     .record_io_failure_async(
                         &mut record,
                         part_path,
                         std::io::Error::other("download writer exited unexpectedly"),
+                        active_guard,
                     )
                     .await);
             }
             Err(io_err) => {
                 return Err(self
-                    .record_io_failure_async(&mut record, part_path, io_err)
+                    .record_io_failure_async(&mut record, part_path, io_err, active_guard)
                     .await);
             }
         };
@@ -601,24 +715,38 @@ impl DownloadManager {
         {
             if record.downloaded_bytes > expected_total {
                 let remove_path = part_path.to_path_buf();
-                let _ =
-                    tokio::task::spawn_blocking(move || std::fs::remove_file(&remove_path)).await;
+                let remove_guard = Arc::clone(active_guard);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _guard = remove_guard;
+                    std::fs::remove_file(&remove_path)
+                })
+                .await;
                 record.downloaded_bytes = 0;
             }
             let err = EgressError::Offline("download size mismatch".into());
             return Err(self
-                .record_egress_failure_async(&mut record, part_path, err)
+                .record_egress_failure_async(&mut record, part_path, err, active_guard)
                 .await);
         }
 
         if grant.is_revoked() {
             return Err(self
-                .record_egress_failure_async(&mut record, part_path, EgressError::Revoked)
+                .record_egress_failure_async(
+                    &mut record,
+                    part_path,
+                    EgressError::Revoked,
+                    active_guard,
+                )
                 .await);
         }
         if cancel.is_cancelled() {
             return Err(self
-                .record_egress_failure_async(&mut record, part_path, EgressError::Cancelled)
+                .record_egress_failure_async(
+                    &mut record,
+                    part_path,
+                    EgressError::Cancelled,
+                    active_guard,
+                )
                 .await);
         }
 
@@ -629,7 +757,17 @@ impl DownloadManager {
         let part_buf = part_path.to_path_buf();
         let final_buf = final_path.to_path_buf();
         let mut finalize_record = record.clone();
+        let finalize_guard = Arc::clone(active_guard);
+        let finalize_grant = grant.clone();
+        let finalize_cancel = cancel.clone();
         let finalize_res = tokio::task::spawn_blocking(move || {
+            let _guard = finalize_guard;
+            if finalize_grant.is_revoked() {
+                return Err(FinalizeError::Egress(EgressError::Revoked));
+            }
+            if finalize_cancel.is_cancelled() {
+                return Err(FinalizeError::Egress(EgressError::Cancelled));
+            }
             finalize_record.sha256 = Some(digest);
             finalize_record.updated_at_ms = now_epoch_ms();
             store
@@ -653,18 +791,29 @@ impl DownloadManager {
         match finalize_res {
             Ok(completed) => Ok(completed),
             Err(FinalizeError::Io(io_err)) => Err(self
-                .record_io_failure_async(&mut record, part_path, io_err)
+                .record_io_failure_async(&mut record, part_path, io_err, active_guard)
+                .await),
+            Err(FinalizeError::Egress(err)) => Err(self
+                .record_egress_failure_async(&mut record, part_path, err, active_guard)
                 .await),
             Err(FinalizeError::Core(err)) => Err(err),
         }
     }
 
-    async fn upsert_download_async(&self, record: &DownloadRecord) -> Result<(), CoreError> {
+    async fn upsert_download_async(
+        &self,
+        record: &DownloadRecord,
+        active_guard: &Arc<ActiveDownloadGuard>,
+    ) -> Result<(), CoreError> {
         let store = self.store.clone();
         let record = record.clone();
-        tokio::task::spawn_blocking(move || store.upsert_download(&record))
-            .await
-            .map_err(|e| CoreError::Storage(format!("download upsert task failed: {e}")))?
+        let guard = Arc::clone(active_guard);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            store.upsert_download(&record)
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download upsert task failed: {e}")))?
     }
 
     async fn record_egress_failure_async(
@@ -672,6 +821,7 @@ impl DownloadManager {
         record: &mut DownloadRecord,
         part_path: &Path,
         err: EgressError,
+        active_guard: &Arc<ActiveDownloadGuard>,
     ) -> CoreError {
         let (status, code, core_err, delete_part) = match &err {
             EgressError::Cancelled => (
@@ -716,7 +866,9 @@ impl DownloadManager {
         let store = self.store.clone();
         let part_buf = part_path.to_path_buf();
         let record_clone = record.clone();
+        let guard = Arc::clone(active_guard);
         let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             if delete_part {
                 let _ = std::fs::remove_file(&part_buf);
             }
@@ -731,6 +883,7 @@ impl DownloadManager {
         record: &mut DownloadRecord,
         part_path: &Path,
         io_err: std::io::Error,
+        active_guard: &Arc<ActiveDownloadGuard>,
     ) -> CoreError {
         record.downloaded_bytes = 0;
         record.sha256 = None;
@@ -741,7 +894,9 @@ impl DownloadManager {
         let store = self.store.clone();
         let part_buf = part_path.to_path_buf();
         let record_clone = record.clone();
+        let guard = Arc::clone(active_guard);
         let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             let _ = std::fs::remove_file(&part_buf);
             let _ = store.upsert_download(&record_clone);
         })
@@ -797,11 +952,11 @@ fn validated_paths_in_dir(
 fn recover_interrupted_for_media_blocking(
     store: &LibraryStore,
     downloads_dir: &Path,
+    canonical_dir: &Path,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
     media_id: &MediaId,
     owned_download_id: Option<&str>,
 ) -> Result<Option<DownloadRecord>, CoreError> {
-    let canonical_dir = std::fs::canonicalize(downloads_dir)?;
     let records = store.downloads_for_media(media_id)?;
     let mut recovered_owned = None;
     for record in &records {
@@ -810,7 +965,7 @@ fn recover_interrupted_for_media_blocking(
             downloads_dir,
             active,
             record,
-            &canonical_dir,
+            canonical_dir,
             owned_download_id,
         )? && Some(updated.id.as_str()) == owned_download_id
         {
@@ -2371,7 +2526,7 @@ mod tests {
         assert_eq!(err_long.kind(), ErrorKind::InvalidData);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn download_manager_offloads_io_and_serializes_recovery_against_active_downloads() {
         let store = LibraryStore::open_in_memory().unwrap();
         let media_id = insert_dummy_track(&store);
@@ -2381,6 +2536,7 @@ mod tests {
         // Seed an active reservation for `dl-race` while a corrupted final file exists on disk:
         // recovery must skip the reserved record instead of deleting/mutating an active download.
         let (final_path, _) = mgr.paths_for("dl-race", "race.opus");
+        let canonical_final = mgr.canonical_final_path_for("dl-race", "race.opus");
         std::fs::write(&final_path, b"in-flight-or-corrupt").unwrap();
         store
             .upsert_download(&DownloadRecord {
@@ -2407,7 +2563,7 @@ mod tests {
                 &mgr.active,
                 "dl-race",
                 &media_id,
-                &final_path,
+                &canonical_final,
                 CallCancel::new(),
             )
             .expect("reserve active slot");
@@ -2423,7 +2579,8 @@ mod tests {
         }
 
         // Now run a real streaming download over loopback while concurrently ticking an async
-        // heartbeat task on the 2-thread runtime to verify bounded writer offloading completes cleanly.
+        // heartbeat task on the 1-worker runtime to verify bounded writer offloading keeps the
+        // worker responsive.
         let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
         let expected_sha = hex::encode(Sha256::digest(&payload));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2443,8 +2600,20 @@ mod tests {
                 let _ = sock.write_all(header.as_bytes()).await;
                 for chunk in server_payload.chunks(8192) {
                     let _ = sock.write_all(chunk).await;
+                    tokio::task::yield_now().await;
                 }
                 let _ = sock.shutdown().await;
+            }
+        });
+
+        let heartbeat_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let heartbeat_ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hb_stop = Arc::clone(&heartbeat_stop);
+        let hb_ticks = Arc::clone(&heartbeat_ticks);
+        let heartbeat = tokio::spawn(async move {
+            while !hb_stop.load(std::sync::atomic::Ordering::Acquire) {
+                hb_ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::task::yield_now().await;
             }
         });
 
@@ -2468,9 +2637,197 @@ mod tests {
             .await
             .expect("streaming download must succeed");
 
+        heartbeat_stop.store(true, std::sync::atomic::Ordering::Release);
+        heartbeat.await.unwrap();
+        assert!(
+            heartbeat_ticks.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "async heartbeat must progress concurrently while download streams"
+        );
         assert_eq!(rec.status, DownloadStatus::Completed);
         assert_eq!(rec.downloaded_bytes, payload.len() as u64);
         assert_eq!(rec.sha256.as_deref(), Some(expected_sha.as_str()));
         assert_eq!(std::fs::read(&rec.local_path).unwrap(), payload);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn canonical_active_path_blocks_cross_id_recovery_and_pending_removal_via_symlink_dir() {
+        use std::os::unix::fs::symlink;
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_active = insert_dummy_track(&store);
+        let media_stale = insert_dummy_track(&store);
+        let media_deleted = insert_dummy_track(&store);
+
+        let root = TempDirGuard::new("vehicoule-dl-canonical-active");
+        let real_dir = root.path().join("real");
+        let link_dir = root.path().join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let mgr = DownloadManager::new(store.clone(), &link_dir).unwrap();
+
+        // Reserve an active download via its canonical destination path.
+        let (active_final, active_part) = mgr.paths_for("dl-live", "shared.opus");
+        let canonical_final = mgr.canonical_final_path_for("dl-live", "shared.opus");
+        std::fs::write(&active_final, b"active-final").unwrap();
+        std::fs::write(&active_part, b"active-part").unwrap();
+
+        // Seed a distinct download_id pointing to the exact same file via the non-canonical symlink path.
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-stale-alias".into(),
+                media_id: media_stale.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-alias".into(),
+                source_url: "http://127.0.0.1:1/shared.opus".into(),
+                local_path: active_final.to_string_lossy().to_string(),
+                total_bytes: Some(999),
+                downloaded_bytes: 999,
+                etag: None,
+                last_modified: None,
+                sha256: Some(
+                    "1111111111111111111111111111111111111111111111111111111111111111".into(),
+                ),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+        // Deleting `media_stale` queues `active_final` into `pending_download_removals`.
+        assert!(store.delete_media_item(&media_stale).unwrap());
+        assert_eq!(store.pending_download_removals().unwrap().len(), 1);
+
+        // Also seed a second distinct incomplete record pointing at the same file via its
+        // canonical path (different SQLite string from the symlinked pending removal entry).
+        let media_other_rec = insert_dummy_track(&store);
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-other-id".into(),
+                media_id: media_other_rec,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-other".into(),
+                source_url: "http://127.0.0.1:1/other.opus".into(),
+                local_path: canonical_final.to_string_lossy().to_string(),
+                total_bytes: Some(12),
+                downloaded_bytes: 12,
+                etag: None,
+                last_modified: None,
+                sha256: Some(
+                    "2222222222222222222222222222222222222222222222222222222222222222".into(),
+                ),
+                status: DownloadStatus::Downloading,
+                error_code: None,
+                updated_at_ms: 1,
+            })
+            .unwrap();
+
+        let _guard = reserve_active(
+            &mgr.active,
+            "dl-live",
+            &media_active,
+            &canonical_final,
+            CallCancel::new(),
+        )
+        .expect("reserve canonical final path");
+
+        // Deleting an unrelated media item triggers pending removal sweeps, which must skip
+        // any path colliding with an active download's canonical destination.
+        assert!(mgr.delete_media_item(&media_deleted).unwrap());
+        assert!(
+            active_final.exists() && active_part.exists(),
+            "pending removal sweep must not delete files owned by an active download"
+        );
+
+        // Recovery of a different download_id sharing the canonical final path must also skip.
+        assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
+        assert!(
+            active_final.exists(),
+            "cross-ID recovery must detect canonical path collision and skip"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_download_stream_cancels_egress_and_aborts_writer_promptly() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-drop-cancel");
+        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+
+        let (first_chunk_sent_tx, first_chunk_sent_rx) = tokio::sync::oneshot::channel();
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nETag: \"drop-1\"\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&[0xABu8; 4096]).await;
+                let _ = sock.flush().await;
+                let _ = first_chunk_sent_tx.send(());
+                let _ = hold_rx.await;
+            }
+        });
+
+        let egress = Arc::new(EgressClient::new_for_loopback_tests(
+            HostAllowlist::parse(&["example.com"]).unwrap(),
+        ));
+        let mgr_task = Arc::clone(&mgr);
+        let egress_task = Arc::clone(&egress);
+        let media_task = media_id.clone();
+        let handle = tokio::spawn(async move {
+            mgr_task
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-drop-cancel".into(),
+                        media_id: media_task,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-drop".into(),
+                        source_url: format!("http://{addr}/slow.opus"),
+                        file_name: "slow.opus".into(),
+                        expected_identity: None,
+                    },
+                    &egress_task,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        first_chunk_sent_rx.await.unwrap();
+        // Wait until the active entry is registered and grab its CallCancel handle.
+        let cancel_handle = loop {
+            if let Some(cancel) = mgr
+                .active
+                .lock()
+                .unwrap()
+                .get("dl-drop-cancel")
+                .map(|e| e.cancel.clone())
+            {
+                break cancel;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        // Abort/drop the download future mid-stream.
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            cancel_handle.is_cancelled(),
+            "dropping download_stream must trigger CancelOnDrop immediately"
+        );
+        // Once the detached writer exits, the active reservation must be released cleanly.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mgr.active.lock().unwrap().contains_key("dl-drop-cancel") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "active reservation must clear once detached blocking tasks exit"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = hold_tx.send(());
     }
 }

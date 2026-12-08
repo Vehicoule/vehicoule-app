@@ -245,8 +245,32 @@ impl MpvPlaybackBackend {
     }
 
     /// Loads a URI strictly validated to use the custom `vehicoule://` protocol.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn load_uri_raw(
         &self,
+        uri: &str,
+        load_id: u64,
+        start_paused: bool,
+        start_position_ms: u64,
+        outcome: Arc<StreamOutcome>,
+    ) -> Result<(), CoreError> {
+        let mut current = self
+            .playlist_load
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.load_uri_raw_locked(
+            &mut current,
+            uri,
+            load_id,
+            start_paused,
+            start_position_ms,
+            outcome,
+        )
+    }
+
+    fn load_uri_raw_locked(
+        &self,
+        current: &mut Option<PendingLoad>,
         uri: &str,
         load_id: u64,
         start_paused: bool,
@@ -258,9 +282,17 @@ impl MpvPlaybackBackend {
                 "disallowed protocol: only vehicoule:// URIs are permitted".into(),
             ));
         }
-        self.load_playlist_entry(uri, load_id, start_paused, start_position_ms, outcome)
+        self.load_playlist_entry_locked(
+            current,
+            uri,
+            load_id,
+            start_paused,
+            start_position_ms,
+            outcome,
+        )
     }
 
+    #[cfg(test)]
     fn load_playlist_entry(
         &self,
         uri: &str,
@@ -269,9 +301,29 @@ impl MpvPlaybackBackend {
         start_position_ms: u64,
         outcome: Arc<StreamOutcome>,
     ) -> Result<(), CoreError> {
-        // A start-file event can arrive before loadfile returns. Configure pause/start and
-        // resolve the playlist entry ID under one lock so rapid loads cannot interleave.
-        let mut current = self.playlist_load.lock().unwrap();
+        let mut current = self
+            .playlist_load
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.load_playlist_entry_locked(
+            &mut current,
+            uri,
+            load_id,
+            start_paused,
+            start_position_ms,
+            outcome,
+        )
+    }
+
+    fn load_playlist_entry_locked(
+        &self,
+        current: &mut Option<PendingLoad>,
+        uri: &str,
+        load_id: u64,
+        start_paused: bool,
+        start_position_ms: u64,
+        outcome: Arc<StreamOutcome>,
+    ) -> Result<(), CoreError> {
         set_flag_property(&self.guard.api, self.guard.handle, "pause", start_paused)?;
         let start_val = if start_position_ms > 0 {
             format!("+{:.3}", start_position_ms as f64 / 1_000.0)
@@ -317,9 +369,21 @@ impl PlaybackBackend for MpvPlaybackBackend {
         start_paused: bool,
         start_position_ms: u64,
     ) -> Result<(), CoreError> {
+        // Serialize registry replacement with mpv's loadfile + playlist/0/id update so two
+        // concurrent `load()` / `stop()` calls cannot invert registration and loadfile order.
+        let mut current = self
+            .playlist_load
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (uri, outcome) = self.guard.registry.register_replacing_with_outcome(source);
-        if let Err(err) = self.load_uri_raw(&uri, load_id, start_paused, start_position_ms, outcome)
-        {
+        if let Err(err) = self.load_uri_raw_locked(
+            &mut current,
+            &uri,
+            load_id,
+            start_paused,
+            start_position_ms,
+            outcome,
+        ) {
             self.guard.registry.remove_uri(&uri);
             return Err(err);
         }
@@ -335,7 +399,12 @@ impl PlaybackBackend for MpvPlaybackBackend {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        let mut current = self
+            .playlist_load
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.guard.registry.cancel_in_flight();
+        *current = None;
         run_command(&self.guard.api, self.guard.handle, &["stop"])
     }
 
@@ -434,7 +503,10 @@ fn run_event_loop(
                 }
                 // SAFETY: for MPV_EVENT_START_FILE, mpv supplies a live MpvEventStartFile.
                 let start = unsafe { &*evt.data.cast::<MpvEventStartFile>() };
-                let registered = playlist_load.lock().unwrap().clone();
+                let registered = playlist_load
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 let matched =
                     registered.filter(|pending| pending.entry_id == start.playlist_entry_id);
                 let (load_id, start_position_ms) = if let Some(pending) = matched {

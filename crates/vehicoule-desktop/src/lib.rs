@@ -266,11 +266,11 @@ impl DesktopHost {
                 .block_on(self.playback.invalidate_plugin(evicted_id));
         }
         let manifest = commit_res?;
-        // Invalidate stale stream cache & active playback AFTER committing the replacement slot
-        // so the previous slot is already retired and unreachable to concurrent callers.
+        // Invalidate only revoked stream cache & playback state AFTER committing the replacement
+        // slot so concurrent loads using the newly committed grant are preserved.
         let _ = self
             .tokio
-            .block_on(self.playback.invalidate_plugin(prepared_id));
+            .block_on(self.playback.invalidate_revoked_plugin(prepared_id));
         Ok(manifest)
     }
 

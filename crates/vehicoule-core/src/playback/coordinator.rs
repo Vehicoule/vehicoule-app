@@ -57,6 +57,11 @@ pub(super) enum PlaybackCommand {
         plugin_id: String,
         ack: oneshot::Sender<()>,
     },
+    InvalidateRevokedPlugin {
+        plugin_id: String,
+        evicted_cache: bool,
+        ack: oneshot::Sender<()>,
+    },
     SetCurrentAccent {
         media_id: MediaId,
         accent: AccentSeed,
@@ -253,6 +258,22 @@ impl PlaybackCoordinator {
         let (ack, ack_rx) = oneshot::channel();
         self.send(PlaybackCommand::InvalidatePlugin { plugin_id, ack })
             .await?;
+        let _ = ack_rx.await;
+        Ok(())
+    }
+
+    /// Evicts cached streams and stops active playback for `plugin_id` only when backed by a
+    /// revoked grant, preserving streams and in-flight loads created by a newly committed
+    /// replacement activation.
+    pub async fn invalidate_revoked_plugin(&self, plugin_id: String) -> Result<(), CoreError> {
+        let evicted_cache = self.stream_cache.invalidate_revoked_plugin(&plugin_id);
+        let (ack, ack_rx) = oneshot::channel();
+        self.send(PlaybackCommand::InvalidateRevokedPlugin {
+            plugin_id,
+            evicted_cache,
+            ack,
+        })
+        .await?;
         let _ = ack_rx.await;
         Ok(())
     }
@@ -681,18 +702,15 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Previous => {
-                let pos = self
-                    .loaded_track
-                    .as_ref()
-                    .map(|track| {
-                        self.backend
-                            .playhead_watch()
-                            .borrow()
-                            .for_load(Some(track.load_id))
-                            .position_ms
-                    })
-                    .unwrap_or(0);
-                if self.loaded_track.is_some() && !self.load_in_flight && pos > 3_000 {
+                let restart_current = self.loaded_track.as_ref().is_some_and(|track| {
+                    let ph = self
+                        .backend
+                        .playhead_watch()
+                        .borrow()
+                        .for_load(Some(track.load_id));
+                    (track.confirmed || ph.confirmed) && ph.position_ms > 3_000
+                });
+                if !self.load_in_flight && restart_current {
                     // Restart current track without discarding pre-resolved next track.
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
@@ -789,6 +807,31 @@ impl CoordinatorActor {
                     let _ = self.backend.stop();
                     self.publish_all();
                 } else {
+                    self.publish_queue();
+                }
+                let _ = ack.send(());
+            }
+            PlaybackCommand::InvalidateRevokedPlugin {
+                plugin_id,
+                evicted_cache,
+                ack,
+            } => {
+                let evicted_any =
+                    evicted_cache | self.stream_cache.invalidate_revoked_plugin(&plugin_id);
+                if self.active_remote.as_ref().is_some_and(|remote| {
+                    remote.plugin_id == plugin_id && remote.grant.is_revoked()
+                }) {
+                    self.preload.cancel();
+                    self.flush_current_progress(false, true).await;
+                    self.cancel_active_load();
+                    self.loaded_track = None;
+                    self.active_remote = None;
+                    self.resume_position_on_error_ms = None;
+                    self.state = PlaybackState::Idle;
+                    let _ = self.backend.stop();
+                    self.publish_all();
+                } else if evicted_any {
+                    self.preload.cancel();
                     self.publish_queue();
                 }
                 let _ = ack.send(());

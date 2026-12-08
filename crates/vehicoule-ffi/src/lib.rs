@@ -269,9 +269,9 @@ impl VehicouleHost {
             self.invalidate_plugin_state(&evicted_id);
         }
         let manifest = commit_res?;
-        // Invalidate stale stream URLs, tokens, and active playback AFTER committing the
-        // replacement slot so the previous activation is already retired and unreachable.
-        self.invalidate_plugin_state(&prepared_id);
+        // Invalidate only revoked stream URLs, tokens, and playback AFTER committing the
+        // replacement slot so concurrent streams created under the fresh grant survive.
+        self.invalidate_revoked_plugin_state(&prepared_id);
         Ok(PluginSummary {
             id: manifest.id,
             name: manifest.name,
@@ -285,6 +285,14 @@ impl VehicouleHost {
         let _ = self
             .tokio
             .block_on(self.coordinator.invalidate_plugin(plugin_id.to_string()));
+    }
+
+    fn invalidate_revoked_plugin_state(&self, plugin_id: &str) {
+        self.backend.invalidate_revoked_plugin_streams(plugin_id);
+        let _ = self.tokio.block_on(
+            self.coordinator
+                .invalidate_revoked_plugin(plugin_id.to_string()),
+        );
     }
 }
 
@@ -2189,5 +2197,91 @@ mod tests {
             ),
             "successful replacement must evict stale plugin caches"
         );
+    }
+
+    #[test]
+    fn invalidate_revoked_plugin_streams_preserves_live_replacement_token() {
+        use vehicoule_core::{PlaybackBackend, PlaybackSource};
+        use vehicoule_egress::{EgressClient, HostAllowlist};
+
+        let host = VehicouleHost::new().expect("host init");
+        let (token_tx, token_rx) = mpsc::channel();
+        struct CaptureBridge(Mutex<mpsc::Sender<String>>);
+        impl PlatformPlayerBridge for CaptureBridge {
+            fn on_load(
+                &self,
+                _load_id: u64,
+                source: FfiPlaybackSource,
+                _start_paused: bool,
+                _start_position_ms: u64,
+            ) {
+                if let FfiPlaybackSource::RemoteStream { stream_token, .. } = source {
+                    let _ = self.0.lock().unwrap().send(stream_token);
+                }
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, _position_ms: u64) {}
+            fn on_set_volume(&self, _volume: f32) {}
+        }
+        host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
+
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let old_grant = GrantToken::new();
+        let new_grant = GrantToken::new();
+
+        host.backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    url: "https://example.com/old.opus".into(),
+                    egress: egress.clone(),
+                    grant: old_grant.clone(),
+                    mime: "audio/webm".into(),
+                    content_length: Some(1024),
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let old_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        host.backend
+            .load(
+                2,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    url: "https://example.com/new.opus".into(),
+                    egress,
+                    grant: new_grant,
+                    mime: "audio/webm".into(),
+                    content_length: Some(2048),
+                },
+                false,
+                0,
+            )
+            .unwrap();
+        let new_token = token_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        old_grant.retire();
+        host.backend
+            .invalidate_revoked_plugin_streams("org.vehicoule.lrclib");
+
+        assert!(
+            matches!(
+                host.backend.resolve_stream_token(&old_token),
+                Err(FfiError::NotFound { .. })
+            ),
+            "revoked stream token must be evicted"
+        );
+        assert!(
+            host.backend.resolve_stream_token(&new_token).is_ok(),
+            "live replacement stream token must remain resolvable"
+        );
+
+        host.detach_player_bridge();
     }
 }

@@ -382,6 +382,22 @@ impl StreamTokenRegistry {
             self.active_token = None;
         }
     }
+
+    fn invalidate_revoked_plugin(&mut self, plugin_id: &str) {
+        self.entries.retain(|_, e| {
+            if e.stream.plugin_id == plugin_id && e.stream.grant.is_revoked() {
+                e.cancel_active();
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(active) = &self.active_token
+            && !self.entries.contains_key(active)
+        {
+            self.active_token = None;
+        }
+    }
 }
 
 /// [`PlaybackBackend`] adapter forwarding coordinator commands to an attached
@@ -447,6 +463,13 @@ impl FfiPlaybackBackend {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .invalidate_plugin(plugin_id);
+    }
+
+    pub fn invalidate_revoked_plugin_streams(&self, plugin_id: &str) {
+        self.streams
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_revoked_plugin(plugin_id);
     }
 
     pub fn emit_loaded(&self, load_id: u64) {

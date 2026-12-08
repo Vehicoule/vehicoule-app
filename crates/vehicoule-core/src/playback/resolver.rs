@@ -138,6 +138,18 @@ impl StreamUrlCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|(pid, _), _| pid != plugin_id);
     }
+
+    /// Evicts only cached stream entries belonging to `plugin_id` whose grant is already revoked,
+    /// preserving entries created by a newly committed replacement activation.
+    pub fn invalidate_revoked_plugin(&self, plugin_id: &str) -> bool {
+        let mut map = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = map.len();
+        map.retain(|(pid, _), entry| pid != plugin_id || !entry.grant.is_revoked());
+        map.len() != before
+    }
 }
 
 pub(crate) enum ResolvedTarget {
