@@ -19,6 +19,17 @@ cargo check --workspace
 
 With an existing sibling checkout, verify its HEAD against [the pinned revision](VEHICOULE_PLUGINS_REV) before building. Gradle builds the Rust library for `arm64-v8a` and writes the APK to `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The [contributor instructions](AGENTS.md) list the full verification suite.
 
+## Verify the Desktop native bridge
+
+On Apple Silicon, use the same pinned Nix shell and plugins checkout:
+
+```sh
+gradle -p apps/desktop createGraalvmNativeDistributable --no-daemon
+apps/desktop/build/compose/binaries/main/graalvm-app/Vehicoule.app/Contents/MacOS/Vehicoule --verify-ffi
+```
+
+The probe builds the host library and generates its Kotlin bindings together. The packaged executable opens an ephemeral Rust host and checks that a Library snapshot published by Rust reaches the Kotlin observer with the expected version.
+
 ## Project guide
 
 | To find | Read |
