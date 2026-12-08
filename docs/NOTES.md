@@ -1,38 +1,22 @@
-# Technical Notes & Field Invariants
+# Engineering notes
 
-Short, high-signal engineering notes captured during implementation so future milestones (M2 Desktop, M3 Mobile, M4 Video, M5 Books) do not accidentally regress subtle invariants. Keep `AGENTS.md` lean and transversal; put crate-specific gotchas here.
+## Playback and snapshots
 
-## Tokio & State Channels (`vehicoule-core`)
+A load ID ties a backend confirmation, transport event and playhead sample to one item. Reject delayed events after a skip or stop. Keep the playhead independent of Home, Library, Player and Queue updates. Read mutable library fields such as likes from SQLite or a current snapshot. [Playback coordinator](../crates/vehicoule-core/src/playback/coordinator.rs) · [Snapshot hub](../crates/vehicoule-core/src/snapshots.rs)
 
-- **Always use `watch::Sender::send_replace()`, never `send()`**: `tokio::sync::watch::Sender::send()` is a silent no-op when `receiver_count() == 0`. Snapshots (`SnapshotHub`) and playhead ticks (`PlayheadSnapshot`) must use `send_replace()` so synchronous getters (`*_snapshot()`) always observe the latest state even before a UI view subscribes.
-- **Double-guard `test-support` loopback bypasses**: Cargo feature unification can enable optional features across workspace crates. Any loopback/private-IP test bypass in `vehicoule-egress` must stay behind `#[cfg(any(test, all(feature = "test-support", debug_assertions)))]` so `--release` binaries can never compile it (verified by `cargo check --workspace --release`).
+A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands and snapshot notifications each use a dedicated FIFO dispatcher outside Tokio. Ordering is local to each dispatcher. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
 
-## Plugin Host & UniFFI Boundary (`vehicoule-plugins-host`, `vehicoule-ffi`)
+## Activation, persistence and cancellation
 
-- **Dedicated off-Tokio dispatcher thread for UniFFI `callback_interface`**: `PlatformPlayerBridge` callbacks (`on_load`, `on_play`, etc.) must run on a single-consumer FIFO OS thread (`crates/vehicoule-ffi/src/bridge.rs`), never on Tokio worker threads. Calling Kotlin/Swift synchronously from a Tokio worker risks immediate `Cannot start a runtime from within a runtime` panics if the callback re-enters a `tokio.block_on(...)` host method and stalls the 2-worker Tokio pool.
-- **Opaque `stream_token` across FFI (`docs/PLAN.md` §4.4)**: `FfiPlaybackSource::RemoteStream` carries a host-minted UUID `stream_token` (resolved via `VehicouleHost::open_playback_stream`), never a raw resolved stream URL, enforcing §4.4 structurally at the FFI boundary.
-- **Typed error enums in snapshots**: Expose `FfiPlayerError` (not `Option<String>` and not `uniffi::Error` exceptions) on `FfiPlayerSnapshot` so UI state stays immutable and localized (`AGENTS.md` §4).
-- **Atomic `(egress, grant)` lookup**: Always fetch `(EgressClient, GrantToken)` under a single lock (`PluginRuntime::egress_and_grant_for`) so concurrent plugin reactivation cannot pair an `EgressClient` from one slot with a `GrantToken` from another.
-- **Pinned sibling `vehicoule-plugins` revision**: `VEHICOULE_PLUGINS_REV` at repo root records the canonical 40-character commit SHA shared by local sibling checkouts (`../vehicoule-plugins`) and every GitHub Actions job in `.github/workflows/ci.yml` (verified mechanically in `lint-and-security`), preventing silent contract/trust drift when `vehicoule-plugins/main` advances.
+- Obtain the egress client and grant together via `egress_and_grant_for`. Replacing or deactivating a plugin must invalidate its stream tokens, resolved URLs, artwork work and subscriptions. Keep loopback test support behind `cfg(any(test, all(feature = "test-support", debug_assertions)))`. Cargo can unify features across the workspace.
+- Serialize trust-state read/modify/write across threads and processes. Write to a unique temporary file, sync and rename. Use an immediate SQLite transaction for lookup followed by insert or update. Preserve existing library identity when two providers or tasks refer to the same item. [Trust store](../crates/vehicoule-plugins-host/src/trust.rs) · [Library store](../crates/vehicoule-core/src/db.rs)
+- Cancellation must invalidate queued results as well as running work. Check the generation or load ID before committing an async result. Apply the same rule to route changes and search responses. Account for two requests with different IDs that resolve to the same file.
+- Exercise the real consumer when testing a seam. A completed download should reopen offline after restart. A replaced activation should lose access through previously issued handles. Race tests use barriers or notifications to reach the relevant interleaving.
 
-## LGPL `libmpv 0.42` (`vehicoule-playback-desktop`, `crates/vehicoule-desktop`)
+## Desktop playback
 
-- **Runtime `libloading`**: `vehicoule-playback-desktop` dynamically loads `libmpv` at runtime (via `LIBMPV_LGPL_DIR` / standard library paths) so Linux CI without `libmpv-dev` builds and runs all unit tests, while `nix develop --profile .nix/dev` executes real `libmpv 0.42` integration tests.
-- **`0.42` hardening options**:
-  - Top-level `protocol_whitelist` does not exist in `0.42` (`-5` / `MPV_ERROR_OPTION_NOT_FOUND`). Set `stream-lavf-o=protocol_whitelist=vehicoule` and `demuxer-lavf-o=protocol_whitelist=vehicoule` (alongside `access-references=no`, `load-unsafe-playlists=no`, `sub-auto=no`, `audio-file-auto=no`, `cover-art-auto=no`, `config=no`, `load-scripts=no`).
-  - `osc=no` and `ytdl=no` return `-5` on our stripped LGPL build (no Lua/OSC compiled in) and must be applied as best-effort optional options.
-- **No silent `NullBackend` in production & no duplicated gateways**: `DesktopHost::open` must propagate `MpvPlaybackBackend::new` errors rather than silently muting audio via `NullBackend`; share `PluginRuntimeGateway` via `crates/vehicoule-plugin-gateway`.
+The Rust host loads LGPL libmpv 0.42 at runtime. The Nix shell sets `LIBMPV_LGPL_DIR`. Propagate initialization failures from `DesktopHost::open` so missing libraries or rejected options are visible. Both hosts use the shared plugin gateway. [Desktop host](../crates/vehicoule-desktop/src/lib.rs) · [Backend initialization](../crates/vehicoule-playback-desktop/src/backend.rs)
 
-## macOS Toolchain (`flake.nix`)
+Set `protocol_whitelist=vehicoule` through **both** `stream-lavf-o` and `demuxer-lavf-o`. libmpv 0.42 rejects it as a top-level option. Disable config, scripts, external references, unsafe playlists and automatic subtitle, audio or cover-art discovery. The stripped build can lack the optional `osc` and `ytdl` options. Keep mandatory restrictions fatal. [Stream callback](../crates/vehicoule-playback-desktop/src/stream_cb.rs)
 
-- **Link against `apple-sdk_27` in `flake.nix` (`buildInputs`, not `packages`)**: Nixpkgs' default `aarch64-darwin` shell links with `apple-sdk-14.4`, which forces macOS 26/27 AppKit into pre-Tahoe compatibility chrome. Putting `pkgs.apple-sdk_27` in `mkShell.buildInputs` sets host `SDKROOT` to SDK `27.0` while keeping `minos 14.0`.
-
-## Concurrency, Seams & End-to-End Checklist
-
-- **Parallel invocations on same/different keys**: scope derived filesystem/cache resources by canonical ID (never user-supplied filename alone) and enforce mutual exclusion on both ID and derived path; test concurrent calls deterministically with `Barrier`.
-- **Generation-bumped cancellation**: every `Stop`, `ClearQueue`, `Cancel`, route change, or view teardown must bump a monotonic generation counter (in addition to aborting/cancelling tasks) so already-queued async completions, stale search responses, or view fetches are rejected before mutating state or calling backends.
-- **Single-lock / `BEGIN IMMEDIATE` atomic read-modify-write**: guard file persistence (`TrustStateStore`: mutex + unique temp file + `sync_all` + `rename`) and SQLite lookup-then-upsert (`BEGIN IMMEDIATE`, never silently rebinding `provider_refs.media_id`) atomically so older/concurrent writes cannot roll back revisions or split identities.
-- **Full invalidation on replace and delete**: replacing or deleting a plugin, item, or account must invalidate all derived caches (`StreamUrlCache`), opaque tokens (`FfiPlaybackBackend`), grants, and active subscriptions identically to explicit deactivation.
-- **Producer-to-consumer end-to-end seams**: whenever a module writes a table, file, snapshot, or event (e.g., `downloads` -> `PlaybackCoordinator::resolve_item`, or typed `last_error` -> UI), add an integration test proving the real downstream consumer reads that exact source of truth end-to-end.
-- **UI task lifecycles**: bind view-scoped async tasks to screen/controller cancellation tokens and guard every UI state write with request/route generation checks so rapid navigation or typing never flashes stale results or leaks tasks.
-- **Always read fresh mutable state**: always read mutable state (`liked`, playlists, downloads) from SQLite or fresh snapshots, never stale queue clones.
+On macOS, keep `apple-sdk_27` in the shell's `buildInputs` to select SDK 27 while retaining the macOS 14 deployment target. The flake also exposes the native license bundle and corresponding source inputs used for desktop distribution. [Nix definitions](../flake.nix)

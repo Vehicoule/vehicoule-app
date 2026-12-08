@@ -1,22 +1,30 @@
 # Vehicoule
 
-Local-first, zero-backend media application for **Music**, **Video**, and **Books**, built on a shared Rust core (`vehicoule-core` + `vehicoule-egress` + `wasmi` plugin host + UniFFI `0.33`), **Compose Multiplatform (`1.13`, Material 3 Expressive)** across **Android, iOS, and Desktop** (packaged on Desktop with **Nucleus `3.0.4`** no-AWT Tao windowing and **GraalVM CE 25 `-Os 128m`**), **Media3** on Android, and **LGPL `libmpv 0.42`** on Desktop.
+Vehicoule is a local-first media app for your own files and sources you choose to install. It requires no account or application backend. Music ships first, followed by Video and Books.
 
-- Architecture, security invariants, and milestone roadmap: [docs/PLAN.md](docs/PLAN.md)
-- Visual design language (Neutral Expressive / M3E): [docs/DESIGN.md](docs/DESIGN.md)
-- Verified UI benchmark & packaging ADR: [docs/UI-DECISION.md](docs/UI-DECISION.md)
-- Engineering rules, crate DAG, and PR/CI workflow: [AGENTS.md](AGENTS.md)
-- Signed Wasm plugins, Contract v1.1, and `vehicoule-trust`: [Vehicoule/vehicoule-plugins](https://github.com/Vehicoule/vehicoule-plugins)
+The Rust engine already supports library search, playlists, signed provider plugins, playback and resumable downloads. The Android app currently opens a native-host status screen and has a Media3 playback service. Desktop has a Rust playback host backed by libmpv. The next milestone brings the first shared player UI to Android and Desktop. The iOS app follows in M3.
 
-## Development Environment
+## Build the Android debug app
 
-All toolchains (Rust, `cargo-ndk`, `apple-sdk_27`, Android SDK/NDK, Temurin 25, Gradle 9, LGPL `libmpv`) are pinned via Nix (`flake.nix` + `flake.lock`):
+The development flake currently targets Apple Silicon macOS. From the app repository root, enter the pinned Nix shell. Cargo expects the independent plugins repository beside this checkout. For a fresh workspace, run:
 
-```bash
-nix develop --profile .nix/dev --command bash -lc '
-  cargo check --workspace &&
-  cargo clippy --workspace --all-targets -- -D warnings &&
-  VEHICOULE_REQUIRE_LIVE_LIBMPV=1 cargo test --workspace &&
-  cd apps/android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
-'
+```sh
+mkdir -p .nix
+nix develop --profile .nix/dev
+git clone https://github.com/Vehicoule/vehicoule-plugins.git ../vehicoule-plugins
+git -C ../vehicoule-plugins switch --detach "$(cat VEHICOULE_PLUGINS_REV)"
+cargo check --workspace
+(cd apps/android && gradle :app:assembleDebug --no-daemon)
 ```
+
+With an existing sibling checkout, verify its HEAD against [the pinned revision](VEHICOULE_PLUGINS_REV) before building. Gradle builds the Rust library for `arm64-v8a` and writes the APK to `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The [contributor instructions](AGENTS.md) list the full verification suite.
+
+## Project guide
+
+| To find | Read |
+| --- | --- |
+| Product scope, crate ownership, security guarantees and milestone status | [Project plan](docs/PLAN.md) |
+| Zinc and Graphite tokens, component states and adaptive layouts | [Design language](docs/DESIGN.md) |
+| Why the desktop UI uses Compose, Nucleus and GraalVM CE | [UI decision record](docs/UI-DECISION.md) |
+| Playback, persistence and FFI integration details | [Engineering notes](docs/NOTES.md) |
+| Platform documentation and task-specific skills | [UI references](docs/UI-REFERENCES.md) |
