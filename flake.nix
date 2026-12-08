@@ -273,6 +273,7 @@
         # renders modern native window chrome, traffic lights, and concentric corner radii.
         buildInputs = [
           pkgs.apple-sdk_27
+          pkgs.zlib # GraalVM native-image links libzip against zlib.
         ];
 
         packages = [
@@ -291,6 +292,7 @@
         ];
 
         JAVA_HOME = jdk.home;
+        GRAALVM_HOME = pkgs.graalvmPackages.graalvm-ce.home;
         ANDROID_HOME = "${androidSdk}/libexec/android-sdk";
         ANDROID_SDK_ROOT = "${androidSdk}/libexec/android-sdk";
         LIBMPV_LGPL_DIR = "${libmpv-lgpl}/lib";

@@ -1,0 +1,24 @@
+{
+  "reflection": [
+    { "type": "org.vehicoule.ffi.ForeignBytes", "allPublicFields": true },
+    { "type": "org.vehicoule.ffi.ForeignBytes$ByValue", "allPublicConstructors": true },
+    { "type": "org.vehicoule.ffi.IntegrityCheckingUniffiLib", "allDeclaredMethods": true },
+    { "type": "org.vehicoule.ffi.RustBuffer", "allPublicFields": true },
+    { "type": "org.vehicoule.ffi.RustBuffer$ByValue", "allPublicConstructors": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfaceClone", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfaceFree", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod0", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod1", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod2", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod3", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod4", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfacePlatformPlayerBridgeMethod5", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiCallbackInterfaceSnapshotObserverMethod0", "allPublicMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiLib", "allDeclaredMethods": true },
+    { "type": "org.vehicoule.ffi.UniffiRustCallStatus", "allPublicFields": true, "allPublicConstructors": true },
+    { "type": "org.vehicoule.ffi.UniffiVTableCallbackInterfacePlatformPlayerBridge", "allPublicFields": true },
+    { "type": "org.vehicoule.ffi.UniffiVTableCallbackInterfacePlatformPlayerBridge$UniffiByValue", "allPublicConstructors": true },
+    { "type": "org.vehicoule.ffi.UniffiVTableCallbackInterfaceSnapshotObserver", "allPublicFields": true },
+    { "type": "org.vehicoule.ffi.UniffiVTableCallbackInterfaceSnapshotObserver$UniffiByValue", "allPublicConstructors": true }
+  ]
+}

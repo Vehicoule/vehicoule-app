@@ -11,6 +11,9 @@
 /apps/android/**/build/
 /apps/android/app/src/main/jniLibs/
 /apps/android/local.properties
+/apps/desktop/.gradle/
+/apps/desktop/.kotlin/
+/apps/desktop/build/
 *.apk
 *.aab
 *.hprof

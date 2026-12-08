@@ -1,0 +1,162 @@
+name: CodeQL
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  analyze-actions:
+    name: Analyze (actions)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: actions
+          build-mode: none
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:actions
+
+  analyze-rust:
+    name: Analyze (rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: vehicoule-app
+          persist-credentials: false
+
+      - name: Read pinned vehicoule-plugins revision
+        id: plugins_pin
+        run: echo "rev=$(tr -d '[:space:]' < vehicoule-app/VEHICOULE_PLUGINS_REV)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: ${{ steps.plugins_pin.outputs.rev }}
+          path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: rust
+          build-mode: none
+          source-root: vehicoule-app
+
+      - name: Analyze
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:rust
+          checkout_path: ${{ github.workspace }}/vehicoule-app
+
+  analyze-kotlin:
+    name: Analyze (java-kotlin)
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout vehicoule-app
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: vehicoule-app
+          persist-credentials: false
+
+      - name: Read pinned vehicoule-plugins revision
+        id: plugins_pin
+        run: echo "rev=$(tr -d '[:space:]' < vehicoule-app/VEHICOULE_PLUGINS_REV)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sibling vehicoule-plugins
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-plugins
+          ref: ${{ steps.plugins_pin.outputs.rev }}
+          path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Set up Temurin 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle 9
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          gradle-version: 9.9.2
+          cache-read-only: true
+
+      - name: Install Android SDK 37.1 & Build-Tools 37.0.0
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.1" \
+            "build-tools;37.0.0"
+
+      - name: Install Rust toolchain (1.100.0)
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.100.0"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: vehicoule-app -> target
+          key: codeql-desktop-ffi
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+      - name: Generate Desktop UniFFI Kotlin bindings
+        working-directory: vehicoule-app/apps/desktop
+        run: gradle -PffiProbe buildRustFfi --no-daemon
+
+      - name: Initialize CodeQL for Kotlin
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          languages: java-kotlin
+          build-mode: manual
+          source-root: vehicoule-app
+
+      - name: Compile Android Kotlin
+        working-directory: vehicoule-app/apps/android
+        run: gradle :app:compileDebugKotlin :app:compileDebugUnitTestKotlin -x buildRustFfi --no-daemon --no-build-cache -Pkotlin.compiler.execution.strategy=in-process
+
+      - name: Compile Desktop Kotlin
+        working-directory: vehicoule-app/apps/desktop
+        run: gradle -PffiProbe classes -x buildRustFfi --no-daemon --no-build-cache -Pkotlin.compiler.execution.strategy=in-process
+
+      - name: Analyze Android and Desktop Kotlin
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          category: /language:java-kotlin
+          checkout_path: ${{ github.workspace }}/vehicoule-app
