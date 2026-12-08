@@ -3499,6 +3499,44 @@ async fn previous_reloads_first_track_at_zero_before_retry_confirms() {
 }
 
 #[tokio::test]
+async fn previous_reloads_first_track_at_zero_while_retry_is_resolving() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "First Track", Some("vid-prev-first"));
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let mut load_count_rx = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player_rx = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway.clone(),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+
+    coord.set_queue(vec![track], 0).await.unwrap();
+    wait_watch(&mut player_rx, |s| s.state == PlaybackState::Playing).await;
+    let (mut retry_started, _release) = gateway.block_resolve("vid-prev-first");
+    backend.emit_playhead(45_000);
+    backend.emit_error("transient stream drop");
+    wait_watch(&mut retry_started, |&started| started).await;
+    // Let subsequent resolves run while the retry still holds the gate it captured.
+    gateway
+        .blocked_resolves
+        .lock()
+        .unwrap()
+        .remove("vid-prev-first");
+    assert_eq!(*load_count_rx.borrow(), 1);
+
+    coord.previous().await.unwrap();
+    wait_watch(&mut load_count_rx, |&n| n == 2).await;
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 0);
+    assert!(backend.seeks().is_empty());
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn plugin_replacement_clears_pre_resolve_after_revoked_cache_entry_was_pruned() {
     let store = LibraryStore::open_in_memory().unwrap();
     let current = make_track(&store, "Current Track", Some("vid-current-live"));
@@ -3546,11 +3584,13 @@ async fn plugin_replacement_clears_pre_resolve_after_revoked_cache_entry_was_pru
 async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() {
     let store = LibraryStore::open_in_memory().unwrap();
     let track = make_track(&store, "Replacement Track", Some("vid-live-repl"));
+    let next = make_track(&store, "Next Track", Some("vid-live-next"));
 
     let gateway = Arc::new(MockGateway::new());
     let backend = Arc::new(FakeBackend::new());
     let hub = SnapshotHub::new();
     let mut player_rx = hub.subscribe_player();
+    let mut queue_rx = hub.subscribe_queue();
 
     let coord = PlaybackCoordinator::spawn(
         store,
@@ -3558,18 +3598,19 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
         backend,
         hub,
         CoordinatorConfig {
-            pre_resolve_debounce: Duration::from_secs(60),
+            pre_resolve_debounce: Duration::ZERO,
             ..CoordinatorConfig::default()
         },
     );
 
-    // Start playing using the current live grant.
-    coord.set_queue(vec![track.clone()], 0).await.unwrap();
+    // Load the current and upcoming tracks using the live replacement grant.
+    coord.set_queue(vec![track.clone(), next], 0).await.unwrap();
     wait_watch(&mut player_rx, |s| {
         s.state == PlaybackState::Playing
             && s.current_item.as_ref().is_some_and(|i| i.id == track.id)
     })
     .await;
+    wait_watch(&mut queue_rx, |q| q.pre_resolved_next).await;
 
     // Seed an additional cache entry, then retire its grant as on plugin replacement.
     let revoked_grant = GrantToken::new();
@@ -3614,6 +3655,10 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
             .stream_cache()
             .contains_valid("org.vehicoule.ytm", "vid-live-repl", now_ms),
         "live replacement cache entry must be preserved"
+    );
+    assert!(
+        queue_rx.borrow().pre_resolved_next,
+        "live replacement pre-resolve must survive revoked cache eviction"
     );
     let snap = player_rx.borrow().clone();
     assert_eq!(

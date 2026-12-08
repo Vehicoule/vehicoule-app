@@ -102,8 +102,8 @@ impl PreResolver {
         self.pre_resolved_next = None;
     }
 
-    /// Marks the next track as pre-resolved iff `pre_gen` matches the active generation and
-    /// `resolved_media_id` still matches the expected next track.
+    /// Marks the expected next track as pre-resolved for the current generation if the source
+    /// is still authorized.
     pub(crate) fn mark_completed(
         &mut self,
         completion: PreResolveCompletion,

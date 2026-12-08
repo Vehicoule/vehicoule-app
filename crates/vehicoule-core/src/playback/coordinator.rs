@@ -704,15 +704,13 @@ impl CoordinatorActor {
                     let _ = self.backend.seek(0);
                     return;
                 }
-                let previous_or_unconfirmed = self.queue.prev_index().or_else(|| {
-                    self.loaded_track.as_ref()?;
-                    if confirmed_position.is_none() {
-                        self.queue.current_index()
-                    } else {
-                        None
-                    }
-                });
-                if let Some(index) = previous_or_unconfirmed {
+                let restart_unconfirmed = confirmed_position.is_none()
+                    && (self.load_in_flight || self.loaded_track.is_some());
+                let target_index = self
+                    .queue
+                    .prev_index()
+                    .or_else(|| self.queue.current_index().filter(|_| restart_unconfirmed));
+                if let Some(index) = target_index {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
                     self.resume_position_on_error_ms = None;
