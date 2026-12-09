@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.never
 import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.stubbing.Answer
@@ -149,6 +150,28 @@ class Media3PlayerBridgeTest {
         assertTrue("early error must not report unconfirmed playhead", host.playheads.isEmpty())
         assertEquals(1, host.errors.size)
         assertTrue(host.errors[0] is FfiException.HttpStatus)
+    }
+
+    @Test
+    fun closeReportsFinalConfirmedPlayheadAndIgnoresLaterCommands() {
+        val loadId = 12uL
+        val host = HostRecorder(snapshotFor(loadId))
+        val player = mock(ExoPlayer::class.java)
+        val mediaSource = mock(MediaSource::class.java)
+        val mediaItem = MediaItem.Builder().setMediaId(loadId.toString()).build()
+        `when`(player.currentMediaItem).thenReturn(mediaItem)
+        `when`(player.playbackState).thenReturn(Player.STATE_READY)
+        `when`(player.currentPosition).thenReturn(3_000L)
+        val bridge = Media3PlayerBridge(host.proxy, player, immediateHandler()) { _, _ -> mediaSource }
+
+        bridge.onLoad(loadId, FfiPlaybackSource.LocalFile(path = "/tmp/sample.wav"), false, 0uL)
+        bridge.onEvents(player, mock(Player.Events::class.java))
+        `when`(player.currentPosition).thenReturn(8_000L)
+        bridge.close()
+        bridge.onPlay()
+
+        assertEquals(listOf(3_000uL, 8_000uL), host.playheads.map { it.positionMs })
+        verify(player, never()).play()
     }
 
     @Test

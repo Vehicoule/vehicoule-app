@@ -62,11 +62,12 @@ class VehicoulePlaybackService : MediaSessionService() {
         if (currentBridge != null) {
             currentBridge.close()
             val host = ready.get()
-            // Close reports the last playhead. Detach after prior transport commands and before
-            // a new service can attach its bridge.
+            host.detachPlayerBridge()
+            // Close reports the final playhead. Suspend after queued transport commands and
+            // before a new service can attach its bridge.
             app.playbackExecutor.execute {
-                runCatching { host.detachPlayerBridge() }
-                    .onFailure { Log.w(TAG, "Could not detach the native player bridge", it) }
+                runCatching { host.playbackSuspend() }
+                    .onFailure { Log.w(TAG, "Could not suspend native playback", it) }
             }
         } else {
             ready.cancel(false)

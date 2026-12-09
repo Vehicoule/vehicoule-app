@@ -905,10 +905,13 @@ impl VehicouleHost {
     pub fn detach_player_bridge(&self) {
         if let Some(player) = &self.platform_player {
             player.detach_bridge();
-            if let Err(error) = self.tokio.block_on(self.coordinator.suspend()) {
-                eprintln!("Could not suspend playback on bridge detach: {error}");
-            }
         }
+    }
+
+    /// Releases the transport and saves the playhead for the current queue entry.
+    pub fn playback_suspend(&self) -> Result<(), FfiError> {
+        self.tokio.block_on(self.coordinator.suspend())?;
+        Ok(())
     }
 
     pub fn report_playback_loaded(&self, load_id: u64) {
@@ -1478,9 +1481,10 @@ mod tests {
         let entry_id = host.queue_snapshot().current_entry_id;
         drop(host);
 
-        let reopened = VehicouleHost::open_desktop(
-            data.to_str().unwrap().into(),
-            cache.to_str().unwrap().into(),
+        let reopened = VehicouleHost::open_persistent(
+            data,
+            cache,
+            HostPlayer::Desktop(MpvConfig { audio_null: true }),
         )
         .unwrap();
         assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
@@ -1491,10 +1495,29 @@ mod tests {
         assert_eq!(reopened.queue_snapshot().current_entry_id, entry_id);
         assert_eq!(reopened.playhead_snapshot().position_ms, saved_position_ms);
         assert!(!reopened.playhead_snapshot().is_playing);
+        let mut player = reopened.snapshots.subscribe_player();
+        let mut playhead = reopened.playhead_rx.clone();
+        reopened.playback_play().unwrap();
+        reopened.tokio.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                player
+                    .wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Playing)
+                    .await
+                    .unwrap();
+                playhead
+                    .wait_for(|sample| {
+                        sample.confirmed && sample.position_ms.abs_diff(saved_position_ms) <= 300
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await
+            .expect("libmpv must resume near the saved position");
+        });
     }
 
     #[test]
-    fn detaching_the_platform_player_preserves_the_resume_position() {
+    fn suspending_the_platform_player_preserves_the_resume_position() {
         struct LoadBridge(Mutex<mpsc::Sender<(u64, u64)>>);
         impl PlatformPlayerBridge for LoadBridge {
             fn on_load(&self, id: u64, _: FfiPlaybackSource, _: bool, position_ms: u64) {
@@ -1538,6 +1561,7 @@ mod tests {
             updated_at_ms: 1,
         });
         host.detach_player_bridge();
+        host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
         assert_eq!(host.playhead_snapshot().load_id, 0);
@@ -1554,8 +1578,29 @@ mod tests {
             track.id
         );
         assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        let mut player = reopened.snapshots.subscribe_player();
+        std::fs::remove_file(&local).unwrap();
+        reopened.playback_play().unwrap();
+        reopened.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player.wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Error),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        assert_eq!(
+            reopened.player_snapshot().current_item.unwrap().id,
+            track.id
+        );
+        assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        reopened.playback_suspend().unwrap();
+        assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Error);
+        assert!(reopened.player_snapshot().last_error.is_some());
         drop(reopened);
 
+        std::fs::write(&local, b"platform playback fixture").unwrap();
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
         host.playback_play().unwrap();
@@ -1565,6 +1610,7 @@ mod tests {
 
         host.playback_stop().unwrap();
         host.detach_player_bridge();
+        host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
     }

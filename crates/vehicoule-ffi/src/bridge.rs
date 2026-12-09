@@ -441,11 +441,17 @@ impl FfiPlaybackBackend {
     }
 
     pub fn detach_bridge(&self) {
-        let _previous = self
+        let mut bridge = self
             .bridge
             .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let previous = bridge.take();
+        self.streams
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+            .clear_active();
+        drop(bridge);
+        drop(previous);
     }
 
     pub fn resolve_stream_token(
@@ -573,10 +579,11 @@ impl PlaybackBackend for FfiPlaybackBackend {
         start_position_ms: u64,
     ) -> Result<(), CoreError> {
         // Verify a platform player bridge is attached BEFORE mutating stream registry or playhead.
-        let target = self
+        let bridge = self
             .bridge
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = bridge
             .as_ref()
             .cloned()
             .ok_or_else(|| CoreError::Playback("no platform player attached".into()))?;
@@ -624,12 +631,15 @@ impl PlaybackBackend for FfiPlaybackBackend {
             position_ms: start_position_ms,
             ..PlayheadSnapshot::default()
         });
-        self.cmd_tx
+        let result = self
+            .cmd_tx
             .send(Some((
                 target,
                 BridgeCmd::Load(load_id, ffi_source, start_paused, start_position_ms),
             )))
-            .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))
+            .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()));
+        drop(bridge);
+        result
     }
 
     fn play(&self) -> Result<(), CoreError> {

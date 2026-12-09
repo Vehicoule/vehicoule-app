@@ -847,7 +847,7 @@ mod tests {
         cfg.allowed_local_roots = vec![media_dir.clone()];
         cfg.mpv_audio_null = true;
 
-        let Some(host) = unwrap_test_host(DesktopHost::open(cfg)) else {
+        let Some(host) = unwrap_test_host(DesktopHost::open(cfg.clone())) else {
             return;
         };
 
@@ -931,6 +931,12 @@ mod tests {
         let plain_state = host.player_state();
         assert!(plain_state.artwork_path.is_none());
         assert!(plain_state.snapshot.accent.is_fallback);
+
+        drop(host);
+        let reopened = DesktopHost::open(cfg).unwrap();
+        let restored = reopened.player_state();
+        assert_eq!(restored.snapshot.state, PlaybackState::Paused);
+        assert_eq!(restored.snapshot.current_item.unwrap().id, plain_track.id);
     }
 
     #[test]

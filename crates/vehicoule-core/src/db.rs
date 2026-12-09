@@ -1,5 +1,6 @@
 //! Unified 3-universe SQLite store (WAL + FTS5) and atomic JSON backup/restore.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -9,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::model::{
     Collection, CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem,
-    MediaKind, PlayHistoryEntry, PlaybackProgress, PlaybackSession, ProviderRef, RefRole, Universe,
+    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
 const SCHEMA_VERSION: i32 = 3;
@@ -192,6 +193,12 @@ pub struct LibraryStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+pub(crate) struct StoredPlaybackSession {
+    pub queue: SessionQueue,
+    pub position_ms: u64,
+    pub items: HashMap<MediaId, Option<MediaItem>>,
+}
+
 impl LibraryStore {
     /// Opens (or creates) a persistent SQLite library at `path` with WAL + FTS5 enabled.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -239,7 +246,8 @@ impl LibraryStore {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS playback_session (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
-                    state_json TEXT NOT NULL
+                    queue_json TEXT NOT NULL,
+                    position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
                 );",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -270,34 +278,59 @@ impl LibraryStore {
         get_media_item_conn(&conn, id)
     }
 
-    pub(crate) fn load_playback_session(&self) -> Result<Option<PlaybackSession>, CoreError> {
-        let payload = self
-            .lock()
+    pub(crate) fn load_playback_session(&self) -> Result<Option<StoredPlaybackSession>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row = tx
             .query_row(
-                "SELECT state_json FROM playback_session WHERE id = 1",
+                "SELECT queue_json, position_ms FROM playback_session WHERE id = 1",
                 [],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
             )
             .optional()?;
-        payload
-            .map(|payload| {
-                serde_json::from_str(&payload).map_err(|error| {
-                    CoreError::Storage(format!("invalid playback session: {error}"))
-                })
-            })
-            .transpose()
+        let Some((queue_json, position_ms)) = row else {
+            return Ok(None);
+        };
+        let queue: SessionQueue = serde_json::from_str(&queue_json)
+            .map_err(|error| CoreError::Storage(format!("invalid playback session: {error}")))?;
+        let mut items = HashMap::new();
+        for entry in &queue.entries {
+            if let Entry::Vacant(item) = items.entry(entry.media_id.clone()) {
+                let media = get_media_item_conn(&tx, item.key())?;
+                item.insert(media);
+            }
+        }
+        tx.commit()?;
+        Ok(Some(StoredPlaybackSession {
+            queue,
+            position_ms: position_ms.max(0) as u64,
+            items,
+        }))
     }
 
-    pub(crate) fn save_playback_session(&self, session: &PlaybackSession) -> Result<(), CoreError> {
-        let payload = serde_json::to_string(session).map_err(|error| {
-            CoreError::Storage(format!("cannot serialize playback session: {error}"))
-        })?;
+    pub(crate) fn save_playback_session(
+        &self,
+        queue_json: &str,
+        position_ms: u64,
+    ) -> Result<(), CoreError> {
         self.lock().execute(
-            "INSERT INTO playback_session (id, state_json) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET state_json = excluded.state_json",
-            params![payload],
+            "INSERT INTO playback_session (id, queue_json, position_ms) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET queue_json = excluded.queue_json, position_ms = excluded.position_ms",
+            params![queue_json, position_ms.min(i64::MAX as u64) as i64],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn update_session_position(
+        &self,
+        queue_json: &str,
+        position_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let updated = self.lock().execute(
+            "UPDATE playback_session SET position_ms = ?2 WHERE id = 1 AND queue_json = ?1",
+            params![queue_json, position_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(updated != 0)
     }
 
     /// Deletes a [`MediaItem`] by ID, cascading to refs, collection entries, progress,

@@ -77,7 +77,7 @@ impl Default for LibrarySnapshot {
 pub struct PlayerSnapshot {
     pub current_item: Option<MediaItem>,
     pub load_id: Option<u64>,
-    /// Saved playhead of a paused session whose source has yet to be loaded.
+    /// Saved playhead while the selected source has no backend sample yet.
     pub resume_position_ms: Option<u64>,
     pub state: PlaybackState,
     pub repeat_mode: RepeatMode,
@@ -107,10 +107,11 @@ impl Default for PlayerSnapshot {
 
 impl PlayerSnapshot {
     pub fn scope_playhead(&self, sample: PlayheadSnapshot) -> PlayheadSnapshot {
-        if self.load_id.is_none()
+        if self.load_id != Some(sample.load_id)
             && let Some(position_ms) = self.resume_position_ms
         {
             return PlayheadSnapshot {
+                load_id: self.load_id.unwrap_or(0),
                 position_ms,
                 duration_ms: self.current_item.as_ref().and_then(|item| item.duration_ms),
                 ..PlayheadSnapshot::default()
