@@ -866,7 +866,7 @@ impl CoordinatorActor {
                 {
                     return;
                 }
-                if self.load_in_flight {
+                if self.load_in_flight || self.queue.current_index().is_none() {
                     return;
                 }
                 if matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
@@ -1115,7 +1115,14 @@ impl CoordinatorActor {
         ) {
             self.loaded_track = None;
             self.active_remote = None;
-            self.set_error(err);
+            if matches!(err, CoreError::PlatformPlayerUnavailable) {
+                // The platform service may have detached while resolution was in flight.
+                self.wants_pause = true;
+                self.state = PlaybackState::Paused;
+                self.publish_player();
+            } else {
+                self.set_error(err);
+            }
             return;
         }
 
@@ -1466,6 +1473,7 @@ impl CoordinatorActor {
 fn is_retryable_playback_error(err: &CoreError) -> bool {
     match err {
         CoreError::Revoked
+        | CoreError::PlatformPlayerUnavailable
         | CoreError::NoActiveProvider
         | CoreError::NoMatch
         | CoreError::MatchNeedsReview
@@ -1579,4 +1587,69 @@ fn spawn_persistence_worker(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::model::SessionQueueEntry;
+
+    async fn fence(operations: &mpsc::Sender<PersistOp>) {
+        let (ack, done) = oneshot::channel();
+        operations.send(PersistOp::Fence(ack)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_fence_publishes_the_latest_matching_queue_and_position() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let queue = Arc::new(SessionQueue {
+            entries: vec![SessionQueueEntry {
+                entry_id: 1,
+                media_id: MediaId::new(),
+            }],
+            current_entry_id: Some(1),
+            next_entry_id: 1,
+            ..PlaybackQueue::new().session_queue()
+        });
+        let (sessions, checkpoint_rx) = watch::channel(None);
+        let (operations, operations_rx) = mpsc::channel(8);
+        let publish = |position_ms| {
+            sessions.send_replace(Some(SessionCheckpoint {
+                queue: queue.clone(),
+                position_ms,
+            }));
+        };
+        // Several positions arrive before the writer starts consuming the watch value.
+        publish(1_000);
+        publish(2_000);
+        spawn_persistence_worker(store.clone(), operations_rx, checkpoint_rx);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 2_000);
+
+        publish(3_000);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 3_000);
+
+        let competing_queue = SessionQueue {
+            repeat_mode: RepeatMode::All,
+            ..(*queue).clone()
+        };
+        store
+            .save_playback_session(&serde_json::to_string(&competing_queue).unwrap(), 9_000)
+            .unwrap();
+        publish(4_000);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 4_000);
+    }
 }

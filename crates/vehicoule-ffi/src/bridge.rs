@@ -539,7 +539,7 @@ impl FfiPlaybackBackend {
                 .send(Some((Arc::clone(target), cmd)))
                 .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))?;
         } else if matches!(cmd, BridgeCmd::Load(..)) {
-            return Err(CoreError::Playback("no platform player attached".into()));
+            return Err(CoreError::PlatformPlayerUnavailable);
         }
         Ok(())
     }
@@ -586,7 +586,7 @@ impl PlaybackBackend for FfiPlaybackBackend {
         let target = bridge
             .as_ref()
             .cloned()
-            .ok_or_else(|| CoreError::Playback("no platform player attached".into()))?;
+            .ok_or(CoreError::PlatformPlayerUnavailable)?;
         let ffi_source = match source {
             PlaybackSource::RemoteStream {
                 plugin_id,

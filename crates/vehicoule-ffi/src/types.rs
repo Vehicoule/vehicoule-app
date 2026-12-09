@@ -124,6 +124,9 @@ impl From<CoreError> for FfiError {
             CoreError::NoMatch => Self::NoMatch,
             CoreError::MatchNeedsReview => Self::MatchNeedsReview,
             CoreError::Playback(detail) => Self::Playback { detail },
+            CoreError::PlatformPlayerUnavailable => Self::Playback {
+                detail: err.to_string(),
+            },
             CoreError::DownloadCancelled => Self::Cancelled,
             CoreError::Revoked => Self::Revoked,
             CoreError::Io(detail) => Self::Io { detail },
@@ -799,7 +802,9 @@ impl From<CoreError> for FfiPlayerError {
             }
             CoreError::Egress(EgressError::HttpStatus(status)) => Self::HttpStatus { status },
             CoreError::Egress(_) => Self::Playback,
-            CoreError::Playback(_) | CoreError::DownloadCancelled => Self::Playback,
+            CoreError::Playback(_)
+            | CoreError::PlatformPlayerUnavailable
+            | CoreError::DownloadCancelled => Self::Playback,
             CoreError::Storage(_) | CoreError::BackupFormat(_) => Self::Storage,
             CoreError::Io(_) | CoreError::NotFound(_) | CoreError::InvalidInput(_) => Self::Io,
             CoreError::Provider(_) => Self::Plugin,

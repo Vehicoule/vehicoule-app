@@ -1601,6 +1601,26 @@ mod tests {
         drop(reopened);
 
         std::fs::write(&local, b"platform playback fixture").unwrap();
+        // A queued Play can finish resolving after detach and before the service suspends.
+        let version = host.player_snapshot().version;
+        let mut player = host.snapshots.subscribe_player();
+        host.playback_play().unwrap();
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player.wait_for(|snapshot| {
+                    snapshot.version > version + 1
+                        && snapshot.state == vehicoule_core::PlaybackState::Paused
+                }),
+            )
+            .await
+            .expect("detached platform load must return to Paused")
+            .unwrap();
+        });
+        host.playback_suspend().unwrap();
+        assert!(host.player_snapshot().last_error.is_none());
+        assert_eq!(host.playhead_snapshot().position_ms, 4_300);
+
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
         host.playback_play().unwrap();
@@ -2260,7 +2280,7 @@ mod tests {
                 12_345,
             )
             .unwrap_err();
-        assert!(matches!(err, CoreError::Playback(_)));
+        assert!(matches!(err, CoreError::PlatformPlayerUnavailable));
         let ph = backend.current_playhead();
         assert_eq!(ph.load_id, 0);
         assert_eq!(ph.position_ms, 0);

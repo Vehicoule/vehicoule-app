@@ -3576,11 +3576,14 @@ async fn playback_session_restores_duplicate_entries_and_reversible_shuffle() {
     let mut player = hub.subscribe_player();
     let mut queue = hub.subscribe_queue();
     let coord = PlaybackCoordinator::spawn(
-        store,
+        store.clone(),
         gateway,
         backend.clone(),
         hub.clone(),
-        CoordinatorConfig::default(),
+        CoordinatorConfig {
+            progress_persist_interval: Duration::ZERO,
+            ..CoordinatorConfig::default()
+        },
     );
     let paused = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
     assert!(paused.shuffle);
@@ -3613,6 +3616,26 @@ async fn playback_session_restores_duplicate_entries_and_reversible_shuffle() {
     coord.toggle_play_pause().await.unwrap();
     wait_watch(&mut loads, |&count| count == 1).await;
     assert_eq!(backend.playhead_watch().borrow().position_ms, 12_000);
+
+    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    coord.pause().await.unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    // This is the backend's asynchronous playhead update, with periodic checkpoints disabled.
+    backend.emit_playhead(14_000);
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if store
+                .load_playback_session()
+                .unwrap()
+                .is_some_and(|session| session.position_ms == 14_000)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the paused backend playhead must reach SQLite before shutdown");
     coord.shutdown().await.unwrap();
 }
 
