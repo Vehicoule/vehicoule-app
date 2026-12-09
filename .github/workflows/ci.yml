@@ -357,9 +357,9 @@ jobs:
           workspaces: vehicoule-app -> target
           key: android-arm64
 
-      - name: Run Android JVM unit tests and assemble debug APK
+      - name: Run Android and shared JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/apps/android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
 
       - name: Verify Android native library and UniFFI bindings
         working-directory: vehicoule-app

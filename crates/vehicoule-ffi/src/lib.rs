@@ -2733,4 +2733,89 @@ mod tests {
 
         host.detach_player_bridge();
     }
+
+    #[test]
+    fn artwork_for_media_resolves_local_cache_updates_accent_and_guards_plugin_fetches() {
+        // 4x4 RGB PNG (#2890d8) used to exercise real image decode + OkLab accent extraction.
+        const SAMPLE_PNG: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xd0, 0x98, 0x70, 0x03, 0x8e, 0x18, 0x88, 0xe3, 0x00, 0x00, 0x7f, 0x52,
+            0x19, 0x01, 0x07, 0x34, 0xcb, 0x88, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+            0xae, 0x42, 0x60, 0x82,
+        ];
+
+        let host = VehicouleHost::new().expect("host init");
+
+        // Unknown media ID resolves cleanly to None.
+        assert!(
+            host.artwork_for_media("missing-id".into())
+                .unwrap()
+                .is_none()
+        );
+
+        // Media item without an artwork URL resolves cleanly to None.
+        let bare = sample_ffi_item("track-no-art", "No Art");
+        host.upsert_media_item(bare.clone()).unwrap();
+        assert!(host.artwork_for_media(bare.id).unwrap().is_none());
+
+        // Local/unattributed artwork misses cleanly before cache seeding, then hits & updates accent.
+        let mut local = sample_ffi_item("track-local-art", "Local Art");
+        local.artwork_url = Some("local://cover/track-local-art".into());
+        host.upsert_media_item(local.clone()).unwrap();
+        assert!(host.artwork_for_media(local.id.clone()).unwrap().is_none());
+
+        let mut player_rx = host.snapshots.subscribe_player();
+        host.playback_set_queue(vec![local.clone()], 0).unwrap();
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player_rx.wait_for(|snapshot| {
+                    snapshot
+                        .current_item
+                        .as_ref()
+                        .is_some_and(|item| item.id.0 == local.id)
+                }),
+            )
+            .await
+            .expect("current_item must publish after playback_set_queue")
+            .unwrap();
+        });
+        let stored = host
+            .artwork
+            .store_bytes("local://cover/track-local-art", SAMPLE_PNG)
+            .expect("store local artwork");
+        let resolved = host
+            .artwork_for_media(local.id.clone())
+            .unwrap()
+            .expect("cached local artwork");
+        assert_eq!(resolved.path, stored.path.to_string_lossy());
+        assert_eq!(resolved.bytes_len, SAMPLE_PNG.len() as u64);
+        assert!(std::path::Path::new(&resolved.path).is_file());
+        assert!(!resolved.accent.is_fallback);
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player_rx.wait_for(|snapshot| {
+                    !snapshot.accent.is_fallback
+                        && snapshot.accent.rgb
+                            == [resolved.accent.r, resolved.accent.g, resolved.accent.b]
+                }),
+            )
+            .await
+            .expect("player snapshot accent must update from cached artwork")
+            .unwrap();
+        });
+
+        // Plugin-attributed artwork requires the plugin to be installed/active.
+        let mut remote = sample_ffi_item("track-remote-art", "Remote Art");
+        remote.artwork_url = Some("https://cdn.example/cover.png".into());
+        remote.artwork_plugin_id = Some("org.vehicoule.missing".into());
+        host.upsert_media_item(remote.clone()).unwrap();
+        assert!(matches!(
+            host.artwork_for_media(remote.id),
+            Err(FfiError::NotInstalled { plugin_id }) if plugin_id == "org.vehicoule.missing"
+        ));
+    }
 }
