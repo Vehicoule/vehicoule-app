@@ -27,6 +27,7 @@ data class PlayerUiSnapshot(
     val liked: Boolean = false,
     val shuffle: Boolean = false,
     val repeat: RepeatMode = RepeatMode.Off,
+    val volume: Float = 1f,
     val problem: PlaybackProblem? = null,
 )
 
@@ -53,6 +54,7 @@ sealed interface PlayerIntent {
     data object ToggleShuffle : PlayerIntent
     data object CycleRepeat : PlayerIntent
     data class SetLiked(val mediaId: String, val liked: Boolean) : PlayerIntent
+    data class SetVolume(val volume: Float) : PlayerIntent
     data class Seek(val loadId: ULong?, val positionMs: Long) : PlayerIntent
     data class JumpTo(val entryId: ULong) : PlayerIntent
     data class Remove(val entryId: ULong) : PlayerIntent

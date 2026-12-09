@@ -224,6 +224,7 @@ class FfiPlaybackUi(
                     host.setLiked(intent.mediaId, intent.liked, nowMs())
                     refreshLikedForCurrentTrack(intent.mediaId)
                 }
+                is PlayerIntent.SetVolume -> host.playbackSetVolume(intent.volume.coerceIn(0f, 1f))
                 is PlayerIntent.Seek -> handleSeek(intent)
                 is PlayerIntent.JumpTo -> host.playbackJumpToEntry(intent.entryId)
                 is PlayerIntent.Remove -> host.playbackRemoveEntry(intent.entryId)
@@ -515,6 +516,7 @@ private fun FfiPlayerSnapshot.toUiSnapshot(liked: Boolean): PlayerUiSnapshot = P
     liked = if (currentItem != null) liked else false,
     shuffle = shuffle,
     repeat = repeatMode.toRepeatMode(),
+    volume = volume.coerceIn(0f, 1f),
     problem = lastError?.toPlaybackProblem(),
 )
 

@@ -212,7 +212,7 @@ class FfiPlaybackUiTest {
     }
 
     @Test
-    fun dispatchesTransportQueueAndScopedSeekIntentsInOrder() {
+    fun dispatchesTransportQueueVolumeAndScopedSeekIntentsInOrder() {
         val fake = FakeHost()
         fake.playerSnap.set(
             playerSnapshot(
@@ -220,18 +220,23 @@ class FfiPlaybackUiTest {
                 loadId = 9uL,
                 state = FfiPlaybackState.PAUSED,
                 repeatMode = FfiRepeatMode.OFF,
+                volume = 0.75f,
                 version = 1uL,
             ),
         )
-        val done = CountDownLatch(4)
+        val done = CountDownLatch(6)
         fake.onCommand = { done.countDown() }
 
         val ui = FfiPlaybackUi(host = fake.host, decodeArtwork = { null })
         try {
+            assertEquals(0.75f, ui.player.value.volume, 0.0001f)
+
             ui.dispatch(PlayerIntent.CycleRepeat)
             ui.dispatch(PlayerIntent.CycleRepeat)
             ui.dispatch(PlayerIntent.Seek(loadId = 9uL, positionMs = 12_000L))
             ui.dispatch(PlayerIntent.Move(entryId = 42uL, toIndex = 1))
+            ui.dispatch(PlayerIntent.SetVolume(0.4f))
+            ui.dispatch(PlayerIntent.SetVolume(1.5f))
 
             assertTrue(done.await(3, TimeUnit.SECONDS))
             assertEquals(
@@ -240,9 +245,25 @@ class FfiPlaybackUiTest {
                     "repeat:ONE",
                     "seekLoad:9:12000",
                     "moveEntry:42:1",
+                    "volume:0.4",
+                    "volume:1.0",
                 ),
                 fake.commandLog,
             )
+
+            fake.playerSnap.set(
+                playerSnapshot(
+                    item = mediaItem("track-1", "Digital Love", liked = false),
+                    loadId = 9uL,
+                    state = FfiPlaybackState.PAUSED,
+                    repeatMode = FfiRepeatMode.ONE,
+                    volume = 0.4f,
+                    version = 2uL,
+                ),
+            )
+            fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
+            awaitCondition { kotlin.math.abs(ui.player.value.volume - 0.4f) < 0.001f }
+            assertEquals(0.4f, ui.player.value.volume, 0.0001f)
         } finally {
             ui.close()
         }
@@ -291,6 +312,7 @@ class FfiPlaybackUiTest {
         loadId: ULong?,
         state: FfiPlaybackState,
         repeatMode: FfiRepeatMode = FfiRepeatMode.OFF,
+        volume: Float = 1f,
         error: FfiPlayerError? = null,
         version: ULong = 1uL,
     ) = FfiPlayerSnapshot(
@@ -299,7 +321,7 @@ class FfiPlaybackUiTest {
         state = state,
         repeatMode = repeatMode,
         shuffle = false,
-        volume = 1f,
+        volume = volume,
         accent = fallbackAccent(),
         lastError = error,
         version = version,
@@ -438,6 +460,12 @@ class FfiPlaybackUiTest {
                         val entryId = (args[0] as Number).toLong()
                         val toIndex = (args[1] as Number).toLong()
                         commandLog += "moveEntry:$entryId:$toIndex"
+                        onCommand?.invoke()
+                        null
+                    }
+                    method.name == "playbackSetVolume" -> {
+                        val vol = (args[0] as Number).toFloat()
+                        commandLog += "volume:$vol"
                         onCommand?.invoke()
                         null
                     }
