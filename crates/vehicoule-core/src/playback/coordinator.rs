@@ -23,6 +23,7 @@ use crate::model::{
 use crate::snapshots::{PlayerSnapshot, SnapshotHub};
 
 pub(super) enum PlaybackCommand {
+    Ready(oneshot::Sender<()>),
     SetQueue {
         items: Vec<MediaItem>,
         start_index: usize,
@@ -44,7 +45,7 @@ pub(super) enum PlaybackCommand {
     Pause,
     TogglePlayPause,
     Stop,
-    Suspend(oneshot::Sender<()>),
+    Suspend(oneshot::Sender<Result<(), CoreError>>),
     Next,
     Previous,
     JumpTo(usize),
@@ -150,6 +151,14 @@ impl PlaybackCoordinator {
         &self.snapshots
     }
 
+    /// Waits for the initial Player and Queue snapshots, including any restored session.
+    pub async fn wait_until_ready(&self) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::Ready(ack)).await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+
     pub fn stream_cache(&self) -> &StreamUrlCache {
         &self.stream_cache
     }
@@ -217,7 +226,7 @@ impl PlaybackCoordinator {
         let (ack, done) = oneshot::channel();
         self.send(PlaybackCommand::Suspend(ack)).await?;
         done.await
-            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))?
     }
 
     pub async fn next(&self) -> Result<(), CoreError> {
@@ -432,11 +441,19 @@ impl CoordinatorActor {
                 biased;
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { break None };
-                    if let PlaybackCommand::Shutdown(ack) = cmd {
-                        break Some(ack);
+                    match cmd {
+                        PlaybackCommand::Ready(ack) => { let _ = ack.send(()); }
+                        PlaybackCommand::Shutdown(ack) => break Some(ack),
+                        PlaybackCommand::Suspend(ack) => {
+                            self.suspend_transport().await;
+                            self.checkpoint_session().await;
+                            let _ = ack.send(self.flush_persistence().await);
+                        }
+                        cmd => {
+                            self.handle_command(cmd, &load_done_tx, &pre_done_tx).await;
+                            self.checkpoint_session().await;
+                        }
                     }
-                    self.handle_command(cmd, &load_done_tx, &pre_done_tx).await;
-                    self.checkpoint_session().await;
                 }
                 Some(done) = load_done_rx.recv() => {
                     self.handle_load_completion(done);
@@ -469,19 +486,7 @@ impl CoordinatorActor {
         self.flush_current_progress(false, true).await;
         self.checkpoint_session().await;
         let _ = self.backend.stop();
-        let (fence_tx, fence_rx) = oneshot::channel();
-        let result = if self
-            .persist_tx
-            .send(PersistOp::Fence(fence_tx))
-            .await
-            .is_ok()
-        {
-            fence_rx
-                .await
-                .unwrap_or_else(|_| Err(CoreError::Storage("playback writer stopped".into())))
-        } else {
-            Err(CoreError::Storage("playback writer stopped".into()))
-        };
+        let result = self.flush_persistence().await;
 
         // Drop the actor (and its `Arc<dyn PlaybackBackend>`) on a blocking thread so native
         // backend teardown (e.g. `mpv_terminate_destroy`) finishes cleanly while Tokio workers
@@ -490,6 +495,16 @@ impl CoordinatorActor {
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(result);
         }
+    }
+
+    async fn flush_persistence(&self) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.persist_tx
+            .send(PersistOp::Fence(ack))
+            .await
+            .map_err(|_| CoreError::Storage("playback writer stopped".into()))?;
+        done.await
+            .map_err(|_| CoreError::Storage("playback writer stopped".into()))?
     }
 
     async fn restore_session(&mut self) {
@@ -734,16 +749,7 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Stop => {
-                self.stop_transport(None).await;
-            }
-            PlaybackCommand::Suspend(ack) => {
-                let position = self
-                    .queue
-                    .current_index()
-                    .map(|_| self.session_position_ms());
-                self.stop_transport(position).await;
-                self.checkpoint_session().await;
-                let _ = ack.send(());
+                self.stop_transport(PlaybackState::Idle, None).await;
             }
             PlaybackCommand::Next => {
                 self.flush_current_progress(false, true).await;
@@ -761,6 +767,16 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Previous => {
+                if self.state == PlaybackState::Paused
+                    && self.loaded_track.is_none()
+                    && self
+                        .resume_position_ms
+                        .is_some_and(|position| position > 3_000)
+                {
+                    self.resume_position_ms = Some(0);
+                    self.publish_player();
+                    return;
+                }
                 let confirmed_position = self.loaded_track.as_ref().and_then(|track| {
                     let ph = self
                         .backend
@@ -918,24 +934,37 @@ impl CoordinatorActor {
             PlaybackCommand::FlushPersistence(ack) => {
                 let _ = self.persist_tx.send(PersistOp::Fence(ack)).await;
             }
-            PlaybackCommand::Shutdown(_) => {}
+            PlaybackCommand::Ready(_)
+            | PlaybackCommand::Suspend(_)
+            | PlaybackCommand::Shutdown(_) => {}
         }
     }
 
-    async fn stop_transport(&mut self, resume_position_ms: Option<u64>) {
+    async fn suspend_transport(&mut self) {
+        let state = match self.state {
+            PlaybackState::Idle | PlaybackState::Error => self.state,
+            _ => PlaybackState::Paused,
+        };
+        let position = self
+            .queue
+            .current_index()
+            .filter(|_| state != PlaybackState::Idle)
+            .map(|_| self.session_position_ms());
+        self.stop_transport(state, position).await;
+    }
+
+    async fn stop_transport(&mut self, state: PlaybackState, resume_position_ms: Option<u64>) {
         self.flush_current_progress(false, true).await;
         self.cancel_active_load();
         self.preload.cancel();
         self.loaded_track = None;
         self.active_remote = None;
         self.resume_position_ms = resume_position_ms;
-        self.wants_pause = resume_position_ms.is_some();
-        self.state = if self.wants_pause {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Idle
-        };
-        self.last_error = None;
+        self.wants_pause = state == PlaybackState::Paused;
+        self.state = state;
+        if state != PlaybackState::Error {
+            self.last_error = None;
+        }
         let _ = self.backend.stop();
         self.publish_all();
     }
@@ -1041,9 +1070,6 @@ impl CoordinatorActor {
             Err(err) => {
                 self.loaded_track = None;
                 self.active_remote = None;
-                if done.start_position_ms > 0 {
-                    self.resume_position_ms = Some(done.start_position_ms);
-                }
                 let _ = self.backend.stop();
                 self.set_error(err);
                 return;
@@ -1058,13 +1084,11 @@ impl CoordinatorActor {
         ) {
             self.loaded_track = None;
             self.active_remote = None;
-            if done.start_position_ms > 0 {
-                self.resume_position_ms = Some(done.start_position_ms);
-            }
             self.set_error(err);
             return;
         }
 
+        self.resume_position_ms = None;
         self.loaded_track = Some(LoadedTrack {
             load_id: done.generation,
             confirmed: false,

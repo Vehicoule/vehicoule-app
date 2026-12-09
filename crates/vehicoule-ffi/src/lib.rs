@@ -245,6 +245,7 @@ impl VehicouleHost {
                 coord_config,
             )
         };
+        tokio.block_on(coordinator.wait_until_ready())?;
         let playhead_rx = coordinator.playhead_watch();
 
         Ok(Arc::new(Self {
@@ -1482,22 +1483,7 @@ mod tests {
             cache.to_str().unwrap().into(),
         )
         .unwrap();
-        let mut player = reopened.snapshots.subscribe_player();
-        let mut queue = reopened.snapshots.subscribe_queue();
-        reopened.tokio.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
-                player
-                    .wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Paused)
-                    .await
-                    .unwrap();
-                queue
-                    .wait_for(|snapshot| !snapshot.entries.is_empty())
-                    .await
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-        });
+        assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(
             reopened.player_snapshot().current_item.unwrap().id,
             track.id
@@ -1556,34 +1542,31 @@ mod tests {
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
         assert_eq!(host.playhead_snapshot().load_id, 0);
 
+        // A second host must see the latest checkpoint without needing shutdown of the first.
+        let reopened = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
+        assert_eq!(
+            reopened.player_snapshot().current_item.unwrap().id,
+            track.id
+        );
+        assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        drop(reopened);
+
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
         host.playback_play().unwrap();
         let (resumed_id, resumed_start) = load_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_ne!(resumed_id, load_id);
         assert_eq!(resumed_start, 4_300);
-        drop(host);
 
-        let reopened = VehicouleHost::open(
-            data.to_str().unwrap().into(),
-            cache.to_str().unwrap().into(),
-        )
-        .unwrap();
-        let mut player = reopened.snapshots.subscribe_player();
-        reopened.tokio.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                player.wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Paused),
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        });
-        assert_eq!(
-            reopened.player_snapshot().current_item.unwrap().id,
-            track.id
-        );
-        assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        host.playback_stop().unwrap();
+        host.detach_player_bridge();
+        assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
     }
 
     #[test]

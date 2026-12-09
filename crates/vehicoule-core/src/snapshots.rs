@@ -225,10 +225,6 @@ impl SnapshotHub {
         self.inner.player_tx.borrow().clone()
     }
 
-    pub fn player_load_id(&self) -> Option<u64> {
-        self.inner.player_tx.borrow().load_id
-    }
-
     pub fn scope_playhead(&self, sample: PlayheadSnapshot) -> PlayheadSnapshot {
         self.inner.player_tx.borrow().scope_playhead(sample)
     }

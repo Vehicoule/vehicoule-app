@@ -159,6 +159,7 @@ impl DesktopHost {
                 coord_cfg,
             )
         };
+        tokio.block_on(playback.wait_until_ready())?;
         let playhead_rx = playback.playhead_watch();
 
         let host = Self {

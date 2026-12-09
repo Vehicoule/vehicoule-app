@@ -3600,9 +3600,19 @@ async fn playback_session_restores_duplicate_entries_and_reversible_shuffle() {
     let unshuffled = wait_watch(&mut queue, |q| q.current_index == Some(2)).await;
     assert_eq!(unshuffled.entries, original.entries);
     assert_eq!(unshuffled.current_entry_id, original.current_entry_id);
+    coord.previous().await.unwrap();
+    let restarted = wait_watch(&mut player, |s| s.resume_position_ms == Some(0)).await;
+    assert_eq!(restarted.state, PlaybackState::Paused);
+    assert_eq!(
+        hub.queue_snapshot().current_entry_id,
+        original.current_entry_id
+    );
+    assert_eq!(*loads.borrow(), 0);
+
+    coord.seek(12_000).await.unwrap();
     coord.toggle_play_pause().await.unwrap();
     wait_watch(&mut loads, |&count| count == 1).await;
-    assert_eq!(backend.playhead_watch().borrow().position_ms, 45_000);
+    assert_eq!(backend.playhead_watch().borrow().position_ms, 12_000);
     coord.shutdown().await.unwrap();
 }
 
