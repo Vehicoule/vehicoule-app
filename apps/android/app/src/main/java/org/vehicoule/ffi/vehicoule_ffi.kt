@@ -817,6 +817,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_add_to_collection(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_snapshot_observer(
@@ -1024,6 +1026,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_add_to_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,`addedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_player_bridge(`ptr`: Long,`bridge`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_snapshot_observer(`ptr`: Long,`observer`: Long,uniffi_out_err: Pointer, 
@@ -1304,6 +1308,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_add_to_collection() and 0xFFFF) != 2705) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media() and 0xFFFF) != 11643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge() and 0xFFFF) != 1634) {
@@ -2428,6 +2435,11 @@ public interface VehicouleHostInterface {
     
     fun `addToCollection`(`collectionId`: kotlin.String, `mediaId`: kotlin.String, `addedAtMs`: kotlin.Long)
     
+    /**
+     * Resolves the library item's artwork through the Rust cache and active plugin, if any.
+     */
+    fun `artworkForMedia`(`mediaId`: kotlin.String): FfiCachedArtwork?
+    
     fun `attachPlayerBridge`(`bridge`: PlatformPlayerBridge)
     
     /**
@@ -2755,6 +2767,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Resolves the library item's artwork through the Rust cache and active plugin, if any.
+     */
+    @Throws(FfiException::class)override fun `artworkForMedia`(`mediaId`: kotlin.String): FfiCachedArtwork? {
+            return FfiConverterOptionalTypeFfiCachedArtwork.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_for_media(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),_status)
+}
+    }
+    )
+    }
     
 
     override fun `attachPlayerBridge`(`bridge`: PlatformPlayerBridge)
@@ -7076,6 +7106,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
         } else {
             buf.put(1)
             FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiCachedArtwork: FfiConverterRustBuffer<FfiCachedArtwork?> {
+    override fun read(buf: ByteBuffer): FfiCachedArtwork? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiCachedArtwork.read(buf)
+    }
+
+    override fun allocationSize(value: FfiCachedArtwork?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiCachedArtwork.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiCachedArtwork?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiCachedArtwork.write(value, buf)
         }
     }
 }

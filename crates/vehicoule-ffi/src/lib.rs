@@ -1096,6 +1096,31 @@ impl VehicouleHost {
     // Artwork LRU + OkLab accent & downloads
     // -------------------------------------------------------------------------
 
+    /// Resolves the library item's artwork through the Rust cache and active plugin, if any.
+    pub fn artwork_for_media(
+        &self,
+        media_id: String,
+    ) -> Result<Option<FfiCachedArtwork>, FfiError> {
+        let media_id = MediaId(media_id);
+        let Some(item) = self.store.get_media_item(&media_id)? else {
+            return Ok(None);
+        };
+        let Some(url) = item.artwork_url else {
+            return Ok(None);
+        };
+        if let Some(plugin_id) = item.artwork_plugin_id {
+            return self
+                .fetch_artwork(plugin_id, url, Some(media_id.0))
+                .map(Some);
+        }
+        let Some(cached) = self.artwork.get_cached(&url) else {
+            return Ok(None);
+        };
+        self.tokio
+            .block_on(self.coordinator.set_current_accent(media_id, cached.accent))?;
+        Ok(Some(cached.into()))
+    }
+
     /// Fetches (or hits disk LRU cache for) artwork strictly through `plugin_id`'s
     /// allowlisted `EgressClient` + revocable `GrantToken`, computing its OkLab accent.
     pub fn fetch_artwork(
