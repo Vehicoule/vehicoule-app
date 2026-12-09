@@ -2,6 +2,8 @@ import dev.nucleusframework.desktop.application.dsl.NativeImageOptimization
 
 plugins {
     alias(libs.plugins.kotlin.jvm)
+    alias(libs.plugins.kotlin.multiplatform) apply false
+    alias(libs.plugins.android.kotlin.multiplatform.library) apply false
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.nucleus)
@@ -17,6 +19,7 @@ kotlin {
 }
 
 dependencies {
+    implementation(project(":shared"))
     implementation(libs.compose.multiplatform.ui)
     implementation(libs.compose.multiplatform.foundation)
     implementation(libs.compose.multiplatform.material3)
@@ -35,6 +38,7 @@ val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
 
 kotlin.sourceSets.main {
     kotlin.srcDir(buildRustFfi.map { ffi.get().dir("kotlin") })
+    kotlin.srcDir("../shared/src/hostMain/kotlin")
     if (ffiProbe) kotlin.srcDir("src/ffiProbe/kotlin")
 }
 sourceSets.main {

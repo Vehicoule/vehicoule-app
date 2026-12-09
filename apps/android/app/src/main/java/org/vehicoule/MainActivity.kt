@@ -25,6 +25,7 @@ import java.util.concurrent.Executors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
+import org.vehicoule.shared.theme.VehicouleTheme
 
 class VehicouleApplication : Application() {
     internal val playbackExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
@@ -39,7 +40,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val app = application as VehicouleApplication
         setContent {
-            MaterialTheme {
+            VehicouleTheme {
                 VehicouleBootstrapScreen(app)
             }
         }
