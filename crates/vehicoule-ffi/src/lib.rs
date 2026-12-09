@@ -1598,9 +1598,32 @@ mod tests {
         reopened.playback_suspend().unwrap();
         assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Error);
         assert!(reopened.player_snapshot().last_error.is_some());
+
+        // Retry at zero while the source is missing, then restore it and resume from zero.
+        let version = reopened.player_snapshot().version;
+        reopened.playback_seek(0).unwrap();
+        reopened.playback_play().unwrap();
+        reopened.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player.wait_for(|snapshot| {
+                    snapshot.version > version + 1
+                        && snapshot.state == vehicoule_core::PlaybackState::Error
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        assert_eq!(reopened.playhead_snapshot().position_ms, 0);
+        std::fs::write(&local, b"platform playback fixture").unwrap();
+        let (load_tx, load_rx) = mpsc::channel();
+        reopened.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
+        reopened.playback_toggle_play_pause().unwrap();
+        let (_, recovered_start) = load_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(recovered_start, 0);
         drop(reopened);
 
-        std::fs::write(&local, b"platform playback fixture").unwrap();
         // A queued Play can finish resolving after detach and before the service suspends.
         let version = host.player_snapshot().version;
         let mut player = host.snapshots.subscribe_player();
