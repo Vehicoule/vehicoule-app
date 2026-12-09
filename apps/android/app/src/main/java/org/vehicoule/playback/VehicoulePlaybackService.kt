@@ -63,11 +63,11 @@ class VehicoulePlaybackService : MediaSessionService() {
             currentBridge.close()
             val host = ready.get()
             host.detachPlayerBridge()
-            // The application executor orders this stop after all previously submitted transport
-            // and before the next service can finish opening its host.
+            // Close reports the final playhead. Suspend after queued transport commands and
+            // before a new service can attach its bridge.
             app.playbackExecutor.execute {
-                runCatching { host.playbackStop() }
-                    .onFailure { Log.w(TAG, "Could not stop the native coordinator", it) }
+                runCatching { host.playbackSuspend() }
+                    .onFailure { Log.w(TAG, "Could not suspend native playback", it) }
             }
         } else {
             ready.cancel(false)

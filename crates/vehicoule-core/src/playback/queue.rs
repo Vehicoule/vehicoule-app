@@ -1,11 +1,11 @@
 //! Pure queue state machine: effective playback ordering, stable per-entry IDs,
 //! non-destructive Fisher-Yates shuffle, repeat modes, and index/entry updates.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::model::{MediaItem, RepeatMode};
+use crate::model::{MediaId, MediaItem, RepeatMode, SessionQueue, SessionQueueEntry};
 use crate::snapshots::{QueueEntry, QueueSnapshot};
 
 /// Outcome of removing an item from [`PlaybackQueue`].
@@ -36,11 +36,85 @@ pub(crate) struct PlaybackQueue {
     repeat_mode: RepeatMode,
     shuffle: bool,
     next_entry_id: u64,
+    revision: u64,
 }
 
 impl PlaybackQueue {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn restore(
+        session: &SessionQueue,
+        mut lookup: impl FnMut(&MediaId) -> Option<MediaItem>,
+    ) -> Self {
+        let mut slots = Vec::new();
+        let mut entry_ids = HashSet::new();
+        for entry in &session.entries {
+            if entry.entry_id != 0
+                && let Some(item) = lookup(&entry.media_id)
+                && entry_ids.insert(entry.entry_id)
+            {
+                slots.push(QueueSlot {
+                    entry_id: entry.entry_id,
+                    item,
+                });
+            }
+        }
+        let current_pos = session
+            .current_entry_id
+            .and_then(|id| slots.iter().position(|slot| slot.entry_id == id));
+        let next_entry_id = entry_ids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(session.next_entry_id);
+        let unshuffled_order = if session.shuffle {
+            session
+                .unshuffled_order
+                .iter()
+                .copied()
+                .filter(|id| entry_ids.remove(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            slots,
+            unshuffled_order,
+            current_pos,
+            repeat_mode: session.repeat_mode,
+            shuffle: session.shuffle,
+            next_entry_id,
+            revision: 0,
+        }
+    }
+
+    pub(crate) fn session_queue(&self) -> SessionQueue {
+        SessionQueue {
+            entries: self
+                .slots
+                .iter()
+                .map(|slot| SessionQueueEntry {
+                    entry_id: slot.entry_id,
+                    media_id: slot.item.id.clone(),
+                })
+                .collect(),
+            unshuffled_order: self.unshuffled_order.clone(),
+            current_entry_id: self.current_entry_id(),
+            repeat_mode: self.repeat_mode,
+            shuffle: self.shuffle,
+            next_entry_id: self.next_entry_id,
+        }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn mark_changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -56,7 +130,11 @@ impl PlaybackQueue {
     }
 
     pub(crate) fn set_current_index(&mut self, index: Option<usize>) {
-        self.current_pos = index.filter(|&i| i < self.slots.len());
+        let index = index.filter(|&i| i < self.slots.len());
+        if self.current_pos != index {
+            self.current_pos = index;
+            self.mark_changed();
+        }
     }
 
     pub(crate) fn current_entry_id(&self) -> Option<u64> {
@@ -101,6 +179,7 @@ impl PlaybackQueue {
 
     /// Replaces the entire queue and returns the effective start index if non-empty.
     pub(crate) fn replace(&mut self, items: Vec<MediaItem>, start_index: usize) -> Option<usize> {
+        self.mark_changed();
         self.slots.clear();
         self.unshuffled_order.clear();
         if items.is_empty() {
@@ -124,6 +203,7 @@ impl PlaybackQueue {
     /// Inserts `item` immediately after the current track (or at index 0 when idle),
     /// playing next even when shuffle is active without reshuffling remaining tracks.
     pub(crate) fn enqueue_next(&mut self, item: MediaItem) -> u64 {
+        self.mark_changed();
         let entry_id = self.alloc_entry_id();
         let cur_entry_id = self.current_entry_id();
         let insert_pos = self
@@ -141,6 +221,7 @@ impl PlaybackQueue {
 
     /// Appends `item` to the end of the effective queue without reshuffling remaining tracks.
     pub(crate) fn enqueue_end(&mut self, item: MediaItem) -> u64 {
+        self.mark_changed();
         let entry_id = self.alloc_entry_id();
         self.slots.push(QueueSlot { entry_id, item });
         if self.shuffle {
@@ -154,6 +235,7 @@ impl PlaybackQueue {
         if index >= self.slots.len() {
             return RemoveOutcome::OutOfBounds;
         }
+        self.mark_changed();
         let removed = self.slots.remove(index);
         if self.shuffle {
             self.unshuffled_order.retain(|&id| id != removed.entry_id);
@@ -192,6 +274,7 @@ impl PlaybackQueue {
         if from >= self.slots.len() || to >= self.slots.len() || from == to {
             return false;
         }
+        self.mark_changed();
         let slot = self.slots.remove(from);
         self.slots.insert(to, slot);
         if let Some(cur) = self.current_pos {
@@ -220,16 +303,21 @@ impl PlaybackQueue {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.mark_changed();
         self.slots.clear();
         self.unshuffled_order.clear();
         self.current_pos = None;
     }
 
     pub(crate) fn set_repeat_mode(&mut self, mode: RepeatMode) {
-        self.repeat_mode = mode;
+        if self.repeat_mode != mode {
+            self.repeat_mode = mode;
+            self.mark_changed();
+        }
     }
 
     pub(crate) fn toggle_shuffle(&mut self) {
+        self.mark_changed();
         self.shuffle = !self.shuffle;
         if self.shuffle {
             self.unshuffled_order = self.slots.iter().map(|slot| slot.entry_id).collect();

@@ -14,7 +14,7 @@ use crate::model::{
     AccentSeed, Collection, DownloadRecord, MediaId, MediaItem, MediaKind, PlayHistoryEntry,
     PlaybackProgress, RepeatMode, Universe,
 };
-use crate::playback::PlaybackState;
+use crate::playback::{PlaybackState, PlayheadSnapshot};
 
 /// A catalog home shelf attributed to its originating catalog plugin so item provider IDs
 /// remain unambiguous when multiple catalog plugins are active.
@@ -77,6 +77,8 @@ impl Default for LibrarySnapshot {
 pub struct PlayerSnapshot {
     pub current_item: Option<MediaItem>,
     pub load_id: Option<u64>,
+    /// Saved playhead while the selected source has no backend sample yet.
+    pub resume_position_ms: Option<u64>,
     pub state: PlaybackState,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
@@ -91,6 +93,7 @@ impl Default for PlayerSnapshot {
         Self {
             current_item: None,
             load_id: None,
+            resume_position_ms: None,
             state: PlaybackState::Idle,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
@@ -99,6 +102,22 @@ impl Default for PlayerSnapshot {
             last_error: None,
             version: 0,
         }
+    }
+}
+
+impl PlayerSnapshot {
+    pub fn scope_playhead(&self, sample: PlayheadSnapshot) -> PlayheadSnapshot {
+        if self.load_id != Some(sample.load_id)
+            && let Some(position_ms) = self.resume_position_ms
+        {
+            return PlayheadSnapshot {
+                load_id: self.load_id.unwrap_or(0),
+                position_ms,
+                duration_ms: self.current_item.as_ref().and_then(|item| item.duration_ms),
+                ..PlayheadSnapshot::default()
+            };
+        }
+        sample.for_load(self.load_id)
     }
 }
 
@@ -207,8 +226,8 @@ impl SnapshotHub {
         self.inner.player_tx.borrow().clone()
     }
 
-    pub fn player_load_id(&self) -> Option<u64> {
-        self.inner.player_tx.borrow().load_id
+    pub fn scope_playhead(&self, sample: PlayheadSnapshot) -> PlayheadSnapshot {
+        self.inner.player_tx.borrow().scope_playhead(sample)
     }
 
     pub fn queue_snapshot(&self) -> QueueSnapshot {

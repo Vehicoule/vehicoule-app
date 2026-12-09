@@ -17,10 +17,13 @@ use super::{
 use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::gateway::ProviderGateway;
-use crate::model::{AccentSeed, MediaId, MediaItem, PlaybackProgress, ProviderRef, RepeatMode};
+use crate::model::{
+    AccentSeed, MediaId, MediaItem, PlaybackProgress, ProviderRef, RepeatMode, SessionQueue,
+};
 use crate::snapshots::{PlayerSnapshot, SnapshotHub};
 
 pub(super) enum PlaybackCommand {
+    Ready(oneshot::Sender<()>),
     SetQueue {
         items: Vec<MediaItem>,
         start_index: usize,
@@ -42,6 +45,7 @@ pub(super) enum PlaybackCommand {
     Pause,
     TogglePlayPause,
     Stop,
+    Suspend(oneshot::Sender<Result<(), CoreError>>),
     Next,
     Previous,
     JumpTo(usize),
@@ -77,6 +81,12 @@ pub(super) enum PersistOp {
     },
     AttachPlaybackRef(Box<ProviderRef>, vehicoule_egress::GrantToken),
     Fence(oneshot::Sender<Result<(), CoreError>>),
+}
+
+#[derive(Clone)]
+struct SessionCheckpoint {
+    queue: Arc<SessionQueue>,
+    position_ms: u64,
 }
 
 struct LoadedTrack {
@@ -120,8 +130,6 @@ impl PlaybackCoordinator {
         let (persist_tx, persist_rx) = mpsc::channel(128);
         let stream_cache = StreamUrlCache::new();
 
-        spawn_persistence_worker(store.clone(), persist_rx);
-
         let actor = CoordinatorActor::new(
             store,
             gateway,
@@ -132,6 +140,11 @@ impl PlaybackCoordinator {
             config,
         );
 
+        spawn_persistence_worker(
+            actor.store.clone(),
+            persist_rx,
+            actor.session_tx.subscribe(),
+        );
         tokio::spawn(actor.run(rx));
 
         Self {
@@ -144,6 +157,14 @@ impl PlaybackCoordinator {
 
     pub fn snapshots(&self) -> &SnapshotHub {
         &self.snapshots
+    }
+
+    /// Waits for the initial Player and Queue snapshots, including any restored session.
+    pub async fn wait_until_ready(&self) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::Ready(ack)).await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
     }
 
     pub fn stream_cache(&self) -> &StreamUrlCache {
@@ -206,6 +227,14 @@ impl PlaybackCoordinator {
 
     pub async fn stop(&self) -> Result<(), CoreError> {
         self.send(PlaybackCommand::Stop).await
+    }
+
+    /// Releases the transport while keeping the selection and its position ready to resume.
+    pub async fn suspend(&self) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::Suspend(ack)).await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))?
     }
 
     pub async fn next(&self) -> Result<(), CoreError> {
@@ -337,8 +366,11 @@ pub(super) struct CoordinatorActor {
     wants_pause: bool,
     active_remote: Option<ActiveRemote>,
     retried_current_stream: bool,
-    resume_position_on_error_ms: Option<u64>,
+    resume_position_ms: Option<u64>,
     last_persisted_position: Option<(u64, u64)>,
+    session_checkpoint: SessionCheckpoint,
+    session_queue_revision: u64,
+    session_tx: watch::Sender<Option<SessionCheckpoint>>,
 
     load_gen: u64,
     load_in_flight: bool,
@@ -360,6 +392,8 @@ impl CoordinatorActor {
         config: CoordinatorConfig,
     ) -> Self {
         let backend_events = backend.subscribe_events();
+        let queue = PlaybackQueue::new();
+        let (session_tx, _) = watch::channel(None);
         Self {
             store,
             gateway,
@@ -369,7 +403,13 @@ impl CoordinatorActor {
             stream_cache,
             persist_tx,
             config,
-            queue: PlaybackQueue::new(),
+            session_checkpoint: SessionCheckpoint {
+                queue: Arc::new(queue.session_queue()),
+                position_ms: 0,
+            },
+            session_queue_revision: queue.revision(),
+            session_tx,
+            queue,
             preload: PreResolver::new(),
             loaded_track: None,
             state: PlaybackState::Idle,
@@ -379,7 +419,7 @@ impl CoordinatorActor {
             wants_pause: false,
             active_remote: None,
             retried_current_stream: false,
-            resume_position_on_error_ms: None,
+            resume_position_ms: None,
             last_persisted_position: None,
             load_gen: 0,
             load_in_flight: false,
@@ -399,6 +439,7 @@ impl CoordinatorActor {
     async fn run(mut self, mut rx: mpsc::Receiver<PlaybackCommand>) {
         let (load_done_tx, mut load_done_rx) = mpsc::channel::<LoadCompletion>(16);
         let (pre_done_tx, mut pre_done_rx) = mpsc::channel::<PreResolveCompletion>(8);
+        let mut playhead_updates = self.backend.playhead_watch();
 
         let persist_enabled = !self.config.progress_persist_interval.is_zero();
         let mut progress_tick = tokio::time::interval(
@@ -409,6 +450,7 @@ impl CoordinatorActor {
         progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         progress_tick.tick().await;
 
+        self.restore_session().await;
         self.publish_all();
 
         let shutdown_ack = loop {
@@ -416,17 +458,30 @@ impl CoordinatorActor {
                 biased;
                 cmd = rx.recv() => {
                     let Some(cmd) = cmd else { break None };
-                    if let PlaybackCommand::Shutdown(ack) = cmd {
-                        break Some(ack);
+                    match cmd {
+                        PlaybackCommand::Ready(ack) => { let _ = ack.send(()); }
+                        PlaybackCommand::Shutdown(ack) => break Some(ack),
+                        PlaybackCommand::Suspend(ack) => {
+                            self.suspend_transport().await;
+                            self.checkpoint_session();
+                            let _ = ack.send(self.flush_persistence().await);
+                        }
+                        cmd => {
+                            self.handle_command(cmd, &load_done_tx, &pre_done_tx).await;
+                            self.checkpoint_session();
+                        }
                     }
-                    self.handle_command(cmd, &load_done_tx, &pre_done_tx).await;
                 }
                 Some(done) = load_done_rx.recv() => {
                     self.handle_load_completion(done);
+                    self.checkpoint_session();
                 }
                 evt = self.backend_events.recv() => {
                     match evt {
-                        Ok(event) => self.handle_backend_event(event, &load_done_tx, &pre_done_tx).await,
+                        Ok(event) => {
+                            self.handle_backend_event(event, &load_done_tx, &pre_done_tx).await;
+                            self.checkpoint_session();
+                        }
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => break None,
                     }
@@ -434,8 +489,13 @@ impl CoordinatorActor {
                 Some(completion) = pre_done_rx.recv() => {
                     self.handle_pre_resolve_completion(completion);
                 }
+                Ok(()) = playhead_updates.changed(), if self.state == PlaybackState::Paused
+                    && self.loaded_track.is_some() => {
+                    self.checkpoint_session();
+                }
                 _ = progress_tick.tick(), if persist_enabled && self.state == PlaybackState::Playing => {
                     self.flush_periodic_progress();
+                    self.checkpoint_session();
                 }
             }
         };
@@ -443,20 +503,9 @@ impl CoordinatorActor {
         self.cancel_active_load();
         self.preload.cancel();
         self.flush_current_progress(false, true).await;
+        self.checkpoint_session();
         let _ = self.backend.stop();
-        let (fence_tx, fence_rx) = oneshot::channel();
-        let result = if self
-            .persist_tx
-            .send(PersistOp::Fence(fence_tx))
-            .await
-            .is_ok()
-        {
-            fence_rx
-                .await
-                .unwrap_or_else(|_| Err(CoreError::Storage("playback writer stopped".into())))
-        } else {
-            Err(CoreError::Storage("playback writer stopped".into()))
-        };
+        let result = self.flush_persistence().await;
 
         // Drop the actor (and its `Arc<dyn PlaybackBackend>`) on a blocking thread so native
         // backend teardown (e.g. `mpv_terminate_destroy`) finishes cleanly while Tokio workers
@@ -465,6 +514,77 @@ impl CoordinatorActor {
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(result);
         }
+    }
+
+    async fn flush_persistence(&self) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.persist_tx
+            .send(PersistOp::Fence(ack))
+            .await
+            .map_err(|_| CoreError::Storage("playback writer stopped".into()))?;
+        done.await
+            .map_err(|_| CoreError::Storage("playback writer stopped".into()))?
+    }
+
+    async fn restore_session(&mut self) {
+        let store = self.store.clone();
+        let restored = tokio::task::spawn_blocking(move || {
+            let Some(session) = store.load_playback_session()? else {
+                return Ok::<_, CoreError>(None);
+            };
+            let queue = PlaybackQueue::restore(&session.queue, |id| {
+                session.items.get(id).cloned().flatten()
+            });
+            let position_ms = queue.current_index().map_or(0, |_| session.position_ms);
+            let checkpoint = SessionCheckpoint {
+                queue: Arc::new(queue.session_queue()),
+                position_ms,
+            };
+            Ok(Some((checkpoint, queue)))
+        })
+        .await;
+        match restored {
+            Ok(Ok(Some((checkpoint, queue)))) => {
+                if queue.current_index().is_some() {
+                    self.resume_position_ms = Some(checkpoint.position_ms);
+                    self.wants_pause = true;
+                    self.state = PlaybackState::Paused;
+                }
+                self.session_checkpoint = checkpoint;
+                self.session_queue_revision = queue.revision();
+                self.queue = queue;
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => eprintln!("Could not restore playback session: {error}"),
+            Err(error) => eprintln!("Playback session restore task failed: {error}"),
+        }
+    }
+
+    fn session_position_ms(&self) -> u64 {
+        if let Some(track) = &self.loaded_track {
+            let sample = *self.backend.playhead_watch().borrow();
+            if sample.load_id == track.load_id && (sample.confirmed || track.confirmed) {
+                if sample.ended { 0 } else { sample.position_ms }
+            } else {
+                track.start_position_ms
+            }
+        } else {
+            self.resume_position_ms.unwrap_or(0)
+        }
+    }
+
+    fn checkpoint_session(&mut self) {
+        let position_ms = self.session_position_ms();
+        let revision = self.queue.revision();
+        if revision != self.session_queue_revision {
+            self.session_checkpoint.queue = Arc::new(self.queue.session_queue());
+            self.session_queue_revision = revision;
+        } else if position_ms == self.session_checkpoint.position_ms {
+            return;
+        }
+        self.session_checkpoint.position_ms = position_ms;
+        self.session_tx
+            .send_replace(Some(self.session_checkpoint.clone()));
     }
 
     pub(super) fn handle_pre_resolve_completion(&mut self, completion: PreResolveCompletion) {
@@ -492,7 +612,7 @@ impl CoordinatorActor {
                 self.flush_current_progress(false, true).await;
                 self.preload.cancel();
                 self.wants_pause = false;
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 self.accent = AccentSeed::brand_fallback();
                 match self.queue.replace(items, start_index) {
                     None => {
@@ -572,7 +692,7 @@ impl CoordinatorActor {
                 self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
                 self.active_remote = None;
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 self.state = PlaybackState::Idle;
                 self.last_error = None;
                 let _ = self.backend.stop();
@@ -590,11 +710,7 @@ impl CoordinatorActor {
                     || self.loaded_track.is_none())
                     && let Some(idx) = self.queue.current_index()
                 {
-                    let resume_pos = if self.state == PlaybackState::Error {
-                        self.resume_position_on_error_ms.take().unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let resume_pos = self.resume_position_ms.take().unwrap_or(0);
                     self.start_load_index(idx, false, resume_pos, load_done_tx);
                 } else if let Err(err) = self.backend.play() {
                     self.fail_loaded_with_error(err).await;
@@ -602,6 +718,9 @@ impl CoordinatorActor {
             }
             PlaybackCommand::Pause => {
                 self.wants_pause = true;
+                if self.state == PlaybackState::Paused && self.loaded_track.is_none() {
+                    return;
+                }
                 // Save resume progress only; do not duplicate play_history rows on pause.
                 self.flush_current_progress(false, false).await;
                 if let Err(err) = self.backend.pause() {
@@ -645,11 +764,7 @@ impl CoordinatorActor {
                     && let Some(idx) = self.queue.current_index()
                 {
                     self.wants_pause = false;
-                    let resume_pos = if self.state == PlaybackState::Error {
-                        self.resume_position_on_error_ms.take().unwrap_or(0)
-                    } else {
-                        0
-                    };
+                    let resume_pos = self.resume_position_ms.take().unwrap_or(0);
                     self.start_load_index(idx, false, resume_pos, load_done_tx);
                 } else if self.queue.current_index().is_some() {
                     self.wants_pause = false;
@@ -662,22 +777,12 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Stop => {
-                self.wants_pause = false;
-                self.flush_current_progress(false, true).await;
-                self.cancel_active_load();
-                self.preload.cancel();
-                self.loaded_track = None;
-                self.active_remote = None;
-                self.resume_position_on_error_ms = None;
-                self.state = PlaybackState::Idle;
-                self.last_error = None;
-                let _ = self.backend.stop();
-                self.publish_player();
+                self.stop_transport(PlaybackState::Idle, None).await;
             }
             PlaybackCommand::Next => {
                 self.flush_current_progress(false, true).await;
                 self.preload.cancel();
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 if let Some(next_idx) = self.queue.next_index() {
                     self.start_load_index(next_idx, false, 0, load_done_tx);
                 } else {
@@ -690,6 +795,16 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::Previous => {
+                if self.state == PlaybackState::Paused
+                    && self.loaded_track.is_none()
+                    && self
+                        .resume_position_ms
+                        .is_some_and(|position| position > 3_000)
+                {
+                    self.resume_position_ms = Some(0);
+                    self.publish_player();
+                    return;
+                }
                 let confirmed_position = self.loaded_track.as_ref().and_then(|track| {
                     let ph = self
                         .backend
@@ -713,18 +828,21 @@ impl CoordinatorActor {
                 if let Some(index) = target_index {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.start_load_index(index, false, 0, load_done_tx);
                 } else if confirmed_position.is_some() {
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
+                } else if self.state == PlaybackState::Paused && self.resume_position_ms.is_some() {
+                    self.resume_position_ms = Some(0);
+                    self.publish_player();
                 }
             }
             PlaybackCommand::JumpTo(idx) => {
                 if idx < self.queue.len() {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.start_load_index(idx, false, 0, load_done_tx);
                 }
             }
@@ -732,7 +850,7 @@ impl CoordinatorActor {
                 if let Some(idx) = self.queue.position_of(entry_id) {
                     self.flush_current_progress(false, true).await;
                     self.preload.cancel();
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.start_load_index(idx, false, 0, load_done_tx);
                 }
             }
@@ -748,7 +866,14 @@ impl CoordinatorActor {
                 {
                     return;
                 }
-                if self.load_in_flight {
+                if self.load_in_flight || self.queue.current_index().is_none() {
+                    return;
+                }
+                if matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
+                    && self.loaded_track.is_none()
+                {
+                    self.resume_position_ms = Some(position_ms);
+                    self.publish_player();
                     return;
                 }
                 if let Err(err) = self.backend.seek(position_ms) {
@@ -796,7 +921,7 @@ impl CoordinatorActor {
                     self.cancel_active_load();
                     self.loaded_track = None;
                     self.active_remote = None;
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
@@ -815,7 +940,7 @@ impl CoordinatorActor {
                     self.cancel_active_load();
                     self.loaded_track = None;
                     self.active_remote = None;
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_all();
@@ -839,8 +964,39 @@ impl CoordinatorActor {
             PlaybackCommand::FlushPersistence(ack) => {
                 let _ = self.persist_tx.send(PersistOp::Fence(ack)).await;
             }
-            PlaybackCommand::Shutdown(_) => {}
+            PlaybackCommand::Ready(_)
+            | PlaybackCommand::Suspend(_)
+            | PlaybackCommand::Shutdown(_) => {}
         }
+    }
+
+    async fn suspend_transport(&mut self) {
+        let state = match self.state {
+            PlaybackState::Idle | PlaybackState::Error => self.state,
+            _ => PlaybackState::Paused,
+        };
+        let position = self
+            .queue
+            .current_index()
+            .filter(|_| state != PlaybackState::Idle)
+            .map(|_| self.session_position_ms());
+        self.stop_transport(state, position).await;
+    }
+
+    async fn stop_transport(&mut self, state: PlaybackState, resume_position_ms: Option<u64>) {
+        self.flush_current_progress(false, true).await;
+        self.cancel_active_load();
+        self.preload.cancel();
+        self.loaded_track = None;
+        self.active_remote = None;
+        self.resume_position_ms = resume_position_ms;
+        self.wants_pause = state == PlaybackState::Paused;
+        self.state = state;
+        if state != PlaybackState::Error {
+            self.last_error = None;
+        }
+        let _ = self.backend.stop();
+        self.publish_all();
     }
 
     async fn handle_remove_outcome(
@@ -865,7 +1021,7 @@ impl CoordinatorActor {
                 self.preload.cancel();
                 self.cancel_active_load();
                 self.active_remote = None;
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 self.state = PlaybackState::Idle;
                 let _ = self.backend.stop();
                 self.publish_all();
@@ -875,7 +1031,7 @@ impl CoordinatorActor {
                 self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
                 self.preload.cancel();
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 self.start_load_index(next, false, 0, load_done_tx);
             }
         }
@@ -912,6 +1068,7 @@ impl CoordinatorActor {
                 {
                     self.loaded_track = None;
                     self.active_remote = None;
+                    self.resume_position_ms = None;
                     self.state = PlaybackState::Idle;
                     let _ = self.backend.stop();
                     self.publish_player();
@@ -944,9 +1101,6 @@ impl CoordinatorActor {
             Err(err) => {
                 self.loaded_track = None;
                 self.active_remote = None;
-                if done.start_position_ms > 0 {
-                    self.resume_position_on_error_ms = Some(done.start_position_ms);
-                }
                 let _ = self.backend.stop();
                 self.set_error(err);
                 return;
@@ -961,13 +1115,18 @@ impl CoordinatorActor {
         ) {
             self.loaded_track = None;
             self.active_remote = None;
-            if done.start_position_ms > 0 {
-                self.resume_position_on_error_ms = Some(done.start_position_ms);
+            if matches!(err, CoreError::PlatformPlayerUnavailable) {
+                // The platform service may have detached while resolution was in flight.
+                self.wants_pause = true;
+                self.state = PlaybackState::Paused;
+                self.publish_player();
+            } else {
+                self.set_error(err);
             }
-            self.set_error(err);
             return;
         }
 
+        self.resume_position_ms = None;
         self.loaded_track = Some(LoadedTrack {
             load_id: done.generation,
             confirmed: false,
@@ -1028,7 +1187,7 @@ impl CoordinatorActor {
                 self.state = new_state;
                 if entered_playing {
                     self.last_error = None;
-                    self.resume_position_on_error_ms = None;
+                    self.resume_position_ms = None;
                     self.schedule_pre_resolve(pre_done_tx);
                 }
                 self.publish_player();
@@ -1039,7 +1198,7 @@ impl CoordinatorActor {
                 }
                 self.flush_current_progress(true, true).await;
                 self.loaded_track = None;
-                self.resume_position_on_error_ms = None;
+                self.resume_position_ms = None;
                 self.preload.cancel();
                 if self.queue.repeat_mode() == RepeatMode::One
                     && let Some(cur) = self.queue.current_index()
@@ -1077,7 +1236,7 @@ impl CoordinatorActor {
                     return;
                 }
                 self.flush_current_progress(false, false).await;
-                self.resume_position_on_error_ms = (resume_pos > 0).then_some(resume_pos);
+                self.resume_position_ms = (resume_pos > 0).then_some(resume_pos);
                 self.loaded_track = None;
                 self.active_remote = None;
                 self.set_error(err);
@@ -1102,6 +1261,7 @@ impl CoordinatorActor {
         let generation = self.load_gen;
         self.load_in_flight = true;
         self.load_started_plugin_epoch = self.plugin_epoch;
+        self.resume_position_ms = Some(start_position_ms);
         self.loaded_track = None;
         self.active_remote = None;
         self.last_persisted_position = None;
@@ -1262,7 +1422,7 @@ impl CoordinatorActor {
     async fn fail_loaded_with_error(&mut self, err: CoreError) {
         self.flush_current_progress(false, false).await;
         if let Some(pos) = self.current_error_resume_position_ms() {
-            self.resume_position_on_error_ms = Some(pos);
+            self.resume_position_ms = Some(pos);
         }
         self.loaded_track = None;
         self.active_remote = None;
@@ -1289,6 +1449,11 @@ impl CoordinatorActor {
             } else {
                 self.loaded_track.as_ref().map(|track| track.load_id)
             },
+            resume_position_ms: if self.loaded_track.is_none() {
+                self.resume_position_ms
+            } else {
+                None
+            },
             state: self.state,
             repeat_mode: self.queue.repeat_mode(),
             shuffle: self.queue.shuffle(),
@@ -1308,6 +1473,7 @@ impl CoordinatorActor {
 fn is_retryable_playback_error(err: &CoreError) -> bool {
     match err {
         CoreError::Revoked
+        | CoreError::PlatformPlayerUnavailable
         | CoreError::NoActiveProvider
         | CoreError::NoMatch
         | CoreError::MatchNeedsReview
@@ -1329,14 +1495,66 @@ fn is_retryable_playback_error(err: &CoreError) -> bool {
     }
 }
 
-fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistOp>) {
+struct WrittenSession {
+    checkpoint: SessionCheckpoint,
+    queue_json: String,
+}
+
+fn write_session_checkpoint(
+    store: &LibraryStore,
+    checkpoint: SessionCheckpoint,
+    written: &mut Option<WrittenSession>,
+) -> Result<(), CoreError> {
+    if let Some(previous) = written
+        && Arc::ptr_eq(&previous.checkpoint.queue, &checkpoint.queue)
+    {
+        if previous.checkpoint.position_ms != checkpoint.position_ms {
+            if !store.update_session_position(&previous.queue_json, checkpoint.position_ms)? {
+                // Another host changed the row. Commit the position together with its own queue.
+                store.save_playback_session(&previous.queue_json, checkpoint.position_ms)?;
+            }
+            previous.checkpoint.position_ms = checkpoint.position_ms;
+        }
+    } else {
+        let queue_json = serde_json::to_string(&*checkpoint.queue).map_err(|error| {
+            CoreError::Storage(format!("cannot serialize playback session: {error}"))
+        })?;
+        store.save_playback_session(&queue_json, checkpoint.position_ms)?;
+        *written = Some(WrittenSession {
+            checkpoint,
+            queue_json,
+        });
+    }
+    Ok(())
+}
+
+fn spawn_persistence_worker(
+    store: LibraryStore,
+    mut rx: mpsc::Receiver<PersistOp>,
+    mut sessions: watch::Receiver<Option<SessionCheckpoint>>,
+) {
     tokio::spawn(async move {
         let mut first_error = None;
+        let mut written_session = None;
         let mut batch = Vec::new();
-        while rx.recv_many(&mut batch, 128).await != 0 {
+        loop {
+            tokio::select! {
+                biased;
+                count = rx.recv_many(&mut batch, 128) => if count == 0 { break; },
+                Ok(()) = sessions.changed() => {}
+            }
+            // Read after receiving a batch so each fence includes the latest checkpoint published
+            // before the fence was sent. The watch coalesces updates while the database is busy.
+            let checkpoint = sessions.borrow_and_update().clone();
             let store_clone = store.clone();
             let writes = std::mem::take(&mut batch);
-            first_error = tokio::task::spawn_blocking(move || {
+            (first_error, written_session) = tokio::task::spawn_blocking(move || {
+                if let Some(checkpoint) = checkpoint
+                    && let Err(error) =
+                        write_session_checkpoint(&store_clone, checkpoint, &mut written_session)
+                {
+                    first_error.get_or_insert(error);
+                }
                 for op in writes {
                     let result = match op {
                         PersistOp::Playback {
@@ -1356,14 +1574,82 @@ fn spawn_persistence_worker(store: LibraryStore, mut rx: mpsc::Receiver<PersistO
                         first_error.get_or_insert(error);
                     }
                 }
-                first_error
+                (first_error, written_session)
             })
             .await
             .unwrap_or_else(|error| {
-                Some(CoreError::Storage(format!(
-                    "playback writer failed: {error}"
-                )))
+                (
+                    Some(CoreError::Storage(format!(
+                        "playback writer failed: {error}"
+                    ))),
+                    None,
+                )
             });
         }
     });
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::model::SessionQueueEntry;
+
+    async fn fence(operations: &mpsc::Sender<PersistOp>) {
+        let (ack, done) = oneshot::channel();
+        operations.send(PersistOp::Fence(ack)).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), done)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_fence_publishes_the_latest_matching_queue_and_position() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let queue = Arc::new(SessionQueue {
+            entries: vec![SessionQueueEntry {
+                entry_id: 1,
+                media_id: MediaId::new(),
+            }],
+            current_entry_id: Some(1),
+            next_entry_id: 1,
+            ..PlaybackQueue::new().session_queue()
+        });
+        let (sessions, checkpoint_rx) = watch::channel(None);
+        let (operations, operations_rx) = mpsc::channel(8);
+        let publish = |position_ms| {
+            sessions.send_replace(Some(SessionCheckpoint {
+                queue: queue.clone(),
+                position_ms,
+            }));
+        };
+        // Several positions arrive before the writer starts consuming the watch value.
+        publish(1_000);
+        publish(2_000);
+        spawn_persistence_worker(store.clone(), operations_rx, checkpoint_rx);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 2_000);
+
+        publish(3_000);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 3_000);
+
+        let competing_queue = SessionQueue {
+            repeat_mode: RepeatMode::All,
+            ..(*queue).clone()
+        };
+        store
+            .save_playback_session(&serde_json::to_string(&competing_queue).unwrap(), 9_000)
+            .unwrap();
+        publish(4_000);
+        fence(&operations).await;
+        let saved = store.load_playback_session().unwrap().unwrap();
+        assert_eq!(saved.queue, *queue);
+        assert_eq!(saved.position_ms, 4_000);
+    }
 }

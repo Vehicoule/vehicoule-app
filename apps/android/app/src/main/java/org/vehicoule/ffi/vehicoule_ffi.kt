@@ -911,6 +911,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_stop(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_suspend(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_shuffle(
@@ -1115,6 +1117,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_volume(`ptr`: Long,`volume`: Float,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_stop(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_suspend(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_toggle_play_pause(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1441,6 +1445,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_stop() and 0xFFFF) != 6937) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_suspend() and 0xFFFF) != 32665) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause() and 0xFFFF) != 24103) {
@@ -2547,6 +2554,11 @@ public interface VehicouleHostInterface {
     
     fun `playbackStop`()
     
+    /**
+     * Releases the transport and saves the playhead for the current queue entry.
+     */
+    fun `playbackSuspend`()
+    
     fun `playbackTogglePlayPause`()
     
     fun `playbackToggleShuffle`()
@@ -3455,6 +3467,22 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_stop(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    
+    /**
+     * Releases the transport and saves the playhead for the current queue entry.
+     */
+    @Throws(FfiException::class)override fun `playbackSuspend`()
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_suspend(
         it,
         _status)
 }

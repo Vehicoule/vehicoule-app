@@ -1,5 +1,6 @@
 //! Unified 3-universe SQLite store (WAL + FTS5) and atomic JSON backup/restore.
 
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -9,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::model::{
     Collection, CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem,
-    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, Universe,
+    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 /// Maximum JSON backup payload size accepted by [`LibraryStore::import_backup_json`] (32 MiB)
 /// to bound memory usage against untrusted or corrupted backup files.
@@ -192,6 +193,12 @@ pub struct LibraryStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+pub(crate) struct StoredPlaybackSession {
+    pub queue: SessionQueue,
+    pub position_ms: u64,
+    pub items: HashMap<MediaId, Option<MediaItem>>,
+}
+
 impl LibraryStore {
     /// Opens (or creates) a persistent SQLite library at `path` with WAL + FTS5 enabled.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
@@ -229,9 +236,18 @@ impl LibraryStore {
             if current_version < 1 {
                 tx.execute_batch(SCHEMA_V1_SQL)?;
             }
+            if current_version < 2 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS pending_download_removals (
+                        local_path TEXT PRIMARY KEY NOT NULL
+                    );",
+                )?;
+            }
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS pending_download_removals (
-                    local_path TEXT PRIMARY KEY NOT NULL
+                "CREATE TABLE IF NOT EXISTS playback_session (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    queue_json TEXT NOT NULL,
+                    position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
                 );",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -260,6 +276,61 @@ impl LibraryStore {
     pub fn get_media_item(&self, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
         let conn = self.lock();
         get_media_item_conn(&conn, id)
+    }
+
+    pub(crate) fn load_playback_session(&self) -> Result<Option<StoredPlaybackSession>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row = tx
+            .query_row(
+                "SELECT queue_json, position_ms FROM playback_session WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((queue_json, position_ms)) = row else {
+            return Ok(None);
+        };
+        let queue: SessionQueue = serde_json::from_str(&queue_json)
+            .map_err(|error| CoreError::Storage(format!("invalid playback session: {error}")))?;
+        let mut items = HashMap::new();
+        for entry in &queue.entries {
+            if let Entry::Vacant(item) = items.entry(entry.media_id.clone()) {
+                let media = get_media_item_conn(&tx, item.key())?;
+                item.insert(media);
+            }
+        }
+        tx.commit()?;
+        Ok(Some(StoredPlaybackSession {
+            queue,
+            position_ms: position_ms.max(0) as u64,
+            items,
+        }))
+    }
+
+    pub(crate) fn save_playback_session(
+        &self,
+        queue_json: &str,
+        position_ms: u64,
+    ) -> Result<(), CoreError> {
+        self.lock().execute(
+            "INSERT INTO playback_session (id, queue_json, position_ms) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET queue_json = excluded.queue_json, position_ms = excluded.position_ms",
+            params![queue_json, position_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn update_session_position(
+        &self,
+        queue_json: &str,
+        position_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let updated = self.lock().execute(
+            "UPDATE playback_session SET position_ms = ?2 WHERE id = 1 AND queue_json = ?1",
+            params![queue_json, position_ms.min(i64::MAX as u64) as i64],
+        )?;
+        Ok(updated != 0)
     }
 
     /// Deletes a [`MediaItem`] by ID, cascading to refs, collection entries, progress,
@@ -1732,6 +1803,26 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn migrating_v2_keeps_library_rows_and_initializes_playback_session_storage() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        let track = sample_track("Track", "Artist", Universe::Music, MediaKind::Track);
+        upsert_media_item_conn(&conn, &track).unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        assert_eq!(
+            store.get_media_item(&track.id).unwrap().unwrap().title,
+            track.title
+        );
+        assert!(store.load_playback_session().unwrap().is_none());
     }
 
     #[test]

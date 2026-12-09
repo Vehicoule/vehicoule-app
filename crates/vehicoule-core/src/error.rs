@@ -27,6 +27,8 @@ pub enum CoreError {
     MatchNeedsReview,
     #[error("playback error: {0}")]
     Playback(String),
+    #[error("no platform player attached")]
+    PlatformPlayerUnavailable,
     #[error("download cancelled")]
     DownloadCancelled,
     #[error("grant revoked")]
