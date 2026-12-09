@@ -38,6 +38,7 @@ val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
 
 kotlin.sourceSets.main {
     kotlin.srcDir(buildRustFfi.map { ffi.get().dir("kotlin") })
+    kotlin.srcDir("../shared/src/hostMain/kotlin")
     if (ffiProbe) kotlin.srcDir("src/ffiProbe/kotlin")
 }
 sourceSets.main {

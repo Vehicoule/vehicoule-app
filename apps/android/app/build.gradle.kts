@@ -18,9 +18,12 @@ android {
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"
 
-    sourceSets.getByName("main").jniLibs.directories.apply {
-        clear()
-        add(rustJniLibs.get().asFile.absolutePath)
+    sourceSets.getByName("main").apply {
+        kotlin.directories.add(rootProject.file("../shared/src/hostMain/kotlin").absolutePath)
+        jniLibs.directories.apply {
+            clear()
+            add(rustJniLibs.get().asFile.absolutePath)
+        }
     }
 
     compileSdk {
