@@ -43,7 +43,7 @@ Use platform-aware sans typography (Google Sans Flex or system sans, SF Pro or s
 | Track | Compact square thumbnail, 6–8 dp radius |
 | Video or book | 2:3 poster or cover, 10–14 dp radius. Widescreen video thumbnails use 16:9. |
 
-Keep text off busy artwork. Import only the shared vector glyphs a slice uses and include the MIT notice. Use Home, Grid and the quarter-turned Stack glyph for Home, Explore and Library. Player controls use Google Material Icons Rounded. [Pinned icon source](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg) · [License](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE)
+Keep text off busy artwork. Import only the shared vector glyphs a slice uses and include the MIT notice. Use Home, Grid and Folders for Home, Explore and Library. Player controls use Google Material Symbols Rounded. [Pinned icon source](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg) · [License](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE)
 
 ## Layout and interaction
 

@@ -2,27 +2,36 @@
 
 package org.vehicoule.shared.shell
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationItemIconPosition
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.ShortNavigationBarItemDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.WideNavigationRail
 import androidx.compose.material3.WideNavigationRailDefaults
 import androidx.compose.material3.WideNavigationRailItem
+import androidx.compose.material3.WideNavigationRailItemDefaults
 import androidx.compose.material3.WideNavigationRailValue
 import androidx.compose.material3.rememberWideNavigationRailState
 import androidx.compose.runtime.Composable
@@ -34,9 +43,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
@@ -61,8 +72,11 @@ private enum class Universe(val title: StringResource, val icon: DrawableResourc
     Books(Res.string.books, Res.drawable.ic_books),
 }
 
-internal val ShellSurfaceShape: Shape = ContinuousCorners(32.dp)
+internal val ShellSurfaceShape: Shape = ContinuousCorners(28.dp)
 internal val MiniPlayerShape: Shape = ContinuousCorners(24.dp)
+internal val ArtworkHeroShape: Shape = ContinuousCorners(24.dp)
+internal val ArtworkDockedShape: Shape = ContinuousCorners(20.dp)
+internal val MenuShape: Shape = ContinuousCorners(20.dp)
 
 private class ContinuousCorners(private val radius: Dp) : Shape {
     override fun createOutline(
@@ -112,29 +126,63 @@ internal fun UniversePicker(compact: Boolean) {
     var open by remember { mutableStateOf(false) }
     val universe = Universe.Music
     val title = stringResource(universe.title)
+    val colors = VehicouleTheme.colors
     Box {
         if (compact) {
-            IconButton(onClick = { open = true }) { Glyph(universe.icon, title) }
+            IconButton(
+                onClick = { open = true },
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier.size(48.dp),
+            ) {
+                Glyph(universe.icon, title, Modifier.size(22.dp))
+            }
         } else {
-            TextButton(onClick = { open = true }) {
+            Surface(
+                onClick = { open = true },
+                shape = CircleShape,
+                color = colors.bgSurface,
+                contentColor = colors.fgPrimary,
+                border = BorderStroke(1.dp, colors.borderChrome),
+            ) {
                 Row(
+                    Modifier.height(40.dp).padding(start = 14.dp, end = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Glyph(universe.icon)
-                    Text(title)
-                    Glyph(Res.drawable.ic_chevron_down, stringResource(Res.string.switch_universe))
+                    Glyph(universe.icon, modifier = Modifier.size(18.dp))
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Glyph(
+                        Res.drawable.ic_chevron_down,
+                        stringResource(Res.string.switch_universe),
+                        Modifier.size(16.dp),
+                    )
                 }
             }
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = { open = false },
+            shape = MenuShape,
+            containerColor = colors.bgSurface,
+            border = BorderStroke(1.dp, colors.borderChrome),
+        ) {
             for (option in Universe.entries) {
                 DropdownMenuItem(
-                    text = { Text(stringResource(option.title)) },
-                    leadingIcon = { Glyph(option.icon) },
+                    text = {
+                        Text(
+                            stringResource(option.title),
+                            fontWeight =
+                                if (option == universe) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    },
+                    leadingIcon = { Glyph(option.icon, modifier = Modifier.size(20.dp)) },
                     trailingIcon =
                         if (option == universe) {
-                            { Glyph(Res.drawable.ic_check) }
+                            { Glyph(Res.drawable.ic_check, modifier = Modifier.size(18.dp)) }
                         } else null,
                     enabled = option == Universe.Music,
                     onClick = { open = false },
@@ -145,9 +193,19 @@ internal fun UniversePicker(compact: Boolean) {
 }
 
 @Composable
-internal fun SettingsButton(onClick: () -> Unit) {
-    IconButton(onClick = onClick) {
-        Glyph(Res.drawable.ic_settings, stringResource(Res.string.settings))
+internal fun SettingsButton(selected: Boolean = false, onClick: () -> Unit) {
+    val colors = VehicouleTheme.colors
+    IconButton(
+        onClick = onClick,
+        shapes = IconButtonDefaults.shapes(),
+        modifier = Modifier.size(48.dp),
+        colors =
+            IconButtonDefaults.iconButtonColors(
+                containerColor = if (selected) colors.bgTonal else Color.Transparent,
+                contentColor = if (selected) colors.fgPrimary else colors.fgSecondary,
+            ),
+    ) {
+        Glyph(Res.drawable.ic_settings, stringResource(Res.string.settings), Modifier.size(22.dp))
     }
 }
 
@@ -159,7 +217,9 @@ internal fun ShellBottomNavigation(destination: Destination, onNavigate: (Destin
             ShortNavigationBarItem(
                 selected = destination == item,
                 onClick = { onNavigate(item) },
-                icon = { Glyph(item.icon, stringResource(item.title)) },
+                icon = {
+                    Glyph(item.icon, stringResource(item.title), Modifier.size(22.dp))
+                },
                 label = null,
                 colors =
                     ShortNavigationBarItemDefaults.colors(
@@ -175,6 +235,7 @@ internal fun ShellBottomNavigation(destination: Destination, onNavigate: (Destin
 @Composable
 internal fun ShellRail(
     destination: Destination,
+    settingsSelected: Boolean,
     onNavigate: (Destination) -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -182,63 +243,125 @@ internal fun ShellRail(
     val expanded = rail.targetValue == WideNavigationRailValue.Expanded
     val scope = rememberCoroutineScope()
     val colors = VehicouleTheme.colors
+    val itemColors =
+        WideNavigationRailItemDefaults.colors(
+            selectedIconColor = colors.fgPrimary,
+            selectedTextColorTopIconPosition = colors.fgPrimary,
+            selectedTextColorStartIconPosition = colors.fgPrimary,
+            selectedIndicatorColor = colors.bgTonal,
+            unselectedIconColor = colors.fgSecondary,
+            unselectedTextColor = colors.fgSecondary,
+        )
     WideNavigationRail(
         state = rail,
         modifier = Modifier.fillMaxHeight(),
         colors = WideNavigationRailDefaults.colors(containerColor = colors.bgCanvas),
         windowInsets = WindowInsets(0, 0, 0, 0),
         header = {
-            Column(
-                Modifier.then(if (expanded) Modifier else Modifier.width(96.dp))
-                    .padding(bottom = 16.dp),
-                horizontalAlignment =
-                    if (expanded) Alignment.Start else Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                IconButton(onClick = { scope.launch { rail.toggle() } }) {
-                    Glyph(
-                        Res.drawable.ic_rail_expand,
-                        stringResource(
-                            if (expanded) Res.string.collapse_navigation
-                            else Res.string.expand_navigation
-                        ),
-                    )
+            if (expanded) {
+                Row(
+                    Modifier.width(240.dp).padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    UniversePicker(compact = false)
+                    IconButton(
+                        onClick = { scope.launch { rail.toggle() } },
+                        shapes = IconButtonDefaults.shapes(),
+                        modifier = Modifier.size(44.dp),
+                    ) {
+                        Glyph(
+                            Res.drawable.ic_rail_collapse,
+                            stringResource(Res.string.collapse_navigation),
+                            Modifier.size(20.dp),
+                        )
+                    }
                 }
-                UniversePicker(compact = !expanded)
+            } else {
+                Column(
+                    Modifier.width(96.dp).padding(bottom = 12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    IconButton(
+                        onClick = { scope.launch { rail.toggle() } },
+                        shapes = IconButtonDefaults.shapes(),
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Glyph(
+                            Res.drawable.ic_rail_expand,
+                            stringResource(Res.string.expand_navigation),
+                            Modifier.size(20.dp),
+                        )
+                    }
+                    UniversePicker(compact = true)
+                }
             }
         },
     ) {
         for (item in Destination.entries) {
+            val selected = !settingsSelected && item == destination
             WideNavigationRailItem(
-                selected = item == destination,
+                selected = selected,
                 onClick = { onNavigate(item) },
-                icon = { Glyph(item.icon, if (expanded) null else stringResource(item.title)) },
+                icon = {
+                    Glyph(
+                        item.icon,
+                        if (expanded) null else stringResource(item.title),
+                        Modifier.size(22.dp),
+                    )
+                },
                 label =
                     if (expanded) {
-                        { Text(stringResource(item.title)) }
+                        {
+                            Text(
+                                stringResource(item.title),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        }
                     } else null,
                 railExpanded = expanded,
                 iconPosition =
                     if (expanded) NavigationItemIconPosition.Start
                     else NavigationItemIconPosition.Top,
+                colors = itemColors,
+            )
+        }
+        Box(
+            Modifier.width(if (expanded) 240.dp else 96.dp).padding(vertical = 8.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            HorizontalDivider(
+                Modifier.width(if (expanded) 204.dp else 32.dp),
+                color = colors.borderChrome,
             )
         }
         WideNavigationRailItem(
-            selected = false,
+            selected = settingsSelected,
             onClick = onSettings,
             icon = {
                 Glyph(
                     Res.drawable.ic_settings,
                     if (expanded) null else stringResource(Res.string.settings),
+                    Modifier.size(22.dp),
                 )
             },
             label =
                 if (expanded) {
-                    { Text(stringResource(Res.string.settings)) }
+                    {
+                        Text(
+                            stringResource(Res.string.settings),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight =
+                                if (settingsSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
                 } else null,
             railExpanded = expanded,
             iconPosition =
                 if (expanded) NavigationItemIconPosition.Start else NavigationItemIconPosition.Top,
+            colors = itemColors,
         )
     }
 }

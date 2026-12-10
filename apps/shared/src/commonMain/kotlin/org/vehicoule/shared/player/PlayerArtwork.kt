@@ -1,11 +1,15 @@
 package org.vehicoule.shared.player
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -16,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.vehicoule.shared.resources.Res
 import org.vehicoule.shared.resources.ic_music
@@ -36,13 +41,25 @@ internal fun rememberArtwork(playback: PlaybackUi): ImageBitmap? {
 }
 
 @Composable
-internal fun PlayerArtwork(bitmap: ImageBitmap?, shape: Shape, modifier: Modifier = Modifier) {
+internal fun PlayerArtwork(
+    bitmap: ImageBitmap?,
+    shape: Shape,
+    modifier: Modifier = Modifier,
+    border: BorderStroke? = BorderStroke(1.dp, VehicouleTheme.colors.borderChrome),
+    placeholderIconSize: Dp = 24.dp,
+) {
+    val colors = VehicouleTheme.colors
     Box(
-        modifier.clip(shape).background(VehicouleTheme.colors.bgTonal),
+        modifier
+            .clip(shape)
+            .background(colors.bgTonal)
+            .then(if (border != null) Modifier.border(border, shape) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap == null) {
-            Glyph(Res.drawable.ic_music, modifier = Modifier.size(24.dp))
+            CompositionLocalProvider(LocalContentColor provides colors.fgSecondary) {
+                Glyph(Res.drawable.ic_music, modifier = Modifier.size(placeholderIconSize))
+            }
         } else {
             Image(
                 bitmap,

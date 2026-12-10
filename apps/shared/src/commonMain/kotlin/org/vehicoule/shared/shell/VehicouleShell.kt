@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -46,20 +47,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import org.jetbrains.compose.resources.stringResource
 import org.vehicoule.shared.player.DockedPlayer
 import org.vehicoule.shared.player.LyricsPane
 import org.vehicoule.shared.player.MiniPlayer
-import org.vehicoule.shared.player.PlayButton
 import org.vehicoule.shared.player.PlaybackUi
 import org.vehicoule.shared.player.PlayerArtwork
+import org.vehicoule.shared.player.PlayerMessage
 import org.vehicoule.shared.player.PlayerPage
 import org.vehicoule.shared.player.PlayerSheet
+import org.vehicoule.shared.player.QueueList
 import org.vehicoule.shared.player.TrackTitle
+import org.vehicoule.shared.player.TrackTitleSize
+import org.vehicoule.shared.player.formatPlaybackTime
 import org.vehicoule.shared.player.rememberArtwork
 import org.vehicoule.shared.resources.*
 import org.vehicoule.shared.theme.VehicouleAppearance
@@ -94,6 +100,7 @@ fun VehicouleShell(
     val colors = VehicouleTheme.colors
     val artwork = rememberArtwork(playback)
     val queueState = rememberLazyListState()
+    val homeQueueState = rememberLazyListState()
 
     Surface(Modifier.fillMaxSize(), color = colors.bgCanvas, contentColor = colors.fgPrimary) {
         BoxWithConstraints(
@@ -144,16 +151,27 @@ fun VehicouleShell(
                 }
             }
             Row(Modifier.fillMaxSize()) {
-                if (rail) ShellRail(destination, ::navigate) { detail = Detail.Settings }
+                if (rail) {
+                    ShellRail(
+                        destination = destination,
+                        settingsSelected = detail == Detail.Settings,
+                        onNavigate = ::navigate,
+                        onSettings = { detail = Detail.Settings },
+                    )
+                }
                 Column(Modifier.weight(1f).fillMaxHeight()) {
                     if (!rail) {
                         Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                            Modifier.fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             UniversePicker(compact = false)
-                            SettingsButton { detail = Detail.Settings }
+                            SettingsButton(selected = detail == Detail.Settings) {
+                                detail =
+                                    if (detail == Detail.Settings) Detail.None else Detail.Settings
+                            }
                         }
                     }
                     Surface(
@@ -161,10 +179,10 @@ fun VehicouleShell(
                             Modifier.weight(1f)
                                 .fillMaxWidth()
                                 .padding(
-                                    start = if (rail) 4.dp else 12.dp,
-                                    end = if (docked) 0.dp else 12.dp,
-                                    top = if (rail) 16.dp else 4.dp,
-                                    bottom = if (docked) 16.dp else 4.dp,
+                                    start = if (rail) 4.dp else 0.dp,
+                                    end = if (docked) 0.dp else if (rail) 16.dp else 0.dp,
+                                    top = if (rail) 12.dp else 0.dp,
+                                    bottom = if (docked) 12.dp else if (rail) 8.dp else 0.dp,
                                 ),
                         shape = ShellSurfaceShape,
                         color = if (rail) colors.bgSurface else colors.bgCanvas,
@@ -172,15 +190,25 @@ fun VehicouleShell(
                     ) {
                         when {
                             detail == Detail.Settings ->
-                                AppearancePane(appearance, onAppearance, ::back)
+                                AppearancePane(appearance, onAppearance, ::back, compact = !rail)
                             detail == Detail.TrackInformation ->
-                                TrackInformationPane(playback, ::back)
+                                TrackInformationPane(playback, artwork, ::back, compact = !rail)
                             showLyrics ->
-                                CentralLyrics(playback, onBack = { page = PlayerPage.Artwork })
+                                CentralLyrics(
+                                    playback,
+                                    artwork,
+                                    onBack = { page = PlayerPage.Artwork },
+                                )
                             else ->
-                                DestinationPane(destination, playback, artwork) {
-                                    if (docked) paneExpanded = true else playerOpen = true
-                                }
+                                DestinationPane(
+                                    destination = destination,
+                                    playback = playback,
+                                    queueState = homeQueueState,
+                                    onSurface = rail,
+                                    onOpen = {
+                                        if (docked) paneExpanded = true else playerOpen = true
+                                    },
+                                )
                         }
                     }
                     if (!docked) {
@@ -191,7 +219,13 @@ fun VehicouleShell(
                                 if (playback.player.value.track == null) page = PlayerPage.Queue
                                 playerOpen = true
                             },
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                            Modifier.fillMaxWidth()
+                                .padding(
+                                    start = if (rail) 4.dp else 16.dp,
+                                    end = 16.dp,
+                                    top = 6.dp,
+                                    bottom = if (rail) 12.dp else 6.dp,
+                                ),
                         )
                     }
                     if (!rail) {
@@ -223,8 +257,13 @@ fun VehicouleShell(
                             page = if (showLyrics) PlayerPage.Artwork else PlayerPage.Lyrics
                         },
                         modifier =
-                            Modifier.width(if (paneExpanded) 352.dp else 104.dp)
-                                .padding(horizontal = 16.dp, vertical = 16.dp)
+                            Modifier.width(if (paneExpanded) 332.dp else 84.dp)
+                                .padding(
+                                    start = if (paneExpanded) 16.dp else 12.dp,
+                                    end = if (paneExpanded) 20.dp else 12.dp,
+                                    top = 12.dp,
+                                    bottom = 16.dp,
+                                )
                                 .windowInsetsPadding(
                                     WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)
                                 ),
@@ -267,58 +306,72 @@ fun VehicouleStartup(failed: Boolean, onRetry: () -> Unit) {
 private fun DestinationPane(
     destination: Destination,
     playback: PlaybackUi,
-    artwork: ImageBitmap?,
+    queueState: androidx.compose.foundation.lazy.LazyListState,
+    onSurface: Boolean,
     onOpen: () -> Unit,
 ) {
-    Column(Modifier.fillMaxSize().padding(24.dp)) {
-        PaneTitle(stringResource(destination.title))
+    val colors = VehicouleTheme.colors
+    val horizontalPadding = if (onSurface) 28.dp else 16.dp
+    val topPadding = if (onSurface) 24.dp else 8.dp
+    Column(
+        Modifier.fillMaxSize()
+            .padding(horizontal = horizontalPadding)
+            .padding(top = topPadding, bottom = 12.dp)
+    ) {
+        PaneTitle(stringResource(destination.title), compact = !onSurface)
         if (destination == Destination.Home) {
             val player by playback.player.collectAsState()
+            val queue by playback.queue.collectAsState()
             val track = player.track
-            if (track != null) {
-                Spacer(Modifier.height(32.dp))
+            if (track != null && queue.entries.isNotEmpty()) {
+                Spacer(Modifier.height(20.dp))
                 Text(
-                    stringResource(Res.string.now_playing),
-                    style = MaterialTheme.typography.titleMedium,
+                    stringResource(Res.string.queue),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.fgSecondary,
+                    modifier = Modifier.padding(bottom = 8.dp),
                 )
-                Spacer(Modifier.height(12.dp))
-                Surface(
-                    onClick = onOpen,
-                    modifier = Modifier.widthIn(max = 440.dp),
-                    shape = MiniPlayerShape,
-                    color = VehicouleTheme.colors.bgSurface,
-                    border = BorderStroke(1.dp, VehicouleTheme.colors.borderChrome),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        PlayerArtwork(artwork, RoundedCornerShape(8.dp), Modifier.size(52.dp))
-                        TrackTitle(track, Modifier.weight(1f), compact = true)
-                        PlayButton(player, playback::dispatch, size = 48.dp)
-                    }
-                }
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(
-                        stringResource(Res.string.no_track),
-                        color = VehicouleTheme.colors.fgSecondary,
-                    )
-                }
+                QueueList(
+                    playback = playback,
+                    listState = queueState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    idleContainerColor =
+                        if (onSurface) colors.bgTonal.copy(alpha = 0.38f) else colors.bgSurface,
+                    onCurrentClick = onOpen,
+                )
+            } else if (track == null) {
+                PlayerMessage(
+                    Res.string.no_track,
+                    Modifier.weight(1f),
+                    icon = Res.drawable.ic_music,
+                )
             }
         }
     }
 }
 
 @Composable
-private fun PaneTitle(title: String) {
-    Text(title, style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
+private fun PaneTitle(title: String, compact: Boolean = false) {
+    val base =
+        if (compact) MaterialTheme.typography.headlineMedium
+        else MaterialTheme.typography.headlineLarge
+    Text(
+        title,
+        style = base.copy(letterSpacing = (-0.4).sp),
+        fontWeight = FontWeight.Bold,
+    )
 }
 
 @Composable
 private fun PaneBack(onBack: () -> Unit) {
-    IconButton(onClick = onBack) { Glyph(Res.drawable.ic_back, stringResource(Res.string.back)) }
+    IconButton(
+        onClick = onBack,
+        shapes = IconButtonDefaults.shapes(),
+        modifier = Modifier.size(44.dp),
+    ) {
+        Glyph(Res.drawable.ic_back, stringResource(Res.string.back), Modifier.size(22.dp))
+    }
 }
 
 @Composable
@@ -326,37 +379,62 @@ private fun AppearancePane(
     appearance: VehicouleAppearance,
     onAppearance: (VehicouleAppearance) -> Unit,
     onBack: () -> Unit,
+    compact: Boolean,
 ) {
     val colors = VehicouleTheme.colors
+    val pad = if (compact) 16.dp else 28.dp
     Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(horizontal = pad, vertical = if (compact) 12.dp else 24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        PaneBack(onBack)
-        PaneTitle(stringResource(Res.string.settings))
-        Spacer(Modifier.height(12.dp))
-        Text(stringResource(Res.string.appearance), style = MaterialTheme.typography.titleMedium)
-        val options = VehicouleAppearance.entries
-        SingleChoiceSegmentedButtonRow {
-            for ((index, option) in options.withIndex()) {
-                val label =
-                    when (option) {
-                        VehicouleAppearance.System -> Res.string.appearance_system
-                        VehicouleAppearance.Light -> Res.string.appearance_light
-                        VehicouleAppearance.Dark -> Res.string.appearance_dark
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PaneBack(onBack)
+            PaneTitle(stringResource(Res.string.settings), compact = compact)
+        }
+        Column(
+            Modifier.widthIn(max = 480.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                stringResource(Res.string.appearance),
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.fgSecondary,
+            )
+            val options = VehicouleAppearance.entries
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                for ((index, option) in options.withIndex()) {
+                    val label =
+                        when (option) {
+                            VehicouleAppearance.System -> Res.string.appearance_system
+                            VehicouleAppearance.Light -> Res.string.appearance_light
+                            VehicouleAppearance.Dark -> Res.string.appearance_dark
+                        }
+                    SegmentedButton(
+                        selected = option == appearance,
+                        onClick = { onAppearance(option) },
+                        shape = SegmentedButtonDefaults.itemShape(index, options.size),
+                        colors =
+                            SegmentedButtonDefaults.colors(
+                                activeContainerColor = colors.bgStrong,
+                                activeContentColor = colors.fgOnStrong,
+                                inactiveContainerColor =
+                                    if (compact) colors.bgSurface else colors.bgCanvas,
+                                inactiveContentColor = colors.fgPrimary,
+                                activeBorderColor = colors.bgStrong,
+                                inactiveBorderColor = colors.borderChrome,
+                            ),
+                    ) {
+                        Text(
+                            stringResource(label),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight =
+                                if (option == appearance) FontWeight.SemiBold else FontWeight.Medium,
+                        )
                     }
-                SegmentedButton(
-                    selected = option == appearance,
-                    onClick = { onAppearance(option) },
-                    shape = SegmentedButtonDefaults.itemShape(index, options.size),
-                    colors =
-                        SegmentedButtonDefaults.colors(
-                            activeContainerColor = colors.bgStrong,
-                            activeContentColor = colors.fgOnStrong,
-                            inactiveContainerColor = colors.bgSurface,
-                        ),
-                ) {
-                    Text(stringResource(label))
                 }
             }
         }
@@ -364,38 +442,91 @@ private fun AppearancePane(
 }
 
 @Composable
-private fun TrackInformationPane(playback: PlaybackUi, onBack: () -> Unit) {
+private fun TrackInformationPane(
+    playback: PlaybackUi,
+    artwork: ImageBitmap?,
+    onBack: () -> Unit,
+    compact: Boolean,
+) {
     val player by playback.player.collectAsState()
+    val colors = VehicouleTheme.colors
+    val pad = if (compact) 16.dp else 28.dp
     Column(
-        Modifier.fillMaxSize().padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+        Modifier.fillMaxSize().padding(horizontal = pad, vertical = if (compact) 12.dp else 24.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        PaneBack(onBack)
-        PaneTitle(stringResource(Res.string.information))
-        val track = player.track
-        if (track == null) {
-            Text(stringResource(Res.string.no_track))
-        } else {
-            TrackTitle(track)
-            track.album?.let { Text(it, color = VehicouleTheme.colors.fgSecondary) }
-        }
-    }
-}
-
-@Composable
-private fun CentralLyrics(playback: PlaybackUi, onBack: () -> Unit) {
-    val player by playback.player.collectAsState()
-    Column(Modifier.fillMaxSize().padding(32.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             PaneBack(onBack)
-            PaneTitle(stringResource(Res.string.lyrics))
+            PaneTitle(stringResource(Res.string.information), compact = compact)
         }
-        player.track?.let {
-            TrackTitle(it, Modifier.padding(horizontal = 12.dp, vertical = 12.dp), compact = true)
+        val track = player.track
+        if (track == null) {
+            PlayerMessage(Res.string.no_track, Modifier.weight(1f), icon = Res.drawable.ic_music)
+        } else {
+            Row(
+                Modifier.widthIn(max = 560.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PlayerArtwork(artwork, RoundedCornerShape(14.dp), Modifier.size(84.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TrackTitle(track, size = TrackTitleSize.Docked)
+                    track.album?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.fgSecondary,
+                        )
+                    }
+                    track.durationMs?.let { duration ->
+                        Text(
+                            formatPlaybackTime(duration),
+                            style =
+                                MaterialTheme.typography.labelMedium.merge(
+                                    TextStyle(fontFeatureSettings = "tnum")
+                                ),
+                            color = colors.fgSecondary,
+                        )
+                    }
+                }
+            }
         }
-        LyricsPane(playback, player, Modifier.weight(1f).padding(horizontal = 12.dp))
+    }
+}
+
+@Composable
+private fun CentralLyrics(
+    playback: PlaybackUi,
+    artwork: ImageBitmap?,
+    onBack: () -> Unit,
+) {
+    val player by playback.player.collectAsState()
+    Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 24.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            PaneBack(onBack)
+            val track = player.track
+            if (track != null) {
+                PlayerArtwork(
+                    artwork,
+                    RoundedCornerShape(8.dp),
+                    Modifier.size(40.dp),
+                    placeholderIconSize = 18.dp,
+                )
+                TrackTitle(track, Modifier.weight(1f), size = TrackTitleSize.Compact)
+            } else {
+                PaneTitle(stringResource(Res.string.lyrics))
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+            LyricsPane(playback, player, Modifier.widthIn(max = 680.dp).fillMaxHeight())
+        }
     }
 }
