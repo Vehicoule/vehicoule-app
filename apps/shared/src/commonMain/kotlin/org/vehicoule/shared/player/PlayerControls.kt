@@ -17,14 +17,18 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuGroup
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenuPopup
 import androidx.compose.material3.FilledIconToggleButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -35,7 +39,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,7 +50,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
@@ -56,7 +58,6 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
 import org.vehicoule.shared.resources.*
 import org.vehicoule.shared.shell.Glyph
-import org.vehicoule.shared.shell.MenuShape
 import org.vehicoule.shared.theme.VehicouleTheme
 
 @Composable
@@ -304,51 +305,87 @@ internal fun PlayerViewBar(
     val padding =
         if (compact) PaddingValues(horizontal = 14.dp, vertical = 0.dp)
         else PaddingValues(horizontal = 18.dp, vertical = 0.dp)
-    Row(
+    val queueLabel = stringResource(Res.string.queue)
+    val lyricsLabel = stringResource(Res.string.lyrics)
+    ButtonGroup(
+        overflowIndicator = { menuState ->
+            ButtonGroupDefaults.OverflowIndicator(menuState = menuState)
+        },
         modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ToggleButton(
-            checked = queueSelected,
-            onCheckedChange = { onQueue() },
-            modifier = Modifier.height(height),
-            shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-            colors = buttonColors,
-            contentPadding = padding,
-        ) {
-            Glyph(
-                if (queueSelected) Res.drawable.ic_queue_filled else Res.drawable.ic_queue,
-                stringResource(Res.string.queue),
-                Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                stringResource(Res.string.queue),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (queueSelected) FontWeight.SemiBold else FontWeight.Medium,
-            )
-        }
-        ToggleButton(
-            checked = lyricsSelected,
-            onCheckedChange = { onLyrics() },
-            modifier = Modifier.height(height),
-            shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-            colors = buttonColors,
-            contentPadding = padding,
-        ) {
-            Glyph(
-                if (lyricsSelected) Res.drawable.ic_lyrics_filled else Res.drawable.ic_lyrics,
-                stringResource(Res.string.lyrics),
-                Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                stringResource(Res.string.lyrics),
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (lyricsSelected) FontWeight.SemiBold else FontWeight.Medium,
-            )
-        }
+        customItem(
+            buttonGroupContent = {
+                val interaction = remember { MutableInteractionSource() }
+                ToggleButton(
+                    checked = queueSelected,
+                    onCheckedChange = { onQueue() },
+                    interactionSource = interaction,
+                    modifier = Modifier.height(height).animateWidth(interaction),
+                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                    colors = buttonColors,
+                    contentPadding = padding,
+                ) {
+                    Glyph(
+                        if (queueSelected) Res.drawable.ic_queue_filled else Res.drawable.ic_queue,
+                        description = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        queueLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (queueSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
+            },
+            menuContent = { state ->
+                DropdownMenuItem(
+                    text = { Text(queueLabel) },
+                    onClick = {
+                        onQueue()
+                        state.dismiss()
+                    },
+                )
+            },
+        )
+        customItem(
+            buttonGroupContent = {
+                val interaction = remember { MutableInteractionSource() }
+                ToggleButton(
+                    checked = lyricsSelected,
+                    onCheckedChange = { onLyrics() },
+                    interactionSource = interaction,
+                    modifier = Modifier.height(height).animateWidth(interaction),
+                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                    colors = buttonColors,
+                    contentPadding = padding,
+                ) {
+                    Glyph(
+                        if (lyricsSelected) Res.drawable.ic_lyrics_filled
+                        else Res.drawable.ic_lyrics,
+                        description = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        lyricsLabel,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = if (lyricsSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    )
+                }
+            },
+            menuContent = { state ->
+                DropdownMenuItem(
+                    text = { Text(lyricsLabel) },
+                    onClick = {
+                        onLyrics()
+                        state.dismiss()
+                    },
+                )
+            },
+        )
     }
 }
 
@@ -356,8 +393,6 @@ internal fun PlayerViewBar(
 internal fun SeekSlider(
     playback: PlaybackUi,
     player: PlayerUiSnapshot,
-    trackHeight: Dp = 12.dp,
-    thumbHeight: Dp = 30.dp,
 ) {
     val playhead = playback.playhead.collectAsState()
     val sample = player.scopedPosition(playhead)
@@ -372,26 +407,22 @@ internal fun SeekSlider(
     val label = stringResource(Res.string.seek)
     val colors = VehicouleTheme.colors
     Column(Modifier.fillMaxWidth()) {
-        key(player.loadId, player.track?.id) {
-            PlayerSlider(
-                value = position,
-                onValueChange = { scrub = it },
-                onValueChangeFinished = {
-                    val loadId = player.loadId
-                    if (loadId != null)
-                        scrub?.let {
-                            playback.dispatch(
-                                PlayerIntent.Seek(loadId, (it.toDouble() * duration).roundToLong())
-                            )
-                        }
-                    scrub = null
-                },
-                enabled = duration > 0 && player.loadId != null,
-                trackHeight = trackHeight,
-                thumbHeight = thumbHeight,
-                modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
-            )
-        }
+        PlayerSlider(
+            value = position,
+            onValueChange = { scrub = it },
+            onValueChangeFinished = {
+                val loadId = player.loadId
+                if (loadId != null)
+                    scrub?.let {
+                        playback.dispatch(
+                            PlayerIntent.Seek(loadId, (it.toDouble() * duration).roundToLong())
+                        )
+                    }
+                scrub = null
+            },
+            enabled = duration > 0 && player.loadId != null,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+        )
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -436,47 +467,45 @@ internal fun VolumeButton(
             size = size,
             iconSize = 22.dp,
         )
-        DropdownMenu(
-            expanded = open,
-            onDismissRequest = { open = false },
-            shape = MenuShape,
-            containerColor = colors.bgSurface,
-            border = BorderStroke(1.dp, colors.borderChrome),
-        ) {
-            val label = stringResource(Res.string.volume)
-            var adjustment by remember { mutableStateOf<Float?>(null) }
-            val current = adjustment ?: player.volume
-            Column(Modifier.width(220.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        label,
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        "${(current * 100f).roundToInt()}%",
-                        style =
-                            MaterialTheme.typography.labelMedium.merge(
-                                TextStyle(fontFeatureSettings = "tnum")
-                            ),
-                        color = colors.fgSecondary,
+        DropdownMenuPopup(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuGroup(
+                shapes = MenuDefaults.groupShape(0, 1),
+                containerColor = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderChrome),
+            ) {
+                val label = stringResource(Res.string.volume)
+                var adjustment by remember { mutableStateOf<Float?>(null) }
+                val current = adjustment ?: player.volume
+                Column(Modifier.width(220.dp).padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            label,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "${(current * 100f).roundToInt()}%",
+                            style =
+                                MaterialTheme.typography.labelMedium.merge(
+                                    TextStyle(fontFeatureSettings = "tnum")
+                                ),
+                            color = colors.fgSecondary,
+                        )
+                    }
+                    PlayerSlider(
+                        value = current,
+                        onValueChange = { adjustment = it },
+                        onValueChangeFinished = {
+                            adjustment?.let { onIntent(PlayerIntent.SetVolume(it)) }
+                            adjustment = null
+                        },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
                     )
                 }
-                PlayerSlider(
-                    value = current,
-                    onValueChange = { adjustment = it },
-                    onValueChangeFinished = {
-                        adjustment?.let { onIntent(PlayerIntent.SetVolume(it)) }
-                        adjustment = null
-                    },
-                    trackHeight = 10.dp,
-                    thumbHeight = 26.dp,
-                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
-                )
             }
         }
     }
@@ -489,46 +518,31 @@ private fun PlayerSlider(
     onValueChangeFinished: () -> Unit,
     modifier: Modifier,
     enabled: Boolean = true,
-    trackHeight: Dp = 12.dp,
-    thumbHeight: Dp = 30.dp,
 ) {
-    val slider = rememberSliderState(value = value)
-    SideEffect { slider.value = value }
-    val interaction = remember { MutableInteractionSource() }
     val colors = VehicouleTheme.colors
-    val sliderColors =
-        SliderDefaults.colors(
-            thumbColor = colors.fgPrimary,
-            activeTrackColor = colors.fgPrimary,
-            inactiveTrackColor = colors.trackInactive,
-            disabledThumbColor = colors.fgSecondary,
-            disabledActiveTrackColor = colors.fgSecondary,
-            disabledInactiveTrackColor = colors.trackInactive,
-        )
+    val slider = rememberSliderState(value = value)
+    SideEffect {
+        if (!slider.isDragging) {
+            slider.value = value
+        }
+    }
     Slider(
         state = slider,
-        onValueChange = onValueChange,
-        onValueChangeFinished = onValueChangeFinished,
-        enabled = enabled,
         modifier = modifier,
-        interactionSource = interaction,
-        colors = sliderColors,
-        thumb = {
-            SliderDefaults.Thumb(
-                interactionSource = interaction,
-                enabled = enabled,
-                colors = sliderColors,
-                thumbSize = DpSize(4.dp, thumbHeight),
-            )
+        enabled = enabled,
+        onValueChange = { next ->
+            slider.value = next
+            onValueChange(next)
         },
-        track = {
-            SliderDefaults.Track(
-                sliderState = it,
-                modifier = Modifier.height(trackHeight),
-                enabled = enabled,
-                colors = sliderColors,
-                thumbTrackGapSize = 6.dp,
-            )
-        },
+        onValueChangeFinished = onValueChangeFinished,
+        colors =
+            SliderDefaults.colors(
+                thumbColor = colors.fgPrimary,
+                activeTrackColor = colors.fgPrimary,
+                inactiveTrackColor = colors.trackInactive,
+                disabledThumbColor = colors.fgSecondary,
+                disabledActiveTrackColor = colors.fgSecondary,
+                disabledInactiveTrackColor = colors.trackInactive,
+            ),
     )
 }

@@ -37,10 +37,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -55,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
@@ -63,7 +66,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -71,11 +73,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.jetbrains.compose.resources.stringResource
 import org.vehicoule.shared.resources.*
-import org.vehicoule.shared.shell.ArtworkDockedShape
-import org.vehicoule.shared.shell.ArtworkHeroShape
-import org.vehicoule.shared.shell.MiniPlayerShape
-import org.vehicoule.shared.shell.ShellSurfaceShape
 import org.vehicoule.shared.theme.VehicouleTheme
+
+private val MiniPlayerShape = RoundedCornerShape(18.dp)
+private val AlbumArtworkShape = RoundedCornerShape(14.dp)
 
 internal enum class PlayerPage {
     Artwork,
@@ -113,11 +114,11 @@ internal fun MiniPlayer(
     Row(
         modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(
             Modifier.weight(1f)
-                .heightIn(min = 64.dp)
+                .heightIn(min = 60.dp)
                 .offset {
                     IntOffset(
                         (drag.x * .22f).roundToInt(),
@@ -152,7 +153,7 @@ internal fun MiniPlayer(
         ) {
             Row(
                 Modifier.weight(1f)
-                    .heightIn(min = 64.dp)
+                    .heightIn(min = 60.dp)
                     .clickable(
                         onClickLabel = stringResource(Res.string.open_player),
                         onClick = onOpen,
@@ -161,7 +162,7 @@ internal fun MiniPlayer(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                MiniArtwork(playback, player, artwork)
+                MiniArtwork(playback, player, artwork, boxSize = 44.dp)
                 if (track == null)
                     Text(
                         stringResource(Res.string.queue),
@@ -171,9 +172,9 @@ internal fun MiniPlayer(
                 else TrackTitle(track, Modifier.weight(1f), size = TrackTitleSize.Compact)
             }
             LikeButton(player, playback::dispatch, size = 48.dp, iconSize = 22.dp)
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(2.dp))
         }
-        PlayButton(player, playback::dispatch, size = 64.dp, enabled = true)
+        PlayButton(player, playback::dispatch, size = 56.dp, enabled = true)
     }
 }
 
@@ -183,13 +184,13 @@ internal fun MiniArtwork(
     player: PlayerUiSnapshot,
     artwork: ImageBitmap?,
     modifier: Modifier = Modifier,
-    boxSize: Dp = 48.dp,
+    boxSize: Dp = 44.dp,
 ) {
     val playhead = playback.playhead.collectAsState()
     val colors = VehicouleTheme.colors
-    val outerRadius = if (boxSize >= 52.dp) 14.dp else 12.dp
-    val inset = 4.5.dp
-    val innerRadius = (outerRadius - 3.5.dp).coerceAtLeast(6.dp)
+    val outerRadius = if (boxSize >= 52.dp) 14.dp else 11.dp
+    val inset = 4.dp
+    val innerRadius = (outerRadius - 3.dp).coerceAtLeast(6.dp)
     Box(
         modifier
             .size(boxSize)
@@ -275,7 +276,7 @@ internal fun PlayerSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheet,
-        shape = ShellSurfaceShape,
+        shape = BottomSheetDefaults.ExpandedShape,
         containerColor = colors.bgCanvas,
         contentColor = colors.fgPrimary,
         scrimColor = colors.backdropVeil,
@@ -299,32 +300,38 @@ internal fun PlayerSheet(
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Row(
-                    Modifier.fillMaxWidth().height(48.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    PlayerButton(
-                        Res.drawable.ic_collapse,
-                        Res.string.collapse_player,
-                        onDismiss,
-                        iconSize = 26.dp,
-                    )
-                    Text(
-                        stringResource(
-                            when (page) {
-                                PlayerPage.Artwork -> Res.string.now_playing
-                                PlayerPage.Queue -> Res.string.queue
-                                PlayerPage.Lyrics -> Res.string.lyrics
-                            }
+                CenterAlignedTopAppBar(
+                    title = {
+                        Text(
+                            stringResource(
+                                when (page) {
+                                    PlayerPage.Artwork -> Res.string.now_playing
+                                    PlayerPage.Queue -> Res.string.queue
+                                    PlayerPage.Lyrics -> Res.string.lyrics
+                                }
+                            ),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    },
+                    navigationIcon = {
+                        PlayerButton(
+                            Res.drawable.ic_collapse,
+                            Res.string.collapse_player,
+                            onDismiss,
+                            iconSize = 26.dp,
+                        )
+                    },
+                    expandedHeight = 48.dp,
+                    windowInsets = WindowInsets(0, 0, 0, 0),
+                    colors =
+                        TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent,
+                            scrolledContainerColor = Color.Transparent,
+                            navigationIconContentColor = colors.fgPrimary,
+                            titleContentColor = colors.fgSecondary,
                         ),
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.fgSecondary,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.size(48.dp))
-                }
+                )
                 Box(
                     (if (scrolling) Modifier.height(220.dp) else Modifier.weight(1f))
                         .fillMaxWidth()
@@ -340,7 +347,7 @@ internal fun PlayerSheet(
                                 val side = minOf(maxWidth, maxHeight, 380.dp)
                                 PlayerArtwork(
                                     artwork,
-                                    ArtworkHeroShape,
+                                    AlbumArtworkShape,
                                     Modifier.size(side).graphicsLayer {
                                         scaleX = artworkScale
                                         scaleY = artworkScale
@@ -372,12 +379,7 @@ internal fun PlayerSheet(
                         }
                     }
                     PlayerProblem(player.problem)
-                    SeekSlider(
-                        playback,
-                        player,
-                        trackHeight = if (short) 10.dp else 14.dp,
-                        thumbHeight = if (short) 26.dp else 32.dp,
-                    )
+                    SeekSlider(playback, player)
                     TransportCluster(
                         player,
                         playback::dispatch,
@@ -477,7 +479,7 @@ internal fun DockedPlayer(
                     Spacer(Modifier.height(8.dp))
                     PlayerArtwork(
                         artwork,
-                        ArtworkDockedShape,
+                        AlbumArtworkShape,
                         Modifier.fillMaxWidth()
                             .widthIn(max = 296.dp)
                             .aspectRatio(1f)
@@ -504,7 +506,7 @@ internal fun DockedPlayer(
                         }
                     }
                     PlayerProblem(player.problem)
-                    SeekSlider(playback, player, trackHeight = 11.dp, thumbHeight = 28.dp)
+                    SeekSlider(playback, player)
                     TransportCluster(
                         player,
                         playback::dispatch,

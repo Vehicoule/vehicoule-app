@@ -6,27 +6,31 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenuGroup
+import androidx.compose.material3.DropdownMenuPopup
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.NavigationItemIconPosition
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SelectableDropdownMenuItem
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.ShortNavigationBarItemDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.WideNavigationRail
 import androidx.compose.material3.WideNavigationRailDefaults
@@ -72,11 +76,8 @@ private enum class Universe(val title: StringResource, val icon: DrawableResourc
     Books(Res.string.books, Res.drawable.ic_books),
 }
 
+/** Continuous-corner shape reserved for the expanded central floating surface (docs/DESIGN.md). */
 internal val ShellSurfaceShape: Shape = ContinuousCorners(28.dp)
-internal val MiniPlayerShape: Shape = ContinuousCorners(24.dp)
-internal val ArtworkHeroShape: Shape = ContinuousCorners(24.dp)
-internal val ArtworkDockedShape: Shape = ContinuousCorners(20.dp)
-internal val MenuShape: Shape = ContinuousCorners(20.dp)
 
 private class ContinuousCorners(private val radius: Dp) : Shape {
     override fun createOutline(
@@ -137,56 +138,78 @@ internal fun UniversePicker(compact: Boolean) {
                 Glyph(universe.icon, title, Modifier.size(22.dp))
             }
         } else {
-            Surface(
+            OutlinedButton(
                 onClick = { open = true },
-                shape = CircleShape,
-                color = colors.bgSurface,
-                contentColor = colors.fgPrimary,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.heightIn(min = 40.dp),
+                colors =
+                    ButtonDefaults.outlinedButtonColors(
+                        containerColor = colors.bgSurface,
+                        contentColor = colors.fgPrimary,
+                    ),
                 border = BorderStroke(1.dp, colors.borderChrome),
+                contentPadding = PaddingValues(start = 14.dp, end = 10.dp, top = 0.dp, bottom = 0.dp),
             ) {
-                Row(
-                    Modifier.height(40.dp).padding(start = 14.dp, end = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Glyph(universe.icon, modifier = Modifier.size(18.dp))
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Glyph(
-                        Res.drawable.ic_chevron_down,
-                        stringResource(Res.string.switch_universe),
-                        Modifier.size(16.dp),
-                    )
-                }
+                Glyph(universe.icon, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.width(6.dp))
+                Glyph(
+                    Res.drawable.ic_chevron_down,
+                    stringResource(Res.string.switch_universe),
+                    Modifier.size(16.dp),
+                )
             }
         }
-        DropdownMenu(
-            expanded = open,
-            onDismissRequest = { open = false },
-            shape = MenuShape,
-            containerColor = colors.bgSurface,
-            border = BorderStroke(1.dp, colors.borderChrome),
-        ) {
-            for (option in Universe.entries) {
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            stringResource(option.title),
-                            fontWeight =
-                                if (option == universe) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                    },
-                    leadingIcon = { Glyph(option.icon, modifier = Modifier.size(20.dp)) },
-                    trailingIcon =
-                        if (option == universe) {
-                            { Glyph(Res.drawable.ic_check, modifier = Modifier.size(18.dp)) }
-                        } else null,
-                    enabled = option == Universe.Music,
-                    onClick = { open = false },
-                )
+        DropdownMenuPopup(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuGroup(
+                shapes = MenuDefaults.groupShape(0, 1),
+                containerColor = colors.bgSurface,
+                border = BorderStroke(1.dp, colors.borderChrome),
+            ) {
+                val itemColors =
+                    MenuDefaults.selectableItemColors(
+                        textColor = colors.fgPrimary,
+                        containerColor = Color.Transparent,
+                        leadingIconColor = colors.fgSecondary,
+                        trailingContentColor = colors.fgSecondary,
+                        disabledTextColor = colors.fgSecondary.copy(alpha = 0.5f),
+                        disabledContainerColor = Color.Transparent,
+                        disabledLeadingIconColor = colors.fgSecondary.copy(alpha = 0.5f),
+                        disabledTrailingContentColor = colors.fgSecondary.copy(alpha = 0.5f),
+                        selectedTextColor = colors.fgPrimary,
+                        selectedContainerColor = colors.bgTonal,
+                        selectedLeadingIconColor = colors.fgPrimary,
+                        selectedTrailingContentColor = colors.fgPrimary,
+                    )
+                Universe.entries.forEachIndexed { index, option ->
+                    val selected = option == universe
+                    SelectableDropdownMenuItem(
+                        selected = selected,
+                        onClick = { open = false },
+                        text = {
+                            Text(
+                                stringResource(option.title),
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            )
+                        },
+                        shapes = MenuDefaults.itemShape(index, Universe.entries.size),
+                        leadingIcon = { Glyph(option.icon, modifier = Modifier.size(20.dp)) },
+                        selectedLeadingIcon = {
+                            Glyph(option.icon, modifier = Modifier.size(20.dp))
+                        },
+                        trailingContent =
+                            if (selected) {
+                                { Glyph(Res.drawable.ic_check, modifier = Modifier.size(18.dp)) }
+                            } else null,
+                        enabled = option == Universe.Music,
+                        colors = itemColors,
+                    )
+                }
             }
         }
     }
@@ -260,7 +283,7 @@ internal fun ShellRail(
         header = {
             if (expanded) {
                 Row(
-                    Modifier.width(240.dp).padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
+                    Modifier.width(220.dp).padding(start = 16.dp, end = 12.dp, bottom = 12.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -328,15 +351,11 @@ internal fun ShellRail(
                 colors = itemColors,
             )
         }
-        Box(
-            Modifier.width(if (expanded) 240.dp else 96.dp).padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            HorizontalDivider(
-                Modifier.width(if (expanded) 204.dp else 32.dp),
-                color = colors.borderChrome,
-            )
-        }
+        HorizontalDivider(
+            Modifier.width(if (expanded) 220.dp else 96.dp)
+                .padding(horizontal = if (expanded) 20.dp else 28.dp, vertical = 8.dp),
+            color = colors.borderSubtle,
+        )
         WideNavigationRailItem(
             selected = settingsSelected,
             onClick = onSettings,

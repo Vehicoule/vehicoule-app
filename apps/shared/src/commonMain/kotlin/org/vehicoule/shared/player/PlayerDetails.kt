@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedListItem
@@ -60,6 +61,7 @@ internal fun PlayerMessage(
     message: StringResource,
     modifier: Modifier = Modifier,
     icon: DrawableResource? = null,
+    loading: Boolean = false,
 ) {
     val colors = VehicouleTheme.colors
     Box(modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -68,7 +70,9 @@ internal fun PlayerMessage(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(24.dp),
         ) {
-            if (icon != null) {
+            if (loading) {
+                LoadingIndicator(color = colors.fgPrimary)
+            } else if (icon != null) {
                 CompositionLocalProvider(LocalContentColor provides colors.fgSecondary) {
                     Glyph(icon, modifier = Modifier.size(28.dp))
                 }
@@ -197,7 +201,7 @@ internal fun LyricsPane(
     key(playback, track.id) {
         val lyrics by produceState<LyricsResult?>(null) { value = playback.lyrics(track.id) }
         when (val result = lyrics) {
-            null -> PlayerMessage(Res.string.loading_lyrics, modifier, icon = Res.drawable.ic_lyrics)
+            null -> PlayerMessage(Res.string.loading_lyrics, modifier, loading = true)
             LyricsResult.Instrumental ->
                 PlayerMessage(Res.string.instrumental, modifier, icon = Res.drawable.ic_music)
             LyricsResult.Unavailable ->

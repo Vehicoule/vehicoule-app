@@ -34,10 +34,10 @@ class DockedPlayerUiTest {
                 }
             }
             onNodeWithContentDescription("Explore").performClick()
-            onNodeWithContentDescription("Queue").performClick()
+            onNodeWithText("Queue").performClick()
             onNodeWithText("Upcoming track").assertIsDisplayed().performClick()
             runOnIdle { assertEquals(PlayerIntent.JumpTo(2UL), playback.lastIntent) }
-            onNodeWithContentDescription("Lyrics").performClick()
+            onNodeWithText("Lyrics").performClick()
             onNodeWithText("First line of the song").assertIsDisplayed().performClick()
             runOnIdle { assertEquals(PlayerIntent.Seek(8UL, 1000), playback.lastIntent) }
             onNodeWithContentDescription("Collapse player").performClick()
@@ -60,6 +60,24 @@ class DockedPlayerUiTest {
             onNodeWithText("Queue").assertIsDisplayed().performClick()
             onNodeWithText("Upcoming track").assertIsDisplayed().performClick()
             runOnIdle { assertEquals(PlayerIntent.JumpTo(2UL), playback.lastIntent) }
+        }
+
+    @Test
+    fun compactSettingsReplacesTopBarAndUpdatesAppearance() =
+        runDesktopComposeUiTest(width = 420, height = 800) {
+            val playback = RecordingPlayback()
+            var selected = VehicouleAppearance.Dark
+            setContent {
+                VehicouleTheme(selected) {
+                    VehicouleShell(playback, selected, onAppearance = { selected = it })
+                }
+            }
+            onNodeWithContentDescription("Settings").performClick()
+            onNodeWithContentDescription("Switch universe").assertDoesNotExist()
+            onNodeWithText("Light").performClick()
+            runOnIdle { assertEquals(VehicouleAppearance.Light, selected) }
+            onNodeWithContentDescription("Back").performClick()
+            onNodeWithContentDescription("Settings").assertIsDisplayed()
         }
 
     private class RecordingPlayback : PlaybackUi {
