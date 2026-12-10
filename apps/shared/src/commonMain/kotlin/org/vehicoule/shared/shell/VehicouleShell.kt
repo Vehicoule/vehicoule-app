@@ -34,18 +34,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.ToggleButtonDefaults
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,7 +54,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.backhandler.BackHandler
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
-import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -122,12 +116,20 @@ fun VehicouleShell(
     Surface(Modifier.fillMaxSize(), color = colors.bgCanvas, contentColor = colors.fgPrimary) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val rail = maxWidth >= 600.dp
-            val docked = maxWidth >= 1080.dp
-            val sheetVisible = !docked && (playerOpen || page != PlayerPage.Artwork)
+            val allowExpandedRail = maxWidth >= 860.dp
+            val docked = maxWidth >= 1040.dp
+            val dockedWidth =
+                if (paneExpanded) (maxWidth * 0.27f).coerceIn(308.dp, 356.dp) else 76.dp
+            val sheetVisible = !docked && playerOpen
             val showLyrics = docked && page == PlayerPage.Lyrics
+            LaunchedEffect(docked) {
+                if (!docked && !playerOpen && page != PlayerPage.Artwork) {
+                    page = PlayerPage.Artwork
+                }
+            }
             fun back() {
                 when {
-                    !docked && (playerOpen || page != PlayerPage.Artwork) -> {
+                    !docked && playerOpen -> {
                         playerOpen = false
                         page = PlayerPage.Artwork
                     }
@@ -161,38 +163,34 @@ fun VehicouleShell(
                 }
             }
             if (!rail) {
-                val appBarColors =
-                    TopAppBarDefaults.topAppBarColors(
-                        containerColor = colors.bgCanvas,
-                        scrolledContainerColor = colors.bgCanvas,
-                        navigationIconContentColor = colors.fgPrimary,
-                        titleContentColor = colors.fgPrimary,
-                        actionIconContentColor = colors.fgSecondary,
-                    )
                 if (detail == Detail.None) {
-                    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
                     Scaffold(
-                        modifier =
-                            Modifier.fillMaxSize().nestedScroll(scrollBehavior.nestedScrollConnection),
+                        modifier = Modifier.fillMaxSize(),
                         containerColor = colors.bgCanvas,
                         contentColor = colors.fgPrimary,
                         contentWindowInsets = WindowInsets.safeDrawing,
                         topBar = {
-                            MediumFlexibleTopAppBar(
-                                title = {
-                                    Text(
-                                        stringResource(destination.title),
-                                        fontWeight = FontWeight.Bold,
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .windowInsetsPadding(
+                                        WindowInsets.safeDrawing.only(
+                                            WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                                        )
                                     )
-                                },
-                                actions = {
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(Modifier.weight(1f)) {
+                                    PaneTitle(stringResource(destination.title), compact = true)
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     UniversePicker(compact = false)
-                                    Spacer(Modifier.width(4.dp))
                                     SettingsButton(selected = false) { detail = Detail.Settings }
-                                },
-                                colors = appBarColors,
-                                scrollBehavior = scrollBehavior,
-                            )
+                                }
+                            }
                         },
                         bottomBar = {
                             Column(Modifier.fillMaxWidth()) {
@@ -230,19 +228,26 @@ fun VehicouleShell(
                         contentColor = colors.fgPrimary,
                         contentWindowInsets = WindowInsets.safeDrawing,
                         topBar = {
-                            TopAppBar(
-                                title = {
-                                    Text(
-                                        stringResource(
-                                            if (detail == Detail.Settings) Res.string.settings
-                                            else Res.string.information
-                                        ),
-                                        fontWeight = FontWeight.SemiBold,
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .windowInsetsPadding(
+                                        WindowInsets.safeDrawing.only(
+                                            WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                                        )
                                     )
-                                },
-                                navigationIcon = { PaneBack(::back) },
-                                colors = appBarColors,
-                            )
+                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                PaneBack(::back)
+                                PaneTitle(
+                                    stringResource(
+                                        if (detail == Detail.Settings) Res.string.settings
+                                        else Res.string.information
+                                    ),
+                                    compact = true,
+                                )
+                            }
                         },
                     ) { innerPadding ->
                         val contentModifier = Modifier.fillMaxSize().padding(innerPadding)
@@ -281,6 +286,7 @@ fun VehicouleShell(
                     ShellRail(
                         destination = destination,
                         settingsSelected = detail == Detail.Settings,
+                        allowExpanded = allowExpandedRail,
                         onNavigate = ::navigate,
                         onSettings = { detail = Detail.Settings },
                     )
@@ -372,12 +378,12 @@ fun VehicouleShell(
                                 page = if (showLyrics) PlayerPage.Artwork else PlayerPage.Lyrics
                             },
                             modifier =
-                                Modifier.width(if (paneExpanded) 332.dp else 84.dp)
+                                Modifier.width(dockedWidth)
                                     .padding(
-                                        start = if (paneExpanded) 16.dp else 12.dp,
+                                        start = if (paneExpanded) 16.dp else 10.dp,
                                         end = if (paneExpanded) 20.dp else 12.dp,
                                         top = 12.dp,
-                                        bottom = 16.dp,
+                                        bottom = 12.dp,
                                     )
                                     .windowInsetsPadding(
                                         WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)
@@ -455,14 +461,7 @@ private fun DestinationPane(
             val queue by playback.queue.collectAsState()
             val track = player.track
             if (track != null && queue.entries.isNotEmpty()) {
-                if (showTitle) Spacer(Modifier.height(20.dp))
-                Text(
-                    stringResource(Res.string.queue),
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.fgSecondary,
-                    modifier = Modifier.padding(bottom = 8.dp),
-                )
+                if (showTitle) Spacer(Modifier.height(16.dp))
                 QueueList(
                     playback = playback,
                     listState = queueState,
@@ -495,13 +494,13 @@ private fun PaneTitle(title: String, compact: Boolean = false) {
 
 @Composable
 private fun PaneBack(onBack: () -> Unit) {
-    IconButton(
+    TonalIconButton(
+        icon = Res.drawable.ic_back,
+        description = stringResource(Res.string.back),
         onClick = onBack,
-        shapes = IconButtonDefaults.shapes(),
-        modifier = Modifier.size(48.dp),
-    ) {
-        Glyph(Res.drawable.ic_back, stringResource(Res.string.back), Modifier.size(22.dp))
-    }
+        modifier = Modifier.size(44.dp),
+        iconSize = 20.dp,
+    )
 }
 
 @Composable

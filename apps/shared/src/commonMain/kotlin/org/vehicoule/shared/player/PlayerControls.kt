@@ -23,6 +23,7 @@ import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenuPopup
 import androidx.compose.material3.FilledIconToggleButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -68,14 +69,34 @@ internal fun PlayerButton(
     enabled: Boolean = true,
     size: Dp = 48.dp,
     iconSize: Dp = 24.dp,
+    tonal: Boolean = false,
 ) {
-    IconButton(
-        onClick = onClick,
-        enabled = enabled,
-        shapes = IconButtonDefaults.shapes(),
-        modifier = Modifier.size(size),
-    ) {
-        Glyph(icon, stringResource(label), Modifier.size(iconSize))
+    val colors = VehicouleTheme.colors
+    if (tonal) {
+        FilledTonalIconButton(
+            onClick = onClick,
+            enabled = enabled,
+            shapes = IconButtonDefaults.shapes(),
+            modifier = Modifier.size(size),
+            colors =
+                IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = colors.bgTonal,
+                    contentColor = colors.fgPrimary,
+                    disabledContainerColor = colors.bgTonal.copy(alpha = 0.45f),
+                    disabledContentColor = colors.fgSecondary.copy(alpha = 0.5f),
+                ),
+        ) {
+            Glyph(icon, stringResource(label), Modifier.size(iconSize))
+        }
+    } else {
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            shapes = IconButtonDefaults.shapes(),
+            modifier = Modifier.size(size),
+        ) {
+            Glyph(icon, stringResource(label), Modifier.size(iconSize))
+        }
     }
 }
 
@@ -88,6 +109,7 @@ internal fun PlayerToggle(
     checkedIcon: DrawableResource = icon,
     size: Dp = 48.dp,
     iconSize: Dp = 22.dp,
+    tonal: Boolean = false,
 ) {
     val colors = VehicouleTheme.colors
     FilledTonalIconToggleButton(
@@ -97,10 +119,10 @@ internal fun PlayerToggle(
         modifier = Modifier.size(size),
         colors =
             IconButtonDefaults.filledTonalIconToggleButtonColors(
-                containerColor = Color.Transparent,
-                contentColor = colors.fgSecondary,
-                checkedContainerColor = colors.bgTonal,
-                checkedContentColor = colors.fgPrimary,
+                containerColor = if (tonal) colors.bgTonal else Color.Transparent,
+                contentColor = if (tonal) colors.fgPrimary else colors.fgSecondary,
+                checkedContainerColor = if (tonal) colors.bgStrong else colors.bgTonal,
+                checkedContentColor = if (tonal) colors.fgOnStrong else colors.fgPrimary,
             ),
     ) {
         Glyph(
@@ -168,24 +190,44 @@ internal fun LikeButton(
     onIntent: (PlayerIntent) -> Unit,
     size: Dp = 48.dp,
     iconSize: Dp = 24.dp,
+    tonal: Boolean = false,
 ) {
     val track = player.track ?: return
     val colors = VehicouleTheme.colors
-    IconToggleButton(
-        checked = player.liked,
-        onCheckedChange = { onIntent(PlayerIntent.SetLiked(track.id, !player.liked)) },
-        shapes = IconButtonDefaults.toggleableShapes(),
-        modifier = Modifier.size(size),
-        colors =
-            IconButtonDefaults.iconToggleButtonColors(
-                contentColor = colors.fgSecondary,
-                checkedContentColor = colors.fgPrimary,
-            ),
-    ) {
+    val glyph: @Composable () -> Unit = {
         Glyph(
             if (player.liked) Res.drawable.ic_heart_filled else Res.drawable.ic_heart,
             stringResource(if (player.liked) Res.string.unlike else Res.string.like),
             Modifier.size(iconSize),
+        )
+    }
+    if (tonal) {
+        FilledTonalIconToggleButton(
+            checked = player.liked,
+            onCheckedChange = { onIntent(PlayerIntent.SetLiked(track.id, !player.liked)) },
+            shapes = IconButtonDefaults.toggleableShapes(),
+            modifier = Modifier.size(size),
+            colors =
+                IconButtonDefaults.filledTonalIconToggleButtonColors(
+                    containerColor = colors.bgTonal,
+                    contentColor = colors.fgSecondary,
+                    checkedContainerColor = colors.bgTonal,
+                    checkedContentColor = colors.fgPrimary,
+                ),
+            content = glyph,
+        )
+    } else {
+        IconToggleButton(
+            checked = player.liked,
+            onCheckedChange = { onIntent(PlayerIntent.SetLiked(track.id, !player.liked)) },
+            shapes = IconButtonDefaults.toggleableShapes(),
+            modifier = Modifier.size(size),
+            colors =
+                IconButtonDefaults.iconToggleButtonColors(
+                    contentColor = colors.fgSecondary,
+                    checkedContentColor = colors.fgPrimary,
+                ),
+            content = glyph,
         )
     }
 }
@@ -196,6 +238,7 @@ internal fun PreviousButton(
     enabled: Boolean = true,
     size: Dp = 48.dp,
     iconSize: Dp = 28.dp,
+    tonal: Boolean = false,
 ) {
     PlayerButton(
         Res.drawable.ic_previous,
@@ -204,6 +247,7 @@ internal fun PreviousButton(
         enabled = enabled,
         size = size,
         iconSize = iconSize,
+        tonal = tonal,
     )
 }
 
@@ -213,6 +257,7 @@ internal fun NextButton(
     enabled: Boolean = true,
     size: Dp = 48.dp,
     iconSize: Dp = 28.dp,
+    tonal: Boolean = false,
 ) {
     PlayerButton(
         Res.drawable.ic_next,
@@ -221,6 +266,7 @@ internal fun NextButton(
         enabled = enabled,
         size = size,
         iconSize = iconSize,
+        tonal = tonal,
     )
 }
 
@@ -296,10 +342,10 @@ internal fun PlayerViewBar(
     val colors = VehicouleTheme.colors
     val buttonColors =
         ToggleButtonDefaults.colors(
-            containerColor = colors.bgSurface,
-            contentColor = colors.fgSecondary,
-            checkedContainerColor = colors.bgTonal,
-            checkedContentColor = colors.fgPrimary,
+            containerColor = colors.bgTonal,
+            contentColor = colors.fgPrimary,
+            checkedContainerColor = colors.bgStrong,
+            checkedContentColor = colors.fgOnStrong,
         )
     val height = if (compact) 40.dp else 44.dp
     val padding =
@@ -465,7 +511,8 @@ internal fun VolumeButton(
             Res.string.volume,
             { open = true },
             size = size,
-            iconSize = 22.dp,
+            iconSize = 20.dp,
+            tonal = true,
         )
         DropdownMenuPopup(expanded = open, onDismissRequest = { open = false }) {
             DropdownMenuGroup(

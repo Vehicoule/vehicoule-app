@@ -1,5 +1,6 @@
 package org.vehicoule.desktop
 
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberWindowState
+import dev.nucleusframework.application.LocalNucleusWindow
 import dev.nucleusframework.application.Window
 import dev.nucleusframework.application.nucleusApplication
 import java.nio.file.Files
@@ -50,7 +52,7 @@ fun main(args: Array<String>) {
     val actions = Channel<ShellAction>(Channel.BUFFERED)
     try {
         nucleusApplication(args) {
-            val window = rememberWindowState(size = DpSize(1280.dp, 820.dp))
+            val windowState = rememberWindowState(size = DpSize(1280.dp, 820.dp))
             val scope = rememberCoroutineScope()
             var attempt by remember { mutableIntStateOf(0) }
             var closing by remember { mutableStateOf(false) }
@@ -78,7 +80,7 @@ fun main(args: Array<String>) {
                 }
             Window(
                 title = "Vehicoule",
-                state = window,
+                state = windowState,
                 onCloseRequest = {
                     if (!closing) {
                         closing = true
@@ -99,11 +101,11 @@ fun main(args: Array<String>) {
                 },
                 onPreviewKeyEvent = { event ->
                     handleShortcut(event, session.playback, actions) {
-                        if (window.placement == WindowPlacement.Fullscreen) {
-                            window.placement = previousPlacement
+                        if (windowState.placement == WindowPlacement.Fullscreen) {
+                            windowState.placement = previousPlacement
                         } else {
-                            previousPlacement = window.placement
-                            window.placement = WindowPlacement.Fullscreen
+                            previousPlacement = windowState.placement
+                            windowState.placement = WindowPlacement.Fullscreen
                         }
                     }
                 },
@@ -121,6 +123,10 @@ fun main(args: Array<String>) {
                     }
                 },
             ) {
+                val nucleusWindow = LocalNucleusWindow.current
+                LaunchedEffect(nucleusWindow) {
+                    nucleusWindow.setMinimumSize(DpSize(420.dp, 480.dp))
+                }
                 when (val current = state) {
                     Connection.Opening ->
                         VehicouleTheme { VehicouleStartup(failed = false, onRetry = {}) }

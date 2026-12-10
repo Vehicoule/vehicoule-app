@@ -19,14 +19,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.NavigationItemIconPosition
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SelectableDropdownMenuItem
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
@@ -39,6 +39,7 @@ import androidx.compose.material3.WideNavigationRailItemDefaults
 import androidx.compose.material3.WideNavigationRailValue
 import androidx.compose.material3.rememberWideNavigationRailState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -123,6 +124,35 @@ internal fun Glyph(
 }
 
 @Composable
+internal fun TonalIconButton(
+    icon: DrawableResource,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    iconSize: Dp = 20.dp,
+    containerColor: Color = VehicouleTheme.colors.bgTonal,
+    contentColor: Color = VehicouleTheme.colors.fgPrimary,
+) {
+    val colors = VehicouleTheme.colors
+    FilledTonalIconButton(
+        onClick = onClick,
+        shapes = IconButtonDefaults.shapes(),
+        enabled = enabled,
+        modifier = modifier,
+        colors =
+            IconButtonDefaults.filledTonalIconButtonColors(
+                containerColor = containerColor,
+                contentColor = contentColor,
+                disabledContainerColor = colors.bgTonal.copy(alpha = 0.45f),
+                disabledContentColor = colors.fgSecondary.copy(alpha = 0.5f),
+            ),
+    ) {
+        Glyph(icon, description, Modifier.size(iconSize))
+    }
+}
+
+@Composable
 internal fun UniversePicker(compact: Boolean) {
     var open by remember { mutableStateOf(false) }
     val universe = Universe.Music
@@ -130,24 +160,23 @@ internal fun UniversePicker(compact: Boolean) {
     val colors = VehicouleTheme.colors
     Box {
         if (compact) {
-            IconButton(
+            TonalIconButton(
+                icon = universe.icon,
+                description = title,
                 onClick = { open = true },
-                shapes = IconButtonDefaults.shapes(),
-                modifier = Modifier.size(48.dp),
-            ) {
-                Glyph(universe.icon, title, Modifier.size(22.dp))
-            }
+                modifier = Modifier.size(44.dp),
+                iconSize = 20.dp,
+            )
         } else {
-            OutlinedButton(
+            FilledTonalButton(
                 onClick = { open = true },
                 shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.heightIn(min = 40.dp),
                 colors =
-                    ButtonDefaults.outlinedButtonColors(
-                        containerColor = colors.bgSurface,
+                    ButtonDefaults.filledTonalButtonColors(
+                        containerColor = colors.bgTonal,
                         contentColor = colors.fgPrimary,
                     ),
-                border = BorderStroke(1.dp, colors.borderChrome),
                 contentPadding = PaddingValues(start = 14.dp, end = 10.dp, top = 0.dp, bottom = 0.dp),
             ) {
                 Glyph(universe.icon, modifier = Modifier.size(18.dp))
@@ -218,18 +247,15 @@ internal fun UniversePicker(compact: Boolean) {
 @Composable
 internal fun SettingsButton(selected: Boolean = false, onClick: () -> Unit) {
     val colors = VehicouleTheme.colors
-    IconButton(
+    TonalIconButton(
+        icon = Res.drawable.ic_settings,
+        description = stringResource(Res.string.settings),
         onClick = onClick,
-        shapes = IconButtonDefaults.shapes(),
-        modifier = Modifier.size(48.dp),
-        colors =
-            IconButtonDefaults.iconButtonColors(
-                containerColor = if (selected) colors.bgTonal else Color.Transparent,
-                contentColor = if (selected) colors.fgPrimary else colors.fgSecondary,
-            ),
-    ) {
-        Glyph(Res.drawable.ic_settings, stringResource(Res.string.settings), Modifier.size(22.dp))
-    }
+        modifier = Modifier.size(44.dp),
+        iconSize = 20.dp,
+        containerColor = if (selected) colors.bgStrong else colors.bgTonal,
+        contentColor = if (selected) colors.fgOnStrong else colors.fgPrimary,
+    )
 }
 
 @Composable
@@ -259,6 +285,7 @@ internal fun ShellBottomNavigation(destination: Destination, onNavigate: (Destin
 internal fun ShellRail(
     destination: Destination,
     settingsSelected: Boolean,
+    allowExpanded: Boolean,
     onNavigate: (Destination) -> Unit,
     onSettings: () -> Unit,
 ) {
@@ -266,6 +293,11 @@ internal fun ShellRail(
     val expanded = rail.targetValue == WideNavigationRailValue.Expanded
     val scope = rememberCoroutineScope()
     val colors = VehicouleTheme.colors
+    LaunchedEffect(allowExpanded) {
+        if (!allowExpanded && rail.targetValue == WideNavigationRailValue.Expanded) {
+            rail.collapse()
+        }
+    }
     val itemColors =
         WideNavigationRailItemDefaults.colors(
             selectedIconColor = colors.fgPrimary,
@@ -288,33 +320,27 @@ internal fun ShellRail(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     UniversePicker(compact = false)
-                    IconButton(
-                        onClick = { scope.launch { rail.toggle() } },
-                        shapes = IconButtonDefaults.shapes(),
-                        modifier = Modifier.size(44.dp),
-                    ) {
-                        Glyph(
-                            Res.drawable.ic_rail_collapse,
-                            stringResource(Res.string.collapse_navigation),
-                            Modifier.size(20.dp),
-                        )
-                    }
+                    TonalIconButton(
+                        icon = Res.drawable.ic_rail_collapse,
+                        description = stringResource(Res.string.collapse_navigation),
+                        onClick = { scope.launch { rail.collapse() } },
+                        modifier = Modifier.size(40.dp),
+                        iconSize = 18.dp,
+                    )
                 }
             } else {
                 Column(
                     Modifier.width(96.dp).padding(bottom = 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    IconButton(
-                        onClick = { scope.launch { rail.toggle() } },
-                        shapes = IconButtonDefaults.shapes(),
-                        modifier = Modifier.size(48.dp),
-                    ) {
-                        Glyph(
-                            Res.drawable.ic_rail_expand,
-                            stringResource(Res.string.expand_navigation),
-                            Modifier.size(20.dp),
+                    if (allowExpanded) {
+                        TonalIconButton(
+                            icon = Res.drawable.ic_rail_expand,
+                            description = stringResource(Res.string.expand_navigation),
+                            onClick = { scope.launch { rail.expand() } },
+                            modifier = Modifier.size(44.dp),
+                            iconSize = 18.dp,
                         )
                     }
                     UniversePicker(compact = true)

@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,12 +36,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.BottomSheetDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -57,7 +54,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathMeasure
@@ -300,38 +296,33 @@ internal fun PlayerSheet(
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                CenterAlignedTopAppBar(
-                    title = {
-                        Text(
-                            stringResource(
-                                when (page) {
-                                    PlayerPage.Artwork -> Res.string.now_playing
-                                    PlayerPage.Queue -> Res.string.queue
-                                    PlayerPage.Lyrics -> Res.string.lyrics
-                                }
-                            ),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    },
-                    navigationIcon = {
-                        PlayerButton(
-                            Res.drawable.ic_collapse,
-                            Res.string.collapse_player,
-                            onDismiss,
-                            iconSize = 26.dp,
-                        )
-                    },
-                    expandedHeight = 48.dp,
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                    colors =
-                        TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent,
-                            scrolledContainerColor = Color.Transparent,
-                            navigationIconContentColor = colors.fgPrimary,
-                            titleContentColor = colors.fgSecondary,
-                        ),
-                )
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = if (short) 4.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PlayerButton(
+                        Res.drawable.ic_collapse,
+                        Res.string.collapse_player,
+                        onDismiss,
+                        size = 44.dp,
+                        iconSize = 22.dp,
+                        tonal = true,
+                    )
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                        if (page != PlayerPage.Artwork) {
+                            Text(
+                                stringResource(
+                                    if (page == PlayerPage.Queue) Res.string.queue
+                                    else Res.string.lyrics
+                                ),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fgPrimary,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.size(44.dp))
+                }
                 Box(
                     (if (scrolling) Modifier.height(220.dp) else Modifier.weight(1f))
                         .fillMaxWidth()
@@ -375,7 +366,13 @@ internal fun PlayerSheet(
                                 Modifier.weight(1f),
                                 size = if (short) TrackTitleSize.Compact else TrackTitleSize.Hero,
                             )
-                            LikeButton(player, playback::dispatch)
+                            LikeButton(
+                                player,
+                                playback::dispatch,
+                                size = 44.dp,
+                                iconSize = 22.dp,
+                                tonal = true,
+                            )
                         }
                     }
                     PlayerProblem(player.problem)
@@ -434,7 +431,8 @@ internal fun DockedPlayer(
         )
     val colors = VehicouleTheme.colors
     BoxWithConstraints(modifier.fillMaxHeight()) {
-        val scrolling = maxHeight < 580.dp
+        val short = maxHeight < 620.dp
+        val scrolling = maxHeight < 450.dp
         if (expanded) {
             Column(
                 Modifier.fillMaxSize()
@@ -442,67 +440,82 @@ internal fun DockedPlayer(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Row(
-                    Modifier.fillMaxWidth().height(44.dp),
+                    Modifier.fillMaxWidth().height(40.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        stringResource(if (queue) Res.string.queue else Res.string.now_playing),
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.fgSecondary,
-                    )
+                    Box(Modifier.weight(1f)) {
+                        if (queue) {
+                            Text(
+                                stringResource(Res.string.queue),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fgPrimary,
+                            )
+                        }
+                    }
                     PlayerButton(
                         Res.drawable.ic_panel_collapse,
                         Res.string.collapse_player,
                         onExpand,
-                        size = 44.dp,
-                        iconSize = 20.dp,
+                        size = 40.dp,
+                        iconSize = 18.dp,
+                        tonal = true,
                     )
                 }
-                if (queue) {
-                    QueueList(
-                        playback,
-                        queueState,
-                        (if (scrolling) Modifier.height(240.dp) else Modifier.weight(1f))
-                            .fillMaxWidth()
-                            .padding(vertical = 8.dp),
-                    )
-                } else if (player.track == null) {
-                    PlayerMessage(
-                        Res.string.no_track,
-                        (if (scrolling) Modifier.height(220.dp) else Modifier.weight(1f))
-                            .fillMaxWidth(),
-                        icon = Res.drawable.ic_music,
-                    )
-                } else {
-                    Spacer(Modifier.height(8.dp))
-                    PlayerArtwork(
-                        artwork,
-                        AlbumArtworkShape,
-                        Modifier.fillMaxWidth()
-                            .widthIn(max = 296.dp)
-                            .aspectRatio(1f)
-                            .graphicsLayer {
-                                scaleX = artworkScale
-                                scaleY = artworkScale
-                            },
-                        placeholderIconSize = 36.dp,
-                    )
-                    Spacer(Modifier.height(20.dp))
+                Box(
+                    (if (scrolling) Modifier.height(176.dp) else Modifier.weight(1f))
+                        .fillMaxWidth()
+                        .padding(vertical = if (short) 8.dp else 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    when {
+                        queue -> QueueList(playback, queueState, Modifier.fillMaxSize())
+                        player.track == null ->
+                            PlayerMessage(
+                                Res.string.no_track,
+                                Modifier.fillMaxSize(),
+                                icon = Res.drawable.ic_music,
+                            )
+                        else ->
+                            BoxWithConstraints(
+                                Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                val side = minOf(maxWidth, maxHeight, 312.dp)
+                                PlayerArtwork(
+                                    artwork,
+                                    AlbumArtworkShape,
+                                    Modifier.size(side).graphicsLayer {
+                                        scaleX = artworkScale
+                                        scaleY = artworkScale
+                                    },
+                                    placeholderIconSize = 36.dp,
+                                )
+                            }
+                    }
                 }
                 Column(
                     Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (short) 6.dp else 10.dp),
                 ) {
                     player.track?.let { track ->
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            TrackTitle(track, Modifier.weight(1f), size = TrackTitleSize.Docked)
-                            LikeButton(player, playback::dispatch, size = 44.dp, iconSize = 22.dp)
+                            TrackTitle(
+                                track,
+                                Modifier.weight(1f),
+                                size = if (short) TrackTitleSize.Compact else TrackTitleSize.Docked,
+                            )
+                            LikeButton(
+                                player,
+                                playback::dispatch,
+                                size = 40.dp,
+                                iconSize = 20.dp,
+                                tonal = true,
+                            )
                         }
                     }
                     PlayerProblem(player.problem)
@@ -510,16 +523,12 @@ internal fun DockedPlayer(
                     TransportCluster(
                         player,
                         playback::dispatch,
-                        playHeight = 62.dp,
-                        playWidth = 62.dp,
+                        playHeight = if (short) 52.dp else 60.dp,
+                        playWidth = if (short) 52.dp else 60.dp,
                         canPlay = canPlay,
                     )
                 }
-                if (!queue && !scrolling) {
-                    Spacer(Modifier.weight(1f))
-                } else {
-                    Spacer(Modifier.height(16.dp))
-                }
+                Spacer(Modifier.height(if (short) 10.dp else 14.dp))
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -532,13 +541,17 @@ internal fun DockedPlayer(
                         onLyrics = onLyrics,
                         compact = true,
                     )
-                    VolumeButton(player, playback::dispatch, size = 44.dp)
+                    VolumeButton(player, playback::dispatch, size = 40.dp)
                 }
             }
         } else {
+            val railScrolling = maxHeight < 440.dp
             Column(
                 Modifier.fillMaxSize()
-                    .then(if (scrolling) Modifier.verticalScroll(rememberScrollState()) else Modifier),
+                    .then(
+                        if (railScrolling) Modifier.verticalScroll(rememberScrollState())
+                        else Modifier
+                    ),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 PlayerButton(
@@ -546,62 +559,69 @@ internal fun DockedPlayer(
                     Res.string.open_player,
                     onExpand,
                     size = 44.dp,
-                    iconSize = 20.dp,
+                    iconSize = 18.dp,
+                    tonal = true,
                 )
-                Spacer(Modifier.height(14.dp))
                 if (player.track != null) {
+                    Spacer(Modifier.height(12.dp))
                     MiniArtwork(
                         playback = playback,
                         player = player,
                         artwork = artwork,
-                        boxSize = 56.dp,
+                        boxSize = 48.dp,
                         modifier =
-                            Modifier.clip(RoundedCornerShape(14.dp))
+                            Modifier.clip(RoundedCornerShape(12.dp))
                                 .clickable(
                                     onClickLabel = stringResource(Res.string.open_player),
                                     onClick = onExpand,
                                 ),
                     )
-                    Spacer(Modifier.height(20.dp))
+                }
+                Box(
+                    if (railScrolling) Modifier.padding(vertical = 12.dp) else Modifier.weight(1f),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        PreviousButton(
+                            playback::dispatch,
+                            enabled = player.track != null,
+                            size = 40.dp,
+                            iconSize = 24.dp,
+                        )
+                        PlayButton(player, playback::dispatch, size = 48.dp, enabled = canPlay)
+                        NextButton(
+                            playback::dispatch,
+                            enabled = player.track != null,
+                            size = 40.dp,
+                            iconSize = 24.dp,
+                        )
+                    }
                 }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    PreviousButton(
+                    LikeButton(
+                        player,
                         playback::dispatch,
-                        enabled = player.track != null,
-                        size = 44.dp,
-                        iconSize = 26.dp,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                        tonal = true,
                     )
-                    PlayButton(player, playback::dispatch, size = 52.dp, enabled = canPlay)
-                    NextButton(
-                        playback::dispatch,
-                        enabled = player.track != null,
-                        size = 44.dp,
-                        iconSize = 26.dp,
-                    )
-                }
-                if (!scrolling) {
-                    Spacer(Modifier.weight(1f))
-                } else {
-                    Spacer(Modifier.height(16.dp))
-                }
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    LikeButton(player, playback::dispatch, size = 44.dp, iconSize = 22.dp)
                     PlayerToggle(
                         Res.drawable.ic_lyrics,
                         Res.string.lyrics,
                         lyrics,
                         onLyrics,
                         checkedIcon = Res.drawable.ic_lyrics_filled,
-                        size = 44.dp,
-                        iconSize = 22.dp,
+                        size = 40.dp,
+                        iconSize = 20.dp,
+                        tonal = true,
                     )
-                    VolumeButton(player, playback::dispatch, size = 44.dp)
+                    VolumeButton(player, playback::dispatch, size = 40.dp)
                 }
             }
         }

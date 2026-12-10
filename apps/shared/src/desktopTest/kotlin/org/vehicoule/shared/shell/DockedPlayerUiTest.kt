@@ -2,12 +2,19 @@
 
 package org.vehicoule.shared.shell
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.unit.dp
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,6 +85,42 @@ class DockedPlayerUiTest {
             runOnIdle { assertEquals(VehicouleAppearance.Light, selected) }
             onNodeWithContentDescription("Back").performClick()
             onNodeWithContentDescription("Settings").assertIsDisplayed()
+        }
+
+    @Test
+    fun shortDesktopWindowKeepsDockedPlayerControlsVisible() =
+        runDesktopComposeUiTest(width = 1100, height = 560) {
+            val playback = RecordingPlayback()
+            setContent {
+                VehicouleTheme(VehicouleAppearance.Dark) {
+                    VehicouleShell(playback, VehicouleAppearance.Dark, onAppearance = {})
+                }
+            }
+            onNodeWithText("Queue").assertIsDisplayed().performClick()
+            onNodeWithText("Lyrics").assertIsDisplayed()
+            onNodeWithContentDescription("Volume").assertIsDisplayed()
+            onNodeWithContentDescription("Play").assertIsDisplayed().performClick()
+            runOnIdle { assertEquals(PlayerIntent.TogglePlayback, playback.lastIntent) }
+        }
+
+    @Test
+    fun narrowingFromDockedLyricsDoesNotOpenModalSheet() =
+        runDesktopComposeUiTest(width = 1200, height = 720) {
+            val playback = RecordingPlayback()
+            var width by mutableStateOf(1200.dp)
+            setContent {
+                VehicouleTheme(VehicouleAppearance.Dark) {
+                    Box(Modifier.size(width, 720.dp)) {
+                        VehicouleShell(playback, VehicouleAppearance.Dark, onAppearance = {})
+                    }
+                }
+            }
+            onNodeWithText("Lyrics").performClick()
+            onNodeWithText("First line of the song").assertIsDisplayed()
+            runOnIdle { width = 820.dp }
+            waitForIdle()
+            onNodeWithContentDescription("Collapse player").assertDoesNotExist()
+            onNodeWithContentDescription("Play").assertIsDisplayed()
         }
 
     private class RecordingPlayback : PlaybackUi {
