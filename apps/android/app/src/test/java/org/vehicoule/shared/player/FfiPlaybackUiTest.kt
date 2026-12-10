@@ -35,6 +35,25 @@ import org.vehicoule.ffi.VehicouleHostInterface
 
 class FfiPlaybackUiTest {
     @Test
+    fun togglePausesBufferingPlayback() {
+        val fake = FakeHost()
+        fake.playerSnap.set(playerSnapshot(
+            item = mediaItem("buffering", "Buffering", liked = false),
+            loadId = 7UL,
+            state = FfiPlaybackState.BUFFERING,
+            version = 1UL,
+        ))
+        val paused = CountDownLatch(1)
+        fake.onCommand = { paused.countDown() }
+        FfiPlaybackUi(fake.host, { null }).use { ui ->
+            ui.dispatch(PlayerIntent.TogglePlayback)
+            assertTrue(paused.await(3, TimeUnit.SECONDS))
+            assertTrue(fake.calls.contains("playbackPause"))
+            assertFalse(fake.calls.contains("playbackTogglePlayPause"))
+        }
+    }
+
+    @Test
     fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() {
         val fake = FakeHost()
         fake.liked["track-1"] = true
@@ -441,6 +460,10 @@ class FfiPlaybackUiTest {
                     method.name == "setLiked" -> {
                         liked[args[0] as String] = args[1] as Boolean
                         onSetLiked?.invoke()
+                        null
+                    }
+                    method.name == "playbackPause" -> {
+                        onCommand?.invoke()
                         null
                     }
                     method.name == "playbackSetRepeatMode" -> {

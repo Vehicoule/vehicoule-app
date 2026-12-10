@@ -206,7 +206,13 @@ class FfiPlaybackUi(
     private fun executeIntent(intent: PlayerIntent) {
         runHostGuard {
             when (intent) {
-                PlayerIntent.TogglePlayback -> host.playbackTogglePlayPause()
+                PlayerIntent.TogglePlayback -> {
+                    if (host.playerSnapshot().state == FfiPlaybackState.BUFFERING) {
+                        host.playbackPause()
+                    } else {
+                        host.playbackTogglePlayPause()
+                    }
+                }
                 PlayerIntent.Previous -> host.playbackPrevious()
                 PlayerIntent.Next -> host.playbackNext()
                 PlayerIntent.ToggleShuffle -> host.playbackToggleShuffle()

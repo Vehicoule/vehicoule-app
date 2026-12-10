@@ -38,6 +38,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
+        testInstrumentationRunner = "org.vehicoule.IsolatedPlaybackRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -80,6 +81,10 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.session)
     implementation("${libs.jna.aar.get()}@aar")
+
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.test.runner)
 
     testImplementation(libs.junit)
     testImplementation(libs.mockito.core)

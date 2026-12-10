@@ -1,0 +1,101 @@
+@file:OptIn(androidx.compose.ui.test.ExperimentalTestApi::class)
+
+package org.vehicoule.shared.shell
+
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.vehicoule.shared.player.LyricsResult
+import org.vehicoule.shared.player.PlaybackUi
+import org.vehicoule.shared.player.PlayerIntent
+import org.vehicoule.shared.player.PlayerTrack
+import org.vehicoule.shared.player.PlayerUiSnapshot
+import org.vehicoule.shared.player.PlayheadUiSnapshot
+import org.vehicoule.shared.player.QueueRow
+import org.vehicoule.shared.player.QueueUiSnapshot
+import org.vehicoule.shared.player.TransportState
+import org.vehicoule.shared.theme.VehicouleAppearance
+import org.vehicoule.shared.theme.VehicouleTheme
+
+class DockedPlayerUiTest {
+    @Test
+    fun dockedPlayerShowsQueueAndSyncedLyricsAndDispatchesScopedIntents() =
+        runDesktopComposeUiTest(width = 1280, height = 820) {
+            val playback = RecordingPlayback()
+            setContent {
+                VehicouleTheme(VehicouleAppearance.Dark) {
+                    VehicouleShell(playback, VehicouleAppearance.Dark, onAppearance = {})
+                }
+            }
+            onNodeWithContentDescription("Explore").performClick()
+            onNodeWithContentDescription("Queue").performClick()
+            onNodeWithText("Upcoming track").assertIsDisplayed().performClick()
+            runOnIdle { assertEquals(PlayerIntent.JumpTo(2UL), playback.lastIntent) }
+            onNodeWithContentDescription("Lyrics").performClick()
+            onNodeWithText("First line of the song").assertIsDisplayed().performClick()
+            runOnIdle { assertEquals(PlayerIntent.Seek(8UL, 1000), playback.lastIntent) }
+            onNodeWithContentDescription("Collapse player").performClick()
+            onNodeWithText("First line of the song").assertIsDisplayed()
+            onNodeWithContentDescription("Play").performClick()
+            runOnIdle { assertEquals(PlayerIntent.TogglePlayback, playback.lastIntent) }
+        }
+
+    @Test
+    fun compactShortPlayerOpensTheRestoredQueueWithoutASelectedTrack() =
+        runDesktopComposeUiTest(width = 420, height = 400) {
+            val playback = RecordingPlayback()
+            playback.player.value = PlayerUiSnapshot()
+            playback.queue.value = playback.queue.value.copy(currentEntryId = null)
+            setContent {
+                VehicouleTheme(VehicouleAppearance.Light) {
+                    VehicouleShell(playback, VehicouleAppearance.Light, onAppearance = {})
+                }
+            }
+            onNodeWithText("Queue").assertIsDisplayed().performClick()
+            onNodeWithText("Upcoming track").assertIsDisplayed().performClick()
+            runOnIdle { assertEquals(PlayerIntent.JumpTo(2UL), playback.lastIntent) }
+        }
+
+    private class RecordingPlayback : PlaybackUi {
+        private val track =
+            PlayerTrack("first", "Current track", listOf("Local artist"), null, 183_000L)
+        override val player =
+            MutableStateFlow(
+                PlayerUiSnapshot(track = track, loadId = 8UL, state = TransportState.Paused)
+            )
+        override val playhead =
+            MutableStateFlow(
+                PlayheadUiSnapshot(loadId = 8UL, positionMs = 1000L, durationMs = 183_000L)
+            )
+        override val queue =
+            MutableStateFlow(
+                QueueUiSnapshot(
+                    entries =
+                        listOf(
+                            QueueRow(1UL, track),
+                            QueueRow(2UL, track.copy(id = "upcoming", title = "Upcoming track")),
+                        ),
+                    currentEntryId = 1UL,
+                )
+            )
+        var lastIntent: PlayerIntent? = null
+
+        override fun dispatch(intent: PlayerIntent) {
+            lastIntent = intent
+        }
+
+        override suspend fun lyrics(mediaId: String): LyricsResult =
+            LyricsResult.Text(
+                null,
+                "[00:01.00]First line of the song\n[00:05.00]Second line of the song",
+            )
+
+        override suspend fun artwork(mediaId: String): ImageBitmap? = null
+    }
+}

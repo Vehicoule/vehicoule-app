@@ -35,7 +35,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-`apps/android` contains the current Compose bootstrap activity and Media3 shell. Shared Compose screens will render immutable Rust state and dispatch user intents. Platform shells own OS integration. The [UI decision record](UI-DECISION.md) describes the desktop packaging target.
+`apps/shared` renders scoped immutable Rust playback snapshots and dispatches user intents. `apps/android` owns the Media3 session and `apps/desktop` owns the Nucleus window and libmpv host lifecycle. Music is the first available universe. The Explore and Library routes are in the Shell for M2, with their content scheduled for M3. The [UI decision record](UI-DECISION.md) describes the desktop packaging target.
 
 ## 4. Security invariants
 

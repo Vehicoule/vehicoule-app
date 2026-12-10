@@ -1,129 +1,155 @@
 package org.vehicoule
 
 import android.app.Application
+import android.content.ComponentName
+import android.graphics.BitmapFactory
 import android.os.Bundle
+import android.os.Looper
 import android.util.Log
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Card
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.unit.dp
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
+import org.vehicoule.playback.VehicoulePlaybackService
+import org.vehicoule.shared.player.FfiPlaybackUi
+import org.vehicoule.shared.shell.VehicouleShell
+import org.vehicoule.shared.shell.VehicouleStartup
+import org.vehicoule.shared.theme.VehicouleAppearance
 import org.vehicoule.shared.theme.VehicouleTheme
 
 class VehicouleApplication : Application() {
-    internal val playbackExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
+    internal val playbackExecutor =
+        MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
 
     val host: VehicouleHost by lazy {
         VehicouleHost.open(filesDir.absolutePath, cacheDir.absolutePath)
+    }
+
+    internal val playbackUi: FfiPlaybackUi by lazy {
+        FfiPlaybackUi(
+            host,
+            { path -> BitmapFactory.decodeFile(path)?.asImageBitmap() },
+            playbackExecutor.asCoroutineDispatcher(),
+        )
     }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent { Content() }
+    }
+
+    @Composable
+    private fun Content() {
         val app = application as VehicouleApplication
-        setContent {
-            VehicouleTheme {
-                VehicouleBootstrapScreen(app)
-            }
-        }
-    }
-}
-
-private sealed interface HostBootstrapState {
-    data object Loading : HostBootstrapState
-
-    data class Ready(val version: String, val pluginCount: Int) : HostBootstrapState
-
-    data object Failed : HostBootstrapState
-}
-
-@Composable
-private fun VehicouleBootstrapScreen(app: VehicouleApplication) {
-    val state by produceState<HostBootstrapState>(HostBootstrapState.Loading, app) {
-        value = withContext(Dispatchers.IO) {
-            try {
-                val host = app.host
-                HostBootstrapState.Ready(host.version(), host.pluginCount().toInt())
-            } catch (error: Exception) {
-                Log.e("Vehicoule", "Could not open the native host", error)
-                HostBootstrapState.Failed
-            } catch (error: LinkageError) {
-                Log.e("Vehicoule", "Could not load the native library", error)
-                HostBootstrapState.Failed
-            }
-        }
-    }
-
-    Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-        Column(
-            modifier = Modifier.fillMaxSize().padding(innerPadding).padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.app_name),
-                style = MaterialTheme.typography.headlineMedium,
+        val preferences = remember { getSharedPreferences("appearance", MODE_PRIVATE) }
+        var appearance by remember {
+            mutableStateOf(
+                VehicouleAppearance.entries.firstOrNull {
+                    it.name == preferences.getString("mode", null)
+                } ?: VehicouleAppearance.System
             )
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = stringResource(R.string.ffi_bridge_title),
-                        style = MaterialTheme.typography.titleMedium,
+        }
+        val dark =
+            appearance == VehicouleAppearance.Dark ||
+                (appearance == VehicouleAppearance.System && isSystemInDarkTheme())
+        SideEffect {
+            val transparent = android.graphics.Color.TRANSPARENT
+            val style = SystemBarStyle.auto(transparent, transparent) { dark }
+            enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+        }
+        var attempt by remember { mutableIntStateOf(0) }
+        val state by
+            produceState<Connection>(Connection.Opening, attempt) {
+                value = Connection.Opening
+                val token =
+                    SessionToken(
+                        this@MainActivity,
+                        ComponentName(this@MainActivity, VehicoulePlaybackService::class.java),
                     )
-                    when (val current = state) {
-                        HostBootstrapState.Loading -> {
-                            Text(text = stringResource(R.string.ffi_status_loading))
-                        }
-
-                        is HostBootstrapState.Ready -> {
-                            Text(
-                                text = stringResource(R.string.ffi_status_ready),
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                            Text(
-                                text = stringResource(R.string.ffi_version_label, current.version),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            Text(
-                                text =
-                                    stringResource(
-                                        R.string.ffi_active_plugins_label,
-                                        current.pluginCount,
-                                    ),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-
-                        HostBootstrapState.Failed -> {
-                            Text(
-                                text = stringResource(R.string.ffi_status_error),
-                                color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
+                val future =
+                    MediaController.Builder(app, token)
+                        .setApplicationLooper(Looper.getMainLooper())
+                        .buildAsync()
+                try {
+                    suspendCancellableCoroutine { continuation ->
+                        future.addListener(
+                            {
+                                try {
+                                    continuation.resume(future.get())
+                                } catch (failure: ExecutionException) {
+                                    continuation.resumeWithException(failure.cause ?: failure)
+                                } catch (failure: Exception) {
+                                    continuation.resumeWithException(failure)
+                                }
+                            },
+                            mainExecutor,
+                        )
                     }
+                    value = Connection.Ready(withContext(Dispatchers.IO) { app.playbackUi })
+                    // The controller keeps the service bound while this activity can dispatch UI
+                    // intents.
+                    awaitCancellation()
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    Log.e("Vehicoule", "Could not connect to playback", failure)
+                    value = Connection.Failed
+                } catch (failure: LinkageError) {
+                    Log.e("Vehicoule", "Could not load the native playback host", failure)
+                    value = Connection.Failed
+                } finally {
+                    mainExecutor.execute { MediaController.releaseFuture(future) }
                 }
             }
+        VehicouleTheme(appearance) {
+            when (val current = state) {
+                Connection.Opening -> VehicouleStartup(failed = false, onRetry = {})
+                Connection.Failed -> VehicouleStartup(failed = true, onRetry = { attempt++ })
+                is Connection.Ready ->
+                    VehicouleShell(
+                        current.playback,
+                        appearance,
+                        onAppearance = {
+                            appearance = it
+                            preferences.edit().putString("mode", it.name).apply()
+                        },
+                    )
+            }
         }
+    }
+
+    private sealed interface Connection {
+        data object Opening : Connection
+
+        data object Failed : Connection
+
+        data class Ready(val playback: FfiPlaybackUi) : Connection
     }
 }

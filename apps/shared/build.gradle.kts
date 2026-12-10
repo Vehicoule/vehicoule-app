@@ -42,12 +42,18 @@ kotlin {
             implementation(libs.compose.multiplatform.runtime)
             implementation(libs.compose.multiplatform.foundation)
             api(libs.compose.multiplatform.ui)
+            implementation(libs.compose.multiplatform.backhandler)
+
             api(libs.compose.multiplatform.material3)
             implementation(libs.compose.multiplatform.components.resources)
         }
 
         commonTest.dependencies {
             implementation(kotlin("test"))
+        }
+
+        named("desktopTest") {
+            dependencies { implementation(libs.compose.multiplatform.ui.test) }
         }
     }
 }
