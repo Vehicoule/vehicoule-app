@@ -956,6 +956,44 @@ async fn ended_event_from_the_previous_load_cannot_advance_current_playback() {
 }
 
 #[tokio::test]
+async fn media_deletion_waits_for_the_writer_and_propagates_its_error() {
+    let (persist_tx, mut writes) = mpsc::channel(1);
+    let (loads, _loads_rx) = mpsc::channel(1);
+    let (preloads, _preloads_rx) = mpsc::channel(1);
+    let mut actor = CoordinatorActor::new(
+        LibraryStore::open_in_memory().unwrap(),
+        Arc::new(MockGateway::new()),
+        Arc::new(FakeBackend::new()),
+        SnapshotHub::new(),
+        StreamUrlCache::new(),
+        persist_tx,
+        CoordinatorConfig::default(),
+    );
+    let (ack, mut result) = oneshot::channel();
+    actor
+        .handle_command(
+            PlaybackCommand::PrepareMediaDeletion {
+                media_id: MediaId::new(),
+                ack,
+            },
+            &loads,
+            &preloads,
+        )
+        .await;
+    let Ok(super::coordinator::PersistOp::Fence(fence)) = writes.try_recv() else {
+        panic!("deletion must fence the playback writer");
+    };
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    fence
+        .send(Err(CoreError::Storage("earlier write failed".into())))
+        .unwrap();
+    assert!(matches!(result.try_recv(), Ok(Err(CoreError::Storage(_)))));
+}
+
+#[tokio::test]
 async fn stop_and_clear_queue_reject_in_flight_load_completions() {
     let store = LibraryStore::open_in_memory().unwrap();
     let t1 = make_track(&store, "Instant Crush", Some("vid-ic"));

@@ -41,6 +41,10 @@ pub(super) enum PlaybackCommand {
         to: usize,
     },
     ClearQueue,
+    PrepareMediaDeletion {
+        media_id: MediaId,
+        ack: oneshot::Sender<Result<(), CoreError>>,
+    },
     Play,
     Pause,
     TogglePlayPause,
@@ -211,6 +215,16 @@ impl PlaybackCoordinator {
 
     pub async fn clear_queue(&self) -> Result<(), CoreError> {
         self.send(PlaybackCommand::ClearQueue).await
+    }
+
+    /// Reject queued items and wait for writes from previously removed entries.
+    /// The caller must exclude new queue admissions until deletion finishes.
+    pub async fn prepare_media_deletion(&self, media_id: MediaId) -> Result<(), CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::PrepareMediaDeletion { media_id, ack })
+            .await?;
+        done.await
+            .map_err(|_| CoreError::Storage("playback deletion check interrupted".into()))?
     }
 
     pub async fn play(&self) -> Result<(), CoreError> {
@@ -682,6 +696,16 @@ impl CoordinatorActor {
                 self.publish_queue();
                 if self.state == PlaybackState::Playing {
                     self.schedule_pre_resolve(pre_done_tx);
+                }
+            }
+            PlaybackCommand::PrepareMediaDeletion { media_id, ack } => {
+                if self.queue.contains_media(&media_id) {
+                    let _ = ack.send(Err(CoreError::InvalidInput(
+                        "cannot delete media while it is queued".into(),
+                    )));
+                } else {
+                    // Forward the acknowledgement so the actor can keep processing transport events.
+                    let _ = self.persist_tx.send(PersistOp::Fence(ack)).await;
                 }
             }
             PlaybackCommand::ClearQueue => {

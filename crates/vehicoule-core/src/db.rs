@@ -278,6 +278,21 @@ impl LibraryStore {
         get_media_item_conn(&conn, id)
     }
 
+    /// Validate queue inputs without loading their metadata again.
+    pub fn require_media_items(&self, items: &[MediaItem]) -> Result<(), CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut exists = tx.prepare_cached("SELECT 1 FROM media_items WHERE id = ?1")?;
+        for item in items {
+            if !exists.exists([item.id.as_str()])? {
+                return Err(CoreError::NotFound(item.id.0.clone()));
+            }
+        }
+        drop(exists);
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn load_playback_session(&self) -> Result<Option<StoredPlaybackSession>, CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;

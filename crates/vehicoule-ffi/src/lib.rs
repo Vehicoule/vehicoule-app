@@ -166,6 +166,8 @@ pub struct VehicouleHost {
     observer_relay: SnapshotObserverRelay,
     platform_player: Option<Arc<FfiPlaybackBackend>>,
     coordinator: PlaybackCoordinator,
+    // Cover validation through command submission, or the actor check through SQLite deletion.
+    queue_admission: Mutex<()>,
     playhead_rx: watch::Receiver<PlayheadSnapshot>,
     artwork: ArtworkCache,
     downloads: DownloadManager,
@@ -190,6 +192,18 @@ enum HostPlayer {
 }
 
 impl VehicouleHost {
+    fn admit_queue_items(
+        &self,
+        items: &[MediaItem],
+    ) -> Result<std::sync::MutexGuard<'_, ()>, FfiError> {
+        let guard = self
+            .queue_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.store.require_media_items(items)?;
+        Ok(guard)
+    }
+
     fn build(storage: HostStorage, player: HostPlayer) -> Result<Arc<Self>, FfiError> {
         let HostStorage {
             store,
@@ -259,6 +273,7 @@ impl VehicouleHost {
             observer_relay,
             platform_player,
             coordinator,
+            queue_admission: Mutex::new(()),
             playhead_rx,
             artwork,
             downloads,
@@ -556,7 +571,14 @@ impl VehicouleHost {
     }
 
     pub fn delete_media_item(&self, media_id: String) -> Result<bool, FfiError> {
-        Ok(self.downloads.delete_media_item(&MediaId(media_id))?)
+        let _guard = self
+            .queue_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = MediaId(media_id);
+        self.tokio
+            .block_on(self.coordinator.prepare_media_deletion(id.clone()))?;
+        Ok(self.downloads.delete_media_item(&id)?)
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
@@ -974,20 +996,23 @@ impl VehicouleHost {
     ) -> Result<(), FfiError> {
         let start = checked_index(start_index)?;
         let domain_items: Vec<MediaItem> = items.into_iter().map(Into::into).collect();
+        let _guard = self.admit_queue_items(&domain_items)?;
         self.tokio
             .block_on(self.coordinator.set_queue(domain_items, start))?;
         Ok(())
     }
 
     pub fn playback_enqueue_next(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        self.tokio
-            .block_on(self.coordinator.enqueue_next(item.into()))?;
+        let item = item.into();
+        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+        self.tokio.block_on(self.coordinator.enqueue_next(item))?;
         Ok(())
     }
 
     pub fn playback_enqueue_end(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        self.tokio
-            .block_on(self.coordinator.enqueue_end(item.into()))?;
+        let item = item.into();
+        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+        self.tokio.block_on(self.coordinator.enqueue_end(item))?;
         Ok(())
     }
 
@@ -1585,8 +1610,22 @@ mod tests {
             is_playing: true,
             updated_at_ms: 1,
         });
+        host.report_playback_state(load_id, FfiPlaybackState::Playing);
+        host.tokio.block_on(async {
+            let mut player = host.snapshots.subscribe_player();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player
+                    .wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Playing),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        let deletion = host.delete_media_item(track.id.clone());
         host.detach_player_bridge();
         host.playback_suspend().unwrap();
+        assert!(matches!(deletion, Err(FfiError::InvalidArgument { .. })));
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
         assert_eq!(host.playhead_snapshot().load_id, 0);
@@ -1603,6 +1642,10 @@ mod tests {
             track.id
         );
         assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        assert!(matches!(
+            reopened.delete_media_item(track.id.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
         let mut player = reopened.snapshots.subscribe_player();
         std::fs::remove_file(&local).unwrap();
         reopened.playback_play().unwrap();
@@ -1681,6 +1724,39 @@ mod tests {
         host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
+    }
+
+    #[test]
+    fn deletion_requires_removing_every_entry_and_rejects_stale_queue_inputs() {
+        let host = VehicouleHost::new().unwrap();
+        let track = sample_ffi_item("duplicate", "Duplicate");
+        let other = sample_ffi_item("other", "Other");
+        host.upsert_media_item(track.clone()).unwrap();
+        host.upsert_media_item(other.clone()).unwrap();
+        host.playback_enqueue_end(other.clone()).unwrap();
+        host.playback_enqueue_end(track.clone()).unwrap();
+        host.playback_enqueue_end(track.clone()).unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(
+                host.delete_media_item(track.id.clone()),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+            host.playback_remove_at(1).unwrap();
+        }
+        assert!(host.delete_media_item(track.id.clone()).unwrap());
+        assert!(!host.delete_media_item(track.id.clone()).unwrap());
+        for result in [
+            host.playback_enqueue_next(track.clone()),
+            host.playback_enqueue_end(track.clone()),
+            host.playback_set_queue(vec![other.clone(), track], 0),
+        ] {
+            assert!(matches!(result, Err(FfiError::NotFound { .. })));
+        }
+        host.playback_suspend().unwrap();
+        let queue = host.queue_snapshot();
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(queue.entries[0].media_id, other.id);
     }
 
     #[test]

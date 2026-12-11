@@ -10,6 +10,7 @@ A Tokio watch channel must retain its latest value even with zero receivers. Use
 
 ## Activation, persistence and cancellation
 
+- Within a UniFFI host, only saved media can enter the queue. Hold the queue admission lock from validation through command submission, or from the deletion check through database removal. The actor rejects deletion while any occurrence remains and forwards the response to the playback writer otherwise. This orders deletion after pending progress, history and session writes without waiting for file cleanup on the actor.
 - Obtain the egress client and grant together via `egress_and_grant_for`. Replacing or deactivating a plugin must invalidate its stream tokens, resolved URLs, artwork work and subscriptions. Keep loopback test support behind `cfg(any(test, all(feature = "test-support", debug_assertions)))`. Cargo can unify features across the workspace.
 - Serialize trust-state read/modify/write across threads and processes. Write to a unique temporary file, sync and rename. Use an immediate SQLite transaction for lookup followed by insert or update. Preserve existing library identity when two providers or tasks refer to the same item. [Trust store](../crates/vehicoule-plugins-host/src/trust.rs) · [Library store](../crates/vehicoule-core/src/db.rs)
 - Cancellation must invalidate queued results as well as running work. Check the generation or load ID before committing an async result. Apply the same rule to route changes and search responses. Account for two requests with different IDs that resolve to the same file.

@@ -121,6 +121,10 @@ impl PlaybackQueue {
         self.slots.is_empty()
     }
 
+    pub(crate) fn contains_media(&self, id: &MediaId) -> bool {
+        self.slots.iter().any(|slot| &slot.item.id == id)
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.slots.len()
     }
