@@ -1457,9 +1457,12 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, "track-omt");
 
+            let preview = host.library_snapshot();
+            assert_eq!(preview.version, 1);
+            assert_eq!(preview.liked_items.len(), 1);
             let lib_snap = host.refresh_library(FfiUniverse::Music).unwrap();
-            assert_eq!(lib_snap.liked_items.len(), 1);
-            assert_eq!(lib_snap.version, 1);
+            assert_eq!(lib_snap.liked_items, preview.liked_items);
+            assert_eq!(lib_snap.version, preview.version + 1);
 
             let home_snap = host.refresh_home(FfiUniverse::Music, None).unwrap();
             assert!(home_snap.random_pick.is_some());
