@@ -2241,6 +2241,7 @@ dependencies = [
  "uniffi",
  "uuid",
  "vehicoule-core",
+ "vehicoule-desktop",
  "vehicoule-egress",
  "vehicoule-playback-desktop",
  "vehicoule-plugin-gateway",

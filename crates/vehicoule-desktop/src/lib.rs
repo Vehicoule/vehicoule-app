@@ -11,12 +11,12 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 use vehicoule_core::contract::{LyricsOutput, Manifest};
 use vehicoule_core::{
-    AccentPalette, AccentSeed, ArtworkCache, CallCancel, CatalogService, CoordinatorConfig,
-    CoreError, DEFAULT_MAX_ARTWORK_BYTES, HomeSnapshot, LibraryStore, MediaId, MediaItem,
-    MediaKind, PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot, ProviderDescriptor,
-    ProviderGateway, QueueSnapshot, RepeatMode, SnapshotHub, Universe,
+    AccentPalette, AccentSeed, ArtworkCache, CallCancel, CatalogService, CoreError,
+    DEFAULT_MAX_ARTWORK_BYTES, HomeSnapshot, LibraryStore, MediaId, MediaItem, MediaKind,
+    PlaybackCoordinator, PlayerSnapshot, PlayheadSnapshot, ProviderDescriptor, ProviderGateway,
+    QueueSnapshot, RepeatMode, SnapshotHub, Universe,
 };
-use vehicoule_playback_desktop::{MpvConfig, MpvPlaybackBackend};
+use vehicoule_playback_desktop::{MpvConfig, start_desktop_playback};
 use vehicoule_plugin_gateway::PluginRuntimeGateway;
 use vehicoule_plugins_host::{HostError, Limits, PluginRuntime};
 
@@ -96,7 +96,7 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
-    /// Opens the desktop engine. Propagates [`MpvPlaybackBackend::new`] failures directly
+    /// Opens the desktop engine. Propagates [`start_desktop_playback`] failures directly
     /// instead of silently falling back to a muted no-op player (`docs/NOTES.md`).
     pub fn open(config: DesktopConfig) -> Result<Self, CoreError> {
         let trust_dir = config.data_dir.join("trust");
@@ -132,34 +132,20 @@ impl DesktopHost {
             &config.artwork_cache_dir,
             config.artwork_max_bytes,
         )?);
-        let snapshots = SnapshotHub::new();
 
         #[cfg(test)]
         let audio_null = config.mpv_audio_null;
         #[cfg(not(test))]
         let audio_null = false;
 
-        let (backend, audio_verifier) = MpvPlaybackBackend::with_audio_verifier(
-            tokio.handle().clone(),
+        let playback = start_desktop_playback(
+            &tokio,
+            store.clone(),
+            Arc::clone(&gateway),
+            config.allowed_local_roots,
             MpvConfig { audio_null },
         )?;
-
-        let coord_cfg = CoordinatorConfig {
-            allowed_local_roots: config.allowed_local_roots,
-            audio_verifier: Some(audio_verifier),
-            ..CoordinatorConfig::default()
-        };
-        let playback = {
-            let _guard = tokio.enter();
-            PlaybackCoordinator::spawn(
-                store.clone(),
-                Arc::clone(&gateway),
-                Arc::new(backend),
-                snapshots.clone(),
-                coord_cfg,
-            )
-        };
-        tokio.block_on(playback.wait_until_ready())?;
+        let snapshots = playback.snapshots().clone();
         let playhead_rx = playback.playhead_watch();
 
         let host = Self {
