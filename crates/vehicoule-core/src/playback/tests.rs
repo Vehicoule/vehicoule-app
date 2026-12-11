@@ -49,6 +49,7 @@ struct FakeBackend {
     seeks: Mutex<Vec<u64>>,
     load_count_tx: watch::Sender<usize>,
     fail_loads: AtomicUsize,
+    fail_next_stop: AtomicBool,
     auto_confirm: AtomicBool,
 }
 
@@ -66,6 +67,7 @@ impl FakeBackend {
             seeks: Mutex::new(Vec::new()),
             load_count_tx,
             fail_loads: AtomicUsize::new(0),
+            fail_next_stop: AtomicBool::new(false),
             auto_confirm: AtomicBool::new(true),
         }
     }
@@ -187,6 +189,9 @@ impl PlaybackBackend for FakeBackend {
     }
 
     fn stop(&self) -> Result<(), CoreError> {
+        if self.fail_next_stop.swap(false, Ordering::SeqCst) {
+            return Err(CoreError::Playback("stop failed".into()));
+        }
         let _ = self.events_tx.send(BackendEvent::StateChanged(
             self.playhead_tx.borrow().load_id,
             PlaybackState::Idle,
@@ -1441,6 +1446,135 @@ async fn late_backend_ended_after_stop_does_not_restart_playback() {
         "late Ended after Stop must not load audio"
     );
     coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn toggle_pauses_a_confirmed_buffering_track_without_reloading() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item], 0).await.unwrap();
+    let first = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    backend
+        .events_tx
+        .send(BackendEvent::StateChanged(
+            first.load_id.unwrap(),
+            PlaybackState::Buffering,
+        ))
+        .unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Buffering).await;
+    coord.toggle_play_pause().await.unwrap();
+    let paused = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert_eq!(paused.load_id, first.load_id);
+    assert_eq!(*backend.load_count_tx.borrow(), 1);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn failed_stop_pauses_the_old_source_and_defers_loading_until_retry() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "A", Some("a"));
+    let b = make_track(&store, "B", Some("b"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![a, b.clone()], 0).await.unwrap();
+    let first = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let mut events = backend.subscribe_events();
+    backend.fail_next_stop.store(true, Ordering::SeqCst);
+    coord.remove_at(0).await.unwrap();
+    let failure = wait_watch(&mut player, |s| s.state == PlaybackState::Error).await;
+    assert_eq!(failure.current_item.unwrap().id, b.id);
+    assert!(matches!(failure.last_error, Some(CoreError::Playback(_))));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(BackendEvent::StateChanged(id, PlaybackState::Paused)) if Some(id) == first.load_id
+    ));
+    assert_eq!(*backend.load_count_tx.borrow(), 1);
+    coord.play().await.unwrap();
+    let retry = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(retry.current_item.unwrap().id, b.id);
+    assert_eq!(*backend.load_count_tx.borrow(), 2);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn skip_silences_the_old_track_before_resolution_and_honors_pause() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "A", Some("a"));
+    let b = make_track(&store, "B", Some("b"));
+    let gateway = Arc::new(MockGateway::new());
+    let (mut resolving, release) = gateway.block_resolve("b");
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig {
+            pre_resolve_debounce: Duration::from_secs(60),
+            ..CoordinatorConfig::default()
+        },
+    );
+    coord
+        .set_queue(vec![a.clone(), b.clone()], 0)
+        .await
+        .unwrap();
+    let first = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let first_id = first.load_id.unwrap();
+    backend.emit_playhead(42_000);
+    let mut events = backend.subscribe_events();
+    coord.next().await.unwrap();
+    wait_watch(&mut resolving, |started| *started).await;
+    assert!(matches!(
+        events.try_recv(),
+        Ok(BackendEvent::StateChanged(id, PlaybackState::Idle)) if id == first_id
+    ));
+    backend
+        .events_tx
+        .send(BackendEvent::Ended(first_id))
+        .unwrap();
+    coord.toggle_play_pause().await.unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, coord.wait_until_ready())
+        .await
+        .unwrap()
+        .unwrap();
+    release.notify_one();
+    let second = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert_eq!(second.current_item.unwrap().id, b.id);
+    assert_ne!(second.load_id, first.load_id);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let history = store.recent_history(Universe::Music, 2).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].0.media_id, a.id);
+    assert_eq!(history[0].0.played_ms, 42_000);
 }
 
 #[tokio::test]

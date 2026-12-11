@@ -1543,16 +1543,29 @@ mod tests {
 
     #[test]
     fn suspending_the_platform_player_preserves_the_resume_position() {
-        struct LoadBridge(Mutex<mpsc::Sender<(u64, u64)>>);
+        #[derive(Debug, PartialEq)]
+        enum Output {
+            Load(u64, u64),
+            Volume(f32),
+        }
+        fn receive_load(rx: &mpsc::Receiver<Output>) -> (u64, u64) {
+            let Output::Load(id, start) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                panic!("expected load");
+            };
+            (id, start)
+        }
+        struct LoadBridge(mpsc::Sender<Output>);
         impl PlatformPlayerBridge for LoadBridge {
             fn on_load(&self, id: u64, _: FfiPlaybackSource, _: bool, position_ms: u64) {
-                self.0.lock().unwrap().send((id, position_ms)).unwrap();
+                self.0.send(Output::Load(id, position_ms)).unwrap();
             }
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
             fn on_seek(&self, _: u64) {}
-            fn on_set_volume(&self, _: f32) {}
+            fn on_set_volume(&self, volume: f32) {
+                self.0.send(Output::Volume(volume)).unwrap();
+            }
         }
 
         let root = TempDirGuard::new("vehicoule-ffi-detach-resume");
@@ -1572,10 +1585,15 @@ mod tests {
             .unwrap();
 
         let (load_tx, load_rx) = mpsc::channel();
-        host.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
+        host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
         host.playback_set_queue(vec![track.clone()], 0).unwrap();
-        let (load_id, start) = load_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (load_id, start) = receive_load(&load_rx);
         assert_eq!(start, 0);
+        host.playback_set_volume(0.25).unwrap();
+        assert_eq!(
+            load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Output::Volume(0.25)
+        );
         host.report_playback_loaded(load_id);
         host.report_playhead(FfiPlayheadSnapshot {
             load_id,
@@ -1643,9 +1661,9 @@ mod tests {
         assert_eq!(reopened.playhead_snapshot().position_ms, 0);
         std::fs::write(&local, b"platform playback fixture").unwrap();
         let (load_tx, load_rx) = mpsc::channel();
-        reopened.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
+        reopened.attach_player_bridge(Box::new(LoadBridge(load_tx)));
         reopened.playback_toggle_play_pause().unwrap();
-        let (_, recovered_start) = load_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (_, recovered_start) = receive_load(&load_rx);
         assert_eq!(recovered_start, 0);
         drop(reopened);
 
@@ -1669,10 +1687,30 @@ mod tests {
         assert!(host.player_snapshot().last_error.is_none());
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
 
+        // A new service inherits the previous level before its first load.
         let (load_tx, load_rx) = mpsc::channel();
-        host.attach_player_bridge(Box::new(LoadBridge(Mutex::new(load_tx))));
+        host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
         host.playback_play().unwrap();
-        let (resumed_id, resumed_start) = load_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Output::Volume(0.25)
+        );
+        assert_eq!(receive_load(&load_rx).1, 4_300);
+        host.detach_player_bridge();
+        host.playback_suspend().unwrap();
+
+        // A volume command while detached must also precede the next service's first load.
+        host.playback_set_volume(0.0).unwrap();
+        host.playback_suspend().unwrap();
+        assert_eq!(host.player_snapshot().volume, 0.0);
+        let (load_tx, load_rx) = mpsc::channel();
+        host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
+        host.playback_play().unwrap();
+        assert_eq!(
+            load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Output::Volume(0.0)
+        );
+        let (resumed_id, resumed_start) = receive_load(&load_rx);
         assert_ne!(resumed_id, load_id);
         assert_eq!(resumed_start, 4_300);
 
@@ -2807,6 +2845,25 @@ mod tests {
             .expect("player snapshot accent must update from cached artwork")
             .unwrap();
         });
+        // Let source resolution finish before checking that repeated cache hits are inert.
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player_rx.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Error),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        let version = host.player_snapshot().version;
+        host.artwork_for_media(local.id.clone()).unwrap().unwrap();
+        host.tokio.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), host.coordinator.wait_until_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        assert_eq!(host.player_snapshot().version, version);
 
         // Plugin-attributed artwork requires the plugin to be installed/active.
         let mut remote = sample_ffi_item("track-remote-art", "Remote Art");
