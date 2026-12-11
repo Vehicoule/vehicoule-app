@@ -56,6 +56,7 @@ pub(super) enum PlaybackCommand {
     },
     SetVolume(f32),
     SetRepeatMode(RepeatMode),
+    CycleRepeat(oneshot::Sender<RepeatMode>),
     ToggleShuffle,
     InvalidatePlugin {
         plugin_id: String,
@@ -280,6 +281,14 @@ impl PlaybackCoordinator {
         self.send(PlaybackCommand::SetVolume(volume)).await
     }
 
+    /// Advance the actor's current mode and acknowledge the published change.
+    pub async fn cycle_repeat(&self) -> Result<RepeatMode, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::CycleRepeat(ack)).await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+
     pub async fn set_repeat_mode(&self, mode: RepeatMode) -> Result<(), CoreError> {
         self.send(PlaybackCommand::SetRepeatMode(mode)).await
     }
@@ -492,6 +501,12 @@ impl CoordinatorActor {
                 }
                 Ok(()) = playhead_updates.changed(), if self.state == PlaybackState::Paused
                     && self.loaded_track.is_some() => {
+                    let sample = *playhead_updates.borrow_and_update();
+                    if sample.confirmed && !sample.ended && !sample.is_playing
+                        && self.loaded_track.as_ref().is_some_and(|track| track.load_id == sample.load_id)
+                    {
+                        self.snapshots.notify_paused_playhead();
+                    }
                     self.checkpoint_session();
                 }
                 _ = progress_tick.tick(), if persist_enabled && self.state == PlaybackState::Playing => {
@@ -799,19 +814,21 @@ impl CoordinatorActor {
             }
             PlaybackCommand::SetRepeatMode(mode) => {
                 self.queue.set_repeat_mode(mode);
-                self.preload.cancel();
-                self.publish_all();
-                if self.state == PlaybackState::Playing {
-                    self.schedule_pre_resolve(pre_done_tx);
-                }
+                self.publish_order_change(pre_done_tx);
+            }
+            PlaybackCommand::CycleRepeat(ack) => {
+                let mode = match self.queue.repeat_mode() {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+                self.queue.set_repeat_mode(mode);
+                self.publish_order_change(pre_done_tx);
+                let _ = ack.send(mode);
             }
             PlaybackCommand::ToggleShuffle => {
                 self.queue.toggle_shuffle();
-                self.preload.cancel();
-                self.publish_all();
-                if self.state == PlaybackState::Playing {
-                    self.schedule_pre_resolve(pre_done_tx);
-                }
+                self.publish_order_change(pre_done_tx);
             }
             PlaybackCommand::InvalidatePlugin { plugin_id, ack } => {
                 self.stream_cache.invalidate_plugin(&plugin_id);
@@ -1251,6 +1268,14 @@ impl CoordinatorActor {
         if let Some(load) = self.pending_load.take() {
             load.cancel.cancel();
             load.task.abort();
+        }
+    }
+
+    fn publish_order_change(&mut self, pre_done_tx: &mpsc::Sender<PreResolveCompletion>) {
+        self.preload.cancel();
+        self.publish_all();
+        if self.state == PlaybackState::Playing {
+            self.schedule_pre_resolve(pre_done_tx);
         }
     }
 

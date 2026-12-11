@@ -1102,6 +1102,11 @@ impl VehicouleHost {
         Ok(())
     }
 
+    /// Returns the mode after the coordinator publishes it to Player.
+    pub fn playback_cycle_repeat(&self) -> Result<FfiRepeatMode, FfiError> {
+        Ok(self.tokio.block_on(self.coordinator.cycle_repeat())?.into())
+    }
+
     pub fn playback_set_repeat_mode(&self, mode: FfiRepeatMode) -> Result<(), FfiError> {
         self.tokio
             .block_on(self.coordinator.set_repeat_mode(mode.into()))?;
@@ -1661,10 +1666,21 @@ mod tests {
     }
 
     #[test]
+    fn repeat_cycles_from_actor_state_and_returns_the_published_mode() {
+        let host = VehicouleHost::new().unwrap();
+        host.playback_set_repeat_mode(FfiRepeatMode::All).unwrap();
+        for expected in [FfiRepeatMode::One, FfiRepeatMode::Off, FfiRepeatMode::All] {
+            assert_eq!(host.playback_cycle_repeat().unwrap(), expected);
+            assert_eq!(host.player_snapshot().repeat_mode, expected);
+        }
+    }
+
+    #[test]
     fn suspending_the_platform_player_preserves_the_resume_position() {
         #[derive(Debug, PartialEq)]
         enum Output {
             Load(u64, u64),
+            Seek(u64),
             Volume(f32),
         }
         fn receive_load(rx: &mpsc::Receiver<Output>) -> (u64, u64) {
@@ -1681,7 +1697,9 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _: u64) {}
+            fn on_seek(&self, target: u64) {
+                self.0.send(Output::Seek(target)).unwrap();
+            }
             fn on_set_volume(&self, volume: f32) {
                 self.0.send(Output::Volume(volume)).unwrap();
             }
@@ -1714,14 +1732,54 @@ mod tests {
             Output::Volume(0.25)
         );
         host.report_playback_loaded(load_id);
-        host.report_playhead(FfiPlayheadSnapshot {
+        let mut player = host.snapshots.subscribe_player();
+        host.report_playback_state(load_id, FfiPlaybackState::Paused);
+        let timeout = Duration::from_secs(3);
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Paused),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+
+        struct PositionObserver(mpsc::Sender<()>, std::sync::Weak<VehicouleHost>);
+        impl SnapshotObserver for PositionObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, _: u64) {
+                if kind == FfiSnapshotKind::PausedPlayhead
+                    && let Some(host) = self.1.upgrade()
+                    && host.playhead_snapshot().position_ms == 4_300
+                {
+                    let _ = self.0.send(());
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(PositionObserver(tx, Arc::downgrade(&host))));
+        let version = host.player_snapshot().version;
+        host.playback_seek_for_load(load_id + 1, 900).unwrap();
+        host.playback_seek_for_load(load_id, 4_500).unwrap();
+        assert_eq!(load_rx.recv_timeout(timeout).unwrap(), Output::Seek(4_500));
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
+        let sample = FfiPlayheadSnapshot {
             load_id,
             position_ms: 4_300,
             buffered_ms: 8_000,
             duration_ms: track.duration_ms,
-            is_playing: true,
+            is_playing: false,
             updated_at_ms: 1,
+        };
+        host.report_playhead(FfiPlayheadSnapshot {
+            load_id: load_id + 1,
+            ..sample
         });
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
+        host.report_playhead(sample);
+        rx.recv_timeout(timeout).unwrap();
+        assert_eq!(host.player_snapshot().version, version);
+        host.detach_snapshot_observer();
         host.detach_player_bridge();
         host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Paused);

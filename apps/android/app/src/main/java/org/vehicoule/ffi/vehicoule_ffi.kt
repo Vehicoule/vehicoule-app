@@ -881,6 +881,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_clear_queue(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_cycle_repeat(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_end(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_next(
@@ -1094,6 +1096,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_clear_queue(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_cycle_repeat(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_end(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_next(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1412,6 +1416,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_clear_queue() and 0xFFFF) != 55549) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_cycle_repeat() and 0xFFFF) != 36114) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_end() and 0xFFFF) != 20296) {
@@ -2554,6 +2561,11 @@ public interface VehicouleHostInterface {
     
     fun `playbackClearQueue`()
     
+    /**
+     * Returns the mode after the coordinator publishes it to Player.
+     */
+    fun `playbackCycleRepeat`(): FfiRepeatMode
+    
     fun `playbackEnqueueEnd`(`item`: FfiMediaItem)
     
     fun `playbackEnqueueNext`(`item`: FfiMediaItem)
@@ -3312,6 +3324,23 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Returns the mode after the coordinator publishes it to Player.
+     */
+    @Throws(FfiException::class)override fun `playbackCycleRepeat`(): FfiRepeatMode {
+            return FfiConverterTypeFfiRepeatMode.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_cycle_repeat(
+        it,
+        _status)
+}
+    }
+    )
+    }
     
 
     
@@ -6708,7 +6737,8 @@ enum class FfiSnapshotKind {
     HOME,
     LIBRARY,
     PLAYER,
-    QUEUE;
+    QUEUE,
+    PAUSED_PLAYHEAD;
 
     
 

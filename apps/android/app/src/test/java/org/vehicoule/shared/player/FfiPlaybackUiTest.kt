@@ -247,8 +247,8 @@ class FfiPlaybackUiTest {
             assertTrue(done.await(3, TimeUnit.SECONDS))
             assertEquals(
                 listOf(
-                    "repeat:ALL",
-                    "repeat:ONE",
+                    "cycleRepeat",
+                    "cycleRepeat",
                     "seekLoad:9:12000",
                     "moveEntry:42:1",
                     "volume:0.4",
@@ -256,6 +256,13 @@ class FfiPlaybackUiTest {
                 ),
                 fake.commandLog,
             )
+
+            // The seek is queued. Only the backend knows its final position.
+            assertEquals(0L, ui.playhead.value.positionMs)
+            fake.playheadSnap.set(fake.playheadSnap.get().copy(loadId = 9uL, positionMs = 11_890uL))
+            fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PAUSED_PLAYHEAD, 1uL)
+            awaitCondition { ui.playhead.value.positionMs == 11_890L }
+            assertEquals(RepeatMode.Off, ui.player.value.repeat)
 
             fake.playerSnap.set(
                 playerSnapshot(
@@ -450,16 +457,15 @@ class FfiPlaybackUiTest {
                         onSetLiked?.invoke()
                         null
                     }
-                    method.name == "playbackSetRepeatMode" -> {
-                        commandLog += "repeat:${args[0]}"
+                    method.name == "playbackCycleRepeat" -> {
+                        commandLog += "cycleRepeat"
                         onCommand?.invoke()
-                        null
+                        FfiRepeatMode.ALL
                     }
                     method.name.startsWith("playbackSeekForLoad") -> {
                         val loadId = (args[0] as Number).toLong()
                         val pos = (args[1] as Number).toLong()
                         commandLog += "seekLoad:$loadId:$pos"
-                        playheadSnap.set(playheadSnap.get().copy(positionMs = pos.toULong()))
                         onCommand?.invoke()
                         null
                     }
