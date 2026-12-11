@@ -1687,6 +1687,18 @@ mod tests {
         assert!(host.player_snapshot().last_error.is_none());
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
 
+        // A new service inherits the previous level before its first load.
+        let (load_tx, load_rx) = mpsc::channel();
+        host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
+        host.playback_play().unwrap();
+        assert_eq!(
+            load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Output::Volume(0.25)
+        );
+        assert_eq!(receive_load(&load_rx).1, 4_300);
+        host.detach_player_bridge();
+        host.playback_suspend().unwrap();
+
         // A volume command while detached must also precede the next service's first load.
         host.playback_set_volume(0.0).unwrap();
         host.playback_suspend().unwrap();
@@ -2845,9 +2857,12 @@ mod tests {
         });
         let version = host.player_snapshot().version;
         host.artwork_for_media(local.id.clone()).unwrap().unwrap();
-        host.tokio
-            .block_on(host.coordinator.wait_until_ready())
-            .unwrap();
+        host.tokio.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), host.coordinator.wait_until_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
         assert_eq!(host.player_snapshot().version, version);
 
         // Plugin-attributed artwork requires the plugin to be installed/active.
