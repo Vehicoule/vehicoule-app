@@ -400,11 +400,18 @@ impl StreamTokenRegistry {
     }
 }
 
+#[derive(Default)]
+struct PlatformOutput {
+    target: Option<Arc<dyn PlatformPlayerBridge>>,
+    // The host can outlive several platform players, including while muted.
+    last_volume: Option<f32>,
+}
+
 /// [`PlaybackBackend`] adapter forwarding coordinator commands to an attached
 /// [`PlatformPlayerBridge`] off Tokio worker threads and routing platform events back
 /// to `PlaybackCoordinator`.
 pub struct FfiPlaybackBackend {
-    bridge: Mutex<Option<Arc<dyn PlatformPlayerBridge>>>,
+    output: Mutex<PlatformOutput>,
     cmd_tx: mpsc::Sender<Option<BridgeCall>>,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
     streams: Mutex<StreamTokenRegistry>,
@@ -423,7 +430,7 @@ impl FfiPlaybackBackend {
         let (event_tx, _) = broadcast::channel(64);
         let (playhead_tx, _) = watch::channel(PlayheadSnapshot::default());
         Self {
-            bridge: Mutex::new(None),
+            output: Mutex::default(),
             cmd_tx,
             dispatcher: Mutex::new(Some(dispatcher)),
             streams: Mutex::new(StreamTokenRegistry::default()),
@@ -433,24 +440,28 @@ impl FfiPlaybackBackend {
     }
 
     pub fn attach_bridge(&self, bridge: Box<dyn PlatformPlayerBridge>) {
-        let _previous = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace(Arc::from(bridge));
+        let target: Arc<dyn PlatformPlayerBridge> = Arc::from(bridge);
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        // Queue the restore under the same lock as load and volume changes. Only the
+        // dispatcher invokes the platform, and the previous target drops outside the lock.
+        if let Some(volume) = output.last_volume {
+            let _ = self
+                .cmd_tx
+                .send(Some((target.clone(), BridgeCmd::SetVolume(volume))));
+        }
+        let previous = output.target.replace(target);
+        drop(output);
+        drop(previous);
     }
 
     pub fn detach_bridge(&self) {
-        let mut bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let previous = bridge.take();
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = output.target.take();
         self.streams
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear_active();
-        drop(bridge);
+        drop(output);
         drop(previous);
     }
 
@@ -530,16 +541,14 @@ impl FfiPlaybackBackend {
     }
 
     fn dispatch(&self, cmd: BridgeCmd) -> Result<(), CoreError> {
-        let bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(target) = bridge.as_ref() {
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        if let BridgeCmd::SetVolume(volume) = cmd {
+            output.last_volume = Some(volume);
+        }
+        if let Some(target) = &output.target {
             self.cmd_tx
                 .send(Some((Arc::clone(target), cmd)))
                 .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()))?;
-        } else if matches!(cmd, BridgeCmd::Load(..)) {
-            return Err(CoreError::PlatformPlayerUnavailable);
         }
         Ok(())
     }
@@ -579,11 +588,9 @@ impl PlaybackBackend for FfiPlaybackBackend {
         start_position_ms: u64,
     ) -> Result<(), CoreError> {
         // Verify a platform player bridge is attached BEFORE mutating stream registry or playhead.
-        let bridge = self
-            .bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let target = bridge
+        let output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        let target = output
+            .target
             .as_ref()
             .cloned()
             .ok_or(CoreError::PlatformPlayerUnavailable)?;
@@ -638,7 +645,7 @@ impl PlaybackBackend for FfiPlaybackBackend {
                 BridgeCmd::Load(load_id, ffi_source, start_paused, start_position_ms),
             )))
             .map_err(|_| CoreError::Playback("ffi bridge dispatcher stopped".into()));
-        drop(bridge);
+        drop(output);
         result
     }
 
