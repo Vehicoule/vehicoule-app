@@ -1,8 +1,8 @@
 # Design language
 
-The shared Music UI uses Material 3 Expressive. Zinc is the light theme and Graphite is the dark theme. The appearance setting offers System, Light and Dark. Artwork supplies the color on screen. Chrome, controls, focus and selection use neutral tokens in both themes.
+Android uses Material 3 Expressive. Zinc and Graphite define the identity across platforms. Zinc is the light theme and Graphite is the dark theme. The appearance setting offers System, Light and Dark. Artwork supplies the color on screen. Chrome, controls, focus and selection use neutral tokens in both themes.
 
-This is the specification for the M2 shared theme. The current Android bootstrap uses the default Material theme.
+Use the existing [theme](../apps/shared/src/commonMain/kotlin/org/vehicoule/shared/theme/VehicouleTheme.kt). Apply the rules below to the controls in the current slice. Leave other controls and interactions at their framework defaults.
 
 ## Color tokens
 
@@ -24,7 +24,7 @@ Map these roles once in the shared theme. Components consume the semantic role e
 
 Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#E9ECF1` and the tonal fill at or below `#D3D8E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
-## Player and selection
+## Android player and selection
 
 - The mini-player, collapsed search bar and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
@@ -47,12 +47,14 @@ Keep text off busy artwork. Import only the shared vector glyphs a slice uses an
 
 ## Layout and interaction
 
+Use these Android layouts when adapting the requested screen.
+
 | Window | Navigation and playback |
 | --- | --- |
 | Compact | Bottom navigation and mini-player. Expand the player in a modal sheet. |
 | Medium | Navigation rail. Keep the current destination and queue as the window changes size. |
 | Expanded | Rail or sidebar with a collapsible player/queue pane on the right. |
 
-Use shared loading, empty, offline and error states. Offer Undo for reversible changes and confirm irreversible deletion. On Android, support edge-to-edge insets, predictive back and at least 48 dp touch targets. On desktop, preserve native titlebar behavior, keyboard focus and platform shortcuts for search, transport, settings and information.
+Use shared loading, empty, offline and error states. Offer Undo for reversible changes and confirm irreversible deletion. On Android, support edge-to-edge insets, predictive back and at least 48 dp touch targets. For future Desktop work, use a neutral layout with native titlebar behavior, keyboard focus and platform shortcuts.
 
-For visual review, show both themes with real media, including an idle row, the current track, a liked item and the expanded player. Check text legibility and control states at actual display size. The [contributor instructions](../AGENTS.md) define slice approval.
+For visual review, show both themes with real media. Include the states affected by the change, such as an idle row, the current track, a liked item or the expanded player. Check text legibility and control states at actual display size. The [contributor instructions](../AGENTS.md) define slice approval.

@@ -6,6 +6,10 @@ A load ID ties a backend confirmation, transport event and playhead sample to on
 
 The SQLite session checkpoint keeps queue entry identities, effective and original order, repeat and shuffle, and the selected entry's playhead. Hosts return with the saved selection published in the paused state. Play resolves a fresh source using the current platform player and active providers. A deleted selection is cleared and the remaining queue is preserved. A watch channel coalesces pending checkpoints before the playback writer commits them. Position-only updates match the saved queue. Host shutdown and transport suspension wait for the pending writes.
 
+Each host supports one active [snapshot observer](../crates/vehicoule-ffi/src/bridge.rs). Attaching another replaces it. [FfiPlaybackUi](../apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt) consumes Player and Queue and ignores Home and Library. Route additional scopes through the same owner when needed. A second screen attaching its own observer would silence player updates.
+
+Writing a like through `VehicouleHost::set_liked` updates SQLite without publishing a Library snapshot. The player adapter rereads the current item. When adding Library, verify that both views reflect the change without restarting playback.
+
 A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands use a dedicated FIFO dispatcher outside Tokio, while snapshot notifications use a separate off-Tokio dispatcher backed by a bounded per-scope coalescing mailbox with generation fencing. Ordering is local to each dispatcher, and callback panics are isolated so neither dispatcher thread exits. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
 
 ## Activation, persistence and cancellation

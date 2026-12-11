@@ -2,7 +2,7 @@
 
 Vehicoule is a local-first media app for your own files and sources you choose to install. It requires no account or application backend. Music ships first, followed by Video and Books.
 
-The Rust engine already supports library search, playlists, signed provider plugins, playback and resumable downloads. The Android app currently opens a native-host status screen and has a Media3 playback service. Desktop has a Rust playback host backed by libmpv. M2 delivers the shared Compose Multiplatform foundation and Shell & Player on Android and Desktop, M3 completes Music v1, and M4 adds the iOS shell.
+The Rust engine already supports library search, playlists, signed provider plugins, playback and resumable downloads. The Android app currently opens a native-host status screen and has a Media3 playback service. Desktop has a Rust playback host backed by libmpv. The current focus is Shell & Player on Android, followed by the rest of Music v1. The Desktop UI decision comes later.
 
 ## Build the Android debug app
 
@@ -19,7 +19,7 @@ cargo check --workspace
 
 With an existing sibling checkout, verify its HEAD against [the pinned revision](VEHICOULE_PLUGINS_REV) before building. Gradle builds the Rust library for `arm64-v8a` and writes the APK to `apps/android/app/build/outputs/apk/debug/app-debug.apk`. The [contributor instructions](AGENTS.md) list the full verification suite.
 
-## Verify the Desktop native bridge
+## Verify the Desktop native bridge (optional prototype)
 
 On Apple Silicon, use the same pinned Nix shell and plugins checkout:
 
@@ -36,6 +36,6 @@ The opt-in probe builds the host library and generates its Kotlin bindings toget
 | --- | --- |
 | Product scope, crate ownership, security guarantees and milestone status | [Project plan](docs/PLAN.md) |
 | Zinc and Graphite tokens, component states and adaptive layouts | [Design language](docs/DESIGN.md) |
-| Why the desktop UI uses Compose, Nucleus and GraalVM CE | [UI decision record](docs/UI-DECISION.md) |
+| Android UI direction and Desktop prototype results | [UI decision record](docs/UI-DECISION.md) |
 | Playback, persistence and FFI integration details | [Engineering notes](docs/NOTES.md) |
-| Platform documentation and task-specific skills | [UI references](docs/UI-REFERENCES.md) |
+| Task-specific skills and verification | [Contributor instructions](AGENTS.md) |
