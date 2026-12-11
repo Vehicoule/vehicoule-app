@@ -1,12 +1,14 @@
 ---
 name: jetpack-compose-performance
-description: Diagnose recomposition, missed frames or idle CPU in a Vehicoule Compose screen.
+description: Investigate reported or measured recomposition, missed frames or idle CPU in a Compose screen.
 license: Complete terms in LICENSE.txt
 metadata:
   upstream-author: Google LLC
+  upstream-source: https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/jetpack-compose
+  refresh: Keep the source revision and LICENSE.txt with the references.
 ---
 
-Measure the affected interaction before and after the change on the same target, build type, dataset and refresh rate. For the desktop baseline, see the [UI decision record](../../../docs/UI-DECISION.md#measurements-behind-the-decision).
+Measure the affected interaction before and after the change on the same target, build type, dataset and refresh rate. Use the current build as the baseline.
 
 | Symptom | Inspect |
 | --- | --- |
