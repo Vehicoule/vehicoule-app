@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
-use vehicoule_contract::ResolveInput;
+use vehicoule_contract::{ResolveInput, Stream};
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken, ResourceIdentity};
 
 use crate::db::LibraryStore;
@@ -307,18 +307,9 @@ impl DownloadManager {
         if grant.is_revoked() {
             return Err(CoreError::Revoked);
         }
-        let stream = streams
-            .streams
-            .into_iter()
-            .filter(|stream| {
-                stream.is_progressive == Some(true)
-                    && stream.mime.starts_with("audio/")
-                    && !stream.url.is_empty()
-            })
-            .max_by_key(|stream| stream.bitrate.unwrap_or_default())
-            .ok_or_else(|| {
-                CoreError::Playback("provider returned no downloadable audio stream".into())
-            })?;
+        let stream = pick_download_stream(streams.streams, now_epoch_ms()).ok_or_else(|| {
+            CoreError::Playback("provider returned no downloadable audio stream".into())
+        })?;
         let mut digest = Sha256::new();
         for field in [
             &media_id.0,
@@ -1298,6 +1289,13 @@ fn truncate_preserving_extension(name: &str, max_len: usize) -> String {
     name[..max_len].to_string()
 }
 
+fn pick_download_stream(streams: Vec<Stream>, now_ms: i64) -> Option<Stream> {
+    let audio = streams
+        .into_iter()
+        .filter(|stream| stream.is_progressive == Some(true) && stream.mime.starts_with("audio/"));
+    crate::playback::resolver::pick_best_stream(audio, now_ms)
+}
+
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1317,6 +1315,50 @@ mod tests {
 
     use super::*;
     use crate::model::{MediaItem, MediaKind, Universe};
+
+    #[test]
+    fn download_ranks_only_unexpired_progressive_audio_with_urls() {
+        let valid = Stream {
+            url: "https://example.com/audio".into(),
+            mime: "audio/webm".into(),
+            codec: None,
+            bitrate: Some(64_000),
+            expires_at: Some(1_800_000_000_001),
+            content_length: None,
+            itag: None,
+            is_progressive: Some(true),
+        };
+        let high = Stream {
+            bitrate: Some(160_000),
+            ..valid.clone()
+        };
+        let mut streams = vec![
+            Stream {
+                expires_at: Some(1_800_000_000),
+                ..high.clone()
+            },
+            Stream {
+                mime: "video/webm".into(),
+                ..high.clone()
+            },
+            Stream {
+                is_progressive: Some(false),
+                ..high.clone()
+            },
+            Stream {
+                url: String::new(),
+                ..high
+            },
+        ];
+        assert!(pick_download_stream(streams.clone(), 1_800_000_000_000).is_none());
+        streams.push(valid);
+        assert_eq!(
+            pick_download_stream(streams, 1_800_000_000_000)
+                .unwrap()
+                .bitrate,
+            Some(64_000)
+        );
+    }
 
     struct TempDirGuard(PathBuf);
 

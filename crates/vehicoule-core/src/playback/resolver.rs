@@ -52,13 +52,21 @@ impl StreamUrlCache {
         now_ms: i64,
         grant: GrantToken,
     ) {
-        let Some(best) = pick_best_stream(&streams).cloned() else {
+        let Some(best) = pick_best_stream(streams, now_ms) else {
             return;
         };
-        let expires_at_ms = best
-            .expires_at
-            .map(normalize_epoch_ms)
-            .unwrap_or(now_ms.saturating_add(DEFAULT_STREAM_TTL_MS));
+        self.insert_selected(plugin_id, provider_id, best, now_ms, grant);
+    }
+
+    fn insert_selected(
+        &self,
+        plugin_id: String,
+        provider_id: String,
+        best: Stream,
+        now_ms: i64,
+        grant: GrantToken,
+    ) {
+        let expires_at_ms = stream_expiry_ms(&best, now_ms);
         let mut map = self
             .inner
             .lock()
@@ -642,14 +650,14 @@ pub(crate) async fn resolve_with_cache(
         )
         .await?;
     ensure_active(&cancel, &grant)?;
-    let best = pick_best_stream(&resolved.streams)
-        .cloned()
+    let now_ms = now_epoch_ms();
+    let best = pick_best_stream(resolved.streams, now_ms)
         .ok_or_else(|| CoreError::Playback("provider returned no playable streams".into()))?;
-    stream_cache.insert(
+    stream_cache.insert_selected(
         plugin_id.to_string(),
         provider_id.to_string(),
-        resolved.streams,
-        now_epoch_ms(),
+        best.clone(),
+        now_ms,
         grant.clone(),
     );
 
@@ -663,11 +671,22 @@ pub(crate) async fn resolve_with_cache(
     })
 }
 
-fn pick_best_stream(streams: &[Stream]) -> Option<&Stream> {
+pub(crate) fn pick_best_stream(
+    streams: impl IntoIterator<Item = Stream>,
+    now_ms: i64,
+) -> Option<Stream> {
+    // The safety margin applies only to cache reuse. A short-lived URL can still play now.
     streams
-        .iter()
-        .filter(|s| !s.url.is_empty())
+        .into_iter()
+        .filter(|s| !s.url.is_empty() && stream_expiry_ms(s, now_ms) > now_ms)
         .max_by_key(|s| s.bitrate.unwrap_or(0))
+}
+
+fn stream_expiry_ms(stream: &Stream, now_ms: i64) -> i64 {
+    stream
+        .expires_at
+        .map(normalize_epoch_ms)
+        .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_STREAM_TTL_MS))
 }
 
 fn normalize_epoch_ms(raw: u64) -> i64 {
@@ -675,5 +694,86 @@ fn normalize_epoch_ms(raw: u64) -> i64 {
         (raw as i64).saturating_mul(1_000)
     } else {
         raw as i64
+    }
+}
+
+#[cfg(test)]
+mod expiry_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn stream(bitrate: u64, expires_at: Option<u64>) -> Stream {
+        Stream {
+            url: format!("https://example.com/{bitrate}"),
+            mime: "audio/webm".into(),
+            codec: None,
+            bitrate: Some(bitrate),
+            expires_at,
+            content_length: None,
+            itag: None,
+            is_progressive: Some(true),
+        }
+    }
+
+    #[test]
+    fn expired_high_bitrate_does_not_hide_valid_stream() {
+        let streams = [
+            stream(160_000, Some(1_799_999_999)),
+            stream(64_000, Some(1_800_000_120_000)),
+        ];
+        assert_eq!(
+            pick_best_stream(streams, NOW).unwrap().bitrate,
+            Some(64_000)
+        );
+    }
+
+    #[test]
+    fn fresh_expiry_is_exclusive_in_seconds_and_milliseconds() {
+        for expiry in [1_800_000_000, 1_800_000_000_000] {
+            let candidate = stream(160_000, Some(expiry));
+            assert!(pick_best_stream([candidate.clone()], NOW - 1).is_some());
+            assert!(pick_best_stream([candidate.clone()], NOW).is_none());
+            assert!(
+                pick_best_stream([candidate, stream(64_000, Some(1_799_999_999))], NOW + 1)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn cache_margin_is_exclusive_and_missing_expiry_gets_fifteen_minutes() {
+        for (expiry, ttl) in [
+            (Some(1_800_000_120), 120_000),
+            (Some(1_800_000_120_000), 120_000),
+            (None, 900_000),
+        ] {
+            let cache = StreamUrlCache::new();
+            cache.insert(
+                "p".into(),
+                "id".into(),
+                vec![stream(160_000, Some(1_800_000_000)), stream(64_000, expiry)],
+                NOW,
+                GrantToken::new(),
+            );
+            let cutoff = NOW + ttl - 60_000;
+            assert_eq!(
+                cache.get_valid("p", "id", cutoff - 1).unwrap().bitrate,
+                Some(64_000)
+            );
+            assert!(!cache.contains_valid("p", "id", cutoff));
+        }
+    }
+
+    #[test]
+    fn short_lived_stream_wins_for_immediate_use_only() {
+        let streams = vec![stream(64_000, None), stream(160_000, Some(1_800_000_001))];
+        assert_eq!(
+            pick_best_stream(streams.clone(), NOW).unwrap().bitrate,
+            Some(160_000)
+        );
+        let cache = StreamUrlCache::new();
+        cache.insert("p".into(), "id".into(), streams, NOW, GrantToken::new());
+        assert!(!cache.contains_valid("p", "id", NOW));
     }
 }
