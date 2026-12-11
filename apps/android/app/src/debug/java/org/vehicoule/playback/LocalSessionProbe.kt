@@ -1,5 +1,6 @@
 package org.vehicoule.playback
 
+import androidx.media3.session.MediaController
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,6 +22,7 @@ internal const val PROBE_POSITION_MS = 4_000L
 /** Called only after Media3 accepts the controller, on an isolated debug installation. */
 internal suspend fun runLocalSessionProbe(
     app: VehicouleApplication,
+    controller: MediaController,
     restore: Boolean,
     releaseService: suspend () -> Unit,
 ) = withContext(Dispatchers.IO) {
@@ -45,9 +47,14 @@ internal suspend fun runLocalSessionProbe(
             val playing = ui.player.first { it.state == TransportState.Playing }
             val load = checkNotNull(playing.loadId)
             if (restore) {
-                ui.playhead.first { it.loadId == load && it.positionMs >= PROBE_POSITION_MS }
+                // Media3 reports its confirmed position before publishing Playing.
+                val sample = host.playheadSnapshot()
+                check(sample.loadId == load && sample.isPlaying)
+                check(sample.positionMs.toLong() in PROBE_POSITION_MS..(PROBE_POSITION_MS + 750)) {
+                    "Unexpected start position: ${sample.positionMs}"
+                }
             }
-            ui.dispatch(PlayerIntent.TogglePlayback)
+            withContext(Dispatchers.Main) { controller.pause() }
             ui.player.first { it.state == TransportState.Paused && it.loadId == load }
             if (restore) {
                 ui.dispatch(PlayerIntent.Seek(load, 6_000))
