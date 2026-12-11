@@ -16,6 +16,8 @@ use crate::model::{
 };
 use crate::playback::{PlaybackState, PlayheadSnapshot};
 
+const LIKED_PREVIEW_LIMIT: usize = 100;
+
 /// A catalog home shelf attributed to its originating catalog plugin so item provider IDs
 /// remain unambiguous when multiple catalog plugins are active.
 #[derive(Debug, Clone)]
@@ -365,6 +367,33 @@ impl SnapshotHub {
         Ok(published.expect("send_modify ran"))
     }
 
+    /// Commit the like and its preview together. Keep the active Library universe
+    /// and invalidate any older refresh that may have read the previous value.
+    pub fn set_liked(
+        &self,
+        store: &LibraryStore,
+        id: &MediaId,
+        liked: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let mut version = self.inner.library_request.lock().unwrap();
+        let universe = self.inner.library_tx.borrow().universe;
+        let items = store.set_liked_and_list(id, liked, now_ms, universe, LIKED_PREVIEW_LIMIT)?;
+        *version += 1;
+        self.inner.library_tx.send_modify(|library| {
+            library.liked_items = items;
+            library.version = *version;
+            for (_, item) in &mut library.recent_history {
+                if item.id == *id {
+                    item.liked = liked;
+                    item.liked_at_ms = liked.then_some(now_ms);
+                    item.updated_at_ms = now_ms;
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Rebuilds and publishes [`LibrarySnapshot`] from SQLite off the async worker thread.
     pub async fn refresh_library(
         &self,
@@ -375,7 +404,7 @@ impl SnapshotHub {
         let store = store.clone();
         let (liked_items, collections, recent_history, downloads) =
             tokio::task::spawn_blocking(move || {
-                let liked = store.list_liked(universe, 100)?;
+                let liked = store.list_liked(universe, LIKED_PREVIEW_LIMIT)?;
                 let cols = store.list_collections(universe, None)?;
                 let hist = store.recent_history(universe, 50)?;
                 let dls = store.list_downloads_for_universe(universe, None)?;
