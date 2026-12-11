@@ -1,6 +1,7 @@
 package org.vehicoule.playback
 
 import android.content.ComponentName
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -36,6 +37,9 @@ class PlaybackProbeActivity : ComponentActivity() {
             lifecycleScope.launch {
                 try {
                     runProbe(future.get())
+                } catch (error: TimeoutCancellationException) {
+                    Log.e(TAG, "PROBE_FAILED timeout", error)
+                    finish()
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
@@ -53,6 +57,20 @@ class PlaybackProbeActivity : ComponentActivity() {
 
     private suspend fun runProbe(controller: MediaController) {
         val mode = requireNotNull(intent.getStringExtra("mode"))
+        if (mode == "checkpoint" || mode == "restore") {
+            runLocalSessionProbe(application as VehicouleApplication, mode == "restore") {
+                // Wait for the session to reflect the final pause and seek before unbinding.
+                awaitPlayback(controller, condition = {
+                    !controller.playWhenReady && controller.currentPosition == PROBE_POSITION_MS
+                }, action = {})
+                connection?.let { MediaController.releaseFuture(it) }
+                connection = null
+                stopService(Intent(this, VehicoulePlaybackService::class.java))
+            }
+            Log.i(TAG, "${mode.uppercase()}_OK")
+            finish()
+            return
+        }
         require(mode == "stream" || mode == "offline")
         val dir = File(filesDir, "playback-probe")
         val host = withContext(Dispatchers.IO) { (application as VehicouleApplication).host }
@@ -130,7 +148,7 @@ class PlaybackProbeActivity : ComponentActivity() {
         controller.addListener(listener)
         try {
             action()
-            withTimeout(60_000L) { changed.await() }
+            if (!condition()) withTimeout(60_000L) { changed.await() }
         } finally {
             controller.removeListener(listener)
         }

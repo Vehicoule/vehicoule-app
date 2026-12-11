@@ -13,6 +13,7 @@ import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
+import java.util.concurrent.CancellationException
 import org.vehicoule.VehicouleApplication
 import org.vehicoule.ffi.VehicouleHostInterface
 
@@ -24,6 +25,7 @@ class VehicoulePlaybackService : MediaSessionService() {
     private lateinit var player: ExoPlayer
     private var bridge: Media3PlayerBridge? = null
     private var session: MediaSession? = null
+    @Volatile private var destroyed = false
 
     override fun onCreate() {
         super.onCreate()
@@ -55,6 +57,7 @@ class VehicoulePlaybackService : MediaSessionService() {
         session.takeIf { canControl(controllerInfo) }
 
     override fun onDestroy() {
+        destroyed = true
         val currentSession = session
         session = null
         currentSession?.release()
@@ -94,7 +97,14 @@ class VehicoulePlaybackService : MediaSessionService() {
         }
 
         private fun command(action: VehicouleHostInterface.() -> Unit): ListenableFuture<*> =
-            app.playbackExecutor.submit { ready.get().action() }
+            Futures.transform(
+                Futures.nonCancellationPropagating(ready),
+                { host ->
+                    if (destroyed) throw CancellationException("Playback service closed")
+                    host.action()
+                },
+                app.playbackExecutor,
+            )
     }
 
     private inner class SessionCallback : MediaSession.Callback {

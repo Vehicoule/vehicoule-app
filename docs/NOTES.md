@@ -16,6 +16,21 @@ Library includes the first 100 likes. Use `list_liked_page(universe, offset, lim
 
 A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands use a dedicated FIFO dispatcher outside Tokio, while snapshot notifications use a separate off-Tokio dispatcher backed by a bounded per-scope coalescing mailbox with generation fencing. Ordering is local to each dispatcher, and callback panics are isolated so neither dispatcher thread exits. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
 
+## Android session checks
+
+The Media3 service owns the player and bridge. It accepts a controller only after the bridge is attached. Commands wait asynchronously on that same readiness signal. The application owns the Rust host and its command executor. On service destruction, stop accepting commands, capture the final playhead, then suspend on the executor before a replacement service opens.
+
+On an isolated debug installation with an empty queue, the [local session probe](../apps/android/app/src/debug/java/org/vehicoule/playback/LocalSessionProbe.kt) creates a silent local WAV. It uses the shared playback adapter as the only snapshot observer until the service releases the transport. Run the following commands separately, waiting for `CHECKPOINT_OK` or `RESTORE_OK` in `adb logcat -s VehicouleProbe` after each launch. The first restore exercises service recreation. The second exercises a new process.
+
+```sh
+adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode checkpoint
+adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode restore
+adb shell am force-stop org.vehicoule
+adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode restore
+```
+
+The probe leaves the paused queue and file in place for repeated restores. It needs no network or plugin.
+
 ## Activation, persistence and cancellation
 
 - Within a UniFFI host, only saved media can enter the queue. Hold the queue admission lock from validation through command submission, or from the deletion check through database removal. The actor rejects deletion while any occurrence remains and forwards the response to the playback writer otherwise. This orders deletion after pending progress, history and session writes without waiting for file cleanup on the actor.
