@@ -36,7 +36,7 @@ pub struct DownloadParams {
 
 struct ActiveDownload {
     media_id: MediaId,
-    cancel: CallCancel,
+    cancel: Option<CallCancel>,
     final_path: PathBuf,
 }
 
@@ -49,6 +49,27 @@ struct DownloadExecution {
     grant: GrantToken,
     cancel: CallCancel,
     active_guard: Arc<ActiveDownloadGuard>,
+    finished: bool,
+}
+
+impl DownloadExecution {
+    fn ensure_active(&self) -> Result<(), CoreError> {
+        if self.grant.is_revoked() {
+            return Err(CoreError::Revoked);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(CoreError::DownloadCancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DownloadExecution {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cancel.cancel();
+        }
+    }
 }
 
 impl Drop for ActiveDownloadGuard {
@@ -66,7 +87,7 @@ fn reserve_active(
     download_id: &str,
     media_id: &MediaId,
     final_path: &Path,
-    cancel: CallCancel,
+    cancel: Option<CallCancel>,
 ) -> Option<ActiveDownloadGuard> {
     let mut map = active
         .lock()
@@ -86,32 +107,6 @@ fn reserve_active(
         active: Arc::clone(active),
         download_id: download_id.to_string(),
     })
-}
-
-struct CancelOnDrop {
-    cancel: CallCancel,
-    armed: bool,
-}
-
-impl CancelOnDrop {
-    fn new(cancel: CallCancel) -> Self {
-        Self {
-            cancel,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.cancel.cancel();
-        }
-    }
 }
 
 enum StartCheck {
@@ -203,12 +198,30 @@ impl DownloadManager {
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = active.get(download_id) {
-            entry.cancel.cancel();
+        if let Some(cancel) = active
+            .get(download_id)
+            .and_then(|entry| entry.cancel.as_ref())
+        {
+            cancel.cancel();
             true
         } else {
             false
         }
+    }
+
+    /// Cancel all transfers for this media, including saved tracks still resolving a URL.
+    pub fn cancel_downloads_for_media(&self, media_id: &MediaId) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = false;
+        for entry in active.values() {
+            if &entry.media_id == media_id
+                && let Some(cancel) = &entry.cancel
+            {
+                cancel.cancel();
+                found = true;
+            }
+        }
+        found
     }
 
     /// Delete library state and its downloaded files while excluding new downloads for this item.
@@ -294,19 +307,35 @@ impl DownloadManager {
                 Some((reference, access))
             })
             .ok_or(CoreError::NoActiveProvider)?;
-        let streams = gateway
-            .resolve(
+        let mut digest = Sha256::new();
+        for field in [
+            &media_id.0,
+            &reference.plugin_id,
+            &reference.provider_item_id,
+        ] {
+            digest.update((field.len() as u64).to_le_bytes());
+            digest.update(field.as_bytes());
+        }
+        let download_id = hex::encode(digest.finalize());
+        let file_name = format!("{download_id}.audio");
+        let execution = self.reserve_download(&download_id, &media_id, &file_name, grant)?;
+        let cancel = &execution.cancel;
+        let streams = tokio::select! {
+            biased;
+            _ = execution.grant.revoked() => return Err(CoreError::Revoked),
+            _ = cancel.cancelled() => return Err(CoreError::DownloadCancelled),
+            result = gateway.resolve(
                 &reference.plugin_id,
                 ResolveInput {
                     provider_id: reference.provider_item_id.clone(),
                     preferred_client: None,
                 },
-                CallCancel::new(),
-            )
-            .await?;
-        if grant.is_revoked() {
-            return Err(CoreError::Revoked);
-        }
+                cancel.clone(),
+            ) => result,
+        };
+        // A provider can finish in the same poll as a cancellation or revocation.
+        execution.ensure_active()?;
+        let streams = streams?;
         let stream = streams
             .streams
             .into_iter()
@@ -319,19 +348,9 @@ impl DownloadManager {
             .ok_or_else(|| {
                 CoreError::Playback("provider returned no downloadable audio stream".into())
             })?;
-        let mut digest = Sha256::new();
-        for field in [
-            &media_id.0,
-            &reference.plugin_id,
-            &reference.provider_item_id,
-        ] {
-            digest.update((field.len() as u64).to_le_bytes());
-            digest.update(field.as_bytes());
-        }
-        let download_id = hex::encode(digest.finalize());
-        self.download_stream(
+        self.download_reserved(
             DownloadParams {
-                file_name: format!("{download_id}.audio"),
+                file_name,
                 download_id,
                 media_id,
                 plugin_id: reference.plugin_id,
@@ -340,7 +359,7 @@ impl DownloadManager {
                 expected_identity: None,
             },
             &egress,
-            grant,
+            execution,
         )
         .await
     }
@@ -353,36 +372,52 @@ impl DownloadManager {
         egress: &EgressClient,
         grant: GrantToken,
     ) -> Result<DownloadRecord, CoreError> {
-        if params.download_id.trim().is_empty() {
+        let execution = self.reserve_download(
+            &params.download_id,
+            &params.media_id,
+            &params.file_name,
+            grant,
+        )?;
+        self.download_reserved(params, egress, execution).await
+    }
+
+    fn reserve_download(
+        &self,
+        id: &str,
+        media_id: &MediaId,
+        file_name: &str,
+        grant: GrantToken,
+    ) -> Result<DownloadExecution, CoreError> {
+        if id.trim().is_empty() {
             return Err(CoreError::InvalidInput(
                 "download_id must not be empty".into(),
             ));
         }
-
-        let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
-        let canonical_final_path =
-            self.canonical_final_path_for(&params.download_id, &params.file_name);
-
         let cancel = CallCancel::new();
-        let Some(active_guard) = reserve_active(
+        let guard = reserve_active(
             &self.active,
-            &params.download_id,
-            &params.media_id,
-            &canonical_final_path,
-            cancel.clone(),
-        ) else {
-            return Err(CoreError::InvalidInput(format!(
-                "download already active: {}",
-                params.download_id
-            )));
-        };
-        let execution = DownloadExecution {
+            id,
+            media_id,
+            &self.canonical_final_path_for(id, file_name),
+            Some(cancel.clone()),
+        )
+        .ok_or_else(|| CoreError::InvalidInput(format!("download already active: {id}")))?;
+        Ok(DownloadExecution {
             grant,
             cancel,
-            active_guard: Arc::new(active_guard),
-        };
-        let mut cancel_on_drop = CancelOnDrop::new(execution.cancel.clone());
+            active_guard: Arc::new(guard),
+            finished: false,
+        })
+    }
 
+    async fn download_reserved(
+        &self,
+        params: DownloadParams,
+        egress: &EgressClient,
+        mut execution: DownloadExecution,
+    ) -> Result<DownloadRecord, CoreError> {
+        execution.ensure_active()?;
+        let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
         let store = self.store.clone();
         let downloads_dir = self.downloads_dir.clone();
         let canonical_downloads_dir = self.canonical_downloads_dir.clone();
@@ -433,9 +468,10 @@ impl DownloadManager {
         .await
         .map_err(|e| CoreError::Storage(format!("download preflight task failed: {e}")))??;
 
+        execution.ensure_active()?;
         let prior_record = match start_check {
             StartCheck::AlreadyCompleted(record) => {
-                cancel_on_drop.disarm();
+                execution.finished = true;
                 return Ok(record);
             }
             StartCheck::Ready(prior) => prior,
@@ -451,7 +487,7 @@ impl DownloadManager {
             )
             .await;
         if result.is_ok() {
-            cancel_on_drop.disarm();
+            execution.finished = true;
         }
         result
     }
@@ -466,6 +502,7 @@ impl DownloadManager {
             grant,
             cancel,
             active_guard,
+            ..
         }: &DownloadExecution,
     ) -> Result<DownloadRecord, CoreError> {
         let stat_part = part_path.to_path_buf();
@@ -1024,13 +1061,8 @@ fn try_recover_record_blocking(
     let _recovery_guard = if Some(record.id.as_str()) == owned_download_id {
         None
     } else {
-        let Some(guard) = reserve_active(
-            active,
-            &record.id,
-            &record.media_id,
-            &final_path,
-            CallCancel::new(),
-        ) else {
+        let Some(guard) = reserve_active(active, &record.id, &record.media_id, &final_path, None)
+        else {
             return Ok(None);
         };
         Some(guard)
@@ -2587,7 +2619,7 @@ mod tests {
                 "dl-race",
                 &media_id,
                 &canonical_final,
-                CallCancel::new(),
+                Some(CallCancel::new()),
             )
             .expect("reserve active slot");
             assert_eq!(mgr.recover_interrupted_finalizations().unwrap(), 0);
@@ -2750,7 +2782,7 @@ mod tests {
             "dl-live",
             &media_active,
             &canonical_final,
-            CallCancel::new(),
+            Some(CallCancel::new()),
         )
         .expect("reserve canonical final path");
 
@@ -2846,7 +2878,10 @@ mod tests {
         })
         .await
         .expect("writer must write a chunk before the response closes");
-        let cancel_handle = mgr.active.lock().unwrap()["dl-drop-cancel"].cancel.clone();
+        let cancel_handle = mgr.active.lock().unwrap()["dl-drop-cancel"]
+            .cancel
+            .clone()
+            .unwrap();
 
         handle.abort();
         let join_error = tokio::time::timeout(timeout, handle)
@@ -2857,7 +2892,7 @@ mod tests {
 
         assert!(
             cancel_handle.is_cancelled(),
-            "dropping download_stream must trigger CancelOnDrop immediately"
+            "dropping download_stream must signal cancellation immediately"
         );
         tokio::time::timeout(timeout, async {
             while mgr.active.lock().unwrap().contains_key("dl-drop-cancel") {

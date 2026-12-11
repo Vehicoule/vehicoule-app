@@ -825,6 +825,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_downloads_for_media(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_search(
@@ -1033,6 +1035,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_snapshot_observer(`ptr`: Long,`observer`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_downloads_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_home_refresh(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1320,6 +1324,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download() and 0xFFFF) != 43416) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_downloads_for_media() and 0xFFFF) != 12147) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh() and 0xFFFF) != 39925) {
@@ -2449,6 +2456,11 @@ public interface VehicouleHostInterface {
     
     fun `cancelDownload`(`downloadId`: kotlin.String): kotlin.Boolean
     
+    /**
+     * Cancel active downloads for a media item, even before a download ID is returned.
+     */
+    fun `cancelDownloadsForMedia`(`mediaId`: kotlin.String): kotlin.Boolean
+    
     fun `cancelHomeRefresh`()
     
     fun `cancelSearch`()
@@ -2824,6 +2836,23 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`downloadId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Cancel active downloads for a media item, even before a download ID is returned.
+     */override fun `cancelDownloadsForMedia`(`mediaId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_downloads_for_media(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),_status)
 }
     }
     )

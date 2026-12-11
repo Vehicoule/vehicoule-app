@@ -1204,6 +1204,12 @@ impl VehicouleHost {
     pub fn cancel_download(&self, download_id: String) -> bool {
         self.downloads.cancel(&download_id)
     }
+
+    /// Cancel active downloads for a media item, even before a download ID is returned.
+    pub fn cancel_downloads_for_media(&self, media_id: String) -> bool {
+        self.downloads
+            .cancel_downloads_for_media(&MediaId(media_id))
+    }
 }
 
 fn checked_index(idx: u64) -> Result<usize, FfiError> {
