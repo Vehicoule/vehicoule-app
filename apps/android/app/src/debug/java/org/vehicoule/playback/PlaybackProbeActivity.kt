@@ -1,7 +1,6 @@
 package org.vehicoule.playback
 
 import android.content.ComponentName
-import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
@@ -71,7 +70,8 @@ class PlaybackProbeActivity : ComponentActivity() {
                     !controller.playWhenReady && controller.currentPosition == PROBE_POSITION_MS
                 }, action = {})
                 releaseController()
-                stopService(Intent(this, VehicoulePlaybackService::class.java))
+                // Let the test driver stop the service after Media3 has unbound.
+                Log.i(TAG, "LOCAL_PAUSED")
             }
             Log.i(TAG, "${mode.uppercase()}_OK")
             finish()

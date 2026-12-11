@@ -29,7 +29,7 @@ internal suspend fun runLocalSessionProbe(
     val host = app.host
     val executor = app.playbackExecutor.asCoroutineDispatcher()
     FfiPlaybackUi(host, { null }, commandDispatcher = executor).use { ui ->
-        withTimeout(20_000) {
+        withTimeout(60_000) {
             if (restore) {
                 val player = ui.player.value
                 check(player.track?.id == ID && player.loadId == null)

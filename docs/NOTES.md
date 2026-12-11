@@ -20,18 +20,9 @@ A Tokio watch channel must retain its latest value even with zero receivers. Use
 
 The Media3 service owns the player and bridge. It accepts a controller only after the bridge is attached. Commands wait asynchronously on that same readiness signal. The application owns the Rust host and its command executor. On service destruction, stop accepting commands, capture the final playhead, then suspend on the executor before a replacement service opens.
 
-On an isolated debug installation with an empty queue, the [local session probe](../apps/android/app/src/debug/java/org/vehicoule/playback/LocalSessionProbe.kt) creates a silent local WAV. It uses the shared playback adapter as the only snapshot observer until the service releases the transport. Run the following commands separately, waiting for `CHECKPOINT_OK` or `RESTORE_OK` in `adb logcat -s VehicouleProbe` after each launch. The first restore exercises service recreation. The second exercises a new process.
+Run [`apps/android/check-session.sh`](../apps/android/check-session.sh) from the development shell on a disposable Android installation with the debug APK installed and an empty library. Select the device with `ANDROID_SERIAL`. The [local session probe](../apps/android/app/src/debug/java/org/vehicoule/playback/LocalSessionProbe.kt) creates a silent local WAV and uses the shared playback adapter as the only snapshot observer. After each confirmed pause and seek, the script stops the service and waits for suspension. It verifies restoration first in the same process, then after a force-stop. It leaves the paused queue and file in place, and needs no network or plugin.
 
-```sh
-adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode checkpoint
-adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode restore
-adb shell am force-stop org.vehicoule
-adb shell am start -n org.vehicoule/.playback.PlaybackProbeActivity --es mode restore
-```
-
-The probe leaves the paused queue and file in place for repeated restores. It needs no network or plugin.
-
-## Activation, persistence and cancellation
+## Activation, persistence and cancellation## Activation, persistence and cancellation
 
 - Within a UniFFI host, only saved media can enter the queue. Hold the queue admission lock from validation through command submission, or from the deletion check through database removal. The actor rejects deletion while any occurrence remains and forwards the response to the playback writer otherwise. This orders deletion after pending progress, history and session writes without waiting for file cleanup on the actor.
 - Obtain the egress client and grant together via `egress_and_grant_for`. Replacing or deactivating a plugin must invalidate its stream tokens, resolved URLs, artwork work and subscriptions. Keep loopback test support behind `cfg(any(test, all(feature = "test-support", debug_assertions)))`. Cargo can unify features across the workspace.
