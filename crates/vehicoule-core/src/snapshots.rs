@@ -11,8 +11,8 @@ use vehicoule_egress::{CallCancel, EgressError};
 use crate::db::LibraryStore;
 use crate::error::CoreError;
 use crate::model::{
-    AccentSeed, Collection, DownloadRecord, MediaId, MediaItem, MediaKind, PlayHistoryEntry,
-    PlaybackProgress, RepeatMode, Universe,
+    AccentSeed, Collection, DownloadRecord, MediaId, MediaItem, PlayHistoryEntry, PlaybackProgress,
+    RepeatMode, Universe,
 };
 use crate::playback::{PlaybackState, PlayheadSnapshot};
 
@@ -448,14 +448,9 @@ async fn load_local_home_sections(
     CoreError,
 > {
     let store = store.clone();
-    let primary_kind = match universe {
-        Universe::Music => MediaKind::Track,
-        Universe::Video => MediaKind::Movie,
-        Universe::Books => MediaKind::Book,
-    };
     let (resume_items, random_pick, recent_history) = tokio::task::spawn_blocking(move || {
         let resume = store.recent_progress(universe, 12)?;
-        let pick = store.random_pick(universe, primary_kind)?;
+        let pick = store.random_pick(universe)?;
         let hist = store.recent_history(universe, 12)?;
         Ok::<_, CoreError>((resume, pick, hist))
     })

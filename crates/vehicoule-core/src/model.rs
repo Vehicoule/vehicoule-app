@@ -53,6 +53,14 @@ pub enum MediaKind {
 }
 
 impl MediaKind {
+    pub fn universe(self) -> Universe {
+        match self {
+            Self::Track | Self::Album | Self::Artist | Self::Playlist => Universe::Music,
+            Self::Movie | Self::Episode | Self::Series => Universe::Video,
+            Self::Book | Self::Chapter | Self::Comic | Self::Article => Universe::Books,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Track => "track",
