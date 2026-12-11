@@ -1060,22 +1060,23 @@ impl LibraryStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
     }
 
-    /// Returns a random library pick (*Ta pioche*) for a universe.
-    pub fn random_pick(
-        &self,
-        universe: Universe,
-        kind: MediaKind,
-    ) -> Result<Option<MediaItem>, CoreError> {
+    /// Pick one playable or readable item. Albums, artists, playlists and series
+    /// are navigation destinations, not individual picks.
+    pub fn random_pick(&self, universe: Universe) -> Result<Option<MediaItem>, CoreError> {
         let conn = self.lock();
         conn.query_row(
             "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
                     track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
                     explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
              FROM media_items
-             WHERE universe = ?1 AND kind = ?2
+             WHERE universe = ?1 AND (
+                 (universe = 'music' AND kind = 'track') OR
+                 (universe = 'video' AND kind IN ('movie', 'episode')) OR
+                 (universe = 'books' AND kind IN ('book', 'chapter', 'comic', 'article'))
+             )
              ORDER BY RANDOM()
              LIMIT 1",
-            params![universe.as_str(), kind.as_str()],
+            params![universe.as_str()],
             row_to_media_item,
         )
         .optional()
@@ -1440,7 +1441,10 @@ impl LibraryStore {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         for item in &doc.media_items {
-            upsert_media_item_conn(&tx, item)?;
+            upsert_media_item_conn(&tx, item).map_err(|error| match error {
+                CoreError::InvalidInput(reason) => CoreError::BackupFormat(reason),
+                other => other,
+            })?;
         }
         for pref in &doc.provider_refs {
             if let Some(existing) =
@@ -1635,10 +1639,15 @@ fn list_liked_conn(
 }
 
 fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), CoreError> {
+    if item.universe != item.kind.universe() {
+        return Err(CoreError::InvalidInput(
+            "media kind does not belong to this universe".into(),
+        ));
+    }
     let artists_json = serde_json::to_string(&item.artists)
         .map_err(|e| CoreError::Storage(format!("serialize artists failed: {e}")))?;
     let artist_text = item.artists.join(" ");
-    conn.execute(
+    let changed = conn.execute(
         "INSERT INTO media_items (
             id, universe, kind, title, subtitle, artists_json, artist_text, album, album_id,
             track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
@@ -1647,8 +1656,6 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
             ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
          )
          ON CONFLICT(id) DO UPDATE SET
-            universe = excluded.universe,
-            kind = excluded.kind,
             title = excluded.title,
             subtitle = COALESCE(excluded.subtitle, media_items.subtitle),
             artists_json = excluded.artists_json,
@@ -1664,7 +1671,8 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
             explicit = excluded.explicit,
             liked = CASE WHEN excluded.liked = 1 THEN 1 ELSE media_items.liked END,
             liked_at_ms = COALESCE(excluded.liked_at_ms, media_items.liked_at_ms),
-            updated_at_ms = excluded.updated_at_ms",
+            updated_at_ms = excluded.updated_at_ms
+         WHERE media_items.universe = excluded.universe AND media_items.kind = excluded.kind",
         params![
             item.id.as_str(),
             item.universe.as_str(),
@@ -1688,6 +1696,11 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
             item.updated_at_ms,
         ],
     )?;
+    if changed == 0 {
+        return Err(CoreError::InvalidInput(
+            "media ID already belongs to a different kind".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -1847,12 +1860,24 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
 fn row_to_media_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
     let universe_raw: String = r.get(1)?;
     let kind_raw: String = r.get(2)?;
+    let invalid_text = |index, reason: &'static str| {
+        rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, reason.into())
+    };
+    let universe =
+        Universe::parse(&universe_raw).ok_or_else(|| invalid_text(1, "unknown media universe"))?;
+    let kind = MediaKind::parse(&kind_raw).ok_or_else(|| invalid_text(2, "unknown media kind"))?;
+    if kind.universe() != universe {
+        return Err(invalid_text(
+            2,
+            "media kind does not belong to this universe",
+        ));
+    }
     let artists_json: String = r.get(5)?;
     let artists: Vec<String> = serde_json::from_str(&artists_json).unwrap_or_default();
     Ok(MediaItem {
         id: MediaId(r.get(0)?),
-        universe: Universe::parse(&universe_raw).unwrap_or(Universe::Music),
-        kind: MediaKind::parse(&kind_raw).unwrap_or(MediaKind::Track),
+        universe,
+        kind,
         title: r.get(3)?,
         subtitle: r.get(4)?,
         artists,
@@ -1946,6 +1971,36 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn legacy_kind_mismatch_cannot_produce_an_unrestorable_backup() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let item = sample_track("Legacy", "Author", Universe::Books, MediaKind::Book);
+        store.upsert_media_item(&item).unwrap();
+        store
+            .lock()
+            .execute("UPDATE media_items SET kind = 'track'", [])
+            .unwrap();
+        assert!(matches!(
+            store.search_fts("Legacy", Some(Universe::Books), 1),
+            Err(CoreError::Storage(_))
+        ));
+        assert!(matches!(
+            store.export_backup_json(10),
+            Err(CoreError::Storage(_))
+        ));
+
+        // The rejected export leaves the row intact for repair.
+        store
+            .lock()
+            .execute("UPDATE media_items SET kind = 'book'", [])
+            .unwrap();
+        let restored = LibraryStore::open_in_memory().unwrap();
+        restored
+            .import_backup_json(&store.export_backup_json(20).unwrap())
+            .unwrap();
+        assert_eq!(restored.get_media_item(&item.id).unwrap(), Some(item));
     }
 
     #[test]

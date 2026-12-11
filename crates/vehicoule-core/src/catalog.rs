@@ -183,14 +183,17 @@ impl CatalogService {
         let now_ms = now_epoch_ms();
 
         let mut failed_providers = Vec::new();
-        let mut raw_hits: Vec<(String, SearchItem)> = Vec::new();
+        let mut raw_hits = Vec::new();
         let mut seen_refs = HashSet::new();
         for (idx, plugin_id) in search_providers.iter().enumerate() {
             match search_results[idx].take() {
                 Some(Ok(items)) => {
                     for item in items {
-                        if seen_refs.insert((plugin_id.clone(), item.provider_id.clone())) {
-                            raw_hits.push((plugin_id.clone(), item));
+                        if let Some(kind) = MediaKind::parse(&item.kind)
+                            && kind.universe() == universe
+                            && seen_refs.insert((plugin_id.clone(), item.provider_id.clone()))
+                        {
+                            raw_hits.push((plugin_id.clone(), kind, item));
                         }
                     }
                 }
@@ -202,14 +205,14 @@ impl CatalogService {
         let remote_items =
             tokio::task::spawn_blocking(move || -> Result<Vec<RemoteSearchHit>, CoreError> {
                 let mut hits = Vec::with_capacity(raw_hits.len());
-                for (plugin_id, item) in raw_hits {
+                for (plugin_id, kind, item) in raw_hits {
                     if store_for_dedup
                         .find_by_provider_ref(&plugin_id, RefRole::Catalog, &item.provider_id)?
                         .is_some_and(|existing| local_ids.contains(&existing.id))
                     {
                         continue;
                     }
-                    let media_item = search_media_item(&plugin_id, universe, &item, now_ms);
+                    let media_item = search_media_item(&plugin_id, kind, &item, now_ms);
                     hits.push(RemoteSearchHit {
                         plugin_id,
                         provider_id: item.provider_id,
@@ -686,7 +689,9 @@ impl CatalogService {
         if let Some(id) = plugin_id {
             return active
                 .into_iter()
-                .find(|p| p.id == id && p.has_capability("catalog"))
+                .find(|p| {
+                    p.id == id && p.supports_universe(universe) && p.has_capability("catalog")
+                })
                 .ok_or(CoreError::NoActiveProvider);
         }
         active
@@ -698,11 +703,10 @@ impl CatalogService {
 
 fn search_media_item(
     plugin_id: &str,
-    universe: Universe,
+    kind: MediaKind,
     search_item: &SearchItem,
     now_ms: i64,
 ) -> MediaItem {
-    let kind = MediaKind::parse(&search_item.kind).unwrap_or(MediaKind::Track);
     let explicit = search_item
         .edition_hints
         .as_ref()
@@ -711,7 +715,7 @@ fn search_media_item(
 
     MediaItem {
         id: MediaId::new(),
-        universe,
+        universe: kind.universe(),
         kind,
         title: search_item.title.clone(),
         subtitle: None,
@@ -801,10 +805,17 @@ mod tests {
                     artwork_url: None,
                     edition_hints: None,
                 };
-                // Return a duplicate item inside the same response to verify deduplication.
+                // A malformed hit must not shadow a later valid hit with the same ID.
+                let mut unknown = item.clone();
+                unknown.kind = "unsupported".into();
+                let mut video = item.clone();
+                video.kind = "episode".into();
+                video.provider_id.push_str("-episode");
+                let mut book = item.clone();
+                book.kind = "manga".into();
                 Ok(SearchOutput {
                     query: input.query,
-                    items: vec![item.clone(), item],
+                    items: vec![unknown, video, item.clone(), item, book],
                 })
             })
         }
@@ -1009,6 +1020,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn media_identity_survives_provider_collisions_across_universes() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let catalog = CatalogService::new(
+            store.clone(),
+            Arc::new(StubGateway::with_providers(vec![ProviderDescriptor {
+                id: "multi".into(),
+                name: "Multi".into(),
+                version: "1".into(),
+                universes: vec![Universe::Music, Universe::Books, Universe::Video],
+                capabilities: vec!["search".into(), "resolve-stream".into()],
+            }])),
+        );
+        for (universe, kind) in [
+            (Universe::Books, MediaKind::Comic),
+            (Universe::Video, MediaKind::Episode),
+            (Universe::Music, MediaKind::Track),
+        ] {
+            let hits = catalog
+                .search_unified("Bohemian", universe, 10, false, CallCancel::new())
+                .await
+                .unwrap()
+                .remote_items;
+            assert_eq!(hits.len(), 1);
+            let hit = hits.into_iter().next().unwrap();
+            assert_eq!(hit.item.kind, kind);
+            let result = catalog.save_search_hit(hit);
+            if universe == Universe::Music {
+                assert!(matches!(result, Err(CoreError::InvalidInput(_))));
+            } else {
+                let item = result.unwrap();
+                assert_eq!(
+                    store
+                        .refs_for_media(&item.id)
+                        .unwrap()
+                        .iter()
+                        .any(|r| r.role == RefRole::Playback),
+                    universe == Universe::Video
+                );
+            }
+        }
+        let book = store
+            .find_by_provider_ref("multi", RefRole::Catalog, "vid-multi")
+            .unwrap()
+            .unwrap();
+        assert_eq!(book.kind, MediaKind::Comic);
+        assert!(
+            store
+                .search_fts("Bohemian", Some(Universe::Music), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn zero_matching_fast_path_attaches_playback_ref_only_when_capable() {
         let store = LibraryStore::open_in_memory().unwrap();
         let gateway = Arc::new(StubGateway::with_providers(vec![
@@ -1144,6 +1209,18 @@ mod tests {
         }]));
         let catalog = CatalogService::new(store.clone(), gateway);
 
+        assert!(matches!(
+            catalog
+                .catalog_home(
+                    Some("org.vehicoule.ytm"),
+                    Universe::Video,
+                    None,
+                    None,
+                    CallCancel::new()
+                )
+                .await,
+            Err(CoreError::NoActiveProvider)
+        ));
         let (plugin_id, home) = catalog
             .catalog_home(None, Universe::Music, None, None, CallCancel::new())
             .await
@@ -1301,7 +1378,7 @@ mod tests {
                             provider_id: si.provider_id.clone(),
                             item: search_media_item(
                                 "org.vehicoule.ytm",
-                                Universe::Music,
+                                MediaKind::Track,
                                 &si,
                                 1_000 + i as i64,
                             ),
