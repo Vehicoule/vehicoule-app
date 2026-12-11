@@ -166,6 +166,10 @@ pub struct VehicouleHost {
     observer_relay: SnapshotObserverRelay,
     platform_player: Option<Arc<FfiPlaybackBackend>>,
     coordinator: PlaybackCoordinator,
+    // Cover validation through command submission, or the actor check through SQLite deletion.
+    queue_admission: Mutex<()>,
+    #[cfg(test)]
+    deletion_race: std::sync::OnceLock<tests::DeletionRace>,
     playhead_rx: watch::Receiver<PlayheadSnapshot>,
     artwork: ArtworkCache,
     downloads: DownloadManager,
@@ -190,6 +194,27 @@ enum HostPlayer {
 }
 
 impl VehicouleHost {
+    fn admit_queue_items(
+        &self,
+        items: &[MediaItem],
+    ) -> Result<std::sync::MutexGuard<'_, ()>, FfiError> {
+        #[cfg(test)]
+        if let Some(race) = self.deletion_race.get()
+            && matches!(
+                self.queue_admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        {
+            race.blocked.send(()).unwrap();
+        }
+        let guard = self
+            .queue_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.store.require_media_items(items)?;
+        Ok(guard)
+    }
+
     fn build(storage: HostStorage, player: HostPlayer) -> Result<Arc<Self>, FfiError> {
         let HostStorage {
             store,
@@ -255,6 +280,9 @@ impl VehicouleHost {
             observer_relay,
             platform_player,
             coordinator,
+            queue_admission: Mutex::new(()),
+            #[cfg(test)]
+            deletion_race: std::sync::OnceLock::new(),
             playhead_rx,
             artwork,
             downloads,
@@ -552,7 +580,18 @@ impl VehicouleHost {
     }
 
     pub fn delete_media_item(&self, media_id: String) -> Result<bool, FfiError> {
-        Ok(self.downloads.delete_media_item(&MediaId(media_id))?)
+        let id = MediaId(media_id);
+        let _guard = self
+            .queue_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.tokio
+            .block_on(self.coordinator.prepare_media_deletion(id.clone()))?;
+        #[cfg(test)]
+        if let Some(race) = self.deletion_race.get() {
+            race.wait_for_enqueue();
+        }
+        Ok(self.downloads.delete_media_item(&id)?)
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
@@ -991,20 +1030,23 @@ impl VehicouleHost {
     ) -> Result<(), FfiError> {
         let start = checked_index(start_index)?;
         let domain_items: Vec<MediaItem> = items.into_iter().map(Into::into).collect();
+        let _guard = self.admit_queue_items(&domain_items)?;
         self.tokio
             .block_on(self.coordinator.set_queue(domain_items, start))?;
         Ok(())
     }
 
     pub fn playback_enqueue_next(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        self.tokio
-            .block_on(self.coordinator.enqueue_next(item.into()))?;
+        let item = item.into();
+        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+        self.tokio.block_on(self.coordinator.enqueue_next(item))?;
         Ok(())
     }
 
     pub fn playback_enqueue_end(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        self.tokio
-            .block_on(self.coordinator.enqueue_end(item.into()))?;
+        let item = item.into();
+        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+        self.tokio.block_on(self.coordinator.enqueue_end(item))?;
         Ok(())
     }
 
@@ -1290,6 +1332,71 @@ mod tests {
     }
 
     #[test]
+    fn media_identity_survives_import_and_drives_home_picks() {
+        let host = VehicouleHost::new().unwrap();
+        let mut book = sample_ffi_item("comic", "Sillage");
+        book.universe = FfiUniverse::Books;
+        assert!(matches!(
+            host.upsert_media_item(book.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        book.kind = FfiMediaKind::Comic;
+        host.upsert_media_item(book.clone()).unwrap();
+        host.set_liked(book.id.clone(), true, 10).unwrap();
+        let mut series = sample_ffi_item("series", "Collection");
+        series.universe = FfiUniverse::Video;
+        series.kind = FfiMediaKind::Series;
+        host.upsert_media_item(series.clone()).unwrap();
+        assert!(
+            host.refresh_home(FfiUniverse::Video, None)
+                .unwrap()
+                .random_pick
+                .is_none()
+        );
+        let mut episode = series.clone();
+        episode.kind = FfiMediaKind::Episode;
+        assert!(matches!(
+            host.upsert_media_item(episode.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        episode.id = "episode".into();
+        host.upsert_media_item(episode.clone()).unwrap();
+        let backup = host.export_backup_json(20).unwrap();
+        let restored = VehicouleHost::new().unwrap();
+        restored.import_backup_json(backup).unwrap();
+        for item in [episode, book] {
+            let pick = restored
+                .refresh_home(item.universe, None)
+                .unwrap()
+                .random_pick
+                .unwrap();
+            assert_eq!(pick.id, item.id);
+            assert_eq!(pick.kind, item.kind);
+            assert_eq!(pick.liked, item.kind == FfiMediaKind::Comic);
+        }
+        let incoming = VehicouleHost::new().unwrap();
+        incoming
+            .upsert_media_item(sample_ffi_item("aaa", "Rollback"))
+            .unwrap();
+        incoming
+            .upsert_media_item(sample_ffi_item("comic", "Collision"))
+            .unwrap();
+        assert!(matches!(
+            restored.import_backup_json(incoming.export_backup_json(30).unwrap()),
+            Err(FfiError::BackupFormat { .. })
+        ));
+        assert!(restored.get_media_item("aaa".into()).unwrap().is_none());
+        assert_eq!(
+            restored
+                .refresh_library(FfiUniverse::Books)
+                .unwrap()
+                .liked_items[0]
+                .title,
+            "Sillage"
+        );
+    }
+
+    #[test]
     fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
         let host = VehicouleHost::new().unwrap();
         for index in (0..101).rev() {
@@ -1553,8 +1660,22 @@ mod tests {
             is_playing: true,
             updated_at_ms: 1,
         });
+        host.report_playback_state(load_id, FfiPlaybackState::Playing);
+        host.tokio.block_on(async {
+            let mut player = host.snapshots.subscribe_player();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                player
+                    .wait_for(|snapshot| snapshot.state == vehicoule_core::PlaybackState::Playing),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        let deletion = host.delete_media_item(track.id.clone());
         host.detach_player_bridge();
         host.playback_suspend().unwrap();
+        assert!(matches!(deletion, Err(FfiError::InvalidArgument { .. })));
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(host.playhead_snapshot().position_ms, 4_300);
         assert_eq!(host.playhead_snapshot().load_id, 0);
@@ -1571,6 +1692,10 @@ mod tests {
             track.id
         );
         assert_eq!(reopened.playhead_snapshot().position_ms, 4_300);
+        assert!(matches!(
+            reopened.delete_media_item(track.id.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
         let mut player = reopened.snapshots.subscribe_player();
         std::fs::remove_file(&local).unwrap();
         reopened.playback_play().unwrap();
@@ -1669,6 +1794,91 @@ mod tests {
         host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
+    }
+
+    #[derive(Debug)]
+    pub(super) struct DeletionRace {
+        checked: mpsc::Sender<()>,
+        pub(super) blocked: mpsc::Sender<()>,
+        waiting: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl DeletionRace {
+        pub(super) fn wait_for_enqueue(&self) {
+            self.checked.send(()).unwrap();
+            self.waiting
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn enqueue_during_deletion_rechecks_the_library_after_commit() {
+        let host = VehicouleHost::new().unwrap();
+        let track = sample_ffi_item("race", "Race");
+        let id = MediaId(track.id.clone());
+        host.upsert_media_item(track.clone()).unwrap();
+
+        // Pause after the actor's decision, before the row is removed.
+        let (checked, start) = mpsc::channel();
+        let (blocked, waiting) = mpsc::channel();
+        host.deletion_race
+            .set(DeletionRace {
+                checked,
+                blocked,
+                waiting: Mutex::new(waiting),
+            })
+            .unwrap();
+        let (sent, received) = mpsc::channel();
+        let other = host.clone();
+        let enqueue = std::thread::spawn(move || {
+            start.recv_timeout(Duration::from_secs(3)).unwrap();
+            let _ = sent.send(other.playback_enqueue_next(track));
+        });
+        assert!(host.delete_media_item(id.0.clone()).unwrap());
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Err(FfiError::NotFound { .. })
+        ));
+        enqueue.join().unwrap();
+        host.playback_suspend().unwrap();
+        assert!(host.queue_snapshot().entries.is_empty());
+        assert!(host.get_media_item(id.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn deletion_requires_removing_every_entry_and_rejects_stale_queue_inputs() {
+        let host = VehicouleHost::new().unwrap();
+        let track = sample_ffi_item("duplicate", "Duplicate");
+        let other = sample_ffi_item("other", "Other");
+        host.upsert_media_item(track.clone()).unwrap();
+        host.upsert_media_item(other.clone()).unwrap();
+        host.playback_enqueue_end(other.clone()).unwrap();
+        host.playback_enqueue_end(track.clone()).unwrap();
+        host.playback_enqueue_end(track.clone()).unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(
+                host.delete_media_item(track.id.clone()),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+            host.playback_remove_at(1).unwrap();
+        }
+        assert!(host.delete_media_item(track.id.clone()).unwrap());
+        assert!(!host.delete_media_item(track.id.clone()).unwrap());
+        for result in [
+            host.playback_enqueue_next(track.clone()),
+            host.playback_enqueue_end(track.clone()),
+            host.playback_set_queue(vec![other.clone(), track], 0),
+        ] {
+            assert!(matches!(result, Err(FfiError::NotFound { .. })));
+        }
+        host.playback_suspend().unwrap();
+        let queue = host.queue_snapshot();
+        assert_eq!(queue.entries.len(), 1);
+        assert_eq!(queue.entries[0].media_id, other.id);
     }
 
     #[test]
