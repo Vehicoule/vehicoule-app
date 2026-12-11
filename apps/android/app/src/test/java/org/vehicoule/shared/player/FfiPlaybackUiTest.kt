@@ -163,7 +163,9 @@ class FfiPlaybackUiTest {
         }
 
         val decodedPaths = CopyOnWriteArrayList<String>()
+        val refreshDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         val ui = FfiPlaybackUi(
+            ioDispatcher = refreshDispatcher,
             host = fake.host,
             decodeArtwork = { path ->
                 decodedPaths += path
@@ -191,7 +193,9 @@ class FfiPlaybackUiTest {
 
             // Transition back to Paused -> polling stops cleanly.
             val pauseRefresh = CountDownLatch(1)
-            fake.onPlayheadRead = { pauseRefresh.countDown() }
+            fake.onPlayheadRead = {
+                if (ui.player.value.state == TransportState.Paused) pauseRefresh.countDown()
+            }
             fake.playerSnap.set(
                 playerSnapshot(
                     item = mediaItem("track-1", "Aerodynamic", liked = false),
@@ -218,6 +222,7 @@ class FfiPlaybackUiTest {
             assertEquals(listOf("/tmp/cover.jpg"), decodedPaths)
         } finally {
             ui.close()
+            refreshDispatcher.close()
         }
     }
 
