@@ -599,8 +599,29 @@ impl VehicouleHost {
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
-        self.store.set_liked(&MediaId(media_id), liked, now_ms)?;
+        self.snapshots
+            .set_liked(&self.store, &MediaId(media_id), liked, now_ms)?;
         Ok(())
+    }
+
+    /// Fetch up to 100 liked items. Restart at offset zero when Library changes.
+    pub fn list_liked_page(
+        &self,
+        universe: FfiUniverse,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        if !(1..=100).contains(&limit) {
+            return Err(FfiError::InvalidArgument {
+                detail: "liked page size must be between 1 and 100".into(),
+            });
+        }
+        Ok(self
+            .store
+            .list_liked_page(universe.into(), limit as usize, offset)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn set_playback_override(
@@ -1246,6 +1267,12 @@ impl VehicouleHost {
     pub fn cancel_download(&self, download_id: String) -> bool {
         self.downloads.cancel(&download_id)
     }
+
+    /// Cancel active downloads for a media item, even before a download ID is returned.
+    pub fn cancel_downloads_for_media(&self, media_id: String) -> bool {
+        self.downloads
+            .cancel_downloads_for_media(&MediaId(media_id))
+    }
 }
 
 fn checked_index(idx: u64) -> Result<usize, FfiError> {
@@ -1306,6 +1333,95 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
+        let host = VehicouleHost::new().unwrap();
+        for index in (0..101).rev() {
+            let id = format!("track-{index:03}");
+            host.upsert_media_item(sample_ffi_item(&id, &id)).unwrap();
+            host.store.set_liked(&MediaId(id), true, 42).unwrap();
+        }
+        let music = FfiUniverse::Music;
+        let preview = host.refresh_library(music).unwrap().liked_items;
+        assert_eq!(preview.len(), 100);
+        assert_eq!(preview, host.list_liked_page(music, 0, 100).unwrap());
+        let last = host.list_liked_page(music, 100, 100).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].id, "track-100");
+        assert!(host.list_liked_page(music, 101, 100).unwrap().is_empty());
+        for limit in [0, 101] {
+            assert!(matches!(
+                host.list_liked_page(music, 0, limit),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+        host.set_liked("track-000".into(), false, 50).unwrap();
+        let preview = host.library_snapshot().liked_items;
+        assert_eq!(preview.len(), 100);
+        assert_eq!(preview.first().unwrap().id, "track-001");
+        assert_eq!(preview.last().unwrap().id, "track-100");
+        assert!(host.list_liked_page(music, 100, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn likes_refresh_the_active_library_and_survive_reopening() {
+        let root = TempDirGuard::new("vehicoule-ffi-likes");
+        let open = || {
+            VehicouleHost::open(
+                root.path().join("data").to_str().unwrap().into(),
+                root.path().join("cache").to_str().unwrap().into(),
+            )
+            .unwrap()
+        };
+        let host = open();
+        let item = sample_ffi_item("track", "Saved");
+        host.upsert_media_item(item.clone()).unwrap();
+        host.store
+            .record_play_history(&MediaId(item.id.clone()), 1, 200, false)
+            .unwrap();
+        let before = host.refresh_library(FfiUniverse::Music).unwrap();
+        struct LibraryObserver(mpsc::Sender<u64>);
+        impl SnapshotObserver for LibraryObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                if matches!(kind, FfiSnapshotKind::Library) {
+                    let _ = self.0.send(version);
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        host.set_liked(item.id.clone(), true, 10).unwrap();
+        let liked = host.library_snapshot();
+        assert!(liked.version > before.version);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            liked.version
+        );
+        assert!(liked.recent_history[0].item.liked);
+        assert_eq!(liked.liked_items[0].id, item.id);
+        assert!(matches!(
+            host.set_liked("missing".into(), true, 12),
+            Err(FfiError::NotFound { .. })
+        ));
+        assert_eq!(host.library_snapshot().version, liked.version);
+        drop(host);
+        let host = open();
+        assert_eq!(
+            host.refresh_library(FfiUniverse::Music)
+                .unwrap()
+                .liked_items
+                .len(),
+            1
+        );
+        host.set_liked(item.id.clone(), false, 20).unwrap();
+        assert!(host.library_snapshot().liked_items.is_empty());
+        host.refresh_library(FfiUniverse::Books).unwrap();
+        host.set_liked(item.id, true, 30).unwrap();
+        let books = host.library_snapshot();
+        assert_eq!(books.universe, FfiUniverse::Books);
+        assert!(books.liked_items.is_empty());
     }
 
     #[test]
@@ -1389,9 +1505,12 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, "track-omt");
 
+            let preview = host.library_snapshot();
+            assert_eq!(preview.version, 1);
+            assert_eq!(preview.liked_items.len(), 1);
             let lib_snap = host.refresh_library(FfiUniverse::Music).unwrap();
-            assert_eq!(lib_snap.liked_items.len(), 1);
-            assert_eq!(lib_snap.version, 1);
+            assert_eq!(lib_snap.liked_items, preview.liked_items);
+            assert_eq!(lib_snap.version, preview.version + 1);
 
             let home_snap = host.refresh_home(FfiUniverse::Music, None).unwrap();
             assert!(home_snap.random_pick.is_some());
@@ -2571,6 +2690,46 @@ mod tests {
             "play"
         );
         host.detach_player_bridge();
+    }
+
+    #[test]
+    fn host_cancels_an_active_transfer_by_media_id() {
+        use vehicoule_egress::{EgressClient, HostAllowlist};
+
+        let host = VehicouleHost::new().unwrap();
+        let track = sample_ffi_item("cancel-track", "Blocked download");
+        host.upsert_media_item(track.clone()).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        host.tokio.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let params = DownloadParams {
+                download_id: "download-1".into(),
+                media_id: MediaId(track.id.clone()),
+                plugin_id: "org.vehicoule.test".into(),
+                provider_item_id: "provider-1".into(),
+                source_url: format!("http://{}/stall", listener.local_addr().unwrap()),
+                file_name: "stall.opus".into(),
+                expected_identity: None,
+            };
+            let request = host.downloads.download_stream(params, &egress, GrantToken::new());
+            tokio::pin!(request);
+            let timeout = Duration::from_secs(3);
+            let _connection = tokio::select! {
+                result = &mut request => panic!("unexpected early result {result:?}"),
+                accepted = tokio::time::timeout(timeout, listener.accept()) => accepted.unwrap().unwrap(),
+            };
+            assert!(!host.cancel_downloads_for_media("other".into()));
+            assert!(host.cancel_downloads_for_media(track.id.clone()));
+            let result = tokio::time::timeout(timeout, request).await.unwrap();
+            assert!(matches!(result.map_err(FfiError::from), Err(FfiError::Cancelled)));
+        });
+        assert!(!host.cancel_downloads_for_media(track.id));
+        let records = host
+            .list_downloads(None, Some(FfiDownloadStatus::Cancelled))
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "download-1");
     }
 
     #[test]

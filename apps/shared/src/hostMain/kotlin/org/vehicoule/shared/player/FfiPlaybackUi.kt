@@ -106,9 +106,9 @@ class FfiPlaybackUi(
         override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
             if (closed.get()) return
             when (kind) {
-                FfiSnapshotKind.PLAYER -> playerRefreshes.trySend(Unit)
+                FfiSnapshotKind.PLAYER, FfiSnapshotKind.LIBRARY -> playerRefreshes.trySend(Unit)
                 FfiSnapshotKind.QUEUE -> queueRefreshes.trySend(Unit)
-                FfiSnapshotKind.HOME, FfiSnapshotKind.LIBRARY -> Unit
+                FfiSnapshotKind.HOME -> Unit
             }
         }
     }
@@ -222,7 +222,6 @@ class FfiPlaybackUi(
                 }
                 is PlayerIntent.SetLiked -> {
                     host.setLiked(intent.mediaId, intent.liked, nowMs())
-                    refreshLikedForCurrentTrack(intent.mediaId)
                 }
                 is PlayerIntent.SetVolume -> host.playbackSetVolume(intent.volume.coerceIn(0f, 1f))
                 is PlayerIntent.Seek -> handleSeek(intent)
@@ -281,32 +280,13 @@ class FfiPlaybackUi(
 
     private fun refreshPlayer() {
         if (closed.get()) return
-        val updated = synchronized(playerLock) {
-            if (closed.get()) return
-            val snapshot = host.playerSnapshot()
-            val previous = lastPlayerVersion
-            if (previous != null && snapshot.version <= previous) return
-            val liked = resolveAuthoritativeLiked(snapshot.currentItem)
-            lastPlayerVersion = snapshot.version
-            _player.value = snapshot.toUiSnapshot(liked = liked)
-            true
-        }
-        if (updated) {
-            refreshPlayhead()
-            syncPlayheadPolling()
-        }
-    }
-
-    private fun refreshLikedForCurrentTrack(mediaId: String) {
-        if (closed.get()) return
         val versionAdvanced = synchronized(playerLock) {
             if (closed.get()) return
             val snapshot = host.playerSnapshot()
             val previous = lastPlayerVersion
             if (previous != null && snapshot.version < previous) return
-            val currentItem = snapshot.currentItem ?: return
-            if (currentItem.id != mediaId) return
-            val liked = resolveAuthoritativeLiked(currentItem)
+            // A Library notification can change the like without advancing Player.
+            val liked = resolveAuthoritativeLiked(snapshot.currentItem)
             val advanced = previous == null || snapshot.version > previous
             lastPlayerVersion = snapshot.version
             _player.value = snapshot.toUiSnapshot(liked = liked)

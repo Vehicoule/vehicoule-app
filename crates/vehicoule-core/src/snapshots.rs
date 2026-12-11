@@ -16,6 +16,8 @@ use crate::model::{
 };
 use crate::playback::{PlaybackState, PlayheadSnapshot};
 
+const LIKED_PREVIEW_LIMIT: usize = 100;
+
 /// A catalog home shelf attributed to its originating catalog plugin so item provider IDs
 /// remain unambiguous when multiple catalog plugins are active.
 #[derive(Debug, Clone)]
@@ -175,6 +177,7 @@ struct SnapshotHubInner {
     queue_tx: watch::Sender<QueueSnapshot>,
     home_state: Mutex<HomeRefreshState>,
     library_request: Mutex<u64>,
+    library_write: Mutex<()>,
 }
 
 impl SnapshotHub {
@@ -194,6 +197,7 @@ impl SnapshotHub {
                     active_cancel: None,
                 }),
                 library_request: Mutex::new(0),
+                library_write: Mutex::new(()),
             }),
         }
     }
@@ -365,39 +369,70 @@ impl SnapshotHub {
         Ok(published.expect("send_modify ran"))
     }
 
+    /// Serialize the database write and preview publication with full refreshes.
+    /// Only another full refresh can supersede a pending universe change.
+    pub fn set_liked(
+        &self,
+        store: &LibraryStore,
+        id: &MediaId,
+        liked: bool,
+        now_ms: i64,
+    ) -> Result<(), CoreError> {
+        let _write = self.inner.library_write.lock().unwrap();
+        let universe = self.inner.library_tx.borrow().universe;
+        let items = store.set_liked_and_list(id, liked, now_ms, universe, LIKED_PREVIEW_LIMIT)?;
+        self.inner.library_tx.send_modify(|library| {
+            library.liked_items = items;
+            library.version += 1;
+            for (_, item) in &mut library.recent_history {
+                if item.id == *id {
+                    item.liked = liked;
+                    item.liked_at_ms = liked.then_some(now_ms);
+                    item.updated_at_ms = now_ms;
+                }
+            }
+        });
+        Ok(())
+    }
+
     /// Rebuilds and publishes [`LibrarySnapshot`] from SQLite off the async worker thread.
     pub async fn refresh_library(
         &self,
         store: &LibraryStore,
         universe: Universe,
     ) -> Result<LibrarySnapshot, CoreError> {
-        let version = start_request(&self.inner.library_request);
+        let request = LibraryRequest::start(&self.inner.library_request);
+        let id = request.id;
         let store = store.clone();
-        let (liked_items, collections, recent_history, downloads) =
-            tokio::task::spawn_blocking(move || {
-                let liked = store.list_liked(universe, 100)?;
-                let cols = store.list_collections(universe, None)?;
-                let hist = store.recent_history(universe, 50)?;
-                let dls = store.list_downloads_for_universe(universe, None)?;
-                Ok::<_, CoreError>((liked, cols, hist, dls))
-            })
+        let hub = self.clone();
+        tokio::task::spawn_blocking(move || hub.finish_library_refresh(id, &store, universe))
             .await
-            .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))??;
+            .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))?
+    }
 
-        let snap = LibrarySnapshot {
+    fn finish_library_refresh(
+        &self,
+        request: u64,
+        store: &LibraryStore,
+        universe: Universe,
+    ) -> Result<LibrarySnapshot, CoreError> {
+        // Keep SQLite and the write lock on the blocking thread. Requests can
+        // still supersede this one while the queries run.
+        let _write = self.inner.library_write.lock().unwrap();
+        let snapshot = LibrarySnapshot {
             universe,
-            liked_items,
-            collections,
-            recent_history,
-            downloads,
-            version,
+            liked_items: store.list_liked(universe, LIKED_PREVIEW_LIMIT)?,
+            collections: store.list_collections(universe, None)?,
+            recent_history: store.recent_history(universe, 50)?,
+            downloads: store.list_downloads_for_universe(universe, None)?,
+            version: self.inner.library_tx.borrow().version + 1,
         };
-        publish_latest(
-            &self.inner.library_request,
-            &self.inner.library_tx,
-            version,
-            snap,
-        )
+        let latest = self.inner.library_request.lock().unwrap();
+        if *latest != request {
+            return Err(EgressError::Cancelled.into());
+        }
+        self.inner.library_tx.send_replace(snapshot.clone());
+        Ok(snapshot)
     }
 }
 
@@ -430,24 +465,28 @@ async fn load_local_home_sections(
     Ok((resume_items, random_pick, recent_items))
 }
 
-fn start_request(request: &Mutex<u64>) -> u64 {
-    let mut latest = request.lock().unwrap();
-    *latest += 1;
-    *latest
+// The async caller owns the request. Dropping its future detaches the SQLite
+// task, so revoke that task's right to publish under the same lock as publication.
+struct LibraryRequest<'a> {
+    latest: &'a Mutex<u64>,
+    id: u64,
 }
 
-fn publish_latest<S: Clone>(
-    request: &Mutex<u64>,
-    tx: &watch::Sender<S>,
-    version: u64,
-    snapshot: S,
-) -> Result<S, CoreError> {
-    let latest = request.lock().unwrap();
-    if *latest != version {
-        return Err(EgressError::Cancelled.into());
+impl<'a> LibraryRequest<'a> {
+    fn start(latest: &'a Mutex<u64>) -> Self {
+        let mut id = latest.lock().unwrap();
+        *id += 1;
+        Self { latest, id: *id }
     }
-    tx.send_replace(snapshot.clone());
-    Ok(snapshot)
+}
+
+impl Drop for LibraryRequest<'_> {
+    fn drop(&mut self) {
+        let mut latest = self.latest.lock().unwrap();
+        if *latest == self.id {
+            *latest += 1;
+        }
+    }
 }
 
 impl Default for SnapshotHub {
@@ -462,15 +501,56 @@ mod tests {
 
     #[test]
     fn older_refresh_cannot_publish_after_newer_request_starts() {
-        let request = Mutex::new(0);
-        let (tx, rx) = watch::channel(Universe::Music);
-        let older = start_request(&request);
-        let newer = start_request(&request);
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let older = LibraryRequest::start(&hub.inner.library_request);
+        let newer = LibraryRequest::start(&hub.inner.library_request);
         assert!(matches!(
-            publish_latest(&request, &tx, older, Universe::Video),
+            hub.finish_library_refresh(older.id, &store, Universe::Video),
             Err(CoreError::Egress(EgressError::Cancelled))
         ));
-        publish_latest(&request, &tx, newer, Universe::Books).unwrap();
-        assert_eq!(*rx.borrow(), Universe::Books);
+        drop(older);
+        hub.finish_library_refresh(newer.id, &store, Universe::Books)
+            .unwrap();
+        assert_eq!(hub.library_snapshot().universe, Universe::Books);
+    }
+
+    #[test]
+    fn dropping_the_request_prevents_a_detached_refresh_from_publishing() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let request = LibraryRequest::start(&hub.inner.library_request);
+        let id = request.id;
+        drop(request);
+        assert!(matches!(
+            hub.finish_library_refresh(id, &store, Universe::Books),
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        assert_eq!(hub.library_snapshot().version, 0);
+    }
+
+    #[test]
+    fn liking_a_book_during_navigation_keeps_the_pending_books_refresh() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let book: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "book", "universe": "books", "kind": "book", "title": "Dune",
+            "artists": [], "explicit": false, "liked": false, "created_at_ms": 1,
+            "updated_at_ms": 1
+        }))
+        .unwrap();
+        store.upsert_media_item(&book).unwrap();
+        let hub = SnapshotHub::new();
+        let books = LibraryRequest::start(&hub.inner.library_request);
+        hub.set_liked(&store, &book.id, true, 10).unwrap();
+        let music = hub.library_snapshot();
+        assert_eq!(music.universe, Universe::Music);
+        assert!(music.liked_items.is_empty());
+
+        hub.finish_library_refresh(books.id, &store, Universe::Books)
+            .unwrap();
+        let library = hub.library_snapshot();
+        assert_eq!(library.universe, Universe::Books);
+        assert!(library.version > music.version);
+        assert_eq!(library.liked_items[0].id, book.id);
     }
 }

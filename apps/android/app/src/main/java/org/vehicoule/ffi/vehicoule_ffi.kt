@@ -825,6 +825,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_downloads_for_media(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_search(
@@ -870,6 +872,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_library_snapshot(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream(
     ): Int
@@ -1034,6 +1038,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_downloads_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_home_refresh(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_search(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1079,6 +1085,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_library_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1322,6 +1330,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download() and 0xFFFF) != 43416) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_downloads_for_media() and 0xFFFF) != 12147) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_home_refresh() and 0xFFFF) != 39925) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1389,6 +1400,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads() and 0xFFFF) != 61024) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream() and 0xFFFF) != 58661) {
@@ -2449,6 +2463,11 @@ public interface VehicouleHostInterface {
     
     fun `cancelDownload`(`downloadId`: kotlin.String): kotlin.Boolean
     
+    /**
+     * Cancel active downloads for a media item, even before a download ID is returned.
+     */
+    fun `cancelDownloadsForMedia`(`mediaId`: kotlin.String): kotlin.Boolean
+    
     fun `cancelHomeRefresh`()
     
     fun `cancelSearch`()
@@ -2516,6 +2535,11 @@ public interface VehicouleHostInterface {
     fun `librarySnapshot`(): FfiLibrarySnapshot
     
     fun `listDownloads`(`universe`: FfiUniverse?, `status`: FfiDownloadStatus?): List<FfiDownloadRecord>
+    
+    /**
+     * Fetch up to 100 liked items. Restart at offset zero when Library changes.
+     */
+    fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
     
     /**
      * Opens a revocable Range stream from an opaque `stream_token` emitted by
@@ -2824,6 +2848,23 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`downloadId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Cancel active downloads for a media item, even before a download ID is returned.
+     */override fun `cancelDownloadsForMedia`(`mediaId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_downloads_for_media(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),_status)
 }
     }
     )
@@ -3190,6 +3231,26 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterOptionalTypeFfiUniverse.lower(`universe`),
         FfiConverterOptionalTypeFfiDownloadStatus.lower(`status`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Fetch up to 100 liked items. Restart at offset zero when Library changes.
+     */
+    @Throws(FfiException::class)override fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(
+        it,
+        
+        FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )
