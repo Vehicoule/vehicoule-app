@@ -871,6 +871,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_plugin_stream(
@@ -1079,6 +1081,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_library_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1389,6 +1393,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads() and 0xFFFF) != 61024) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream() and 0xFFFF) != 58661) {
@@ -2518,6 +2525,11 @@ public interface VehicouleHostInterface {
     fun `listDownloads`(`universe`: FfiUniverse?, `status`: FfiDownloadStatus?): List<FfiDownloadRecord>
     
     /**
+     * Fetch up to 100 liked items. Restart at offset zero when Library changes.
+     */
+    fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    /**
      * Opens a revocable Range stream from an opaque `stream_token` emitted by
      * `PlatformPlayerBridge::on_load`, keeping raw stream URLs out of platform players.
      */
@@ -3190,6 +3202,26 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterOptionalTypeFfiUniverse.lower(`universe`),
         FfiConverterOptionalTypeFfiDownloadStatus.lower(`status`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Fetch up to 100 liked items. Restart at offset zero when Library changes.
+     */
+    @Throws(FfiException::class)override fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(
+        it,
+        
+        FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
 }
     }
     )

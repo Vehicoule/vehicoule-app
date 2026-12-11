@@ -560,8 +560,29 @@ impl VehicouleHost {
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
-        self.store.set_liked(&MediaId(media_id), liked, now_ms)?;
+        self.snapshots
+            .set_liked(&self.store, &MediaId(media_id), liked, now_ms)?;
         Ok(())
+    }
+
+    /// Fetch up to 100 liked items. Restart at offset zero when Library changes.
+    pub fn list_liked_page(
+        &self,
+        universe: FfiUniverse,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        if !(1..=100).contains(&limit) {
+            return Err(FfiError::InvalidArgument {
+                detail: "liked page size must be between 1 and 100".into(),
+            });
+        }
+        Ok(self
+            .store
+            .list_liked_page(universe.into(), limit as usize, offset)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     pub fn set_playback_override(
@@ -1267,6 +1288,95 @@ mod tests {
     }
 
     #[test]
+    fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
+        let host = VehicouleHost::new().unwrap();
+        for index in (0..101).rev() {
+            let id = format!("track-{index:03}");
+            host.upsert_media_item(sample_ffi_item(&id, &id)).unwrap();
+            host.store.set_liked(&MediaId(id), true, 42).unwrap();
+        }
+        let music = FfiUniverse::Music;
+        let preview = host.refresh_library(music).unwrap().liked_items;
+        assert_eq!(preview.len(), 100);
+        assert_eq!(preview, host.list_liked_page(music, 0, 100).unwrap());
+        let last = host.list_liked_page(music, 100, 100).unwrap();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].id, "track-100");
+        assert!(host.list_liked_page(music, 101, 100).unwrap().is_empty());
+        for limit in [0, 101] {
+            assert!(matches!(
+                host.list_liked_page(music, 0, limit),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+        host.set_liked("track-000".into(), false, 50).unwrap();
+        let preview = host.library_snapshot().liked_items;
+        assert_eq!(preview.len(), 100);
+        assert_eq!(preview.first().unwrap().id, "track-001");
+        assert_eq!(preview.last().unwrap().id, "track-100");
+        assert!(host.list_liked_page(music, 100, 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn likes_refresh_the_active_library_and_survive_reopening() {
+        let root = TempDirGuard::new("vehicoule-ffi-likes");
+        let open = || {
+            VehicouleHost::open(
+                root.path().join("data").to_str().unwrap().into(),
+                root.path().join("cache").to_str().unwrap().into(),
+            )
+            .unwrap()
+        };
+        let host = open();
+        let item = sample_ffi_item("track", "Saved");
+        host.upsert_media_item(item.clone()).unwrap();
+        host.store
+            .record_play_history(&MediaId(item.id.clone()), 1, 200, false)
+            .unwrap();
+        let before = host.refresh_library(FfiUniverse::Music).unwrap();
+        struct LibraryObserver(mpsc::Sender<u64>);
+        impl SnapshotObserver for LibraryObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                if matches!(kind, FfiSnapshotKind::Library) {
+                    let _ = self.0.send(version);
+                }
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        host.set_liked(item.id.clone(), true, 10).unwrap();
+        let liked = host.library_snapshot();
+        assert!(liked.version > before.version);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            liked.version
+        );
+        assert!(liked.recent_history[0].item.liked);
+        assert_eq!(liked.liked_items[0].id, item.id);
+        assert!(matches!(
+            host.set_liked("missing".into(), true, 12),
+            Err(FfiError::NotFound { .. })
+        ));
+        assert_eq!(host.library_snapshot().version, liked.version);
+        drop(host);
+        let host = open();
+        assert_eq!(
+            host.refresh_library(FfiUniverse::Music)
+                .unwrap()
+                .liked_items
+                .len(),
+            1
+        );
+        host.set_liked(item.id.clone(), false, 20).unwrap();
+        assert!(host.library_snapshot().liked_items.is_empty());
+        host.refresh_library(FfiUniverse::Books).unwrap();
+        host.set_liked(item.id, true, 30).unwrap();
+        let books = host.library_snapshot();
+        assert_eq!(books.universe, FfiUniverse::Books);
+        assert!(books.liked_items.is_empty());
+    }
+
+    #[test]
     fn host_verifies_activates_and_deactivates_real_signed_plugins() {
         let host = VehicouleHost::new().expect("host init");
         assert_eq!(host.plugin_count(), 0);
@@ -1347,9 +1457,12 @@ mod tests {
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, "track-omt");
 
+            let preview = host.library_snapshot();
+            assert_eq!(preview.version, 1);
+            assert_eq!(preview.liked_items.len(), 1);
             let lib_snap = host.refresh_library(FfiUniverse::Music).unwrap();
-            assert_eq!(lib_snap.liked_items.len(), 1);
-            assert_eq!(lib_snap.version, 1);
+            assert_eq!(lib_snap.liked_items, preview.liked_items);
+            assert_eq!(lib_snap.version, preview.version + 1);
 
             let home_snap = host.refresh_home(FfiUniverse::Music, None).unwrap();
             assert!(home_snap.random_pick.is_some());

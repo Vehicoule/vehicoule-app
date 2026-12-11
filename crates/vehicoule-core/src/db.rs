@@ -641,13 +641,25 @@ impl LibraryStore {
         liked: bool,
         now_ms: i64,
     ) -> Result<bool, CoreError> {
-        let conn = self.lock();
-        let liked_at = if liked { Some(now_ms) } else { None };
-        let updated = conn.execute(
-            "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
-            params![i64::from(liked), liked_at, now_ms, media_id.as_str()],
-        )?;
-        Ok(updated > 0)
+        set_liked_conn(&self.lock(), media_id, liked, now_ms)
+    }
+
+    pub(crate) fn set_liked_and_list(
+        &self,
+        id: &MediaId,
+        liked: bool,
+        now_ms: i64,
+        universe: Universe,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !set_liked_conn(&tx, id, liked, now_ms)? {
+            return Err(CoreError::NotFound(id.0.clone()));
+        }
+        let items = list_liked_conn(&tx, universe, limit, 0)?;
+        tx.commit()?;
+        Ok(items)
     }
 
     /// Atomically toggles `liked` for `media_id` inside a single `BEGIN IMMEDIATE` transaction.
@@ -667,11 +679,7 @@ impl LibraryStore {
             return Ok(None);
         };
         let next = cur == 0;
-        let liked_at = if next { Some(now_ms) } else { None };
-        tx.execute(
-            "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
-            params![i64::from(next), liked_at, now_ms, media_id.as_str()],
-        )?;
+        set_liked_conn(&tx, media_id, next, now_ms)?;
         tx.commit()?;
         Ok(Some(next))
     }
@@ -682,18 +690,17 @@ impl LibraryStore {
         universe: Universe,
         limit: usize,
     ) -> Result<Vec<MediaItem>, CoreError> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
-                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
-                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
-             FROM media_items
-             WHERE universe = ?1 AND liked = 1
-             ORDER BY liked_at_ms DESC, updated_at_ms DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![universe.as_str(), limit as i64], row_to_media_item)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+        self.list_liked_page(universe, limit, 0)
+    }
+
+    /// Restart at offset zero after a Library notification changes the ordering.
+    pub fn list_liked_page(
+        &self,
+        universe: Universe,
+        limit: usize,
+        offset: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        list_liked_conn(&self.lock(), universe, limit, offset)
     }
 
     /// Deletes a collection by ID, cascading to `collection_items`.
@@ -1570,6 +1577,46 @@ fn merge_extra_json(existing: Option<&str>, incoming: &str) -> String {
         return serde_json::Value::Object(base_map).to_string();
     }
     incoming.to_string()
+}
+
+fn set_liked_conn(
+    conn: &Connection,
+    media_id: &MediaId,
+    liked: bool,
+    now_ms: i64,
+) -> Result<bool, CoreError> {
+    let liked_at = if liked { Some(now_ms) } else { None };
+    let updated = conn.execute(
+        "UPDATE media_items SET liked = ?1, liked_at_ms = ?2, updated_at_ms = ?3 WHERE id = ?4",
+        params![i64::from(liked), liked_at, now_ms, media_id.as_str()],
+    )?;
+    Ok(updated > 0)
+}
+
+fn list_liked_conn(
+    conn: &Connection,
+    universe: Universe,
+    limit: usize,
+    offset: u32,
+) -> Result<Vec<MediaItem>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items
+             WHERE universe = ?1 AND liked = 1
+             ORDER BY liked_at_ms DESC, updated_at_ms DESC, id ASC
+             LIMIT ?2 OFFSET ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![
+            universe.as_str(),
+            i64::try_from(limit).unwrap_or(i64::MAX),
+            i64::from(offset)
+        ],
+        row_to_media_item,
+    )?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
 }
 
 fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), CoreError> {
