@@ -12,7 +12,7 @@ The December 7–8 prototype used Compose Multiplatform 1.13.0, Nucleus 3.0.4 (T
 
 When Desktop work starts, compare this path with GPUI over the [Rust Desktop host](../crates/vehicoule-desktop/src/lib.rs). Use the same library and playback flow. Check keyboard navigation, queue changes, restart and resume, artwork, packaging and the effort to change a stock control. Choose the renderer before committing to a distribution toolchain.
 
-## Measurements behind the decision
+## Prototype measurements
 
 The December prototype used 500 items and four phases on a 120 Hz display: 3 s idle, 3 s with shader effects, 4.5 s scrolling 18,000 dp and 3 s searching. Desktop results below are from an M5 Mac. They describe the benchmark app. Production startup, package size and memory need measurement with the Rust host and native media libraries included. The [original benchmark record](https://github.com/Vehicoule/vehicoule-app/blob/efc033ccef93941b1a83d8da4e9299f503970bb9/docs/UI-DECISION.md) includes the full framework comparison, GC timings and packaging recipe used for the prototype.
 

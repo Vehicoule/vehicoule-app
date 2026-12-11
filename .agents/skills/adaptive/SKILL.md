@@ -4,6 +4,8 @@ description: Use for requested changes to window size handling, folding, keyboar
 license: Complete terms in LICENSE.txt
 metadata:
   upstream-author: Google LLC
+  upstream-source: https://github.com/android/skills/tree/7f7b21730a605d112ca9f79b6e40105ce7b670ee/jetpack-compose
+  refresh: Keep the source revision and LICENSE.txt with the references.
 ---
 
 Start with the window layouts in the [design guide](../../../docs/DESIGN.md#layout-and-interaction). Test only the affected layouts and input modes. For resize changes, cross the affected breakpoint in both directions. Preserve the selected item, back stack and scroll position. A configuration change must leave the Rust queue and platform playback service running.
