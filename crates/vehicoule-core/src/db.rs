@@ -744,11 +744,17 @@ impl LibraryStore {
     ) -> Result<i64, CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let next_pos: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(position) + 1, 0) FROM collection_items WHERE collection_id = ?1",
+        let last_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(position), -1) FROM collection_items WHERE collection_id = ?1",
             params![collection_id],
             |r| r.get(0),
         )?;
+        // Backups reserve i64::MAX, so compact before an append would reach it.
+        let next_pos = if last_pos >= i64::MAX - 1 {
+            Self::compact_collection_positions(&tx, collection_id)?
+        } else {
+            last_pos + 1
+        };
         tx.execute(
             "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
              VALUES (?1, ?2, ?3, ?4)",
@@ -793,6 +799,20 @@ impl LibraryStore {
             "DELETE FROM collection_items WHERE collection_id = ?1 AND position = ?2",
             params![collection_id, target_pos],
         )?;
+        Self::compact_collection_positions(&tx, collection_id)?;
+        tx.execute(
+            "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
+            params![now_ms, collection_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Returns the next available position after compaction.
+    fn compact_collection_positions(
+        tx: &rusqlite::Transaction<'_>,
+        collection_id: &str,
+    ) -> Result<i64, CoreError> {
         let remaining_positions: Vec<i64> = {
             let mut stmt = tx.prepare(
                 "SELECT position FROM collection_items
@@ -829,12 +849,7 @@ impl LibraryStore {
                 insert_stmt.execute(params![collection_id, media_id, idx as i64, added_at_ms])?;
             }
         }
-        tx.execute(
-            "UPDATE collections SET updated_at_ms = ?1 WHERE id = ?2",
-            params![now_ms, collection_id],
-        )?;
-        tx.commit()?;
-        Ok(true)
+        Ok(remaining_positions.len() as i64)
     }
 
     /// Lists collections in a universe ordered by most recently updated.
@@ -2233,6 +2248,35 @@ mod tests {
                 .add_to_collection("mix", &doc.collection_items[0].media_id, 300)
                 .unwrap(),
             8
+        );
+    }
+
+    #[test]
+    fn append_at_position_limit_keeps_backup_restorable() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut doc = playlist_backup("mix", &["A", "B", "A"]);
+        doc.collection_items[2].position = i64::MAX - 1;
+        doc.collection_items[2].added_at_ms = 120;
+        store
+            .import_backup_json(&serde_json::to_string(&doc).unwrap())
+            .unwrap();
+        let position = store
+            .add_to_collection("mix", &MediaId("B".into()), 300)
+            .unwrap();
+
+        let json = store.export_backup_json(400).unwrap();
+        let restored = LibraryStore::open_in_memory().unwrap();
+        restored.import_backup_json(&json).unwrap();
+        assert_eq!(position, 3);
+        let backup: BackupDocument =
+            serde_json::from_str(&restored.export_backup_json(400).unwrap()).unwrap();
+        assert_eq!(
+            backup
+                .collection_items
+                .iter()
+                .map(|item| (item.media_id.as_str(), item.position, item.added_at_ms))
+                .collect::<Vec<_>>(),
+            [("A", 0, 110), ("B", 1, 110), ("A", 2, 120), ("B", 3, 300)]
         );
     }
 
