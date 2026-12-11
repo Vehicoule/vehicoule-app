@@ -35,7 +35,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-`apps/android` contains the current Compose bootstrap activity and Media3 shell. Shared Compose screens will render immutable Rust state and dispatch user intents. Platform shells own OS integration. The [UI decision record](UI-DECISION.md) describes the desktop packaging target.
+`apps/android` contains the current Compose bootstrap activity and Media3 shell. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
 
 ## 4. Security invariants
 
@@ -58,10 +58,12 @@ Allowed production dependencies within this workspace are listed below. Names om
 | --- | --- | --- |
 | M0 · Workspace and contracts | Complete | Pinned Nix shell and plugin contract, verified Wasm host, UniFFI bindings, Android stream bridge and debug APK. |
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
-| M2 · CMP foundation, Shell & Player (Android and Desktop) | In progress | Prove generated JNA bindings and `SnapshotObserver` inside the GraalVM CE desktop native image, unify desktop libmpv wiring behind `VehicouleHost`, establish the shared `commonMain` module with Zinc and Graphite themes, ship adaptive Shell & Player (mini-player, full player, queue, lyrics) across Android Media3 and Desktop libmpv, and persist playback session/queue across restarts. |
-| M3 · Complete Music v1 (Android and Desktop) | Planned | Add persistent plugin storage and update consent, local file import with metadata tags (Android SAF and desktop file picker) and `app_settings`. Deliver Home, Explore, Library, detail views, Downloads and Sources & Plugins in approved visual slices with full EN/FR localization, desktop OS media controls (`nucleus.media-control`) and release packages (APK, DMG, NSIS, Deb) with LGPL notices and corresponding source. |
-| M4 · Music on iOS | Planned | Thin iOS shell (Kotlin/Native with Skiko Metal, `AVAudioSession`, `MPNowPlayingInfoCenter` and system pickers) over the stabilized `commonMain` UI. Reassess native desktop alternatives after launch. |
+| M2 · Android Shell & Player | In progress | Build on the existing Compose theme and playback adapter. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Verify Media3 playback and paused session restoration across restarts. |
+| M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
+| M4 · Desktop Music | Planned | Evaluate GPUI against the existing Compose prototype before choosing a UI. Deliver Music on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
 | M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
 | M6 · Books | Planned | Book plugins, Readium on Android, desktop EPUB/PDF/CBZ reading and reading while listening to music. |
+
+iOS, Web/PWA and FreeBSD are uncommitted options.
 
 Update the milestone table when a milestone closes. The [contributor instructions](../AGENTS.md) specify the audit and visual approval gates.
