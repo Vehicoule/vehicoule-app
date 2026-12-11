@@ -89,6 +89,13 @@ struct SessionCheckpoint {
     position_ms: u64,
 }
 
+struct PendingLoad {
+    generation: u64,
+    plugin_epoch: u64,
+    cancel: CallCancel,
+    task: JoinHandle<()>,
+}
+
 struct LoadedTrack {
     load_id: u64,
     confirmed: bool,
@@ -373,11 +380,8 @@ pub(super) struct CoordinatorActor {
     session_tx: watch::Sender<Option<SessionCheckpoint>>,
 
     load_gen: u64,
-    load_in_flight: bool,
-    active_load_cancel: Option<CallCancel>,
-    active_load_task: Option<JoinHandle<()>>,
+    pending_load: Option<PendingLoad>,
     plugin_epoch: u64,
-    load_started_plugin_epoch: u64,
     invalidated_plugin_epochs: HashMap<String, u64>,
 }
 
@@ -422,11 +426,8 @@ impl CoordinatorActor {
             resume_position_ms: None,
             last_persisted_position: None,
             load_gen: 0,
-            load_in_flight: false,
-            active_load_cancel: None,
-            active_load_task: None,
+            pending_load: None,
             plugin_epoch: 0,
-            load_started_plugin_epoch: 0,
             invalidated_plugin_epochs: HashMap::new(),
         }
     }
@@ -609,23 +610,11 @@ impl CoordinatorActor {
     ) {
         match cmd {
             PlaybackCommand::SetQueue { items, start_index } => {
-                self.flush_current_progress(false, true).await;
-                self.preload.cancel();
                 self.wants_pause = false;
-                self.resume_position_ms = None;
                 self.accent = AccentSeed::brand_fallback();
                 match self.queue.replace(items, start_index) {
-                    None => {
-                        self.cancel_active_load();
-                        self.loaded_track = None;
-                        self.active_remote = None;
-                        self.state = PlaybackState::Idle;
-                        let _ = self.backend.stop();
-                        self.publish_all();
-                    }
-                    Some(idx) => {
-                        self.start_load_index(idx, false, 0, load_done_tx);
-                    }
+                    None => self.stop_transport(PlaybackState::Idle, None).await,
+                    Some(idx) => self.switch_track(idx, load_done_tx).await,
                 }
             }
             PlaybackCommand::EnqueueNext(item) => {
@@ -685,113 +674,39 @@ impl CoordinatorActor {
                 }
             }
             PlaybackCommand::ClearQueue => {
-                self.flush_current_progress(false, true).await;
-                self.cancel_active_load();
-                self.preload.cancel();
                 self.queue.clear();
-                self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
-                self.active_remote = None;
-                self.resume_position_ms = None;
-                self.state = PlaybackState::Idle;
-                self.last_error = None;
-                let _ = self.backend.stop();
-                self.publish_all();
+                self.stop_transport(PlaybackState::Idle, None).await;
             }
-            PlaybackCommand::Play => {
-                self.wants_pause = false;
-                if self.load_in_flight {
-                    return;
-                }
-                if self.queue.current_index().is_none() && !self.queue.is_empty() {
-                    self.start_load_index(0, false, 0, load_done_tx);
-                } else if (self.state == PlaybackState::Idle
-                    || self.state == PlaybackState::Error
-                    || self.loaded_track.is_none())
-                    && let Some(idx) = self.queue.current_index()
-                {
-                    let resume_pos = self.resume_position_ms.take().unwrap_or(0);
-                    self.start_load_index(idx, false, resume_pos, load_done_tx);
-                } else if let Err(err) = self.backend.play() {
-                    self.fail_loaded_with_error(err).await;
-                }
-            }
-            PlaybackCommand::Pause => {
-                self.wants_pause = true;
-                if self.state == PlaybackState::Paused && self.loaded_track.is_none() {
-                    return;
-                }
-                // Save resume progress only; do not duplicate play_history rows on pause.
-                self.flush_current_progress(false, false).await;
-                if let Err(err) = self.backend.pause() {
-                    self.fail_loaded_with_error(err).await;
-                }
-            }
+            PlaybackCommand::Play => self.play(load_done_tx).await,
+            PlaybackCommand::Pause => self.pause().await,
             PlaybackCommand::TogglePlayPause => {
-                if self.load_in_flight
-                    || (self.state != PlaybackState::Error
-                        && self
-                            .loaded_track
-                            .as_ref()
-                            .is_some_and(|track| !track.confirmed))
-                {
-                    self.wants_pause = !self.wants_pause;
-                    if self
+                // While resolving or awaiting confirmation only our intent is authoritative.
+                let pending = self.pending_load.is_some()
+                    || self.state == PlaybackState::Buffering
+                    || self
                         .loaded_track
                         .as_ref()
-                        .is_some_and(|track| !track.confirmed)
-                    {
-                        let result = if self.wants_pause {
-                            self.backend.pause()
-                        } else {
-                            self.backend.play()
-                        };
-                        if let Err(error) = result {
-                            self.fail_loaded_with_error(error).await;
-                        }
-                    }
-                    return;
-                }
-                if self.state == PlaybackState::Playing {
-                    self.wants_pause = true;
-                    self.flush_current_progress(false, false).await;
-                    if let Err(err) = self.backend.pause() {
-                        self.fail_loaded_with_error(err).await;
-                    }
-                } else if (self.state == PlaybackState::Idle
-                    || self.state == PlaybackState::Error
-                    || self.loaded_track.is_none())
-                    && let Some(idx) = self.queue.current_index()
-                {
-                    self.wants_pause = false;
-                    let resume_pos = self.resume_position_ms.take().unwrap_or(0);
-                    self.start_load_index(idx, false, resume_pos, load_done_tx);
-                } else if self.queue.current_index().is_some() {
-                    self.wants_pause = false;
-                    if let Err(err) = self.backend.play() {
-                        self.fail_loaded_with_error(err).await;
-                    }
+                        .is_some_and(|track| !track.confirmed);
+                let pause = if pending {
+                    !self.wants_pause
+                } else {
+                    self.state == PlaybackState::Playing
+                };
+                if pause {
+                    self.pause().await;
                 } else if !self.queue.is_empty() {
-                    self.wants_pause = false;
-                    self.start_load_index(0, false, 0, load_done_tx);
+                    self.play(load_done_tx).await;
                 }
             }
             PlaybackCommand::Stop => {
                 self.stop_transport(PlaybackState::Idle, None).await;
             }
             PlaybackCommand::Next => {
-                self.flush_current_progress(false, true).await;
-                self.preload.cancel();
-                self.resume_position_ms = None;
-                if let Some(next_idx) = self.queue.next_index() {
-                    self.start_load_index(next_idx, false, 0, load_done_tx);
+                if let Some(next) = self.queue.next_index() {
+                    self.switch_track(next, load_done_tx).await;
                 } else {
-                    self.cancel_active_load();
-                    self.loaded_track = None;
-                    self.active_remote = None;
-                    self.state = PlaybackState::Idle;
-                    let _ = self.backend.stop();
-                    self.publish_player();
+                    self.stop_transport(PlaybackState::Idle, None).await;
                 }
             }
             PlaybackCommand::Previous => {
@@ -813,23 +728,21 @@ impl CoordinatorActor {
                         .for_load(Some(track.load_id));
                     (track.confirmed || ph.confirmed).then_some(ph.position_ms)
                 });
-                if !self.load_in_flight && confirmed_position.is_some_and(|pos| pos > 3_000) {
+                if self.pending_load.is_none() && confirmed_position.is_some_and(|pos| pos > 3_000)
+                {
                     // Restart current track without discarding pre-resolved next track.
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
                     return;
                 }
                 let restart_unconfirmed = confirmed_position.is_none()
-                    && (self.load_in_flight || self.loaded_track.is_some());
+                    && (self.pending_load.is_some() || self.loaded_track.is_some());
                 let target_index = self
                     .queue
                     .prev_index()
                     .or_else(|| self.queue.current_index().filter(|_| restart_unconfirmed));
                 if let Some(index) = target_index {
-                    self.flush_current_progress(false, true).await;
-                    self.preload.cancel();
-                    self.resume_position_ms = None;
-                    self.start_load_index(index, false, 0, load_done_tx);
+                    self.switch_track(index, load_done_tx).await;
                 } else if confirmed_position.is_some() {
                     self.flush_current_progress(false, false).await;
                     let _ = self.backend.seek(0);
@@ -840,18 +753,12 @@ impl CoordinatorActor {
             }
             PlaybackCommand::JumpTo(idx) => {
                 if idx < self.queue.len() {
-                    self.flush_current_progress(false, true).await;
-                    self.preload.cancel();
-                    self.resume_position_ms = None;
-                    self.start_load_index(idx, false, 0, load_done_tx);
+                    self.switch_track(idx, load_done_tx).await;
                 }
             }
             PlaybackCommand::JumpToEntry(entry_id) => {
                 if let Some(idx) = self.queue.position_of(entry_id) {
-                    self.flush_current_progress(false, true).await;
-                    self.preload.cancel();
-                    self.resume_position_ms = None;
-                    self.start_load_index(idx, false, 0, load_done_tx);
+                    self.switch_track(idx, load_done_tx).await;
                 }
             }
             PlaybackCommand::Seek {
@@ -866,7 +773,7 @@ impl CoordinatorActor {
                 {
                     return;
                 }
-                if self.load_in_flight || self.queue.current_index().is_none() {
+                if self.pending_load.is_some() || self.queue.current_index().is_none() {
                     return;
                 }
                 if matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
@@ -911,21 +818,14 @@ impl CoordinatorActor {
                 self.plugin_epoch = self.plugin_epoch.wrapping_add(1);
                 self.invalidated_plugin_epochs
                     .insert(plugin_id.clone(), self.plugin_epoch);
-                self.preload.cancel();
                 if self
                     .active_remote
                     .as_ref()
                     .is_some_and(|remote| remote.plugin_id == plugin_id)
                 {
-                    self.flush_current_progress(false, true).await;
-                    self.cancel_active_load();
-                    self.loaded_track = None;
-                    self.active_remote = None;
-                    self.resume_position_ms = None;
-                    self.state = PlaybackState::Idle;
-                    let _ = self.backend.stop();
-                    self.publish_all();
+                    self.stop_transport(PlaybackState::Idle, None).await;
                 } else {
+                    self.preload.cancel();
                     self.publish_queue();
                 }
                 let _ = ack.send(());
@@ -935,15 +835,7 @@ impl CoordinatorActor {
                 if self.active_remote.as_ref().is_some_and(|remote| {
                     remote.plugin_id == plugin_id && remote.grant.is_revoked()
                 }) {
-                    self.preload.cancel();
-                    self.flush_current_progress(false, true).await;
-                    self.cancel_active_load();
-                    self.loaded_track = None;
-                    self.active_remote = None;
-                    self.resume_position_ms = None;
-                    self.state = PlaybackState::Idle;
-                    let _ = self.backend.stop();
-                    self.publish_all();
+                    self.stop_transport(PlaybackState::Idle, None).await;
                 } else if self.preload.has_revoked_resolution() {
                     self.preload.cancel();
                     self.publish_queue();
@@ -951,10 +843,11 @@ impl CoordinatorActor {
                 let _ = ack.send(());
             }
             PlaybackCommand::SetCurrentAccent { media_id, accent } => {
-                if self
-                    .queue
-                    .current_item()
-                    .is_some_and(|item| item.id == media_id)
+                if self.accent != accent
+                    && self
+                        .queue
+                        .current_item()
+                        .is_some_and(|item| item.id == media_id)
                 {
                     self.accent = accent;
                     self.publish_player();
@@ -968,6 +861,63 @@ impl CoordinatorActor {
             | PlaybackCommand::Suspend(_)
             | PlaybackCommand::Shutdown(_) => {}
         }
+    }
+
+    async fn play(&mut self, load_done_tx: &mpsc::Sender<LoadCompletion>) {
+        self.wants_pause = false;
+        if self.pending_load.is_some() {
+            return;
+        }
+        if self.queue.current_index().is_none() && !self.queue.is_empty() {
+            self.start_load_index(0, false, 0, load_done_tx);
+        } else if (matches!(self.state, PlaybackState::Idle | PlaybackState::Error)
+            || self.loaded_track.is_none())
+            && let Some(idx) = self.queue.current_index()
+        {
+            self.start_load_index(
+                idx,
+                false,
+                self.resume_position_ms.unwrap_or(0),
+                load_done_tx,
+            );
+        } else if let Err(err) = self.backend.play() {
+            self.fail_loaded_with_error(err).await;
+        }
+    }
+
+    async fn pause(&mut self) {
+        self.wants_pause = true;
+        if self.pending_load.is_some()
+            || (self.state == PlaybackState::Paused && self.loaded_track.is_none())
+        {
+            return;
+        }
+        self.flush_current_progress(false, false).await;
+        if let Err(err) = self.backend.pause() {
+            self.fail_loaded_with_error(err).await;
+        }
+    }
+
+    /// Explicit selection changes must silence the old source before resolving the next one.
+    /// Preloading, automatic retries and natural end-of-track use separate paths.
+    async fn switch_track(&mut self, index: usize, load_done_tx: &mpsc::Sender<LoadCompletion>) {
+        if self.loaded_track.is_some() {
+            self.flush_current_progress(false, true).await;
+            if let Err(error) = self.backend.stop() {
+                // Do not start a second source if the old transport failed to stop.
+                let _ = self.backend.pause();
+                self.preload.cancel();
+                self.loaded_track = None;
+                self.active_remote = None;
+                self.resume_position_ms = None;
+                self.accent = AccentSeed::brand_fallback();
+                self.queue.set_current_index(Some(index));
+                self.set_error(error);
+                self.publish_queue();
+                return;
+            }
+        }
+        self.start_load_index(index, false, 0, load_done_tx);
     }
 
     async fn suspend_transport(&mut self) {
@@ -1015,35 +965,24 @@ impl CoordinatorActor {
                 }
             }
             RemoveOutcome::CurrentRemovedEmpty => {
-                self.flush_current_progress(false, true).await;
-                self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
-                self.preload.cancel();
-                self.cancel_active_load();
-                self.active_remote = None;
-                self.resume_position_ms = None;
-                self.state = PlaybackState::Idle;
-                let _ = self.backend.stop();
-                self.publish_all();
+                self.stop_transport(PlaybackState::Idle, None).await;
             }
             RemoveOutcome::CurrentRemovedLoadNext(next) => {
-                self.flush_current_progress(false, true).await;
-                self.loaded_track = None;
                 self.accent = AccentSeed::brand_fallback();
-                self.preload.cancel();
-                self.resume_position_ms = None;
-                self.start_load_index(next, false, 0, load_done_tx);
+                self.switch_track(next, load_done_tx).await;
             }
         }
     }
 
     pub(super) fn handle_load_completion(&mut self, done: LoadCompletion) {
-        if done.generation != self.load_gen {
-            // Stale resolution superseded by a rapid skip / stop / clear.
+        let Some(pending) = self
+            .pending_load
+            .take_if(|load| load.generation == done.generation)
+        else {
+            // A superseded result may already have reached the channel before cancellation.
             return;
-        }
-        self.load_in_flight = false;
-        self.active_load_task = None;
+        };
 
         let (source, matched_ref) = match done.result {
             Ok(target @ ResolvedTarget::LocalFile { .. }) => {
@@ -1064,7 +1003,7 @@ impl CoordinatorActor {
                     .get(&plugin_id)
                     .copied()
                     .unwrap_or(0)
-                    > self.load_started_plugin_epoch
+                    > pending.plugin_epoch
                 {
                     self.loaded_track = None;
                     self.active_remote = None;
@@ -1148,7 +1087,7 @@ impl CoordinatorActor {
         let Some(track_load_id) = self.loaded_track.as_ref().map(|track| track.load_id) else {
             return;
         };
-        if self.load_in_flight || event.load_id() != track_load_id {
+        if self.pending_load.is_some() || event.load_id() != track_load_id {
             return;
         }
         // If the active remote activation grant was retired, never treat a backend EOF/error
@@ -1252,15 +1191,16 @@ impl CoordinatorActor {
         start_position_ms: u64,
         load_done_tx: &mpsc::Sender<LoadCompletion>,
     ) {
+        let Some(item) = self.queue.get(index).cloned() else {
+            return;
+        };
         if self.queue.current_index() != Some(index) {
             self.accent = AccentSeed::brand_fallback();
         }
         self.cancel_active_load();
         self.preload.cancel();
-        self.load_gen = self.load_gen.wrapping_add(1);
+        self.load_gen = self.load_gen.wrapping_add(1).max(1);
         let generation = self.load_gen;
-        self.load_in_flight = true;
-        self.load_started_plugin_epoch = self.plugin_epoch;
         self.resume_position_ms = Some(start_position_ms);
         self.loaded_track = None;
         self.active_remote = None;
@@ -1269,19 +1209,12 @@ impl CoordinatorActor {
         self.state = PlaybackState::Loading;
         self.last_error = None;
         self.retried_current_stream = is_retry;
-        self.publish_all();
 
-        let Some(item) = self.queue.get(index).cloned() else {
-            self.load_in_flight = false;
-            return;
-        };
-        let cancel = CallCancel::new();
-        self.active_load_cancel = Some(cancel.clone());
-
+        let task_cancel = CallCancel::new();
+        let cancel = task_cancel.clone();
         let ctx = self.resolve_context();
         let done_tx = load_done_tx.clone();
-
-        self.active_load_task = Some(tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let media_id = item.id.clone();
             let duration_ms = item.duration_ms;
             let result = resolve_item(&ctx, &item, cancel).await;
@@ -1294,7 +1227,14 @@ impl CoordinatorActor {
                     result,
                 })
                 .await;
-        }));
+        });
+        self.pending_load = Some(PendingLoad {
+            generation,
+            plugin_epoch: self.plugin_epoch,
+            cancel: task_cancel,
+            task,
+        });
+        self.publish_all();
     }
 
     fn resolve_context(&self) -> ResolveContext {
@@ -1308,15 +1248,9 @@ impl CoordinatorActor {
     }
 
     fn cancel_active_load(&mut self) {
-        // Bump generation so any `LoadCompletion` already queued in `load_done_rx` before
-        // `Stop` / `ClearQueue` / `SetQueue` / `InvalidatePlugin` is guaranteed rejected.
-        self.load_gen = self.load_gen.wrapping_add(1);
-        self.load_in_flight = false;
-        if let Some(cancel) = self.active_load_cancel.take() {
-            cancel.cancel();
-        }
-        if let Some(handle) = self.active_load_task.take() {
-            handle.abort();
+        if let Some(load) = self.pending_load.take() {
+            load.cancel.cancel();
+            load.task.abort();
         }
     }
 
@@ -1444,11 +1378,11 @@ impl CoordinatorActor {
         let current_item = self.queue.current_item().cloned();
         self.snapshots.publish_player(PlayerSnapshot {
             current_item,
-            load_id: if self.load_in_flight {
-                Some(self.load_gen)
-            } else {
-                self.loaded_track.as_ref().map(|track| track.load_id)
-            },
+            load_id: self
+                .pending_load
+                .as_ref()
+                .map(|load| load.generation)
+                .or_else(|| self.loaded_track.as_ref().map(|track| track.load_id)),
             resume_position_ms: if self.loaded_track.is_none() {
                 self.resume_position_ms
             } else {
