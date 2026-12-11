@@ -17,7 +17,7 @@ The planned shell has a compact universe switcher with Home, Explore and Library
 
 Local files require no provider. Every remote provider is a Wasm plugin. Keep the network idle until the user chooses to install a plugin. The planned first-run setup offers Install all or Not now, so users can continue offline. Catalog browsing, metadata, lyrics and stream resolution use capabilities defined in the sibling plugin contract (v1.1).
 
-A library item has one stable `MediaId`. Likes, playlists, history and progress attach to that ID. A `ProviderRef` identifies an item at a particular source. Remote search hits stay transient until saved. Catalog shelves keep their provider attribution.
+A library item has one stable `MediaId`, universe and kind. Search ignores unknown kinds and hits outside the requested universe. Saving or restoring a conflicting identity fails atomically. Likes, playlists, history and progress attach to that ID. A `ProviderRef` identifies an item at a particular source. Remote search hits stay transient until saved. Catalog shelves keep their provider attribution.
 
 The core tries attached playback references on active providers directly, starting with user-pinned overrides in deterministic order. When no direct reference succeeds, fallback matching tries remaining eligible providers in deterministic plugin-ID order, ranks candidates using identifiers, metadata, edition and duration, and stops at the first successful resolution. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
 

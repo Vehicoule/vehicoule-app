@@ -1288,6 +1288,71 @@ mod tests {
     }
 
     #[test]
+    fn media_identity_survives_import_and_drives_home_picks() {
+        let host = VehicouleHost::new().unwrap();
+        let mut book = sample_ffi_item("comic", "Sillage");
+        book.universe = FfiUniverse::Books;
+        assert!(matches!(
+            host.upsert_media_item(book.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        book.kind = FfiMediaKind::Comic;
+        host.upsert_media_item(book.clone()).unwrap();
+        host.set_liked(book.id.clone(), true, 10).unwrap();
+        let mut series = sample_ffi_item("series", "Collection");
+        series.universe = FfiUniverse::Video;
+        series.kind = FfiMediaKind::Series;
+        host.upsert_media_item(series.clone()).unwrap();
+        assert!(
+            host.refresh_home(FfiUniverse::Video, None)
+                .unwrap()
+                .random_pick
+                .is_none()
+        );
+        let mut episode = series.clone();
+        episode.kind = FfiMediaKind::Episode;
+        assert!(matches!(
+            host.upsert_media_item(episode.clone()),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+        episode.id = "episode".into();
+        host.upsert_media_item(episode.clone()).unwrap();
+        let backup = host.export_backup_json(20).unwrap();
+        let restored = VehicouleHost::new().unwrap();
+        restored.import_backup_json(backup).unwrap();
+        for item in [episode, book] {
+            let pick = restored
+                .refresh_home(item.universe, None)
+                .unwrap()
+                .random_pick
+                .unwrap();
+            assert_eq!(pick.id, item.id);
+            assert_eq!(pick.kind, item.kind);
+            assert_eq!(pick.liked, item.kind == FfiMediaKind::Comic);
+        }
+        let incoming = VehicouleHost::new().unwrap();
+        incoming
+            .upsert_media_item(sample_ffi_item("aaa", "Rollback"))
+            .unwrap();
+        incoming
+            .upsert_media_item(sample_ffi_item("comic", "Collision"))
+            .unwrap();
+        assert!(matches!(
+            restored.import_backup_json(incoming.export_backup_json(30).unwrap()),
+            Err(FfiError::BackupFormat { .. })
+        ));
+        assert!(restored.get_media_item("aaa".into()).unwrap().is_none());
+        assert_eq!(
+            restored
+                .refresh_library(FfiUniverse::Books)
+                .unwrap()
+                .liked_items[0]
+                .title,
+            "Sillage"
+        );
+    }
+
+    #[test]
     fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
         let host = VehicouleHost::new().unwrap();
         for index in (0..101).rev() {
