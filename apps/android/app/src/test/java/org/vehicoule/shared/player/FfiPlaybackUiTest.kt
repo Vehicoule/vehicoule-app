@@ -112,6 +112,12 @@ class FfiPlaybackUiTest {
             assertTrue(unlikeLatch.await(3, TimeUnit.SECONDS))
             awaitCondition { !ui.player.value.liked }
             assertFalse(ui.player.value.liked)
+            // A library action can change the current track without a new Player version.
+            fake.liked["track-1"] = true
+            fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 10uL)
+            awaitCondition { ui.player.value.liked }
+            assertEquals(1, fake.attachCount.get())
+            assertEquals(45_000L, ui.playhead.value.positionMs)
             assertTrue(fake.calls.none { it.startsWith("librarySnapshot") })
         } finally {
             ui.close()
@@ -440,6 +446,7 @@ class FfiPlaybackUiTest {
                     }
                     method.name == "setLiked" -> {
                         liked[args[0] as String] = args[1] as Boolean
+                        observer.get()?.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 9uL)
                         onSetLiked?.invoke()
                         null
                     }
