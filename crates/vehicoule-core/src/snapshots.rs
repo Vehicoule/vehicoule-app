@@ -401,10 +401,11 @@ impl SnapshotHub {
         store: &LibraryStore,
         universe: Universe,
     ) -> Result<LibrarySnapshot, CoreError> {
-        let request = start_request(&self.inner.library_request);
+        let request = LibraryRequest::start(&self.inner.library_request);
+        let id = request.id;
         let store = store.clone();
         let hub = self.clone();
-        tokio::task::spawn_blocking(move || hub.finish_library_refresh(request, &store, universe))
+        tokio::task::spawn_blocking(move || hub.finish_library_refresh(id, &store, universe))
             .await
             .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))?
     }
@@ -464,10 +465,28 @@ async fn load_local_home_sections(
     Ok((resume_items, random_pick, recent_items))
 }
 
-fn start_request(request: &Mutex<u64>) -> u64 {
-    let mut latest = request.lock().unwrap();
-    *latest += 1;
-    *latest
+// The async caller owns the request. Dropping its future detaches the SQLite
+// task, so revoke that task's right to publish under the same lock as publication.
+struct LibraryRequest<'a> {
+    latest: &'a Mutex<u64>,
+    id: u64,
+}
+
+impl<'a> LibraryRequest<'a> {
+    fn start(latest: &'a Mutex<u64>) -> Self {
+        let mut id = latest.lock().unwrap();
+        *id += 1;
+        Self { latest, id: *id }
+    }
+}
+
+impl Drop for LibraryRequest<'_> {
+    fn drop(&mut self) {
+        let mut latest = self.latest.lock().unwrap();
+        if *latest == self.id {
+            *latest += 1;
+        }
+    }
 }
 
 impl Default for SnapshotHub {
@@ -484,15 +503,30 @@ mod tests {
     fn older_refresh_cannot_publish_after_newer_request_starts() {
         let store = LibraryStore::open_in_memory().unwrap();
         let hub = SnapshotHub::new();
-        let older = start_request(&hub.inner.library_request);
-        let newer = start_request(&hub.inner.library_request);
+        let older = LibraryRequest::start(&hub.inner.library_request);
+        let newer = LibraryRequest::start(&hub.inner.library_request);
         assert!(matches!(
-            hub.finish_library_refresh(older, &store, Universe::Video),
+            hub.finish_library_refresh(older.id, &store, Universe::Video),
             Err(CoreError::Egress(EgressError::Cancelled))
         ));
-        hub.finish_library_refresh(newer, &store, Universe::Books)
+        drop(older);
+        hub.finish_library_refresh(newer.id, &store, Universe::Books)
             .unwrap();
         assert_eq!(hub.library_snapshot().universe, Universe::Books);
+    }
+
+    #[test]
+    fn dropping_the_request_prevents_a_detached_refresh_from_publishing() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let hub = SnapshotHub::new();
+        let request = LibraryRequest::start(&hub.inner.library_request);
+        let id = request.id;
+        drop(request);
+        assert!(matches!(
+            hub.finish_library_refresh(id, &store, Universe::Books),
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        assert_eq!(hub.library_snapshot().version, 0);
     }
 
     #[test]
@@ -506,13 +540,13 @@ mod tests {
         .unwrap();
         store.upsert_media_item(&book).unwrap();
         let hub = SnapshotHub::new();
-        let books = start_request(&hub.inner.library_request);
+        let books = LibraryRequest::start(&hub.inner.library_request);
         hub.set_liked(&store, &book.id, true, 10).unwrap();
         let music = hub.library_snapshot();
         assert_eq!(music.universe, Universe::Music);
         assert!(music.liked_items.is_empty());
 
-        hub.finish_library_refresh(books, &store, Universe::Books)
+        hub.finish_library_refresh(books.id, &store, Universe::Books)
             .unwrap();
         let library = hub.library_snapshot();
         assert_eq!(library.universe, Universe::Books);
