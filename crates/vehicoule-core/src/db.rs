@@ -1471,6 +1471,12 @@ fn import_collections(
         let snapshot = snapshots.get_mut(&item.collection_id).ok_or_else(|| {
             CoreError::BackupFormat("collection item has no declared collection".into())
         })?;
+        // Appending uses MAX(position) + 1.
+        if !(0..i64::MAX).contains(&item.position) {
+            return Err(CoreError::BackupFormat(
+                "invalid collection position".into(),
+            ));
+        }
         if snapshot.insert(item.position, item).is_some() {
             return Err(CoreError::BackupFormat(
                 "duplicate collection position".into(),
@@ -1483,12 +1489,14 @@ fn import_collections(
     )?;
     for col in &doc.collections {
         let snapshot = &snapshots[&col.id];
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
-            [&col.id],
-            |row| row.get(0),
-        )?;
-        if exists {
+        let local_updated = tx
+            .query_row(
+                "SELECT updated_at_ms FROM collections WHERE id = ?1",
+                [&col.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(updated_at_ms) = local_updated {
             let conflict = || {
                 CoreError::BackupFormat(format!(
                     "collection {} has different local membership",
@@ -1507,9 +1515,12 @@ fn import_collections(
             if rows.next()?.is_some() {
                 return Err(conflict());
             }
+            if updated_at_ms > col.updated_at_ms {
+                continue;
+            }
         }
         upsert_collection_conn(tx, col)?;
-        if !exists {
+        if local_updated.is_none() {
             for item in snapshot.values() {
                 tx.execute(
                     "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
@@ -2182,6 +2193,47 @@ mod tests {
             assert!(matches!(result, Err(CoreError::BackupFormat(_))));
             assert_eq!(store.export_backup_json(200).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn import_backup_preserves_newer_rename_but_still_checks_membership() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut doc = playlist_backup("mix", &["A"]);
+        let json = serde_json::to_string(&doc).unwrap();
+        store.import_backup_json(&json).unwrap();
+        assert!(store.rename_collection("mix", "Local", 300).unwrap());
+        let renamed = store.export_backup_json(400).unwrap();
+        store.import_backup_json(&json).unwrap();
+        assert_eq!(store.export_backup_json(400).unwrap(), renamed);
+
+        doc.collection_items.clear();
+        let result = store.import_backup_json(&serde_json::to_string(&doc).unwrap());
+        assert!(matches!(result, Err(CoreError::BackupFormat(_))));
+        assert_eq!(store.export_backup_json(400).unwrap(), renamed);
+    }
+
+    #[test]
+    fn import_backup_checks_position_bounds_and_allows_sparse_positions() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut doc = playlist_backup("mix", &["A", "B"]);
+        for position in [-1, i64::MAX] {
+            doc.collection_items[1].position = position;
+            let result = store.import_backup_json(&serde_json::to_string(&doc).unwrap());
+            assert!(
+                matches!(result, Err(CoreError::BackupFormat(_))),
+                "{position}"
+            );
+        }
+        doc.collection_items[1].position = 7;
+        let json = serde_json::to_string(&doc).unwrap();
+        store.import_backup_json(&json).unwrap();
+        store.import_backup_json(&json).unwrap();
+        assert_eq!(
+            store
+                .add_to_collection("mix", &doc.collection_items[0].media_id, 300)
+                .unwrap(),
+            8
+        );
     }
 
     #[test]
