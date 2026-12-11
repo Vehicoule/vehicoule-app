@@ -1851,6 +1851,12 @@ fn row_to_media_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
     let universe =
         Universe::parse(&universe_raw).ok_or_else(|| invalid_text(1, "unknown media universe"))?;
     let kind = MediaKind::parse(&kind_raw).ok_or_else(|| invalid_text(2, "unknown media kind"))?;
+    if kind.universe() != universe {
+        return Err(invalid_text(
+            2,
+            "media kind does not belong to this universe",
+        ));
+    }
     let artists_json: String = r.get(5)?;
     let artists: Vec<String> = serde_json::from_str(&artists_json).unwrap_or_default();
     Ok(MediaItem {
@@ -1950,6 +1956,36 @@ mod tests {
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         }
+    }
+
+    #[test]
+    fn legacy_kind_mismatch_cannot_produce_an_unrestorable_backup() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let item = sample_track("Legacy", "Author", Universe::Books, MediaKind::Book);
+        store.upsert_media_item(&item).unwrap();
+        store
+            .lock()
+            .execute("UPDATE media_items SET kind = 'track'", [])
+            .unwrap();
+        assert!(matches!(
+            store.search_fts("Legacy", Some(Universe::Books), 1),
+            Err(CoreError::Storage(_))
+        ));
+        assert!(matches!(
+            store.export_backup_json(10),
+            Err(CoreError::Storage(_))
+        ));
+
+        // The rejected export leaves the row intact for repair.
+        store
+            .lock()
+            .execute("UPDATE media_items SET kind = 'book'", [])
+            .unwrap();
+        let restored = LibraryStore::open_in_memory().unwrap();
+        restored
+            .import_backup_json(&store.export_backup_json(20).unwrap())
+            .unwrap();
+        assert_eq!(restored.get_media_item(&item.id).unwrap(), Some(item));
     }
 
     #[test]
