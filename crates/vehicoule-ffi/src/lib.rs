@@ -169,7 +169,7 @@ pub struct VehicouleHost {
     // Cover validation through command submission, or the actor check through SQLite deletion.
     queue_admission: Mutex<()>,
     #[cfg(test)]
-    admission_blocked: std::sync::OnceLock<std::sync::mpsc::Sender<()>>,
+    deletion_race: std::sync::OnceLock<tests::DeletionRace>,
     playhead_rx: watch::Receiver<PlayheadSnapshot>,
     artwork: ArtworkCache,
     downloads: DownloadManager,
@@ -199,32 +199,19 @@ impl VehicouleHost {
         items: &[MediaItem],
     ) -> Result<std::sync::MutexGuard<'_, ()>, FfiError> {
         #[cfg(test)]
-        if let Some(signal) = self.admission_blocked.get()
+        if let Some(race) = self.deletion_race.get()
             && matches!(
                 self.queue_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             )
         {
-            signal.send(()).unwrap();
+            race.blocked.send(()).unwrap();
         }
         let guard = self
             .queue_admission
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.store.require_media_items(items)?;
-        Ok(guard)
-    }
-
-    fn prepare_media_deletion(
-        &self,
-        id: &MediaId,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, FfiError> {
-        let guard = self
-            .queue_admission
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.tokio
-            .block_on(self.coordinator.prepare_media_deletion(id.clone()))?;
         Ok(guard)
     }
 
@@ -299,7 +286,7 @@ impl VehicouleHost {
             coordinator,
             queue_admission: Mutex::new(()),
             #[cfg(test)]
-            admission_blocked: std::sync::OnceLock::new(),
+            deletion_race: std::sync::OnceLock::new(),
             playhead_rx,
             artwork,
             downloads,
@@ -598,7 +585,16 @@ impl VehicouleHost {
 
     pub fn delete_media_item(&self, media_id: String) -> Result<bool, FfiError> {
         let id = MediaId(media_id);
-        let _guard = self.prepare_media_deletion(&id)?;
+        let _guard = self
+            .queue_admission
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.tokio
+            .block_on(self.coordinator.prepare_media_deletion(id.clone()))?;
+        #[cfg(test)]
+        if let Some(race) = self.deletion_race.get() {
+            race.wait_for_enqueue();
+        }
         Ok(self.downloads.delete_media_item(&id)?)
     }
 
@@ -1747,6 +1743,24 @@ mod tests {
         assert_eq!(host.playhead_snapshot().position_ms, 0);
     }
 
+    #[derive(Debug)]
+    pub(super) struct DeletionRace {
+        checked: mpsc::Sender<()>,
+        pub(super) blocked: mpsc::Sender<()>,
+        waiting: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl DeletionRace {
+        pub(super) fn wait_for_enqueue(&self) {
+            self.checked.send(()).unwrap();
+            self.waiting
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn enqueue_during_deletion_rechecks_the_library_after_commit() {
         let host = VehicouleHost::new().unwrap();
@@ -1755,17 +1769,22 @@ mod tests {
         host.upsert_media_item(track.clone()).unwrap();
 
         // Pause after the actor's decision, before the row is removed.
-        let guard = host.prepare_media_deletion(&id).unwrap();
+        let (checked, start) = mpsc::channel();
         let (blocked, waiting) = mpsc::channel();
-        host.admission_blocked.set(blocked).unwrap();
+        host.deletion_race
+            .set(DeletionRace {
+                checked,
+                blocked,
+                waiting: Mutex::new(waiting),
+            })
+            .unwrap();
         let (sent, received) = mpsc::channel();
         let other = host.clone();
         let enqueue = std::thread::spawn(move || {
+            start.recv_timeout(Duration::from_secs(3)).unwrap();
             let _ = sent.send(other.playback_enqueue_next(track));
         });
-        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(host.downloads.delete_media_item(&id).unwrap());
-        drop(guard);
+        assert!(host.delete_media_item(id.0.clone()).unwrap());
         assert!(matches!(
             received.recv_timeout(Duration::from_secs(3)).unwrap(),
             Err(FfiError::NotFound { .. })
