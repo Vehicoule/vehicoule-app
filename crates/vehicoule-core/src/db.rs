@@ -1,6 +1,6 @@
 //! Unified 3-universe SQLite store (WAL + FTS5) and atomic JSON backup/restore.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -1382,6 +1382,7 @@ impl LibraryStore {
     }
 
     /// Atomically imports a JSON backup without rebinding references or rolling back progress.
+    /// Existing collections must match the complete set of positions and media IDs.
     /// Rejects payloads larger than [`MAX_BACKUP_JSON_BYTES`] before deserialization.
     pub fn import_backup_json(&self, json: &str) -> Result<BackupImportStats, CoreError> {
         if json.len() > MAX_BACKUP_JSON_BYTES {
@@ -1416,24 +1417,7 @@ impl LibraryStore {
             }
             attach_provider_ref_conn(&tx, pref, false)?;
         }
-        for col in &doc.collections {
-            upsert_collection_conn(&tx, col)?;
-        }
-        for ci in &doc.collection_items {
-            tx.execute(
-                "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(collection_id, position) DO UPDATE SET
-                    media_id = excluded.media_id,
-                    added_at_ms = excluded.added_at_ms",
-                params![
-                    ci.collection_id,
-                    ci.media_id.as_str(),
-                    ci.position,
-                    ci.added_at_ms
-                ],
-            )?;
-        }
+        import_collections(&tx, &doc)?;
         for prog in &doc.playback_progress {
             upsert_progress_conn(&tx, prog)?;
         }
@@ -1470,6 +1454,77 @@ impl LibraryStore {
             play_history: doc.play_history.len(),
         })
     }
+}
+
+fn import_collections(
+    tx: &rusqlite::Transaction<'_>,
+    doc: &BackupDocument,
+) -> Result<(), CoreError> {
+    // A declared collection with no rows is an empty snapshot.
+    let mut snapshots = HashMap::new();
+    for col in &doc.collections {
+        if snapshots.insert(&col.id, BTreeMap::new()).is_some() {
+            return Err(CoreError::BackupFormat("duplicate collection ID".into()));
+        }
+    }
+    for item in &doc.collection_items {
+        let snapshot = snapshots.get_mut(&item.collection_id).ok_or_else(|| {
+            CoreError::BackupFormat("collection item has no declared collection".into())
+        })?;
+        if snapshot.insert(item.position, item).is_some() {
+            return Err(CoreError::BackupFormat(
+                "duplicate collection position".into(),
+            ));
+        }
+    }
+
+    let mut members = tx.prepare(
+        "SELECT position, media_id FROM collection_items WHERE collection_id = ?1 ORDER BY position",
+    )?;
+    for col in &doc.collections {
+        let snapshot = &snapshots[&col.id];
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM collections WHERE id = ?1)",
+            [&col.id],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let conflict = || {
+                CoreError::BackupFormat(format!(
+                    "collection {} has different local membership",
+                    col.id
+                ))
+            };
+            let mut rows = members.query([&col.id])?;
+            for item in snapshot.values() {
+                let row = rows.next()?.ok_or_else(conflict)?;
+                if row.get::<_, i64>(0)? != item.position
+                    || row.get::<_, String>(1)? != item.media_id.as_str()
+                {
+                    return Err(conflict());
+                }
+            }
+            if rows.next()?.is_some() {
+                return Err(conflict());
+            }
+        }
+        upsert_collection_conn(tx, col)?;
+        if !exists {
+            for item in snapshot.values() {
+                tx.execute(
+                    "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        col.id,
+                        item.media_id.as_str(),
+                        item.position,
+                        item.added_at_ms
+                    ],
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn merge_extra_json(existing: Option<&str>, incoming: &str) -> String {
@@ -2022,6 +2077,111 @@ mod tests {
         assert_eq!(hits[0].id, song.id);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn playlist_backup(id: &str, tracks: &[&str]) -> BackupDocument {
+        let store = LibraryStore::open_in_memory().unwrap();
+        store
+            .upsert_collection(&Collection {
+                id: id.into(),
+                universe: Universe::Music,
+                kind: CollectionKind::Playlist,
+                title: id.into(),
+                description: None,
+                artwork_url: None,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        for &name in tracks {
+            let mut track = sample_track(name, "Artist", Universe::Music, MediaKind::Track);
+            track.id = MediaId(name.into());
+            store.upsert_media_item(&track).unwrap();
+            store.add_to_collection(id, &track.id, 110).unwrap();
+        }
+        serde_json::from_str(&store.export_backup_json(200).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn import_backup_rejects_divergent_playlists_atomically() {
+        let local = ["B", "C", "A", "B"];
+        for (before, incoming) in [
+            (&local[..], &["A", "B", "C"][..]),
+            (&local, &local[..3]),
+            (&local[..3], &local),
+            (&local, &["B", "A", "C", "B"]),
+            (&local, &[]),
+            (&[], &local),
+        ] {
+            let store = LibraryStore::open_in_memory().unwrap();
+            let seed = playlist_backup("mix", before);
+            store
+                .import_backup_json(&serde_json::to_string(&seed).unwrap())
+                .unwrap();
+            let original = store.export_backup_json(200).unwrap();
+            let mut doc = playlist_backup("mix", incoming);
+            doc.collections[0].title = "Changed".into();
+            let extra = playlist_backup("extra", &["D"]);
+            doc.media_items.extend(extra.media_items);
+            doc.collections.splice(0..0, extra.collections);
+            doc.collection_items.extend(extra.collection_items);
+            let result = store.import_backup_json(&serde_json::to_string(&doc).unwrap());
+            assert!(
+                matches!(result, Err(CoreError::BackupFormat(_))),
+                "{before:?} -> {incoming:?}"
+            );
+            assert_eq!(store.export_backup_json(200).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn import_backup_preserves_repeats_empty_and_omitted_collections() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let omitted = playlist_backup("local", &["D"]);
+        store
+            .import_backup_json(&serde_json::to_string(&omitted).unwrap())
+            .unwrap();
+        let mut doc = playlist_backup("mix", &["A", "B", "A"]);
+        doc.collections
+            .extend(playlist_backup("empty", &[]).collections);
+        doc.collection_items.swap(0, 1);
+        let json = serde_json::to_string(&doc).unwrap();
+        let stats = store.import_backup_json(&json).unwrap();
+        let first = store.export_backup_json(200).unwrap();
+        assert_eq!(store.import_backup_json(&json).unwrap(), stats);
+        assert_eq!(store.export_backup_json(200).unwrap(), first);
+        let restored: BackupDocument = serde_json::from_str(&first).unwrap();
+        assert_eq!(restored.collections.len(), 3);
+        assert!(restored.collections.iter().any(|c| c.id == "empty"));
+        assert_eq!(
+            restored
+                .collection_items
+                .iter()
+                .map(|item| (item.collection_id.as_str(), item.media_id.as_str()))
+                .collect::<Vec<_>>(),
+            [("local", "D"), ("mix", "A"), ("mix", "B"), ("mix", "A")]
+        );
+    }
+
+    #[test]
+    fn import_backup_rejects_duplicate_positions_and_undeclared_parents() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let mut doc = playlist_backup("mix", &["A", "B"]);
+        store
+            .import_backup_json(&serde_json::to_string(&doc).unwrap())
+            .unwrap();
+        let original = store.export_backup_json(200).unwrap();
+        let mut duplicate = doc.clone();
+        duplicate
+            .collection_items
+            .push(duplicate.collection_items[1].clone());
+        duplicate.collection_items[1].media_id = MediaId("A".into());
+        doc.collections.clear();
+        for malformed in [duplicate, doc] {
+            let result = store.import_backup_json(&serde_json::to_string(&malformed).unwrap());
+            assert!(matches!(result, Err(CoreError::BackupFormat(_))));
+            assert_eq!(store.export_backup_json(200).unwrap(), original);
+        }
     }
 
     #[test]
