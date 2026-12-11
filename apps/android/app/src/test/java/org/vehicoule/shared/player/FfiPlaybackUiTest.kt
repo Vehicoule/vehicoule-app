@@ -7,7 +7,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -35,7 +37,7 @@ import org.vehicoule.ffi.VehicouleHostInterface
 
 class FfiPlaybackUiTest {
     @Test
-    fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() {
+    fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() = runBlocking {
         val fake = FakeHost()
         fake.liked["track-1"] = true
         fake.playerSnap.set(
@@ -110,12 +112,12 @@ class FfiPlaybackUiTest {
             fake.onSetLiked = { unlikeLatch.countDown() }
             ui.dispatch(PlayerIntent.SetLiked("track-1", false))
             assertTrue(unlikeLatch.await(3, TimeUnit.SECONDS))
-            awaitCondition { !ui.player.value.liked }
+            withTimeout(3_000) { ui.player.first { !it.liked } }
             assertFalse(ui.player.value.liked)
             // A library action can change the current track without a new Player version.
             fake.liked["track-1"] = true
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 10uL)
-            awaitCondition { ui.player.value.liked }
+            withTimeout(3_000) { ui.player.first { it.liked } }
             assertEquals(1, fake.attachCount.get())
             assertEquals(45_000L, ui.playhead.value.positionMs)
             assertTrue(fake.calls.none { it.startsWith("librarySnapshot") })
@@ -188,7 +190,8 @@ class FfiPlaybackUiTest {
             assertTrue(playingTicks.await(3, TimeUnit.SECONDS))
 
             // Transition back to Paused -> polling stops cleanly.
-            fake.onPlayheadRead = null
+            val pauseRefresh = CountDownLatch(1)
+            fake.onPlayheadRead = { pauseRefresh.countDown() }
             fake.playerSnap.set(
                 playerSnapshot(
                     item = mediaItem("track-1", "Aerodynamic", liked = false),
@@ -198,7 +201,8 @@ class FfiPlaybackUiTest {
                 ),
             )
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 3uL)
-            awaitCondition { ui.player.value.state == TransportState.Paused }
+            withTimeout(3_000) { ui.player.first { it.state == TransportState.Paused } }
+            assertTrue(pauseRefresh.await(3, TimeUnit.SECONDS))
             val afterPauseTick = CountDownLatch(1)
             fake.onPlayheadRead = { afterPauseTick.countDown() }
             assertFalse(afterPauseTick.await(350, TimeUnit.MILLISECONDS))
@@ -218,7 +222,7 @@ class FfiPlaybackUiTest {
     }
 
     @Test
-    fun dispatchesTransportQueueVolumeAndScopedSeekIntentsInOrder() {
+    fun dispatchesTransportQueueVolumeAndScopedSeekIntentsInOrder() = runBlocking {
         val fake = FakeHost()
         fake.playerSnap.set(
             playerSnapshot(
@@ -261,7 +265,7 @@ class FfiPlaybackUiTest {
             assertEquals(0L, ui.playhead.value.positionMs)
             fake.playheadSnap.set(fake.playheadSnap.get().copy(loadId = 9uL, positionMs = 11_890uL))
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PAUSED_PLAYHEAD, 1uL)
-            awaitCondition { ui.playhead.value.positionMs == 11_890L }
+            withTimeout(3_000) { ui.playhead.first { it.positionMs == 11_890L } }
             assertEquals(RepeatMode.Off, ui.player.value.repeat)
 
             fake.playerSnap.set(
@@ -275,20 +279,11 @@ class FfiPlaybackUiTest {
                 ),
             )
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
-            awaitCondition { kotlin.math.abs(ui.player.value.volume - 0.4f) < 0.001f }
+            withTimeout(3_000) { ui.player.first { kotlin.math.abs(it.volume - 0.4f) < 0.001f } }
             assertEquals(0.4f, ui.player.value.volume, 0.0001f)
         } finally {
             ui.close()
         }
-    }
-
-    private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return
-            Thread.sleep(10)
-        }
-        assertTrue("Condition was not met within ${timeoutMs}ms", predicate())
     }
 
     private fun fallbackAccent() = FfiAccentSeed(
