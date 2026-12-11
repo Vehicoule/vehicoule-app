@@ -2397,6 +2397,46 @@ mod tests {
     }
 
     #[test]
+    fn host_cancels_an_active_transfer_by_media_id() {
+        use vehicoule_egress::{EgressClient, HostAllowlist};
+
+        let host = VehicouleHost::new().unwrap();
+        let track = sample_ffi_item("cancel-track", "Blocked download");
+        host.upsert_media_item(track.clone()).unwrap();
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        host.tokio.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let params = DownloadParams {
+                download_id: "download-1".into(),
+                media_id: MediaId(track.id.clone()),
+                plugin_id: "org.vehicoule.test".into(),
+                provider_item_id: "provider-1".into(),
+                source_url: format!("http://{}/stall", listener.local_addr().unwrap()),
+                file_name: "stall.opus".into(),
+                expected_identity: None,
+            };
+            let request = host.downloads.download_stream(params, &egress, GrantToken::new());
+            tokio::pin!(request);
+            let timeout = Duration::from_secs(3);
+            let _connection = tokio::select! {
+                result = &mut request => panic!("unexpected early result {result:?}"),
+                accepted = tokio::time::timeout(timeout, listener.accept()) => accepted.unwrap().unwrap(),
+            };
+            assert!(!host.cancel_downloads_for_media("other".into()));
+            assert!(host.cancel_downloads_for_media(track.id.clone()));
+            let result = tokio::time::timeout(timeout, request).await.unwrap();
+            assert!(matches!(result.map_err(FfiError::from), Err(FfiError::Cancelled)));
+        });
+        assert!(!host.cancel_downloads_for_media(track.id));
+        let records = host
+            .list_downloads(None, Some(FfiDownloadStatus::Cancelled))
+            .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "download-1");
+    }
+
+    #[test]
     fn stream_token_distinguishes_revoked_from_not_found_and_cancels_in_flight_streams() {
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
