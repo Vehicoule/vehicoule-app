@@ -32,5 +32,8 @@ vehicoule-plugins-host.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 vehicoule-playback-desktop.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
+vehicoule-desktop = { path = "../vehicoule-desktop" }
+
 [dev-dependencies]
 vehicoule-egress = { workspace = true, features = ["test-support"] }

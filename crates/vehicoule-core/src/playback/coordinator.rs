@@ -130,6 +130,18 @@ pub struct PlaybackCoordinator {
 }
 
 impl PlaybackCoordinator {
+    /// Open a host session with the restored queue and player snapshots ready to read.
+    pub async fn start(
+        store: LibraryStore,
+        gateway: Arc<dyn ProviderGateway>,
+        backend: Arc<dyn PlaybackBackend>,
+        config: CoordinatorConfig,
+    ) -> Result<Self, CoreError> {
+        let playback = Self::spawn(store, gateway, backend, SnapshotHub::new(), config);
+        playback.wait_until_ready().await?;
+        Ok(playback)
+    }
+
     /// Spawns the playback coordinator actor and its dedicated non-blocking SQLite writer.
     pub fn spawn(
         store: LibraryStore,
