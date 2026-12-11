@@ -225,6 +225,7 @@ struct MockGateway {
     stream_origin: String,
     grant: Mutex<GrantToken>,
     resolve_calls: Mutex<Vec<String>>,
+    last_resolve_cancel: Mutex<Option<CallCancel>>,
     candidate_calls: AtomicUsize,
     blocked_resolves: Mutex<HashMap<String, ResolveGate>>,
     custom_candidates: Mutex<Option<Vec<TrackCandidate>>>,
@@ -239,6 +240,7 @@ impl MockGateway {
             stream_origin: "https://example.com".into(),
             grant: Mutex::new(GrantToken::new()),
             resolve_calls: Mutex::new(Vec::new()),
+            last_resolve_cancel: Mutex::new(None),
             candidate_calls: AtomicUsize::new(0),
             blocked_resolves: Mutex::new(HashMap::new()),
             custom_candidates: Mutex::new(None),
@@ -367,6 +369,7 @@ impl ProviderGateway for MockGateway {
         input: ResolveInput,
         cancel: CallCancel,
     ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+        *self.last_resolve_cancel.lock().unwrap() = Some(cancel.clone());
         self.resolve_calls
             .lock()
             .unwrap()
@@ -961,6 +964,44 @@ async fn ended_event_from_the_previous_load_cannot_advance_current_playback() {
 }
 
 #[tokio::test]
+async fn media_deletion_waits_for_the_writer_and_propagates_its_error() {
+    let (persist_tx, mut writes) = mpsc::channel(1);
+    let (loads, _loads_rx) = mpsc::channel(1);
+    let (preloads, _preloads_rx) = mpsc::channel(1);
+    let mut actor = CoordinatorActor::new(
+        LibraryStore::open_in_memory().unwrap(),
+        Arc::new(MockGateway::new()),
+        Arc::new(FakeBackend::new()),
+        SnapshotHub::new(),
+        StreamUrlCache::new(),
+        persist_tx,
+        CoordinatorConfig::default(),
+    );
+    let (ack, mut result) = oneshot::channel();
+    actor
+        .handle_command(
+            PlaybackCommand::PrepareMediaDeletion {
+                media_id: MediaId::new(),
+                ack,
+            },
+            &loads,
+            &preloads,
+        )
+        .await;
+    let Ok(super::coordinator::PersistOp::Fence(fence)) = writes.try_recv() else {
+        panic!("deletion must fence the playback writer");
+    };
+    assert!(matches!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    fence
+        .send(Err(CoreError::Storage("earlier write failed".into())))
+        .unwrap();
+    assert!(matches!(result.try_recv(), Ok(Err(CoreError::Storage(_)))));
+}
+
+#[tokio::test]
 async fn stop_and_clear_queue_reject_in_flight_load_completions() {
     let store = LibraryStore::open_in_memory().unwrap();
     let t1 = make_track(&store, "Instant Crush", Some("vid-ic"));
@@ -1122,6 +1163,91 @@ impl ProviderGateway for EmptyGateway {
     }
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn saved_download_cancels_during_resolution_without_starting_a_transfer() {
+    use sha2::{Digest, Sha256};
+
+    let root =
+        TempDirGuard(std::env::temp_dir().join(format!("vehicoule-resolve-{}", Uuid::new_v4())));
+    let store = LibraryStore::open_in_memory().unwrap();
+    let track = make_track(&store, "Blocked", Some("blocked"));
+    let manager = crate::DownloadManager::new(store.clone(), &root.0).unwrap();
+    let gateway = MockGateway::new();
+    let mut digest = Sha256::new();
+    for field in [track.id.as_str(), "org.vehicoule.ytm", "blocked"] {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    let id = hex::encode(digest.finalize());
+    enum Exit {
+        ById,
+        ByMedia,
+        Drop,
+        Revoke,
+    }
+
+    // Reuse the same destination to ensure every exit releases the reservation.
+    for exit in [Exit::ById, Exit::ByMedia, Exit::Drop, Exit::Revoke] {
+        let (mut started, release) = gateway.block_resolve("blocked");
+        let mut request = Box::pin(manager.download_saved_track(track.id.clone(), &gateway));
+        tokio::select! {
+            result = &mut request => panic!("unexpected early result {result:?}"),
+            _ = wait_watch(&mut started, |seen| *seen) => {}
+        }
+        let token = gateway.last_resolve_cancel.lock().unwrap().clone().unwrap();
+        assert!(!manager.cancel_downloads_for_media(&MediaId::new()));
+        assert!(!token.is_cancelled());
+        assert!(matches!(
+            manager.delete_media_item(&track.id),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(
+                TEST_TIMEOUT,
+                manager.download_saved_track(track.id.clone(), &gateway)
+            )
+            .await
+            .unwrap(),
+            Err(CoreError::InvalidInput(_))
+        ));
+        match exit {
+            Exit::ById | Exit::ByMedia => {
+                if matches!(exit, Exit::ById) {
+                    assert!(manager.cancel(&id));
+                    release.notify_one();
+                } else {
+                    assert!(manager.cancel_downloads_for_media(&track.id));
+                }
+                assert!(token.is_cancelled());
+                assert!(matches!(
+                    tokio::time::timeout(TEST_TIMEOUT, request).await.unwrap(),
+                    Err(CoreError::DownloadCancelled)
+                ));
+            }
+            Exit::Drop => drop(request),
+            Exit::Revoke => {
+                gateway.grant.lock().unwrap().retire();
+                assert!(matches!(
+                    tokio::time::timeout(TEST_TIMEOUT, request).await.unwrap(),
+                    Err(CoreError::Revoked)
+                ));
+            }
+        }
+        assert!(token.is_cancelled());
+        assert!(!manager.cancel(&id));
+        assert!(store.get_download(&id).unwrap().is_none());
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+    }
+}
+
 #[tokio::test]
 async fn downloaded_track_plays_offline_without_active_providers() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1129,13 +1255,6 @@ async fn downloaded_track_plays_offline_without_active_providers() {
 
     use crate::downloads::DownloadManager;
     use crate::model::DownloadStatus;
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     let root = TempDirGuard(
         std::env::temp_dir().join(format!("vehicoule-offline-play-{}", Uuid::new_v4())),
@@ -1214,13 +1333,6 @@ async fn downloaded_track_plays_offline_without_active_providers() {
 #[tokio::test]
 async fn completed_download_outside_authorized_roots_is_rejected() {
     use crate::model::{DownloadRecord, DownloadStatus};
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     let root = TempDirGuard(
         std::env::temp_dir().join(format!("vehicoule-offline-escape-{}", Uuid::new_v4())),
