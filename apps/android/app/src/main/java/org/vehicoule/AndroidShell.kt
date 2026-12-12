@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -63,6 +64,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.vehicoule.ffi.FfiUniverse
+import org.vehicoule.shared.player.PlaybackUi
 import org.vehicoule.shared.theme.VehicouleTheme
 
 private enum class Destination(val label: Int, val icon: Int) {
@@ -75,6 +77,7 @@ private enum class Header { Browse, Universes, Search, Settings }
 
 @Composable
 internal fun AndroidShell(
+    playback: PlaybackUi? = null,
     content: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize().background(VehicouleTheme.colors.bgSurface))
     },
@@ -94,9 +97,14 @@ internal fun AndroidShell(
         topBar = { ShellHeader(header, universe) { header = it } },
         bottomBar = {
             if (header == Header.Browse || header == Header.Search) {
-                ShellNavigation(destination) {
-                    destination = it
-                    close()
+                Column {
+                    if (header == Header.Browse && playback != null) {
+                        MiniPlayer(playback)
+                    }
+                    ShellNavigation(destination) {
+                        destination = it
+                        close()
+                    }
                 }
             }
         },

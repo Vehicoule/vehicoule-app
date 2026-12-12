@@ -10,4 +10,8 @@
     <string name="home">Accueil</string>
     <string name="explore">Explorer</string>
     <string name="library">Bibliothèque</string>
+    <string name="play">Lire</string>
+    <string name="pause">Mettre en pause</string>
+    <string name="like">Ajouter aux favoris</string>
+    <string name="unlike">Retirer des favoris</string>
 </resources>

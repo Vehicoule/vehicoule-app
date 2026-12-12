@@ -1,13 +1,38 @@
 package org.vehicoule
 
 import android.app.Application
+import android.content.ComponentName
+import android.graphics.ImageDecoder
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
+import java.io.File
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
+import org.vehicoule.playback.VehicoulePlaybackService
+import org.vehicoule.shared.player.FfiPlaybackUi
+import org.vehicoule.shared.player.PlaybackUi
 import org.vehicoule.shared.theme.VehicouleTheme
 
 class VehicouleApplication : Application() {
@@ -16,16 +41,64 @@ class VehicouleApplication : Application() {
     val host: VehicouleHost by lazy {
         VehicouleHost.open(filesDir.absolutePath, cacheDir.absolutePath)
     }
+
+    // One observer per native host, shared across activity and controller lifetimes.
+    internal val playback: PlaybackUi by lazy {
+        FfiPlaybackUi(host, commandDispatcher = playbackExecutor.asCoroutineDispatcher(), decodeArtwork = { path ->
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { decoder, info, _ ->
+                decoder.setTargetSampleSize((maxOf(info.size.width, info.size.height) / 256).coerceAtLeast(1))
+            }.asImageBitmap()
+        })
+    }
 }
 
 class MainActivity : ComponentActivity() {
+    private var connected by mutableStateOf<PlaybackUi?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             VehicouleTheme {
-                AndroidShell()
+                AndroidShell(playback = connected)
             }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                try {
+                    val ui = withContext(Dispatchers.IO) { (application as VehicouleApplication).playback }
+                    ui.player.map { it.track != null }.distinctUntilChanged().collectLatest { hasTrack ->
+                        if (hasTrack) connectPlayer(ui)
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.e("VehicoulePlayback", "Could not connect the mini-player", error)
+                }
+            }
+        }
+    }
+
+    // Controller acceptance means the Rust bridge is attached, including for a restored queue.
+    private suspend fun connectPlayer(ui: PlaybackUi) {
+        val token = SessionToken(this, ComponentName(this, VehicoulePlaybackService::class.java))
+        val disconnected = CompletableDeferred<Unit>()
+        val listener = object : MediaController.Listener {
+            override fun onDisconnected(controller: MediaController) {
+                disconnected.complete(Unit)
+            }
+        }
+        val future = MediaController.Builder(this, token).setListener(listener).buildAsync()
+        try {
+            val ready = CompletableDeferred<Unit>()
+            future.addListener({ ready.complete(Unit) }, mainExecutor)
+            ready.await()
+            future.get()
+            connected = ui
+            disconnected.await()
+        } finally {
+            connected = null
+            MediaController.releaseFuture(future)
         }
     }
 }
