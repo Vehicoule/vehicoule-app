@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -29,6 +30,26 @@ class AndroidShellTest {
             ui.onAllNodes(loading).fetchSemanticsNodes().isEmpty()
         }
         text(R.string.host_error).assertDoesNotExist()
+    }
+
+    @Test
+    fun backKeepsItsTouchBoundsAcrossHeaderModes() {
+        awaitHost()
+        text(R.string.music).performClick()
+        val back = icon(R.string.back)
+        val bounds = back.fetchSemanticsNode().boundsInRoot
+        text(R.string.music).assertExists()
+        text(R.string.video).assertExists()
+        text(R.string.books).assertExists()
+        back.performClick()
+        icon(R.string.settings).performClick()
+        assertEquals(bounds, back.fetchSemanticsNode().boundsInRoot)
+        back.performClick()
+        val search = ui.activity.getString(R.string.search)
+        ui.onNode(hasText(search) or hasContentDescription(search)).performClick()
+        assertEquals(bounds, back.fetchSemanticsNode().boundsInRoot)
+        back.performClick()
+        text(R.string.music).assertExists()
     }
 
     @Test
