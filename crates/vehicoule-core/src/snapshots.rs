@@ -424,6 +424,32 @@ impl SnapshotHub {
             .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))?
     }
 
+    /// Rebuild the displayed universe after a committed mutation without starting
+    /// a navigation request. A pending switch will read the same committed data.
+    pub fn refresh_active_library(&self, store: &LibraryStore) -> Result<(), CoreError> {
+        let _write = self.inner.library_write.lock().unwrap();
+        let universe = self.inner.library_tx.borrow().universe;
+        self.inner
+            .library_tx
+            .send_replace(self.read_library(store, universe)?);
+        Ok(())
+    }
+
+    fn read_library(
+        &self,
+        store: &LibraryStore,
+        universe: Universe,
+    ) -> Result<LibrarySnapshot, CoreError> {
+        Ok(LibrarySnapshot {
+            universe,
+            liked_items: store.list_liked(universe, LIKED_PREVIEW_LIMIT)?,
+            collections: store.list_collections(universe, None)?,
+            recent_history: store.recent_history(universe, 50)?,
+            downloads: store.list_downloads_for_universe(universe, None)?,
+            version: self.inner.library_tx.borrow().version + 1,
+        })
+    }
+
     fn finish_library_refresh(
         &self,
         request: u64,
@@ -433,14 +459,7 @@ impl SnapshotHub {
         // Keep SQLite and the write lock on the blocking thread. Requests can
         // still supersede this one while the queries run.
         let _write = self.inner.library_write.lock().unwrap();
-        let snapshot = LibrarySnapshot {
-            universe,
-            liked_items: store.list_liked(universe, LIKED_PREVIEW_LIMIT)?,
-            collections: store.list_collections(universe, None)?,
-            recent_history: store.recent_history(universe, 50)?,
-            downloads: store.list_downloads_for_universe(universe, None)?,
-            version: self.inner.library_tx.borrow().version + 1,
-        };
+        let snapshot = self.read_library(store, universe)?;
         let latest = self.inner.library_request.lock().unwrap();
         if *latest != request {
             return Err(EgressError::Cancelled.into());
@@ -551,6 +570,7 @@ mod tests {
         let hub = SnapshotHub::new();
         let books = LibraryRequest::start(&hub.inner.library_request);
         hub.set_liked(&store, &book.id, true, 10).unwrap();
+        hub.refresh_active_library(&store).unwrap();
         let music = hub.library_snapshot();
         assert_eq!(music.universe, Universe::Music);
         assert!(music.liked_items.is_empty());

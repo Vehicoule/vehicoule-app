@@ -571,6 +571,14 @@ impl VehicouleHost {
     pub fn upsert_media_item(&self, item: FfiMediaItem) -> Result<(), FfiError> {
         let domain: MediaItem = item.into();
         self.store.upsert_media_item(&domain)?;
+        if domain.liked
+            || self
+                .store
+                .get_media_item(&domain.id)?
+                .is_some_and(|item| item.liked)
+        {
+            self.snapshots.refresh_active_library(&self.store)?;
+        }
         Ok(())
     }
 
@@ -593,7 +601,12 @@ impl VehicouleHost {
         if let Some(race) = self.deletion_race.get() {
             race.wait_for_enqueue();
         }
-        Ok(self.downloads.delete_media_item(&id)?)
+        let deleted = self.downloads.delete_media_item(&id)?;
+        drop(_guard);
+        if deleted {
+            self.snapshots.refresh_active_library(&self.store)?;
+        }
+        Ok(deleted)
     }
 
     pub fn set_liked(&self, media_id: String, liked: bool, now_ms: i64) -> Result<(), FfiError> {
@@ -718,7 +731,9 @@ impl VehicouleHost {
     }
 
     pub fn import_backup_json(&self, json: String) -> Result<FfiBackupImportStats, FfiError> {
-        Ok(self.store.import_backup_json(&json)?.into())
+        let stats = self.store.import_backup_json(&json)?;
+        self.snapshots.refresh_active_library(&self.store)?;
+        Ok(stats.into())
     }
 
     // -------------------------------------------------------------------------
@@ -763,7 +778,11 @@ impl VehicouleHost {
     }
 
     pub fn save_search_hit(&self, hit: FfiRemoteSearchHit) -> Result<FfiMediaItem, FfiError> {
-        Ok(self.catalog.save_search_hit(hit.into())?.into())
+        let item = self.catalog.save_search_hit(hit.into())?;
+        if item.liked {
+            self.snapshots.refresh_active_library(&self.store)?;
+        }
+        Ok(item.into())
     }
 
     pub fn catalog_home(
@@ -1405,6 +1424,57 @@ mod tests {
         );
     }
 
+    struct LibraryObserver(mpsc::Sender<u64>);
+    impl SnapshotObserver for LibraryObserver {
+        fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+            if matches!(kind, FfiSnapshotKind::Library) {
+                let _ = self.0.send(version);
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_and_restoring_likes_restarts_pagination() {
+        let host = VehicouleHost::new().unwrap();
+        for index in 0..101 {
+            let id = format!("track-{index:03}");
+            host.store
+                .upsert_media_item(&sample_ffi_item(&id, &id).into())
+                .unwrap();
+            host.store.set_liked(&MediaId(id), true, 42).unwrap();
+        }
+        let music = FfiUniverse::Music;
+        let backup = host.export_backup_json(50).unwrap();
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        let verify = |first: &str, remaining: usize| {
+            let snapshot = host.library_snapshot();
+            assert_eq!(
+                snapshot.liked_items,
+                host.list_liked_page(music, 0, 100).unwrap()
+            );
+            assert_eq!(snapshot.liked_items[0].id, first);
+            assert_eq!(
+                host.list_liked_page(music, 100, 100).unwrap().len(),
+                remaining
+            );
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+                snapshot.version
+            );
+        };
+        host.refresh_library(music).unwrap();
+        verify("track-000", 1);
+        assert!(host.delete_media_item("track-000".into()).unwrap());
+        verify("track-001", 0);
+        host.import_backup_json(backup).unwrap();
+        verify("track-000", 1);
+        let mut edited = sample_ffi_item("track-100", "Edited");
+        edited.updated_at_ms = 80;
+        host.upsert_media_item(edited).unwrap();
+        verify("track-100", 1);
+    }
+
     #[test]
     fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
         let host = VehicouleHost::new().unwrap();
@@ -1452,14 +1522,6 @@ mod tests {
             .record_play_history(&MediaId(item.id.clone()), 1, 200, false)
             .unwrap();
         let before = host.refresh_library(FfiUniverse::Music).unwrap();
-        struct LibraryObserver(mpsc::Sender<u64>);
-        impl SnapshotObserver for LibraryObserver {
-            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
-                if matches!(kind, FfiSnapshotKind::Library) {
-                    let _ = self.0.send(version);
-                }
-            }
-        }
         let (tx, rx) = mpsc::channel();
         host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
         host.set_liked(item.id.clone(), true, 10).unwrap();
