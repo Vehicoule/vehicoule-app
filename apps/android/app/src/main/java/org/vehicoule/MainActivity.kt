@@ -56,14 +56,17 @@ class VehicouleApplication : Application() {
 }
 
 class MainActivity : ComponentActivity() {
-    private var connected by mutableStateOf<PlaybackUi?>(null)
+    internal class Connection(val controller: MediaController, val playback: PlaybackUi)
+
+    internal var connection by mutableStateOf<Connection?>(null)
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
             VehicouleTheme {
-                AndroidShell(playback = connected)
+                AndroidShell(playback = connection?.playback)
             }
         }
         lifecycleScope.launch {
@@ -96,11 +99,10 @@ class MainActivity : ComponentActivity() {
             val ready = CompletableDeferred<Unit>()
             future.addListener({ ready.complete(Unit) }, mainExecutor)
             ready.await()
-            future.get()
-            connected = ui
+            connection = Connection(future.get(), ui)
             disconnected.await()
         } finally {
-            connected = null
+            connection = null
             MediaController.releaseFuture(future)
         }
     }
@@ -108,7 +110,7 @@ class MainActivity : ComponentActivity() {
 
 // A controller can disappear while the same selection remains visible. Losing the
 // selection or stopping the activity cancels both the binding and its retry delay.
-internal suspend fun maintainSession(connect: suspend () -> Unit) {
+private suspend fun maintainSession(connect: suspend () -> Unit) {
     var backoffMs = 250L
     while (currentCoroutineContext().isActive) {
         try {
