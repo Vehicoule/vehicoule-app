@@ -1098,9 +1098,9 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_cycle_repeat(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_end(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_end(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_next(`ptr`: Long,`item`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_next(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_jump_to(`ptr`: Long,`index`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1126,7 +1126,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_seek_for_load(`ptr`: Long,`loadId`: Long,`positionMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue(`ptr`: Long,`items`: RustBuffer.ByValue,`startIndex`: Long,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue(`ptr`: Long,`mediaIds`: RustBuffer.ByValue,`startIndex`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_repeat_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1421,10 +1421,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_cycle_repeat() and 0xFFFF) != 36114) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_end() and 0xFFFF) != 20296) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_end() and 0xFFFF) != 15487) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_next() and 0xFFFF) != 17122) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_enqueue_next() and 0xFFFF) != 7073) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_jump_to() and 0xFFFF) != 36259) {
@@ -1463,7 +1463,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_seek_for_load() and 0xFFFF) != 8535) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue() and 0xFFFF) != 40535) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue() and 0xFFFF) != 13395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_repeat_mode() and 0xFFFF) != 6367) {
@@ -2566,9 +2566,9 @@ public interface VehicouleHostInterface {
      */
     fun `playbackCycleRepeat`(): FfiRepeatMode
     
-    fun `playbackEnqueueEnd`(`item`: FfiMediaItem)
+    fun `playbackEnqueueEnd`(`mediaId`: kotlin.String)
     
-    fun `playbackEnqueueNext`(`item`: FfiMediaItem)
+    fun `playbackEnqueueNext`(`mediaId`: kotlin.String)
     
     fun `playbackJumpTo`(`index`: kotlin.ULong)
     
@@ -2594,7 +2594,7 @@ public interface VehicouleHostInterface {
     
     fun `playbackSeekForLoad`(`loadId`: kotlin.ULong, `positionMs`: kotlin.ULong)
     
-    fun `playbackSetQueue`(`items`: List<FfiMediaItem>, `startIndex`: kotlin.ULong)
+    fun `playbackSetQueue`(`mediaIds`: List<kotlin.String>, `startIndex`: kotlin.ULong)
     
     fun `playbackSetRepeatMode`(`mode`: FfiRepeatMode)
     
@@ -3344,28 +3344,28 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `playbackEnqueueEnd`(`item`: FfiMediaItem)
+    @Throws(FfiException::class)override fun `playbackEnqueueEnd`(`mediaId`: kotlin.String)
         = 
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_end(
         it,
         
-        FfiConverterTypeFfiMediaItem.lower(`item`),_status)
+        FfiConverterString.lower(`mediaId`),_status)
 }
     }
     
     
 
     
-    @Throws(FfiException::class)override fun `playbackEnqueueNext`(`item`: FfiMediaItem)
+    @Throws(FfiException::class)override fun `playbackEnqueueNext`(`mediaId`: kotlin.String)
         = 
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_enqueue_next(
         it,
         
-        FfiConverterTypeFfiMediaItem.lower(`item`),_status)
+        FfiConverterString.lower(`mediaId`),_status)
 }
     }
     
@@ -3539,14 +3539,14 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `playbackSetQueue`(`items`: List<FfiMediaItem>, `startIndex`: kotlin.ULong)
+    @Throws(FfiException::class)override fun `playbackSetQueue`(`mediaIds`: List<kotlin.String>, `startIndex`: kotlin.ULong)
         = 
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue(
         it,
         
-        FfiConverterSequenceTypeFfiMediaItem.lower(`items`),
+        FfiConverterSequenceString.lower(`mediaIds`),
         FfiConverterULong.lower(`startIndex`),_status)
 }
     }

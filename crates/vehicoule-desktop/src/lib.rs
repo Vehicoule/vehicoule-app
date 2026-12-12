@@ -374,7 +374,8 @@ impl DesktopHost {
     }
 
     /// Replaces the playback queue and starts playing at `start_index`.
-    pub fn play_queue(&self, items: Vec<MediaItem>, start_index: usize) -> Result<(), CoreError> {
+    pub fn play_queue(&self, media_ids: Vec<MediaId>, start_index: usize) -> Result<(), CoreError> {
+        let items = self.store.queue_items(media_ids)?;
         self.tokio
             .block_on(self.playback.set_queue(items, start_index))
     }
@@ -858,7 +859,7 @@ mod tests {
         assert_eq!(listed[0].id, track.id);
 
         let mut rx = host.snapshots().subscribe_player();
-        host.play_queue(vec![track.clone()], 0).unwrap();
+        host.play_queue(vec![track.id.clone()], 0).unwrap();
         wait_for_playing(&host, &mut rx, &track.id, Duration::from_secs(5));
 
         let state = host.player_state();
@@ -895,7 +896,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        host.play_queue(vec![track, plain_track.clone()], 1)
+        host.play_queue(vec![track.id, plain_track.id.clone()], 1)
             .unwrap();
         host.tokio.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), async {
@@ -950,7 +951,7 @@ mod tests {
             .unwrap();
 
         let mut rx = host.snapshots().subscribe_player();
-        host.play_queue(vec![track], 0).unwrap();
+        host.play_queue(vec![track.id], 0).unwrap();
 
         host.tokio.block_on(async {
             tokio::time::timeout(Duration::from_secs(3), async {
@@ -1210,7 +1211,7 @@ mod tests {
             .unwrap();
 
         let mut rx = host.snapshots().subscribe_player();
-        host.play_queue(vec![track.clone()], 0).unwrap();
+        host.play_queue(vec![track.id.clone()], 0).unwrap();
         wait_for_playing(&host, &mut rx, &track.id, Duration::from_secs(10));
 
         // Shut down host so persistence worker flushes attached Playback ref before inspecting SQLite.

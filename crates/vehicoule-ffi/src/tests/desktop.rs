@@ -86,7 +86,7 @@ fn desktop_host_reopens_its_library_and_plays_local_audio_with_libmpv() {
 
     let mut player = host.snapshots.subscribe_player();
     let mut playhead = host.playhead_rx.clone();
-    host.playback_set_queue(vec![liked.clone()], 0).unwrap();
+    host.playback_set_queue(vec![liked.id.clone()], 0).unwrap();
     let load_id = host.tokio.block_on(async {
         tokio::time::timeout(Duration::from_secs(3), async {
             player
