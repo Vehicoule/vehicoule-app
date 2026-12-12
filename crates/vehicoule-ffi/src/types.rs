@@ -1097,6 +1097,7 @@ pub enum FfiSnapshotKind {
     Library,
     Player,
     Queue,
+    PausedPlayhead,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

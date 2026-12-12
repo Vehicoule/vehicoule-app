@@ -7,7 +7,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -35,7 +37,7 @@ import org.vehicoule.ffi.VehicouleHostInterface
 
 class FfiPlaybackUiTest {
     @Test
-    fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() {
+    fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() = runBlocking {
         val fake = FakeHost()
         fake.liked["track-1"] = true
         fake.playerSnap.set(
@@ -110,12 +112,12 @@ class FfiPlaybackUiTest {
             fake.onSetLiked = { unlikeLatch.countDown() }
             ui.dispatch(PlayerIntent.SetLiked("track-1", false))
             assertTrue(unlikeLatch.await(3, TimeUnit.SECONDS))
-            awaitCondition { !ui.player.value.liked }
+            withTimeout(3_000) { ui.player.first { !it.liked } }
             assertFalse(ui.player.value.liked)
             // A library action can change the current track without a new Player version.
             fake.liked["track-1"] = true
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 10uL)
-            awaitCondition { ui.player.value.liked }
+            withTimeout(3_000) { ui.player.first { it.liked } }
             assertEquals(1, fake.attachCount.get())
             assertEquals(45_000L, ui.playhead.value.positionMs)
             assertTrue(fake.calls.none { it.startsWith("librarySnapshot") })
@@ -161,7 +163,9 @@ class FfiPlaybackUiTest {
         }
 
         val decodedPaths = CopyOnWriteArrayList<String>()
+        val refreshDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         val ui = FfiPlaybackUi(
+            ioDispatcher = refreshDispatcher,
             host = fake.host,
             decodeArtwork = { path ->
                 decodedPaths += path
@@ -188,7 +192,10 @@ class FfiPlaybackUiTest {
             assertTrue(playingTicks.await(3, TimeUnit.SECONDS))
 
             // Transition back to Paused -> polling stops cleanly.
-            fake.onPlayheadRead = null
+            val pauseRefresh = CountDownLatch(1)
+            fake.onPlayheadRead = {
+                if (ui.player.value.state == TransportState.Paused) pauseRefresh.countDown()
+            }
             fake.playerSnap.set(
                 playerSnapshot(
                     item = mediaItem("track-1", "Aerodynamic", liked = false),
@@ -198,7 +205,8 @@ class FfiPlaybackUiTest {
                 ),
             )
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 3uL)
-            awaitCondition { ui.player.value.state == TransportState.Paused }
+            withTimeout(3_000) { ui.player.first { it.state == TransportState.Paused } }
+            assertTrue(pauseRefresh.await(3, TimeUnit.SECONDS))
             val afterPauseTick = CountDownLatch(1)
             fake.onPlayheadRead = { afterPauseTick.countDown() }
             assertFalse(afterPauseTick.await(350, TimeUnit.MILLISECONDS))
@@ -214,11 +222,12 @@ class FfiPlaybackUiTest {
             assertEquals(listOf("/tmp/cover.jpg"), decodedPaths)
         } finally {
             ui.close()
+            refreshDispatcher.close()
         }
     }
 
     @Test
-    fun dispatchesTransportQueueVolumeAndScopedSeekIntentsInOrder() {
+    fun dispatchesTransportQueueVolumeAndScopedSeekIntentsInOrder() = runBlocking {
         val fake = FakeHost()
         fake.playerSnap.set(
             playerSnapshot(
@@ -247,8 +256,8 @@ class FfiPlaybackUiTest {
             assertTrue(done.await(3, TimeUnit.SECONDS))
             assertEquals(
                 listOf(
-                    "repeat:ALL",
-                    "repeat:ONE",
+                    "cycleRepeat",
+                    "cycleRepeat",
                     "seekLoad:9:12000",
                     "moveEntry:42:1",
                     "volume:0.4",
@@ -256,6 +265,13 @@ class FfiPlaybackUiTest {
                 ),
                 fake.commandLog,
             )
+
+            // The seek is queued. Only the backend knows its final position.
+            assertEquals(0L, ui.playhead.value.positionMs)
+            fake.playheadSnap.set(fake.playheadSnap.get().copy(loadId = 9uL, positionMs = 11_890uL))
+            fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PAUSED_PLAYHEAD, 1uL)
+            withTimeout(3_000) { ui.playhead.first { it.positionMs == 11_890L } }
+            assertEquals(RepeatMode.Off, ui.player.value.repeat)
 
             fake.playerSnap.set(
                 playerSnapshot(
@@ -268,20 +284,11 @@ class FfiPlaybackUiTest {
                 ),
             )
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
-            awaitCondition { kotlin.math.abs(ui.player.value.volume - 0.4f) < 0.001f }
+            withTimeout(3_000) { ui.player.first { kotlin.math.abs(it.volume - 0.4f) < 0.001f } }
             assertEquals(0.4f, ui.player.value.volume, 0.0001f)
         } finally {
             ui.close()
         }
-    }
-
-    private fun awaitCondition(timeoutMs: Long = 3_000L, predicate: () -> Boolean) {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        while (System.nanoTime() < deadline) {
-            if (predicate()) return
-            Thread.sleep(10)
-        }
-        assertTrue("Condition was not met within ${timeoutMs}ms", predicate())
     }
 
     private fun fallbackAccent() = FfiAccentSeed(
@@ -450,16 +457,15 @@ class FfiPlaybackUiTest {
                         onSetLiked?.invoke()
                         null
                     }
-                    method.name == "playbackSetRepeatMode" -> {
-                        commandLog += "repeat:${args[0]}"
+                    method.name == "playbackCycleRepeat" -> {
+                        commandLog += "cycleRepeat"
                         onCommand?.invoke()
-                        null
+                        FfiRepeatMode.ALL
                     }
                     method.name.startsWith("playbackSeekForLoad") -> {
                         val loadId = (args[0] as Number).toLong()
                         val pos = (args[1] as Number).toLong()
                         commandLog += "seekLoad:$loadId:$pos"
-                        playheadSnap.set(playheadSnap.get().copy(positionMs = pos.toULong()))
                         onCommand?.invoke()
                         null
                     }

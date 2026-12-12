@@ -175,6 +175,7 @@ struct SnapshotHubInner {
     library_tx: watch::Sender<LibrarySnapshot>,
     player_tx: watch::Sender<PlayerSnapshot>,
     queue_tx: watch::Sender<QueueSnapshot>,
+    paused_playhead: watch::Sender<u64>,
     home_state: Mutex<HomeRefreshState>,
     library_request: Mutex<u64>,
     library_write: Mutex<()>,
@@ -192,6 +193,7 @@ impl SnapshotHub {
                 library_tx,
                 player_tx,
                 queue_tx,
+                paused_playhead: watch::channel(0).0,
                 home_state: Mutex::new(HomeRefreshState {
                     latest_version: 0,
                     active_cancel: None,
@@ -216,6 +218,18 @@ impl SnapshotHub {
 
     pub fn subscribe_queue(&self) -> watch::Receiver<QueueSnapshot> {
         self.inner.queue_tx.subscribe()
+    }
+
+    /// Signals a confirmed backend sample while paused. Read the load-scoped
+    /// playhead on notification, independently of structural snapshots.
+    pub fn subscribe_paused_playhead(&self) -> watch::Receiver<u64> {
+        self.inner.paused_playhead.subscribe()
+    }
+
+    pub(crate) fn notify_paused_playhead(&self) {
+        self.inner
+            .paused_playhead
+            .send_modify(|version| *version = version.wrapping_add(1));
     }
 
     pub fn home_snapshot(&self) -> HomeSnapshot {

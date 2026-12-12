@@ -32,27 +32,51 @@ class PlaybackProbeActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val token = SessionToken(this, ComponentName(this, VehicoulePlaybackService::class.java))
         val future = MediaController.Builder(this, token).buildAsync().also { connection = it }
-        future.addListener({
-            lifecycleScope.launch {
-                try {
-                    runProbe(future.get())
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    Log.e(TAG, "PROBE_FAILED", error)
-                    finish()
-                }
+        val connected = CompletableDeferred<Unit>()
+        future.addListener({ connected.complete(Unit) }, mainExecutor)
+        lifecycleScope.launch {
+            try {
+                withTimeout(20_000) { connected.await() }
+                runProbe(future.get())
+            } catch (error: TimeoutCancellationException) {
+                releaseController()
+                Log.e(TAG, "PROBE_FAILED timeout", error)
+                finish()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.e(TAG, "PROBE_FAILED", error)
+                finish()
             }
-        }, mainExecutor)
+        }
+    }
+
+    private fun releaseController() {
+        connection?.let { MediaController.releaseFuture(it) }
+        connection = null
     }
 
     override fun onDestroy() {
-        connection?.let { MediaController.releaseFuture(it) }
+        releaseController()
         super.onDestroy()
     }
 
     private suspend fun runProbe(controller: MediaController) {
         val mode = requireNotNull(intent.getStringExtra("mode"))
+        if (mode == "checkpoint" || mode == "restore") {
+            runLocalSessionProbe(application as VehicouleApplication, controller, mode == "restore") {
+                // Wait for the session to reflect the final pause and seek before unbinding.
+                awaitPlayback(controller, condition = {
+                    !controller.playWhenReady && controller.currentPosition == PROBE_POSITION_MS
+                }, action = {})
+                releaseController()
+                // Let the test driver stop the service after Media3 has unbound.
+                Log.i(TAG, "LOCAL_PAUSED")
+            }
+            Log.i(TAG, "${mode.uppercase()}_OK")
+            finish()
+            return
+        }
         require(mode == "stream" || mode == "offline")
         val dir = File(filesDir, "playback-probe")
         val host = withContext(Dispatchers.IO) { (application as VehicouleApplication).host }
@@ -130,7 +154,7 @@ class PlaybackProbeActivity : ComponentActivity() {
         controller.addListener(listener)
         try {
             action()
-            withTimeout(60_000L) { changed.await() }
+            if (!condition()) withTimeout(60_000L) { changed.await() }
         } finally {
             controller.removeListener(listener)
         }

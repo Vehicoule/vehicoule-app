@@ -5,7 +5,6 @@ import java.io.Closeable
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.abs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -74,9 +73,7 @@ class FfiPlaybackUi(
 
     private var lastPlayerVersion: ULong? = null
     private var lastQueueVersion: ULong? = null
-    private var pendingRepeat: Pair<ULong, FfiRepeatMode>? = null
     private var activePollJob: Job? = null
-    private var seekRefreshJob: Job? = null
 
     private val _player = MutableStateFlow(PlayerUiSnapshot())
     private val _queue = MutableStateFlow(QueueUiSnapshot())
@@ -101,6 +98,7 @@ class FfiPlaybackUi(
     private val intents = Channel<PlayerIntent>(Channel.UNLIMITED)
     private val playerRefreshes = Channel<Unit>(Channel.CONFLATED)
     private val queueRefreshes = Channel<Unit>(Channel.CONFLATED)
+    private val playheadRefreshes = Channel<Unit>(Channel.CONFLATED)
 
     private val observer = object : SnapshotObserver {
         override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
@@ -108,6 +106,7 @@ class FfiPlaybackUi(
             when (kind) {
                 FfiSnapshotKind.PLAYER, FfiSnapshotKind.LIBRARY -> playerRefreshes.trySend(Unit)
                 FfiSnapshotKind.QUEUE -> queueRefreshes.trySend(Unit)
+                FfiSnapshotKind.PAUSED_PLAYHEAD -> playheadRefreshes.trySend(Unit)
                 FfiSnapshotKind.HOME -> Unit
             }
         }
@@ -177,11 +176,18 @@ class FfiPlaybackUi(
         intents.close()
         playerRefreshes.close()
         queueRefreshes.close()
+        playheadRefreshes.close()
         scope.cancel()
         ownedCommandExecutor?.shutdown()
     }
 
     private fun startLoops() {
+        scope.launch(ioDispatcher) {
+            for (notice in playheadRefreshes) {
+                if (!isActive || closed.get()) break
+                runHostGuard { refreshPlayhead() }
+            }
+        }
         scope.launch(intentDispatcher) {
             for (intent in intents) {
                 if (!isActive || closed.get()) break
@@ -210,16 +216,7 @@ class FfiPlaybackUi(
                 PlayerIntent.Previous -> host.playbackPrevious()
                 PlayerIntent.Next -> host.playbackNext()
                 PlayerIntent.ToggleShuffle -> host.playbackToggleShuffle()
-                PlayerIntent.CycleRepeat -> {
-                    val snapshot = host.playerSnapshot()
-                    val current = pendingRepeat
-                        ?.takeIf { it.first == snapshot.version }
-                        ?.second
-                        ?: snapshot.repeatMode
-                    val nextMode = current.next()
-                    pendingRepeat = snapshot.version to nextMode
-                    host.playbackSetRepeatMode(nextMode)
-                }
+                PlayerIntent.CycleRepeat -> host.playbackCycleRepeat()
                 is PlayerIntent.SetLiked -> {
                     host.setLiked(intent.mediaId, intent.liked, nowMs())
                 }
@@ -239,43 +236,11 @@ class FfiPlaybackUi(
     private fun handleSeek(intent: PlayerIntent.Seek) {
         val targetPositionMs = intent.positionMs.coerceAtLeast(0L)
         val scopedLoadId = intent.loadId?.takeUnless { it == 0UL }
-        val before = _playhead.value
         if (scopedLoadId != null) {
             host.playbackSeekForLoad(scopedLoadId, targetPositionMs.toULong())
         } else {
             host.playbackSeek(targetPositionMs.toULong())
         }
-        val after = refreshPlayhead()
-        val currentPlayer = _player.value
-        if (currentPlayer.state != TransportState.Playing &&
-            shouldRefreshPausedSeek(currentPlayer, before, after, scopedLoadId, targetPositionMs)
-        ) {
-            schedulePausedSeekRefresh(
-                baselinePositionMs = after.positionMs,
-                targetLoadId = scopedLoadId ?: currentPlayer.loadId,
-                targetPositionMs = targetPositionMs,
-            )
-        }
-    }
-
-    private fun shouldRefreshPausedSeek(
-        playerSnapshot: PlayerUiSnapshot,
-        before: PlayheadUiSnapshot,
-        after: PlayheadUiSnapshot,
-        scopedLoadId: ULong?,
-        targetPositionMs: Long,
-    ): Boolean {
-        if (playerSnapshot.track == null) return false
-        if (scopedLoadId != null && playerSnapshot.loadId != null && scopedLoadId != playerSnapshot.loadId) {
-            return false
-        }
-        if (after.positionMs == targetPositionMs) return false
-        if (after.positionMs != before.positionMs &&
-            abs(after.positionMs - targetPositionMs) <= SEEK_SETTLE_TOLERANCE_MS
-        ) {
-            return false
-        }
-        return true
     }
 
     private fun refreshPlayer() {
@@ -322,13 +287,10 @@ class FfiPlaybackUi(
         }
     }
 
-    private fun refreshPlayhead(): PlayheadUiSnapshot {
-        if (closed.get()) return _playhead.value
-        return synchronized(playheadLock) {
-            if (closed.get()) return _playhead.value
-            val mapped = host.playheadSnapshot().toUiSnapshot()
-            _playhead.value = mapped
-            mapped
+    private fun refreshPlayhead() {
+        synchronized(playheadLock) {
+            if (closed.get()) return
+            _playhead.value = host.playheadSnapshot().toUiSnapshot()
         }
     }
 
@@ -337,8 +299,6 @@ class FfiPlaybackUi(
             val state = _player.value.state
             val shouldPoll = !closed.get() && state == TransportState.Playing
             if (shouldPoll) {
-                seekRefreshJob?.cancel()
-                seekRefreshJob = null
                 if (activePollJob?.isActive != true) {
                     activePollJob = scope.launch(ioDispatcher) {
                         while (isActive && !closed.get() && _player.value.state == TransportState.Playing) {
@@ -351,44 +311,6 @@ class FfiPlaybackUi(
             } else {
                 activePollJob?.cancel()
                 activePollJob = null
-                if (closed.get() || state == TransportState.Idle) {
-                    seekRefreshJob?.cancel()
-                    seekRefreshJob = null
-                }
-            }
-        }
-    }
-
-    private fun schedulePausedSeekRefresh(
-        baselinePositionMs: Long,
-        targetLoadId: ULong?,
-        targetPositionMs: Long,
-    ) {
-        synchronized(pollingLock) {
-            seekRefreshJob?.cancel()
-            seekRefreshJob = null
-            if (closed.get() || _player.value.state == TransportState.Playing) return
-            seekRefreshJob = scope.launch(ioDispatcher) {
-                var lastPositionMs = baselinePositionMs
-                var moved = false
-                repeat(PAUSED_SEEK_MAX_ATTEMPTS) {
-                    delay(PAUSED_SEEK_INTERVAL_MS)
-                    if (closed.get() || _player.value.state == TransportState.Playing) return@launch
-                    val current = runHostGuardValue { refreshPlayhead() } ?: return@launch
-                    if (targetLoadId != null && current.loadId != null && current.loadId != targetLoadId) {
-                        return@launch
-                    }
-                    if (current.positionMs != baselinePositionMs) {
-                        if (abs(current.positionMs - targetPositionMs) <= SEEK_SETTLE_TOLERANCE_MS) {
-                            return@launch
-                        }
-                        if (moved && current.positionMs == lastPositionMs) {
-                            return@launch
-                        }
-                        moved = true
-                    }
-                    lastPositionMs = current.positionMs
-                }
             }
         }
     }
@@ -397,8 +319,6 @@ class FfiPlaybackUi(
         synchronized(pollingLock) {
             activePollJob?.cancel()
             activePollJob = null
-            seekRefreshJob?.cancel()
-            seekRefreshJob = null
         }
     }
 
@@ -414,22 +334,8 @@ class FfiPlaybackUi(
         }
     }
 
-    private inline fun <T> runHostGuardValue(block: () -> T): T? =
-        try {
-            block()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: FfiException) {
-            null
-        } catch (_: IllegalStateException) {
-            null
-        }
-
     private companion object {
         const val PLAYHEAD_POLL_INTERVAL_MS = 250L
-        const val PAUSED_SEEK_INTERVAL_MS = 125L
-        const val PAUSED_SEEK_MAX_ATTEMPTS = 8
-        const val SEEK_SETTLE_TOLERANCE_MS = 250L
     }
 }
 
@@ -464,12 +370,6 @@ private fun FfiRepeatMode.toRepeatMode(): RepeatMode = when (this) {
     FfiRepeatMode.OFF -> RepeatMode.Off
     FfiRepeatMode.ALL -> RepeatMode.All
     FfiRepeatMode.ONE -> RepeatMode.One
-}
-
-private fun FfiRepeatMode.next(): FfiRepeatMode = when (this) {
-    FfiRepeatMode.OFF -> FfiRepeatMode.ALL
-    FfiRepeatMode.ALL -> FfiRepeatMode.ONE
-    FfiRepeatMode.ONE -> FfiRepeatMode.OFF
 }
 
 private fun FfiPlayerError.toPlaybackProblem(): PlaybackProblem = when (this) {

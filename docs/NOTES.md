@@ -4,15 +4,23 @@
 
 A load ID ties a backend confirmation, transport event and playhead sample to one item. Reject delayed events after a skip or stop. Keep the playhead independent of Home, Library, Player and Queue updates. Read mutable library fields such as likes from SQLite or a current snapshot. [Playback coordinator](../crates/vehicoule-core/src/playback/coordinator.rs) · [Snapshot hub](../crates/vehicoule-core/src/snapshots.rs)
 
+Transport calls generally acknowledge admission to the playback actor. `playback_cycle_repeat` computes the next mode in FIFO order and returns after publishing it. A seek target is a request. During playback the UI samples at 4 Hz. While paused, `PausedPlayhead` signals a confirmed backend sample for the current load, without changing the Player version. Read `playhead_snapshot` for the actual position. A suspended selection with no backend uses the Player snapshot's resume position.
+
 The SQLite session checkpoint keeps queue entry identities, effective and original order, repeat and shuffle, and the selected entry's playhead. Hosts return with the saved selection published in the paused state. Play resolves a fresh source using the current platform player and active providers. A deleted selection is cleared and the remaining queue is preserved. A watch channel coalesces pending checkpoints before the playback writer commits them. Position-only updates match the saved queue. Host shutdown and transport suspension wait for the pending writes.
 
-Each UniFFI `VehicouleHost` supports one active [snapshot observer](../crates/vehicoule-ffi/src/bridge.rs). Attaching another replaces it. [FfiPlaybackUi](../apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt) consumes Player, Queue and Library notifications. It ignores Home. Route additional scopes through the same owner when needed. A second screen attaching its own observer would silence player notifications. The Rust `DesktopHost::snapshots()` API supports independent subscriptions.
+Each UniFFI `VehicouleHost` supports one active [snapshot observer](../crates/vehicoule-ffi/src/bridge.rs). Attaching another replaces it. [FfiPlaybackUi](../apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt) consumes Player, Queue, Library and PausedPlayhead notifications. It ignores Home. Route additional scopes through the same owner when needed. A second screen attaching its own observer would silence player notifications. The Rust `DesktopHost::snapshots()` API supports independent subscriptions.
 
 `VehicouleHost::set_liked` commits the change in SQLite and publishes an updated Library preview for the displayed universe. A pending switch to another universe still completes. The player adapter rereads the current item's like even when the Player version is unchanged. This leaves playhead polling alone.
 
 Library includes the first 100 likes. Use `list_liked_page(universe, offset, limit)` for the full list, with 1 to 100 items per page. Restart at offset zero after a Library notification because the order may have changed.
 
 A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands use a dedicated FIFO dispatcher outside Tokio, while snapshot notifications use a separate off-Tokio dispatcher backed by a bounded per-scope coalescing mailbox with generation fencing. Ordering is local to each dispatcher, and callback panics are isolated so neither dispatcher thread exits. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
+
+## Android session checks
+
+The Media3 service owns the player and bridge. It accepts a controller only after the bridge is attached. Commands wait asynchronously on that same readiness signal. The application owns the Rust host and its command executor. On service destruction, stop accepting commands, capture the final playhead, then suspend on the executor before a replacement service opens.
+
+Run [`apps/android/check-session.sh`](../apps/android/check-session.sh) from the development shell on a disposable Android installation with the debug APK installed and an empty library. Select the device with `ANDROID_SERIAL`. The [local session probe](../apps/android/app/src/debug/java/org/vehicoule/playback/LocalSessionProbe.kt) creates a silent local WAV and uses the shared playback adapter as the only snapshot observer. After each confirmed pause and seek, the script stops the service and waits for suspension. It verifies restoration first in the same process, then after a force-stop. It leaves the paused queue and file in place, and needs no network or plugin.
 
 ## Activation, persistence and cancellation
 

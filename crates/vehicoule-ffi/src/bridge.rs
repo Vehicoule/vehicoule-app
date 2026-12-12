@@ -33,11 +33,12 @@ pub trait SnapshotObserver: Send + Sync {
     fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64);
 }
 
-const SNAPSHOT_KINDS: [FfiSnapshotKind; 4] = [
+const SNAPSHOT_KINDS: [FfiSnapshotKind; 5] = [
     FfiSnapshotKind::Home,
     FfiSnapshotKind::Library,
     FfiSnapshotKind::Player,
     FfiSnapshotKind::Queue,
+    FfiSnapshotKind::PausedPlayhead,
 ];
 
 fn snapshot_kind_index(kind: FfiSnapshotKind) -> usize {
@@ -46,6 +47,7 @@ fn snapshot_kind_index(kind: FfiSnapshotKind) -> usize {
         FfiSnapshotKind::Library => 1,
         FfiSnapshotKind::Player => 2,
         FfiSnapshotKind::Queue => 3,
+        FfiSnapshotKind::PausedPlayhead => 4,
     }
 }
 
@@ -53,7 +55,7 @@ fn snapshot_kind_index(kind: FfiSnapshotKind) -> usize {
 struct ObserverMailbox {
     generation: u64,
     active: Option<Arc<dyn SnapshotObserver>>,
-    pending: [Option<u64>; 4],
+    pending: [Option<u64>; SNAPSHOT_KINDS.len()],
     shutdown: bool,
 }
 
@@ -97,7 +99,7 @@ impl SnapshotObserverRelay {
                 let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 st.generation = st.generation.wrapping_add(1);
                 let prev = st.active.replace(obs);
-                st.pending = [None; 4];
+                st.pending = [None; SNAPSHOT_KINDS.len()];
                 (st.generation, prev)
             };
 
@@ -105,6 +107,7 @@ impl SnapshotObserverRelay {
             let mut library_rx = snapshots.subscribe_library();
             let mut player_rx = snapshots.subscribe_player();
             let mut queue_rx = snapshots.subscribe_queue();
+            let mut paused_rx = snapshots.subscribe_paused_playhead();
             let mailbox = Arc::clone(&self.mailbox);
 
             let handle = tokio.spawn(async move {
@@ -121,6 +124,10 @@ impl SnapshotObserverRelay {
                         res = player_rx.changed() => {
                             if res.is_err() { break; }
                             (FfiSnapshotKind::Player, player_rx.borrow_and_update().version)
+                        }
+                        res = paused_rx.changed() => {
+                            if res.is_err() { break; }
+                            (FfiSnapshotKind::PausedPlayhead, *paused_rx.borrow_and_update())
                         }
                         res = queue_rx.changed() => {
                             if res.is_err() { break; }
@@ -157,7 +164,7 @@ impl SnapshotObserverRelay {
             let (lock, _) = &*self.mailbox;
             let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             st.generation = st.generation.wrapping_add(1);
-            st.pending = [None; 4];
+            st.pending = [None; SNAPSHOT_KINDS.len()];
             st.active.take()
         };
     }

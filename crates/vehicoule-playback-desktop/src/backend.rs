@@ -1049,7 +1049,7 @@ pub(crate) mod tests {
             return;
         };
         let mut events = backend.subscribe_events();
-        let playhead = backend.playhead_watch();
+        let mut playhead = backend.playhead_watch();
 
         let wav = synthetic_wav_250ms();
         let url = spawn_wav_server(wav.clone()).await;
@@ -1066,10 +1066,25 @@ pub(crate) mod tests {
                     mime: "audio/wav".into(),
                     content_length: Some(wav.len() as u64),
                 },
-                false,
+                true,
                 0,
             )
             .unwrap();
+
+        // A 250 ms clip can reach EOF before a busy event thread reads the
+        // duration. Hold playback until libmpv has supplied the metadata.
+        let loaded = *tokio::time::timeout(
+            Duration::from_secs(5),
+            playhead.wait_for(|sample| {
+                sample.load_id == 1 && sample.confirmed && sample.duration_ms.is_some()
+            }),
+        )
+        .await
+        .expect("timed out waiting for the WAV duration")
+        .expect("playhead closed before load");
+        assert!(!loaded.is_playing);
+        assert!(loaded.duration_ms.unwrap() >= 200);
+        backend.play().unwrap();
 
         let mut saw_playing = false;
         let mut saw_ended = false;
@@ -1084,11 +1099,7 @@ pub(crate) mod tests {
         }
         assert!(saw_playing, "expected Playing state from libmpv");
         assert!(saw_ended, "expected Ended (EOF) event from libmpv");
-        assert!(
-            playhead.borrow().duration_ms.unwrap_or(0) >= 200,
-            "expected observed duration >= 200ms, got {:?}",
-            playhead.borrow().duration_ms
-        );
+        assert_eq!(playhead.borrow().duration_ms, loaded.duration_ms);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
