@@ -120,7 +120,7 @@ class PlaybackProbeActivity : ComponentActivity() {
                         snapshot.loadId != priorLoad &&
                         controller.currentMediaItem?.mediaId == snapshot.loadId.toString()
                 },
-                action = { withContext(Dispatchers.IO) { host.playbackSetQueue(listOf(track), 0uL) } },
+                action = { withContext(Dispatchers.IO) { host.playbackSetQueue(listOf(track.id), 0uL) } },
             )
         } catch (_: TimeoutCancellationException) {
             error("Playback did not start: ${host.playerSnapshot().lastError}")

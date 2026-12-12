@@ -194,10 +194,8 @@ enum HostPlayer {
 }
 
 impl VehicouleHost {
-    fn admit_queue_items(
-        &self,
-        items: &[MediaItem],
-    ) -> Result<std::sync::MutexGuard<'_, ()>, FfiError> {
+    // Hold through the actor send so a concurrent delete cannot pass a pending admission.
+    fn lock_queue_admission(&self) -> std::sync::MutexGuard<'_, ()> {
         #[cfg(test)]
         if let Some(race) = self.deletion_race.get()
             && matches!(
@@ -207,12 +205,16 @@ impl VehicouleHost {
         {
             race.blocked.send(()).unwrap();
         }
-        let guard = self
-            .queue_admission
+        self.queue_admission
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.store.require_media_items(items)?;
-        Ok(guard)
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn queue_item(&self, media_id: String) -> Result<MediaItem, CoreError> {
+        let id = MediaId(media_id);
+        self.store
+            .get_media_item(&id)?
+            .ok_or(CoreError::NotFound(id.0))
     }
 
     fn build(storage: HostStorage, player: HostPlayer) -> Result<Arc<Self>, FfiError> {
@@ -1025,27 +1027,29 @@ impl VehicouleHost {
 
     pub fn playback_set_queue(
         &self,
-        items: Vec<FfiMediaItem>,
+        media_ids: Vec<String>,
         start_index: u64,
     ) -> Result<(), FfiError> {
         let start = checked_index(start_index)?;
-        let domain_items: Vec<MediaItem> = items.into_iter().map(Into::into).collect();
-        let _guard = self.admit_queue_items(&domain_items)?;
+        let _guard = self.lock_queue_admission();
+        let domain_items = self
+            .store
+            .queue_items(media_ids.into_iter().map(MediaId).collect())?;
         self.tokio
             .block_on(self.coordinator.set_queue(domain_items, start))?;
         Ok(())
     }
 
-    pub fn playback_enqueue_next(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        let item = item.into();
-        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+    pub fn playback_enqueue_next(&self, media_id: String) -> Result<(), FfiError> {
+        let _guard = self.lock_queue_admission();
+        let item = self.queue_item(media_id)?;
         self.tokio.block_on(self.coordinator.enqueue_next(item))?;
         Ok(())
     }
 
-    pub fn playback_enqueue_end(&self, item: FfiMediaItem) -> Result<(), FfiError> {
-        let item = item.into();
-        let _guard = self.admit_queue_items(std::slice::from_ref(&item))?;
+    pub fn playback_enqueue_end(&self, media_id: String) -> Result<(), FfiError> {
+        let _guard = self.lock_queue_admission();
+        let item = self.queue_item(media_id)?;
         self.tokio.block_on(self.coordinator.enqueue_end(item))?;
         Ok(())
     }
@@ -1661,7 +1665,7 @@ mod tests {
 
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
-        host.playback_set_queue(vec![track.clone()], 0).unwrap();
+        host.playback_set_queue(vec![track.id.clone()], 0).unwrap();
         let (load_id, start) = receive_load(&load_rx);
         assert_eq!(start, 0);
         host.playback_set_volume(0.25).unwrap();
@@ -1899,7 +1903,7 @@ mod tests {
         let other = host.clone();
         let enqueue = std::thread::spawn(move || {
             start.recv_timeout(Duration::from_secs(3)).unwrap();
-            let _ = sent.send(other.playback_enqueue_next(track));
+            let _ = sent.send(other.playback_enqueue_next(track.id));
         });
         assert!(host.delete_media_item(id.0.clone()).unwrap());
         assert!(matches!(
@@ -1913,15 +1917,53 @@ mod tests {
     }
 
     #[test]
+    fn queue_reads_current_library_metadata_and_preserves_requested_order() {
+        let host = VehicouleHost::new().unwrap();
+        let stale = sample_ffi_item("track-a", "Old title");
+        let other = sample_ffi_item("track-b", "Second");
+        host.upsert_media_item(stale.clone()).unwrap();
+        host.upsert_media_item(other.clone()).unwrap();
+        let mut current = stale.clone();
+        current.title = "Updated".into();
+        current.duration_ms = Some(42_000);
+        host.upsert_media_item(current).unwrap();
+        host.set_liked(stale.id.clone(), true, 30).unwrap();
+        host.playback_set_queue(
+            vec![other.id.clone(), stale.id.clone(), other.id.clone()],
+            1,
+        )
+        .unwrap();
+        host.playback_enqueue_next(stale.id.clone()).unwrap();
+        host.playback_enqueue_end(stale.id).unwrap();
+        host.playback_suspend().unwrap();
+
+        let player = host.player_snapshot().current_item.unwrap();
+        assert_eq!(player.title, "Updated");
+        assert!(player.liked);
+        assert_eq!(player.duration_ms, Some(42_000));
+        let queue = host.queue_snapshot();
+        assert_eq!(queue.current_index, Some(1));
+        assert_eq!(
+            queue
+                .entries
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["Second", "Updated", "Updated", "Second", "Updated"]
+        );
+        assert_ne!(queue.entries[1].entry_id, queue.entries[2].entry_id);
+    }
+
+    #[test]
     fn deletion_requires_removing_every_entry_and_rejects_stale_queue_inputs() {
         let host = VehicouleHost::new().unwrap();
         let track = sample_ffi_item("duplicate", "Duplicate");
         let other = sample_ffi_item("other", "Other");
         host.upsert_media_item(track.clone()).unwrap();
         host.upsert_media_item(other.clone()).unwrap();
-        host.playback_enqueue_end(other.clone()).unwrap();
-        host.playback_enqueue_end(track.clone()).unwrap();
-        host.playback_enqueue_end(track.clone()).unwrap();
+        host.playback_set_queue(vec![other.id.clone()], 0).unwrap();
+        host.playback_enqueue_end(track.id.clone()).unwrap();
+        host.playback_enqueue_end(track.id.clone()).unwrap();
 
         for _ in 0..2 {
             assert!(matches!(
@@ -1932,10 +1974,12 @@ mod tests {
         }
         assert!(host.delete_media_item(track.id.clone()).unwrap());
         assert!(!host.delete_media_item(track.id.clone()).unwrap());
+        let before = host.queue_snapshot();
+        assert_eq!(before.current_entry_id, Some(before.entries[0].entry_id));
         for result in [
-            host.playback_enqueue_next(track.clone()),
-            host.playback_enqueue_end(track.clone()),
-            host.playback_set_queue(vec![other.clone(), track], 0),
+            host.playback_enqueue_next(track.id.clone()),
+            host.playback_enqueue_end(track.id.clone()),
+            host.playback_set_queue(vec![other.id.clone(), track.id], 0),
         ] {
             assert!(matches!(result, Err(FfiError::NotFound { .. })));
         }
@@ -1943,6 +1987,9 @@ mod tests {
         let queue = host.queue_snapshot();
         assert_eq!(queue.entries.len(), 1);
         assert_eq!(queue.entries[0].media_id, other.id);
+        assert_eq!(queue.entries, before.entries);
+        assert_eq!(queue.current_entry_id, before.current_entry_id);
+        assert_eq!(queue.current_index, before.current_index);
     }
 
     #[test]
@@ -2400,7 +2447,7 @@ mod tests {
         host.refresh_home(FfiUniverse::Music, None).unwrap();
         host.refresh_library(FfiUniverse::Music).unwrap();
         host.playback_set_volume(0.5).unwrap();
-        host.playback_enqueue_end(track).unwrap();
+        host.playback_enqueue_end(track.id).unwrap();
 
         let mut seen = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
@@ -3069,7 +3116,7 @@ mod tests {
         assert!(host.artwork_for_media(local.id.clone()).unwrap().is_none());
 
         let mut player_rx = host.snapshots.subscribe_player();
-        host.playback_set_queue(vec![local.clone()], 0).unwrap();
+        host.playback_set_queue(vec![local.id.clone()], 0).unwrap();
         host.tokio.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(3),

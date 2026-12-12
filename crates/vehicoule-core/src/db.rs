@@ -278,19 +278,17 @@ impl LibraryStore {
         get_media_item_conn(&conn, id)
     }
 
-    /// Validate queue inputs without loading their metadata again.
-    pub fn require_media_items(&self, items: &[MediaItem]) -> Result<(), CoreError> {
+    /// Read one consistent library snapshot in the requested order, including duplicates.
+    /// A missing ID rejects the entire replacement before it can reach playback.
+    pub fn queue_items(&self, ids: Vec<MediaId>) -> Result<Vec<MediaItem>, CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let mut exists = tx.prepare_cached("SELECT 1 FROM media_items WHERE id = ?1")?;
-        for item in items {
-            if !exists.exists([item.id.as_str()])? {
-                return Err(CoreError::NotFound(item.id.0.clone()));
-            }
-        }
-        drop(exists);
+        let items = ids
+            .into_iter()
+            .map(|id| get_media_item_conn(&tx, &id)?.ok_or(CoreError::NotFound(id.0)))
+            .collect::<Result<Vec<_>, CoreError>>()?;
         tx.commit()?;
-        Ok(())
+        Ok(items)
     }
 
     pub(crate) fn load_playback_session(&self) -> Result<Option<StoredPlaybackSession>, CoreError> {
@@ -1705,14 +1703,13 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
 }
 
 fn get_media_item_conn(conn: &Connection, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
                 track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
                 explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
          FROM media_items WHERE id = ?1",
-        params![id.as_str()],
-        row_to_media_item,
-    )
+    )?
+    .query_row(params![id.as_str()], row_to_media_item)
     .optional()
     .map_err(CoreError::from)
 }

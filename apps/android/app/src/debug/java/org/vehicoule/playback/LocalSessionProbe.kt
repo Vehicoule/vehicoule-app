@@ -40,7 +40,7 @@ internal suspend fun runLocalSessionProbe(
                 check(ui.queue.value.entries.isEmpty()) { "Use an empty debug queue" }
                 val file = File(app.filesDir, "downloads/$ID.wav")
                 host.importBackupJson(localAudioFixture(file))
-                host.playbackSetQueue(listOf(checkNotNull(host.getMediaItem(ID))), 0uL)
+                host.playbackSetQueue(listOf(ID), 0uL)
                 ui.dispatch(PlayerIntent.CycleRepeat)
                 ui.player.first { it.repeat == RepeatMode.All }
             }
