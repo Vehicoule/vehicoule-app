@@ -5234,6 +5234,8 @@ data class FfiPlayerSnapshot (
     , 
     var `state`: FfiPlaybackState
     , 
+    var `toggleWillPause`: kotlin.Boolean
+    , 
     var `repeatMode`: FfiRepeatMode
     , 
     var `shuffle`: kotlin.Boolean
@@ -5264,6 +5266,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterOptionalTypeFfiMediaItem.read(buf),
             FfiConverterOptionalULong.read(buf),
             FfiConverterTypeFfiPlaybackState.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterTypeFfiRepeatMode.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterFloat.read(buf),
@@ -5277,6 +5280,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterOptionalTypeFfiMediaItem.allocationSize(value.`currentItem`) +
             FfiConverterOptionalULong.allocationSize(value.`loadId`) +
             FfiConverterTypeFfiPlaybackState.allocationSize(value.`state`) +
+            FfiConverterBoolean.allocationSize(value.`toggleWillPause`) +
             FfiConverterTypeFfiRepeatMode.allocationSize(value.`repeatMode`) +
             FfiConverterBoolean.allocationSize(value.`shuffle`) +
             FfiConverterFloat.allocationSize(value.`volume`) +
@@ -5289,6 +5293,7 @@ public object FfiConverterTypeFfiPlayerSnapshot: FfiConverterRustBuffer<FfiPlaye
             FfiConverterOptionalTypeFfiMediaItem.write(value.`currentItem`, buf)
             FfiConverterOptionalULong.write(value.`loadId`, buf)
             FfiConverterTypeFfiPlaybackState.write(value.`state`, buf)
+            FfiConverterBoolean.write(value.`toggleWillPause`, buf)
             FfiConverterTypeFfiRepeatMode.write(value.`repeatMode`, buf)
             FfiConverterBoolean.write(value.`shuffle`, buf)
             FfiConverterFloat.write(value.`volume`, buf)

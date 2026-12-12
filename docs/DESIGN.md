@@ -34,9 +34,10 @@ Use only canvas and the three specified surface levels. In Zinc, keep the surfac
 
 ## Android player and selection
 
+- Show the mini-player above compact navigation in browse mode when a track is selected. Leave 12 dp of canvas above and on both sides. Put the artwork, title, artist and favorite toggle in a large rounded surface. A separate 56 dp play/pause button sits inside a 68 dp determinate progress ring. Use the Material medium pressed shape. At 200% font on a 320 dp screen, omit the artwork and allow two title lines.
 - The mini-player and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
-- Play/pause and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
+- Play/pause and the selected Player/Queue or appearance segment use strong fill. In the full player, Previous, Next, Collapse and the heart use tonal fill. The compact favorite toggle sits directly on the mini-player surface. Shuffle and Repeat switch from tonal to strong when enabled.
 - An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. Its player button retains the same tonal background. Keep progress and the mini-player ring monochrome.
 
 ## Type, artwork and spacing

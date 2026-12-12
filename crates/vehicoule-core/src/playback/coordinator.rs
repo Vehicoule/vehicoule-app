@@ -732,19 +732,7 @@ impl CoordinatorActor {
             PlaybackCommand::Play => self.play(load_done_tx).await,
             PlaybackCommand::Pause => self.pause().await,
             PlaybackCommand::TogglePlayPause => {
-                // While resolving or awaiting confirmation only our intent is authoritative.
-                let pending = self.pending_load.is_some()
-                    || self.state == PlaybackState::Buffering
-                    || self
-                        .loaded_track
-                        .as_ref()
-                        .is_some_and(|track| !track.confirmed);
-                let pause = if pending {
-                    !self.wants_pause
-                } else {
-                    self.state == PlaybackState::Playing
-                };
-                if pause {
+                if self.toggle_will_pause() {
                     self.pause().await;
                 } else if !self.queue.is_empty() {
                     self.play(load_done_tx).await;
@@ -916,8 +904,31 @@ impl CoordinatorActor {
         }
     }
 
+    fn toggle_will_pause(&self) -> bool {
+        // While resolving, awaiting confirmation or buffering, only our intent is authoritative.
+        if self.pending_load.is_some()
+            || self.state == PlaybackState::Buffering
+            || self
+                .loaded_track
+                .as_ref()
+                .is_some_and(|track| !track.confirmed)
+        {
+            !self.wants_pause
+        } else {
+            self.state == PlaybackState::Playing
+        }
+    }
+
+    fn set_pause_intent(&mut self, wants_pause: bool) {
+        let previous = self.toggle_will_pause();
+        self.wants_pause = wants_pause;
+        if previous != self.toggle_will_pause() {
+            self.publish_player();
+        }
+    }
+
     async fn play(&mut self, load_done_tx: &mpsc::Sender<LoadCompletion>) {
-        self.wants_pause = false;
+        self.set_pause_intent(false);
         if self.pending_load.is_some() {
             return;
         }
@@ -939,7 +950,7 @@ impl CoordinatorActor {
     }
 
     async fn pause(&mut self) {
-        self.wants_pause = true;
+        self.set_pause_intent(true);
         if self.pending_load.is_some()
             || (self.state == PlaybackState::Paused && self.loaded_track.is_none())
         {
@@ -1155,6 +1166,7 @@ impl CoordinatorActor {
             self.fail_loaded_with_error(CoreError::Revoked).await;
             return;
         }
+        let previous_toggle = self.toggle_will_pause();
         let Some(track) = self.loaded_track.as_mut() else {
             return;
         };
@@ -1169,7 +1181,11 @@ impl CoordinatorActor {
                 .try_send(PersistOp::AttachPlaybackRef(reference, grant));
         }
         match event {
-            BackendEvent::Loaded(_) => {}
+            BackendEvent::Loaded(_) => {
+                if previous_toggle != self.toggle_will_pause() {
+                    self.publish_player();
+                }
+            }
             BackendEvent::StateChanged(_, new_state) => {
                 if !track.confirmed && new_state != PlaybackState::Loading {
                     return;
@@ -1450,6 +1466,7 @@ impl CoordinatorActor {
                 None
             },
             state: self.state,
+            toggle_will_pause: self.toggle_will_pause(),
             repeat_mode: self.queue.repeat_mode(),
             shuffle: self.queue.shuffle(),
             volume: self.volume,
