@@ -2,7 +2,7 @@
 
 Vehicoule is a local-first media app for your own files and sources you choose to install. It requires no account or application backend. Music ships first, followed by Video and Books.
 
-The Rust engine already supports library search, playlists, signed provider plugins, playback and resumable downloads. The Android app currently opens a native-host status screen and has a Media3 playback service. Desktop has a Rust playback host backed by libmpv. The current focus is Shell & Player on Android, followed by the rest of Music v1. The Desktop UI decision comes later.
+The Rust engine already supports library search, playlists, signed provider plugins, playback and resumable downloads. Android has a compact navigation shell and a Media3 playback service. The shell opens the universe menu, search field and Settings. Destination content and search results come with Music v1. Desktop has a Rust playback host backed by libmpv. The current focus is Shell & Player on Android, followed by the rest of Music v1. The Desktop UI decision comes later.
 
 ## Build the Android debug app
 

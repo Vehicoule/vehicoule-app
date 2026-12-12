@@ -1,0 +1,154 @@
+package org.vehicoule
+
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onParent
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.vehicoule.shared.theme.VehicouleTheme
+
+class AndroidShellTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    private fun icon(label: Int) = ui.onNodeWithContentDescription(ui.activity.getString(label))
+
+    private fun text(label: Int) = ui.onNodeWithText(ui.activity.getString(label))
+
+    @Test
+    fun applicationOpensNativeHost() {
+        val app = ui.activity.application as VehicouleApplication
+        assertTrue(app.host.version().isNotBlank())
+    }
+
+    @Test
+    fun scrollingKeepsContentBetweenHeaderAndNavigation() {
+        val activity = ui.activity
+        ui.runOnUiThread {
+            activity.setContent {
+                VehicouleTheme {
+                    AndroidShell {
+                        LazyColumn(
+                            Modifier.fillMaxSize().testTag("list"),
+                            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                        ) {
+                            items(100) { index ->
+                                SegmentedListItem(
+                                    shapes = ListItemDefaults.segmentedShapes(index, 100),
+                                    modifier = Modifier.testTag("row-$index"),
+                                ) { Text(index.toString()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val list = ui.onNodeWithTag("list")
+        fun viewportBounds() = list.fetchSemanticsNode().boundsInRoot.also { bounds ->
+            val fab = text(R.string.music).fetchSemanticsNode().boundsInRoot
+            val inset = with(ui.density) { 12.dp.toPx() }
+            val root = ui.onRoot().fetchSemanticsNode().boundsInRoot
+            val safe = ui.runOnIdle {
+                checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
+                    .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            }
+            assertEquals(root.left + safe.left + inset, bounds.left, 1f)
+            assertEquals(root.right - safe.right - inset, bounds.right, 1f)
+            assertEquals(fab.bottom + inset, bounds.top, 1f)
+            assertEquals(bounds.bottom, icon(R.string.home).onParent().fetchSemanticsNode().boundsInRoot.top, 1f)
+        }
+
+        val viewport = viewportBounds()
+        assertEquals(viewport.top, ui.onNodeWithTag("row-0").fetchSemanticsNode().boundsInRoot.top, 0f)
+        list.performScrollToIndex(99)
+        icon(R.string.settings).performClick()
+        list.assertDoesNotExist()
+        icon(R.string.back).performClick()
+        assertEquals(viewport, viewportBounds())
+        assertEquals(viewport.bottom, ui.onNodeWithTag("row-99").fetchSemanticsNode().boundsInRoot.bottom, 0f)
+    }
+
+    @Test
+    fun closingMenuIgnoresAnotherSelection() {
+        text(R.string.music).performClick()
+        ui.waitForIdle()
+        ui.mainClock.autoAdvance = false
+        try {
+            text(R.string.video).performClick()
+            ui.mainClock.advanceTimeByFrame()
+            // The outgoing action at this position now points back to Music.
+            text(R.string.music).performClick()
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
+        text(R.string.video).assertExists()
+        text(R.string.music).assertDoesNotExist()
+    }
+
+    @Test
+    fun backKeepsItsTouchBoundsAcrossHeaderModes() {
+        text(R.string.music).performClick()
+        val back = icon(R.string.back)
+        val bounds = back.fetchSemanticsNode().boundsInRoot
+        text(R.string.music).assertExists()
+        text(R.string.video).assertExists()
+        text(R.string.books).assertExists()
+        back.performClick()
+        icon(R.string.settings).performClick()
+        assertEquals(bounds, back.fetchSemanticsNode().boundsInRoot)
+        back.performClick()
+        val search = ui.activity.getString(R.string.search)
+        ui.onNode(hasText(search) or hasContentDescription(search)).performClick()
+        assertEquals(bounds, back.fetchSemanticsNode().boundsInRoot)
+        back.performClick()
+        text(R.string.music).assertExists()
+    }
+
+    @Test
+    fun searchAndSettingsReturnToTheSelectedUniverseAndDestination() {
+        icon(R.string.home).assertIsSelected()
+        text(R.string.music).performClick()
+        text(R.string.books).performClick()
+        icon(R.string.library).performClick()
+        val search = ui.activity.getString(R.string.search)
+        ui.onNode(hasText(search) or hasContentDescription(search)).performClick()
+        ui.onNode(hasSetTextAction()).assertIsFocused().performTextInput("Dune")
+        ui.activityRule.scenario.recreate()
+        ui.onNode(hasSetTextAction()).assertTextContains("Dune")
+        icon(R.string.clear_search).performClick()
+        icon(R.string.clear_search).assertDoesNotExist()
+        icon(R.string.back).performClick()
+        icon(R.string.settings).performClick()
+        text(R.string.settings).assertExists()
+        ui.runOnUiThread { ui.activity.onBackPressedDispatcher.onBackPressed() }
+        text(R.string.books).assertExists()
+        icon(R.string.library).assertIsSelected()
+        icon(R.string.explore).performClick().assertIsSelected()
+    }
+}
