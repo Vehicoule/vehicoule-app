@@ -25,6 +25,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -72,8 +74,12 @@ class AndroidShellTest {
             val fab = text(R.string.music).fetchSemanticsNode().boundsInRoot
             val inset = with(ui.density) { 12.dp.toPx() }
             val root = ui.onRoot().fetchSemanticsNode().boundsInRoot
-            assertEquals(root.left + inset, bounds.left, 1f)
-            assertEquals(root.right - inset, bounds.right, 1f)
+            val safe = ui.runOnIdle {
+                checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
+                    .getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            }
+            assertEquals(root.left + safe.left + inset, bounds.left, 1f)
+            assertEquals(root.right - safe.right - inset, bounds.right, 1f)
             assertEquals(fab.bottom + inset, bounds.top, 1f)
             assertEquals(bounds.bottom, icon(R.string.home).onParent().fetchSemanticsNode().boundsInRoot.top, 1f)
         }
