@@ -1971,6 +1971,27 @@ mod tests {
     }
 
     #[test]
+    fn library_commit_invalidates_pages_even_when_a_legacy_row_blocks_reload() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let item = sample_track("Legacy", "Author", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&item).unwrap();
+        store.set_liked(&item.id, true, 10).unwrap();
+        let hub = crate::snapshots::SnapshotHub::new();
+        hub.refresh_active_library(&store);
+        let mut updates = hub.subscribe_library();
+        store
+            .lock()
+            .execute("UPDATE media_items SET kind = 'book'", [])
+            .unwrap();
+        assert!(store.list_liked(Universe::Music, 100).is_err());
+        hub.refresh_active_library(&store);
+        assert!(updates.has_changed().unwrap());
+        let current = updates.borrow_and_update();
+        assert_eq!(current.version, 2);
+        assert_eq!(current.liked_items[0].id, item.id);
+    }
+
+    #[test]
     fn legacy_kind_mismatch_cannot_produce_an_unrestorable_backup() {
         let store = LibraryStore::open_in_memory().unwrap();
         let item = sample_track("Legacy", "Author", Universe::Books, MediaKind::Book);

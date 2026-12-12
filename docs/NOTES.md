@@ -12,7 +12,7 @@ The SQLite session checkpoint keeps queue entry identities, effective and origin
 
 Each UniFFI `VehicouleHost` supports one active [snapshot observer](../crates/vehicoule-ffi/src/bridge.rs). Attaching another replaces it. [FfiPlaybackUi](../apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt) consumes Player, Queue, Library and PausedPlayhead notifications. It ignores Home. Route additional scopes through the same owner when needed. A second screen attaching its own observer would silence player notifications. The Rust `DesktopHost::snapshots()` API supports independent subscriptions.
 
-`VehicouleHost::set_liked` commits the change in SQLite and publishes an updated Library preview for the displayed universe. A pending switch to another universe still completes. The player adapter rereads the current item's like even when the Player version is unchanged. This leaves playhead polling alone.
+`VehicouleHost::set_liked` commits the change in SQLite and publishes an updated Library preview for the displayed universe. Deletion, backup import and metadata changes to liked items also republish the displayed Library. A pending switch to another universe still completes. The player adapter rereads the current item's like even when the Player version is unchanged. This leaves playhead polling alone.
 
 Library includes the first 100 likes. Use `list_liked_page(universe, offset, limit)` for the full list, with 1 to 100 items per page. Restart at offset zero after a Library notification because the order may have changed.
 
