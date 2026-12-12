@@ -1,10 +1,14 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Vehicoule</string>
-    <string name="ffi_bridge_title">Moteur natif</string>
-    <string name="ffi_status_ready">Pont FFI Rust initialisé</string>
-    <string name="ffi_status_loading">Démarrage du moteur natif…</string>
-    <string name="ffi_status_error">Échec d’initialisation du moteur</string>
-    <string name="ffi_version_label">Version du cœur : %1$s</string>
-    <string name="ffi_active_plugins_label">Extensions actives : %1$d</string>
+    <string name="music">Musique</string>
+    <string name="video">Vidéo</string>
+    <string name="books">Livres</string>
+    <string name="search">Rechercher</string>
+    <string name="settings">Paramètres</string>
+    <string name="back">Retour</string>
+    <string name="clear_search">Effacer la recherche</string>
+    <string name="home">Accueil</string>
+    <string name="explore">Explorer</string>
+    <string name="library">Bibliothèque</string>
+    <string name="host_error">Impossible d’ouvrir la bibliothèque</string>
 </resources>

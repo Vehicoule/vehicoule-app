@@ -12,6 +12,9 @@ junit = "4.13.2"
 mockito = "5.23.0"
 
 [libraries]
+haze-blur = { module = "dev.chrisbanes.haze:haze-blur", version = "2.2.0" }
+androidx-compose-ui-test = { module = "androidx.compose.ui:ui-test-junit4" }
+androidx-test-runner = { module = "androidx.test:runner", version = "1.7.0" }
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activityCompose" }
 androidx-compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }

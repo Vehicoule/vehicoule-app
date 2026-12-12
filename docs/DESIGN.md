@@ -24,11 +24,18 @@ Map these roles once in the shared theme. Components consume the semantic role e
 
 Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#E9ECF1` and the tonal fill at or below `#D3D8E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
+## Compact Android shell
+
+- Use a small extended FAB for the current universe and a medium split button for Search and Settings. Use surface fills for the FAB, Settings, Back and the search field. In Zinc, these controls are white on the grey canvas. Search keeps its strong fill in browse mode. Drop the Search label first and the decorative universe icon next as space shrinks.
+- The universe menu, Search and Settings share a standalone Back button at the same top-start position. The universe menu shows the current universe as the title and the other two as Material FAB menu items below the header.
+- Search expands across the remaining width with a focused field and Clear when text is present. Returning restores the selected universe and destination.
+- Content has rounded top corners and scrolls behind a transparent `ShortNavigationBar`. Distribute Home, Explore (nine dots) and Library evenly between side insets of up to 48 dp, shrinking the insets first on narrow windows. Use 28 dp icons with accessible names and no visible text. Feather the upper edge and increase blur toward the bottom edge and add a subtle canvas gradient. Use the gradient alone with stronger coverage when blur is unavailable.
+
 ## Android player and selection
 
-- The mini-player, collapsed search bar and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
+- The mini-player and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
-- Play/pause, the floating navigation and settings actions, the active drawer universe and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
+- Play/pause and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
 - An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. Its player button retains the same tonal background. Keep progress and the mini-player ring monochrome.
 
 ## Type, artwork and spacing
@@ -43,7 +50,7 @@ Use platform-aware sans typography (Google Sans Flex or system sans, SF Pro or s
 | Track | Compact square thumbnail, 6–8 dp radius |
 | Video or book | 2:3 poster or cover, 10–14 dp radius. Widescreen video thumbnails use 16:9. |
 
-Keep text off busy artwork. Import only the shared vector glyphs a slice uses and include the MIT notice. Library uses the quarter-turned Stack glyph. [Pinned icon source](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg) · [License](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE)
+Keep text off busy artwork. Use [Material Symbols Rounded](https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/android) on Android. Import only the 24 dp vectors in use and include the [Apache 2.0 license](../apps/android/app/src/main/assets/licenses/material-symbols.txt). Navigation uses filled Home, Apps and Newsstand.
 
 ## Layout and interaction
 

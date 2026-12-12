@@ -4,7 +4,7 @@
 
 Vehicoule organizes local files and optional remote sources into three universes. Music ships first. Video covers films, series and anime with ASS subtitles. Books covers novels, newspapers, manga and comics. The three universes share a library model. The product goal is file import and watched folders in each universe, without an account or app backend. Distribution targets include GitHub Releases, Obtainium and F-Droid.
 
-The planned shell has a compact universe switcher with Home, Explore and Library in each universe. Downloads and Settings are shared. Sources & Plugins lives in Settings and shows a badge when an update needs consent.
+The Android shell has a compact universe switcher with Home, Explore and Library in each universe. Downloads and Settings are shared. Sources & Plugins lives in Settings and shows a badge when an update needs consent.
 
 | Music destination | Intended user flow |
 | --- | --- |
@@ -35,7 +35,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-`apps/android` contains the current Compose bootstrap activity and Media3 shell. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
+`apps/android` contains the Compose navigation shell and Media3 service. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
 
 ## 4. Security invariants
 
