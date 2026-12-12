@@ -186,6 +186,10 @@ private fun ShellHeader(header: Header, universe: FfiUniverse, open: (Header) ->
             FilledTonalIconButton(
                 onClick = { open(Header.Browse) },
                 modifier = Modifier.align(Alignment.Top).size(IconButtonDefaults.mediumContainerSize()),
+                shapes = IconButtonDefaults.shapes(
+                    shape = IconButtonDefaults.mediumRoundShape,
+                    pressedShape = IconButtonDefaults.mediumPressedShape,
+                ),
                 colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = VehicouleTheme.colors.bgSurface),
             ) {
                 Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))

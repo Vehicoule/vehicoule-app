@@ -166,10 +166,12 @@ class AndroidShellTest {
     @Test
     fun scrimDismissesUniverseMenuWithoutChangingSelection() {
         text(R.string.music).performClick()
+        text(R.string.books).performClick()
+        text(R.string.books).performClick()
         text(R.string.video).assertExists()
         icon(R.string.close_menu).performClick()
         text(R.string.video).assertDoesNotExist()
-        text(R.string.music).assertExists()
+        text(R.string.books).assertExists()
     }
 
     @Test
