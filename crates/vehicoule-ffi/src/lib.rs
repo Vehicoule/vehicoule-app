@@ -571,13 +571,12 @@ impl VehicouleHost {
     pub fn upsert_media_item(&self, item: FfiMediaItem) -> Result<(), FfiError> {
         let domain: MediaItem = item.into();
         self.store.upsert_media_item(&domain)?;
+        // A metadata-only edit can reorder an existing like. Invalidate
+        // conservatively if the committed row cannot be reread.
         if domain.liked
-            || self
-                .store
-                .get_media_item(&domain.id)?
-                .is_some_and(|item| item.liked)
+            || !matches!(self.store.get_media_item(&domain.id), Ok(Some(item)) if !item.liked)
         {
-            self.snapshots.refresh_active_library(&self.store)?;
+            self.snapshots.refresh_active_library(&self.store);
         }
         Ok(())
     }
@@ -604,7 +603,7 @@ impl VehicouleHost {
         let deleted = self.downloads.delete_media_item(&id)?;
         drop(_guard);
         if deleted {
-            self.snapshots.refresh_active_library(&self.store)?;
+            self.snapshots.refresh_active_library(&self.store);
         }
         Ok(deleted)
     }
@@ -732,7 +731,7 @@ impl VehicouleHost {
 
     pub fn import_backup_json(&self, json: String) -> Result<FfiBackupImportStats, FfiError> {
         let stats = self.store.import_backup_json(&json)?;
-        self.snapshots.refresh_active_library(&self.store)?;
+        self.snapshots.refresh_active_library(&self.store);
         Ok(stats.into())
     }
 
@@ -780,7 +779,7 @@ impl VehicouleHost {
     pub fn save_search_hit(&self, hit: FfiRemoteSearchHit) -> Result<FfiMediaItem, FfiError> {
         let item = self.catalog.save_search_hit(hit.into())?;
         if item.liked {
-            self.snapshots.refresh_active_library(&self.store)?;
+            self.snapshots.refresh_active_library(&self.store);
         }
         Ok(item.into())
     }
@@ -1431,6 +1430,41 @@ mod tests {
                 let _ = self.0.send(version);
             }
         }
+    }
+
+    #[test]
+    fn saving_an_existing_liked_search_hit_updates_the_preview() {
+        let host = VehicouleHost::new().unwrap();
+        let catalog = catalog_dir();
+        let plugin = "org.vehicoule.ytm";
+        host.activate_signed_plugin(
+            &[&std::fs::read(catalog.join("keys.json")).unwrap()],
+            &std::fs::read(catalog.join("index.json")).unwrap(),
+            OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap(),
+            plugin,
+            &std::fs::read(catalog.join("dist/org.vehicoule.ytm-0.4.0.wasm")).unwrap(),
+        )
+        .unwrap();
+        let hit = |title| FfiRemoteSearchHit {
+            plugin_id: plugin.into(),
+            provider_id: "song".into(),
+            item: sample_ffi_item("transient", title),
+            preview_url: None,
+        };
+        let saved = host.save_search_hit(hit("First")).unwrap();
+        host.set_liked(saved.id, true, 42).unwrap();
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        let edited = host.save_search_hit(hit("Edited")).unwrap();
+        let snapshot = host.library_snapshot();
+        assert_eq!(snapshot.liked_items, vec![edited]);
+        assert_eq!(snapshot.liked_items[0].title, "Edited");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while rx
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap()
+            < snapshot.version
+        {}
     }
 
     #[test]

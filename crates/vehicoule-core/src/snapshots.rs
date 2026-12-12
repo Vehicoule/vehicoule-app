@@ -426,13 +426,22 @@ impl SnapshotHub {
 
     /// Rebuild the displayed universe after a committed mutation without starting
     /// a navigation request. A pending switch will read the same committed data.
-    pub fn refresh_active_library(&self, store: &LibraryStore) -> Result<(), CoreError> {
+    pub fn refresh_active_library(&self, store: &LibraryStore) {
         let _write = self.inner.library_write.lock().unwrap();
         let universe = self.inner.library_tx.borrow().universe;
-        self.inner
-            .library_tx
-            .send_replace(self.read_library(store, universe)?);
-        Ok(())
+        match self.read_library(store, universe) {
+            Ok(snapshot) => {
+                self.inner.library_tx.send_replace(snapshot);
+            }
+            Err(error) => {
+                // The mutation already committed. Keep the last readable snapshot
+                // and invalidate offsets even if legacy data prevents a reload.
+                eprintln!("Library reload after commit failed: {error}");
+                self.inner
+                    .library_tx
+                    .send_modify(|current| current.version += 1);
+            }
+        }
     }
 
     fn read_library(
@@ -570,7 +579,7 @@ mod tests {
         let hub = SnapshotHub::new();
         let books = LibraryRequest::start(&hub.inner.library_request);
         hub.set_liked(&store, &book.id, true, 10).unwrap();
-        hub.refresh_active_library(&store).unwrap();
+        hub.refresh_active_library(&store);
         let music = hub.library_snapshot();
         assert_eq!(music.universe, Universe::Music);
         assert!(music.liked_items.is_empty());
