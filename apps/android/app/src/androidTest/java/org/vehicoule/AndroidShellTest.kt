@@ -1,5 +1,14 @@
 package org.vehicoule
 
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.Text
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
@@ -8,13 +17,16 @@ import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
+import org.vehicoule.shared.theme.VehicouleTheme
 
 class AndroidShellTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
@@ -27,6 +39,45 @@ class AndroidShellTest {
     fun applicationOpensNativeHost() {
         val app = ui.activity.application as VehicouleApplication
         assertTrue(app.host.version().isNotBlank())
+    }
+
+    @Test
+    fun scrollingKeepsContentBetweenHeaderAndNavigation() {
+        val activity = ui.activity
+        ui.runOnUiThread {
+            activity.setContent {
+                VehicouleTheme {
+                    AndroidShell {
+                        LazyColumn(
+                            Modifier.fillMaxSize().testTag("list"),
+                            verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+                        ) {
+                            items(100) { index ->
+                                SegmentedListItem(
+                                    shapes = ListItemDefaults.segmentedShapes(index, 100),
+                                    modifier = Modifier.testTag("row-$index"),
+                                ) { Text(index.toString()) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val list = ui.onNodeWithTag("list")
+        fun viewportBounds() = list.fetchSemanticsNode().boundsInRoot.also { bounds ->
+            assertTrue(text(R.string.music).fetchSemanticsNode().boundsInRoot.bottom <= bounds.top)
+            assertTrue(bounds.bottom <= icon(R.string.home).fetchSemanticsNode().boundsInRoot.top)
+        }
+
+        val viewport = viewportBounds()
+        assertEquals(viewport.top, ui.onNodeWithTag("row-0").fetchSemanticsNode().boundsInRoot.top, 0f)
+        list.performScrollToIndex(99)
+        icon(R.string.settings).performClick()
+        list.assertDoesNotExist()
+        icon(R.string.back).performClick()
+        assertEquals(viewport, viewportBounds())
+        assertEquals(viewport.bottom, ui.onNodeWithTag("row-99").fetchSemanticsNode().boundsInRoot.bottom, 0f)
     }
 
     @Test
