@@ -24,11 +24,17 @@ Map these roles once in the shared theme. Components consume the semantic role e
 
 Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#E9ECF1` and the tonal fill at or below `#D3D8E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
+## Compact Android shell
+
+- The tonal universe button opens an anchored single-choice menu for Music, Video and Books. At the other end of the row, connect a strong Search button to tonal Settings. Keep the search icon and its accessible name when space is tight.
+- Search expands across the row with Back, a focused field and Clear when text is present. Returning from search or Settings restores the selected universe and destination.
+- Content has rounded top corners and scrolls behind a transparent `ShortNavigationBar`. Use Home, Explore (nine dots) and Library with accessible names and no visible text. Increase blur toward the bottom edge and add a subtle canvas gradient. Use the gradient alone with stronger coverage when blur is unavailable.
+
 ## Android player and selection
 
-- The mini-player, collapsed search bar and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
+- The mini-player and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
-- Play/pause, the floating navigation and settings actions, the active drawer universe and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
+- Play/pause and the selected Player/Queue or appearance segment use strong fill. Previous, Next, Collapse and the heart use tonal fill. Shuffle and Repeat switch from tonal to strong when enabled.
 - An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. Its player button retains the same tonal background. Keep progress and the mini-player ring monochrome.
 
 ## Type, artwork and spacing
