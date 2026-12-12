@@ -42,7 +42,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.SearchBarValue
 import androidx.compose.material3.ShortNavigationBar
-import androidx.compose.material3.ShortNavigationBarArrangement
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.SmallExtendedFloatingActionButton
 import androidx.compose.material3.SplitButtonDefaults
@@ -73,6 +72,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeInput
+import dev.chrisbanes.haze.HazePerformanceMode
 import dev.chrisbanes.haze.HazeProgressive
 import dev.chrisbanes.haze.blur.HazeBlurDefaults
 import dev.chrisbanes.haze.blur.HazeBlurStyle
@@ -129,11 +129,10 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                     }
                     ShortNavigationBar(
                         modifier = Modifier.align(Alignment.BottomCenter)
-                            .hazeBlur(HazeInput.Sources(haze), navigationBlur)
+                            .hazeBlur(HazeInput.Sources(haze), navigationBlur, HazePerformanceMode.Performance)
                             .background(veil)
-                            .padding(top = 32.dp),
+                            .padding(start = 48.dp, end = 48.dp, top = 32.dp),
                         containerColor = Color.Transparent,
-                        arrangement = ShortNavigationBarArrangement.Centered,
                     ) {
                         Destination.entries.forEach { item ->
                             ShortNavigationBarItem(
@@ -142,7 +141,9 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                                     destination = item
                                     close()
                                 },
-                                icon = { Icon(painterResource(item.icon), stringResource(item.label)) },
+                                icon = {
+                                    Icon(painterResource(item.icon), stringResource(item.label), Modifier.size(28.dp))
+                                },
                                 label = null,
                             )
                         }
