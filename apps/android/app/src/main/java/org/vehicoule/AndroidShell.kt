@@ -5,8 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
@@ -50,13 +51,16 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.vehicoule.ffi.FfiUniverse
 import org.vehicoule.shared.theme.VehicouleTheme
@@ -70,7 +74,11 @@ private enum class Destination(val label: Int, val icon: Int) {
 private enum class Header { Browse, Universes, Search, Settings }
 
 @Composable
-internal fun AndroidShell(content: @Composable () -> Unit) {
+internal fun AndroidShell(
+    content: @Composable () -> Unit = {
+        Box(Modifier.fillMaxSize().background(VehicouleTheme.colors.bgSurface))
+    },
+) {
     var universe by rememberSaveable { mutableStateOf(FfiUniverse.MUSIC) }
     var destination by rememberSaveable { mutableStateOf(Destination.Home) }
     var header by rememberSaveable { mutableStateOf(Header.Browse) }
@@ -96,7 +104,10 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
         Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
             if (header != Header.Settings) {
                 Box(
-                    Modifier.fillMaxSize().then(if (menuOpen) Modifier.clearAndSetSemantics {} else Modifier),
+                    Modifier.fillMaxSize()
+                        .padding(start = 12.dp, end = 12.dp, top = 4.dp)
+                        .clip(MaterialTheme.shapes.large)
+                        .then(if (menuOpen) Modifier.clearAndSetSemantics {} else Modifier),
                     contentAlignment = Alignment.Center,
                 ) { contentState.SaveableStateProvider("content", content) }
             }
@@ -155,42 +166,53 @@ private fun ShellNavigation(destination: Destination, select: (Destination) -> U
 @Composable
 private fun ShellHeader(header: Header, universe: FfiUniverse, open: (Header) -> Unit) {
     val colors = VehicouleTheme.colors
-    Row(
+    BoxWithConstraints(
         Modifier.fillMaxWidth()
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(horizontal = 16.dp, vertical = 8.dp)
             .heightIn(min = SearchBarDefaults.InputFieldHeight),
-        horizontalArrangement = if (header == Header.Browse) Arrangement.SpaceBetween else Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        propagateMinConstraints = true,
     ) {
-        if (header == Header.Browse) {
-            BrowseActions(universe, open)
-        } else {
-            FilledTonalIconButton(
-                onClick = { open(Header.Browse) },
-                modifier = Modifier.align(Alignment.Top).size(IconButtonDefaults.mediumContainerSize()),
-                colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = colors.bgSurface),
-            ) {
-                Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
+        Row(
+            horizontalArrangement = if (header == Header.Browse) Arrangement.SpaceBetween else Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (header == Header.Browse) {
+                BrowseActions(this@BoxWithConstraints.maxWidth, universe, open)
+            } else {
+                FilledTonalIconButton(
+                    onClick = { open(Header.Browse) },
+                    modifier = Modifier.align(Alignment.Top).size(IconButtonDefaults.mediumContainerSize()),
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = colors.bgSurface),
+                ) {
+                    Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
+                }
+                if (header == Header.Search) SearchField()
+                else Text(
+                    stringResource(if (header == Header.Settings) R.string.settings else universe.label),
+                    style = MaterialTheme.typography.titleLarge,
+                )
             }
-            if (header == Header.Search) SearchField()
-            else Text(
-                stringResource(if (header == Header.Settings) R.string.settings else universe.label),
-                style = MaterialTheme.typography.titleLarge,
-            )
         }
     }
 }
 
 @Composable
-private fun RowScope.BrowseActions(universe: FfiUniverse, open: (Header) -> Unit) {
+private fun BrowseActions(availableWidth: Dp, universe: FfiUniverse, open: (Header) -> Unit) {
     val colors = VehicouleTheme.colors
     val height = SplitButtonDefaults.MediumContainerHeight
     val iconSize = ButtonDefaults.iconSizeFor(height)
     val iconGap = ButtonDefaults.iconSpacingFor(height)
+    val search = stringResource(R.string.search)
+    val searchPadding = SplitButtonDefaults.leadingButtonContentPaddingFor(height)
+    val direction = LocalLayoutDirection.current
+    // Reserve icon-only Search and square Settings before sizing the universe FAB.
+    val searchMinWidth = iconSize +
+        searchPadding.calculateLeftPadding(direction) + searchPadding.calculateRightPadding(direction)
+    val fabMaxWidth = (availableWidth - searchMinWidth - SplitButtonDefaults.Spacing - height).coerceAtLeast(0.dp)
     SmallExtendedFloatingActionButton(
         onClick = { open(Header.Universes) },
-        modifier = Modifier.weight(1f, fill = false).padding(end = 8.dp),
+        modifier = Modifier.widthIn(max = fabMaxWidth).padding(end = 8.dp),
         containerColor = colors.bgSurface,
         elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
     ) {
@@ -208,9 +230,16 @@ private fun RowScope.BrowseActions(universe: FfiUniverse, open: (Header) -> Unit
                 onClick = { open(Header.Search) },
                 modifier = Modifier.heightIn(min = height),
                 shapes = SplitButtonDefaults.leadingButtonShapesFor(height),
-                contentPadding = SplitButtonDefaults.leadingButtonContentPaddingFor(height),
+                contentPadding = searchPadding,
             ) {
-                Icon(painterResource(R.drawable.ic_search), stringResource(R.string.search), Modifier.size(iconSize))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(iconGap),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                    maxLines = 1,
+                ) {
+                    Icon(painterResource(R.drawable.ic_search), search)
+                    Text(search, Modifier.clearAndSetSemantics {}, style = ButtonDefaults.textStyleFor(height))
+                }
             }
         },
         trailingButton = {

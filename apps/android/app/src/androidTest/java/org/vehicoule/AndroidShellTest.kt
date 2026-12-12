@@ -20,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onParent
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
@@ -69,8 +70,11 @@ class AndroidShellTest {
         val list = ui.onNodeWithTag("list")
         fun viewportBounds() = list.fetchSemanticsNode().boundsInRoot.also { bounds ->
             val fab = text(R.string.music).fetchSemanticsNode().boundsInRoot
-            val headerPadding = with(ui.density) { 8.dp.roundToPx() }
-            assertEquals(fab.bottom + headerPadding, bounds.top, 1f)
+            val inset = with(ui.density) { 12.dp.toPx() }
+            val root = ui.onRoot().fetchSemanticsNode().boundsInRoot
+            assertEquals(root.left + inset, bounds.left, 1f)
+            assertEquals(root.right - inset, bounds.right, 1f)
+            assertEquals(fab.bottom + inset, bounds.top, 1f)
             assertEquals(bounds.bottom, icon(R.string.home).onParent().fetchSemanticsNode().boundsInRoot.top, 1f)
         }
 
