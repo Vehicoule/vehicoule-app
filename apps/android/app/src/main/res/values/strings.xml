@@ -10,5 +10,4 @@
     <string name="home">Home</string>
     <string name="explore">Explore</string>
     <string name="library">Library</string>
-    <string name="host_error">Unable to open the library</string>
 </resources>
