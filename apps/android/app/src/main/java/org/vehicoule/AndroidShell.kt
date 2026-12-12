@@ -203,8 +203,8 @@ private fun ShellHeader(header: Header, universe: FfiUniverse, open: (Header) ->
 private fun BrowseHeader(universe: FfiUniverse, open: (Header) -> Unit, modifier: Modifier) {
     val colors = VehicouleTheme.colors
     val height = SplitButtonDefaults.MediumContainerHeight
-    val iconSize = SplitButtonDefaults.leadingButtonIconSizeFor(height)
-    val iconGap = ButtonDefaults.iconSpacingFor(height)
+    val searchIconSize = SplitButtonDefaults.leadingButtonIconSizeFor(height)
+    val searchIconGap = ButtonDefaults.iconSpacingFor(height)
     val search = stringResource(R.string.search)
     val searchPadding = SplitButtonDefaults.leadingButtonContentPaddingFor(height)
     val trailingPadding = SplitButtonDefaults.trailingButtonContentPaddingFor(height)
@@ -212,7 +212,7 @@ private fun BrowseHeader(universe: FfiUniverse, open: (Header) -> Unit, modifier
     val direction = LocalLayoutDirection.current
     fun PaddingValues.horizontal() = calculateLeftPadding(direction) + calculateRightPadding(direction)
     // Reserve icon-only Search and Settings before sizing the universe FAB.
-    val splitMinWidth = iconSize + searchPadding.horizontal() +
+    val splitMinWidth = searchIconSize + searchPadding.horizontal() +
         SplitButtonDefaults.Spacing + trailingIconSize + trailingPadding.horizontal()
     BoxWithConstraints(modifier) {
         val fabMaxWidth = (maxWidth - splitMinWidth).coerceAtLeast(0.dp)
@@ -228,9 +228,11 @@ private fun BrowseHeader(universe: FfiUniverse, open: (Header) -> Unit, modifier
                 elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
             ) {
                 // Measure the label first so the decorative icon can yield on narrow screens.
+                val fabIconSize = 24.dp
+                val fabIconGap = 8.dp
                 BoxWithConstraints(Modifier.weight(1f, fill = false)) {
-                    if (maxWidth >= iconSize + iconGap) {
-                        Icon(painterResource(universe.icon), null, Modifier.padding(end = iconGap))
+                    if (maxWidth >= fabIconSize + fabIconGap) {
+                        Icon(painterResource(universe.icon), null, Modifier.padding(end = fabIconGap).size(fabIconSize))
                     }
                 }
                 Text(stringResource(universe.label), maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -244,11 +246,11 @@ private fun BrowseHeader(universe: FfiUniverse, open: (Header) -> Unit, modifier
                         contentPadding = searchPadding,
                     ) {
                         FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(iconGap),
+                            horizontalArrangement = Arrangement.spacedBy(searchIconGap),
                             itemVerticalAlignment = Alignment.CenterVertically,
                             maxLines = 1,
                         ) {
-                            Icon(painterResource(R.drawable.ic_search), search)
+                            Icon(painterResource(R.drawable.ic_search), search, Modifier.size(searchIconSize))
                             Text(search, Modifier.clearAndSetSemantics {}, style = ButtonDefaults.textStyleFor(height))
                         }
                     }
