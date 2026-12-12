@@ -2,12 +2,12 @@ package org.vehicoule
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,6 +41,7 @@ import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.SearchBarValue
 import androidx.compose.material3.SelectableDropdownMenuItem
 import androidx.compose.material3.ShortNavigationBar
+import androidx.compose.material3.ShortNavigationBarArrangement
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.SplitButtonDefaults
 import androidx.compose.material3.SplitButtonLayout
@@ -85,7 +86,8 @@ private enum class Destination(val label: Int, val icon: Int) {
 private enum class Header { Browse, Search, Settings }
 
 private val navigationBlur = HazeBlurStyle {
-    progressive(HazeProgressive.verticalGradient(easing = LinearEasing))
+    progressive(HazeProgressive.verticalGradient())
+    mask(Brush.verticalGradient(0f to Color.Transparent, 0.5f to Color.Black))
     noiseFactor(0f)
 }
 
@@ -105,7 +107,7 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         ) {
             Box(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 4.dp)
                     .heightIn(min = SearchBarDefaults.InputFieldHeight),
                 contentAlignment = Alignment.CenterStart,
             ) {
@@ -154,8 +156,9 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .hazeBlur(HazeInput.Sources(haze), navigationBlur)
                             .background(veil)
-                            .padding(top = 16.dp),
+                            .padding(top = 32.dp),
                         containerColor = Color.Transparent,
+                        arrangement = ShortNavigationBarArrangement.Centered,
                     ) {
                         Destination.entries.forEach { item ->
                             ShortNavigationBarItem(
@@ -178,7 +181,7 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
 @Composable
 private fun BrowseActions(universe: FfiUniverse, select: (FfiUniverse) -> Unit, open: (Header) -> Unit) {
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val showLabel = maxWidth >= 180.dp + 136.dp * LocalDensity.current.fontScale
+        val showLabel = maxWidth >= 196.dp + 136.dp * LocalDensity.current.fontScale
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -189,14 +192,21 @@ private fun BrowseActions(universe: FfiUniverse, select: (FfiUniverse) -> Unit, 
                 FilledTonalButton(
                     onClick = { expanded = true },
                     shape = ButtonDefaults.squareShape,
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    contentPadding = ButtonDefaults.contentPaddingFor(
+                        ButtonDefaults.MinHeight, hasStartIcon = true, hasEndIcon = true,
+                    ),
                 ) {
-                    Icon(painterResource(universe.icon), null, Modifier.size(ButtonDefaults.IconSize))
+                    Icon(painterResource(universe.icon), null, Modifier.size(ButtonDefaults.SmallIconSize))
                     Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                     Text(stringResource(universe.label))
+                    Spacer(Modifier.width(ButtonDefaults.IconSpacing))
+                    Icon(painterResource(R.drawable.ic_expand), null, Modifier.size(ButtonDefaults.SmallIconSize))
                 }
                 DropdownMenuPopup(expanded, onDismissRequest = { expanded = false }) {
-                    DropdownMenuGroup(shapes = MenuDefaults.groupShapes()) {
+                    DropdownMenuGroup(
+                        shapes = MenuDefaults.groupShapes(),
+                        border = BorderStroke(1.dp, VehicouleTheme.colors.borderChrome),
+                    ) {
                         FfiUniverse.entries.forEachIndexed { index, item ->
                             SelectableDropdownMenuItem(
                                 selected = item == universe,
@@ -214,12 +224,13 @@ private fun BrowseActions(universe: FfiUniverse, select: (FfiUniverse) -> Unit, 
             }
             SplitButtonLayout(
                 leadingButton = {
-                    SplitButtonDefaults.LeadingButton(
-                        onClick = { open(Header.Search) },
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
+                    SplitButtonDefaults.LeadingButton(onClick = { open(Header.Search) }) {
                         val search = stringResource(R.string.search)
-                        Icon(painterResource(R.drawable.ic_search), if (showLabel) null else search)
+                        Icon(
+                            painterResource(R.drawable.ic_search),
+                            if (showLabel) null else search,
+                            Modifier.size(SplitButtonDefaults.LeadingIconSize),
+                        )
                         if (showLabel) {
                             Spacer(Modifier.width(ButtonDefaults.IconSpacing))
                             Text(search)
@@ -230,9 +241,12 @@ private fun BrowseActions(universe: FfiUniverse, select: (FfiUniverse) -> Unit, 
                     SplitButtonDefaults.TrailingButton(
                         onClick = { open(Header.Settings) },
                         colors = ButtonDefaults.filledTonalButtonColors(),
-                        modifier = Modifier.size(48.dp),
                     ) {
-                        Icon(painterResource(R.drawable.ic_settings), stringResource(R.string.settings))
+                        Icon(
+                            painterResource(R.drawable.ic_settings),
+                            stringResource(R.string.settings),
+                            Modifier.size(SplitButtonDefaults.TrailingIconSize),
+                        )
                     }
                 },
             )
@@ -263,7 +277,7 @@ private fun SearchField(close: () -> Unit) {
         searchBarState = rememberSearchBarState(SearchBarValue.Expanded),
         onSearch = { keyboard?.hide() },
         modifier = Modifier.fillMaxWidth().focusRequester(focus)
-            .background(VehicouleTheme.colors.bgSurface, SearchBarDefaults.inputFieldShape),
+            .background(VehicouleTheme.colors.bgTonal, SearchBarDefaults.inputFieldShape),
         placeholder = { Text(stringResource(R.string.search)) },
         leadingIcon = {
             IconButton(onClick = close) {

@@ -26,9 +26,9 @@ Use only canvas and the three specified surface levels. In Zinc, keep the surfac
 
 ## Compact Android shell
 
-- The tonal universe button opens an anchored single-choice menu for Music, Video and Books. At the other end of the row, connect a strong Search button to tonal Settings. Keep the search icon and its accessible name when space is tight.
+- The tonal universe button with a down chevron opens an anchored single-choice menu for Music, Video and Books. At the other end of the row, connect a strong Search button to tonal Settings. Keep the search icon and its accessible name when space is tight.
 - Search expands across the row with Back, a focused field and Clear when text is present. Returning from search or Settings restores the selected universe and destination.
-- Content has rounded top corners and scrolls behind a transparent `ShortNavigationBar`. Use Home, Explore (nine dots) and Library with accessible names and no visible text. Increase blur toward the bottom edge and add a subtle canvas gradient. Use the gradient alone with stronger coverage when blur is unavailable.
+- Content has rounded top corners and scrolls behind a transparent `ShortNavigationBar`. Center Home, Explore (nine dots) and Library as a group with accessible names and no visible text. Feather the upper edge and increase blur toward the bottom edge and add a subtle canvas gradient. Use the gradient alone with stronger coverage when blur is unavailable.
 
 ## Android player and selection
 
@@ -49,7 +49,7 @@ Use platform-aware sans typography (Google Sans Flex or system sans, SF Pro or s
 | Track | Compact square thumbnail, 6–8 dp radius |
 | Video or book | 2:3 poster or cover, 10–14 dp radius. Widescreen video thumbnails use 16:9. |
 
-Keep text off busy artwork. Import only the shared vector glyphs a slice uses and include the MIT notice. Library uses the quarter-turned Stack glyph. [Pinned icon source](https://github.com/openai/apps-sdk-ui/tree/0f00143c7a639906f1621fe58e1b6be7b5bea46d/src/components/Icon/svg) · [License](https://github.com/openai/apps-sdk-ui/blob/0f00143c7a639906f1621fe58e1b6be7b5bea46d/LICENSE)
+Keep text off busy artwork. Use [Material Symbols Rounded](https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/android) on Android. Import only the 24 dp vectors in use and include the [Apache 2.0 license](../apps/android/app/src/main/assets/licenses/material-symbols.txt). Navigation uses filled Home, Apps and Newsstand.
 
 ## Layout and interaction
 
