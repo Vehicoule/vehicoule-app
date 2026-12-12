@@ -72,6 +72,25 @@ impl Drop for DownloadExecution {
     }
 }
 
+impl ActiveDownloadGuard {
+    /// Close cancellation under the same lock used by both cancel APIs. Keep
+    /// ownership of the path until the final SQLite write has completed.
+    fn begin_commit(&self, grant: &GrantToken) -> Result<(), EgressError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = active
+            .get_mut(&self.download_id)
+            .expect("guard owns reservation");
+        if grant.is_revoked() {
+            return Err(EgressError::Revoked);
+        }
+        let cancel = entry.cancel.take().expect("transfer can commit once");
+        if cancel.is_cancelled() {
+            return Err(EgressError::Cancelled);
+        }
+        Ok(())
+    }
+}
+
 impl Drop for ActiveDownloadGuard {
     fn drop(&mut self) {
         let mut map = self
@@ -135,6 +154,8 @@ pub struct DownloadManager {
     store: LibraryStore,
     downloads_dir: PathBuf,
     canonical_downloads_dir: PathBuf,
+    #[cfg(test)]
+    before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
 }
 
@@ -147,6 +168,8 @@ impl DownloadManager {
             store,
             downloads_dir: dir,
             canonical_downloads_dir,
+            #[cfg(test)]
+            before_commit: None,
             active: Arc::new(Mutex::new(HashMap::new())),
         };
         manager.remove_pending_download_files(&[])?;
@@ -192,7 +215,7 @@ impl DownloadManager {
         self.canonical_downloads_dir.join(scoped)
     }
 
-    /// Immediately cancels an active download by ID. Returns `true` if one was active.
+    /// Returns true if cancellation was requested before the final commit.
     pub fn cancel(&self, download_id: &str) -> bool {
         let active = self
             .active
@@ -811,8 +834,9 @@ impl DownloadManager {
         let finalize_guard = Arc::clone(active_guard);
         let finalize_grant = grant.clone();
         let finalize_cancel = cancel.clone();
+        #[cfg(test)]
+        let before_commit = self.before_commit.clone();
         let finalize_res = tokio::task::spawn_blocking(move || {
-            let _guard = finalize_guard;
             if finalize_grant.is_revoked() {
                 return Err(FinalizeError::Egress(EgressError::Revoked));
             }
@@ -825,6 +849,13 @@ impl DownloadManager {
                 .upsert_download(&finalize_record)
                 .map_err(FinalizeError::Core)?;
 
+            #[cfg(test)]
+            if let Some(hook) = before_commit {
+                hook();
+            }
+            finalize_guard
+                .begin_commit(&finalize_grant)
+                .map_err(FinalizeError::Egress)?;
             std::fs::rename(&part_buf, &final_buf).map_err(FinalizeError::Io)?;
             let _ = File::open(&downloads_dir).and_then(|dir| dir.sync_all());
 
@@ -1826,6 +1857,76 @@ mod tests {
         assert_eq!(
             rec_b.sha256.as_deref(),
             Some(hex::encode(Sha256::digest(&payload_b)).as_str())
+        );
+    }
+
+    #[test]
+    fn commit_rejects_late_cancellation_but_keeps_path_reserved() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-committing");
+        let manager = DownloadManager::new(store, dir.path()).unwrap();
+        let reserve = || manager.reserve_download("dl", &media_id, "song", GrantToken::new());
+        let execution = reserve().unwrap();
+        execution
+            .active_guard
+            .begin_commit(&execution.grant)
+            .unwrap();
+        assert!(!manager.cancel("dl"));
+        assert!(!manager.cancel_downloads_for_media(&media_id));
+        assert!(reserve().is_err());
+        drop(execution);
+        assert!(reserve().is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_after_integrity_write_prevents_rename() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let media_id = insert_dummy_track(&store);
+        let dir = TempDirGuard::new("vehicoule-dl-commit");
+        let mut manager = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let (final_path, part_path) = manager.paths_for("download", "track.opus");
+        let (ready, mut waiting) = mpsc::channel(1);
+        let (release, resume) = std::sync::mpsc::channel();
+        let resume = Mutex::new(resume);
+        let timeout = Duration::from_secs(5);
+        manager.before_commit = Some(Arc::new(move || {
+            ready.blocking_send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(timeout).unwrap();
+        }));
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+        let params = DownloadParams {
+            download_id: "download".into(),
+            media_id: media_id.clone(),
+            plugin_id: "provider".into(),
+            provider_item_id: "item".into(),
+            source_url: serve_range(b"media".to_vec(), "v1").await,
+            file_name: "track.opus".into(),
+            expected_identity: None,
+        };
+        let cancel = async {
+            waiting.recv().await.unwrap();
+            assert!(
+                store
+                    .get_download("download")
+                    .unwrap()
+                    .unwrap()
+                    .sha256
+                    .is_some()
+            );
+            assert!(manager.cancel_downloads_for_media(&media_id));
+            release.send(()).unwrap();
+        };
+        let transfer = manager.download_stream(params, &egress, GrantToken::new());
+        let (result, ()) = tokio::time::timeout(timeout, async { tokio::join!(transfer, cancel) })
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(CoreError::DownloadCancelled)));
+        assert!(!part_path.exists() && !final_path.exists());
+        assert_eq!(
+            store.get_download("download").unwrap().unwrap().status,
+            DownloadStatus::Cancelled
         );
     }
 
