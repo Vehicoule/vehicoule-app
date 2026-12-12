@@ -44,6 +44,7 @@ import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.SplitButtonDefaults
 import androidx.compose.material3.SplitButtonLayout
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberSearchBarState
 import androidx.compose.runtime.Composable
@@ -98,73 +99,75 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
     val colors = VehicouleTheme.colors
     val haze = rememberHazeState()
 
-    Column(
-        Modifier.fillMaxSize().background(colors.bgCanvas)
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
-    ) {
-        Box(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-                .heightIn(min = SearchBarDefaults.InputFieldHeight),
-            contentAlignment = Alignment.CenterStart,
+    Surface(color = colors.bgCanvas, contentColor = colors.fgPrimary) {
+        Column(
+            Modifier.fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         ) {
-            if (header == Header.Settings) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = close) {
-                        Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
-                    }
-                    Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
-                }
-            } else {
-                AnimatedContent(
-                    targetState = header == Header.Search,
-                    transitionSpec = {
-                        if (targetState) {
-                            (fadeIn() + expandHorizontally(expandFrom = Alignment.End)) togetherWith fadeOut()
-                        } else {
-                            fadeIn() togetherWith (fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End))
+            Box(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                    .heightIn(min = SearchBarDefaults.InputFieldHeight),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (header == Header.Settings) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = close) {
+                            Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
                         }
-                    },
-                    contentAlignment = Alignment.CenterEnd,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { searching ->
-                    if (searching) {
-                        SearchField(close)
-                    } else {
-                        BrowseActions(universe, { universe = it }, { header = it })
+                        Text(stringResource(R.string.settings), style = MaterialTheme.typography.titleLarge)
+                    }
+                } else {
+                    AnimatedContent(
+                        targetState = header == Header.Search,
+                        transitionSpec = {
+                            if (targetState) {
+                                (fadeIn() + expandHorizontally(expandFrom = Alignment.End)) togetherWith fadeOut()
+                            } else {
+                                fadeIn() togetherWith (fadeOut() + shrinkHorizontally(shrinkTowards = Alignment.End))
+                            }
+                        },
+                        contentAlignment = Alignment.CenterEnd,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { searching ->
+                        if (searching) {
+                            SearchField(close)
+                        } else {
+                            BrowseActions(universe, { universe = it }, { header = it })
+                        }
                     }
                 }
             }
-        }
-        Box(Modifier.fillMaxSize()) {
-            Box(
-                Modifier.fillMaxSize().hazeSource(haze)
-                    .clip(MaterialTheme.shapes.extraLarge.copy(bottomStart = CornerSize(0.dp), bottomEnd = CornerSize(0.dp)))
-                    .background(colors.bgSurface),
-                contentAlignment = Alignment.Center,
-            ) { content() }
-            if (header != Header.Settings) {
-                val veil = if (HazeBlurDefaults.isBlurEnabledByDefault()) {
-                    Brush.verticalGradient(listOf(Color.Transparent, colors.bgCanvas.copy(alpha = 0.76f)))
-                } else {
-                    Brush.verticalGradient(0f to Color.Transparent, 0.33f to colors.bgCanvas)
-                }
-                ShortNavigationBar(
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .hazeBlur(HazeInput.Sources(haze), navigationBlur)
-                        .background(veil)
-                        .padding(top = 16.dp),
-                    containerColor = Color.Transparent,
-                ) {
-                    Destination.entries.forEach { item ->
-                        ShortNavigationBarItem(
-                            selected = item == destination,
-                            onClick = {
-                                destination = item
-                                close()
-                            },
-                            icon = { Icon(painterResource(item.icon), stringResource(item.label)) },
-                            label = null,
-                        )
+            Box(Modifier.fillMaxSize()) {
+                Box(
+                    Modifier.fillMaxSize().hazeSource(haze)
+                        .clip(MaterialTheme.shapes.extraLarge.copy(bottomStart = CornerSize(0.dp), bottomEnd = CornerSize(0.dp)))
+                        .background(colors.bgSurface),
+                    contentAlignment = Alignment.Center,
+                ) { content() }
+                if (header != Header.Settings) {
+                    val veil = if (HazeBlurDefaults.isBlurEnabledByDefault()) {
+                        Brush.verticalGradient(listOf(Color.Transparent, colors.bgCanvas.copy(alpha = 0.76f)))
+                    } else {
+                        Brush.verticalGradient(0f to Color.Transparent, 0.33f to colors.bgCanvas)
+                    }
+                    ShortNavigationBar(
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                            .hazeBlur(HazeInput.Sources(haze), navigationBlur)
+                            .background(veil)
+                            .padding(top = 16.dp),
+                        containerColor = Color.Transparent,
+                    ) {
+                        Destination.entries.forEach { item ->
+                            ShortNavigationBarItem(
+                                selected = item == destination,
+                                onClick = {
+                                    destination = item
+                                    close()
+                                },
+                                icon = { Icon(painterResource(item.icon), stringResource(item.label)) },
+                                label = null,
+                            )
+                        }
                     }
                 }
             }
