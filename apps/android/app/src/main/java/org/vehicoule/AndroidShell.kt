@@ -194,7 +194,12 @@ private fun RowScope.BrowseActions(universe: FfiUniverse, open: (Header) -> Unit
         containerColor = colors.bgSurface,
         elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
     ) {
-        Icon(painterResource(universe.icon), null, Modifier.padding(end = iconGap).size(iconSize))
+        // Measure the label first so the decorative icon can yield on narrow screens.
+        BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+            if (maxWidth >= iconSize + iconGap) {
+                Icon(painterResource(universe.icon), null, Modifier.padding(end = iconGap).size(iconSize))
+            }
+        }
         Text(stringResource(universe.label), maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
     SplitButtonLayout(

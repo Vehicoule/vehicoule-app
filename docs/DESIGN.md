@@ -26,7 +26,7 @@ Use only canvas and the three specified surface levels. In Zinc, keep the surfac
 
 ## Compact Android shell
 
-- Use a small extended FAB for the current universe and a medium split button with Search and Settings icons. Keep the universe label on one line. Give each icon an accessible name. Use surface fills for the FAB, Settings, Back and the search field. In Zinc, these controls are white on the grey canvas. Search keeps its strong fill in browse mode.
+- Use a small extended FAB for the current universe and a medium split button with Search and Settings icons. Keep the universe label on one line and drop its decorative icon if space runs out. Give each icon-only action an accessible name. Use surface fills for the FAB, Settings, Back and the search field. In Zinc, these controls are white on the grey canvas. Search keeps its strong fill in browse mode.
 - The universe menu, Search and Settings share a standalone Back button at the same top-start position. The universe menu shows the current universe as the title and the other two as Material FAB menu items below the header.
 - Search expands across the remaining width with a focused field and Clear when text is present. Returning restores the selected universe and destination.
 - Reserve space in the scaffold for an opaque, canvas-colored `ShortNavigationBar`. Content scrolls between the header and the bar. Distribute Home, Explore (nine dots) and Library evenly between side insets of up to 48 dp, shrinking the insets first on narrow windows. Use 28 dp icons with accessible names and no visible text. Keep the navigation surface free of blur and gradients.
