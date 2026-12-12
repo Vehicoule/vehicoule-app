@@ -14,8 +14,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
@@ -25,7 +25,7 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.input.clearText
@@ -63,12 +63,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeInput
@@ -200,28 +199,27 @@ private fun ShellHeader(header: Header, universe: FfiUniverse, open: (Header) ->
         contentAlignment = Alignment.CenterEnd,
         modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 8.dp),
     ) { page ->
+        if (page == Header.Browse) {
+            BrowseActions(universe, open)
+            return@AnimatedContent
+        }
         Row(
             Modifier.fillMaxWidth().heightIn(min = SearchBarDefaults.InputFieldHeight),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (page != Header.Browse) {
-                FilledTonalIconButton(
-                    onClick = { open(Header.Browse) },
-                    modifier = Modifier.align(Alignment.Top).size(IconButtonDefaults.mediumContainerSize()),
-                    colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = colors.bgSurface),
-                ) {
-                    Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
-                }
+            FilledTonalIconButton(
+                onClick = { open(Header.Browse) },
+                modifier = Modifier.align(Alignment.Top).size(IconButtonDefaults.mediumContainerSize()),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = colors.bgSurface),
+            ) {
+                Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back))
             }
-            when (page) {
-                Header.Browse -> BrowseActions(universe, open)
-                Header.Search -> SearchField()
-                Header.Settings, Header.Universes -> Text(
-                    stringResource(if (page == Header.Settings) R.string.settings else universe.label),
-                    style = MaterialTheme.typography.titleLarge,
-                )
-            }
+            if (page == Header.Search) SearchField()
+            else Text(
+                stringResource(if (page == Header.Settings) R.string.settings else universe.label),
+                style = MaterialTheme.typography.titleLarge,
+            )
         }
     }
 }
@@ -230,30 +228,34 @@ private fun ShellHeader(header: Header, universe: FfiUniverse, open: (Header) ->
 private fun BrowseActions(universe: FfiUniverse, open: (Header) -> Unit) {
     val colors = VehicouleTheme.colors
     val height = SplitButtonDefaults.MediumContainerHeight
-    val style = ButtonDefaults.textStyleFor(height)
+    val iconSize = ButtonDefaults.iconSizeFor(height)
+    val iconGap = ButtonDefaults.iconSpacingFor(height)
     val search = stringResource(R.string.search)
-    val label = stringResource(universe.label)
-    val measure = rememberTextMeasurer()
+    val searchPadding = SplitButtonDefaults.leadingButtonContentPaddingFor(height)
+    val direction = LocalLayoutDirection.current
+    val searchMinWidth = iconSize +
+        searchPadding.calculateLeftPadding(direction) + searchPadding.calculateRightPadding(direction)
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val density = LocalDensity.current
-        val labelWidth = with(density) { measure.measure(label, style).size.width.toDp() }
-        val searchWidth = with(density) { measure.measure(search, style).size.width.toDp() }
-        // Medium split button (72 + 2 + 56), gap (8) and extended FAB icon and padding (64).
-        val fitsIcon = maxWidth >= 202.dp + labelWidth
-        val showLabel = maxWidth >= 202.dp + labelWidth + ButtonDefaults.iconSpacingFor(height) + searchWidth
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f).padding(end = 8.dp)) {
-                SmallExtendedFloatingActionButton(
-                    onClick = { open(Header.Universes) },
-                    containerColor = colors.bgSurface,
-                    elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
-                ) {
-                    if (fitsIcon) {
-                        Icon(painterResource(universe.icon), null)
-                        Spacer(Modifier.width(ButtonDefaults.iconSpacingFor(height)))
+        // Reserve icon-only Search and square Settings before sizing the universe FAB.
+        val fabMaxWidth = (maxWidth - searchMinWidth - SplitButtonDefaults.Spacing - height).coerceAtLeast(0.dp)
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SmallExtendedFloatingActionButton(
+                onClick = { open(Header.Universes) },
+                modifier = Modifier.widthIn(max = fabMaxWidth).padding(end = 8.dp),
+                containerColor = colors.bgSurface,
+                elevation = FloatingActionButtonDefaults.bottomAppBarFabElevation(),
+            ) {
+                // Weight lets the label take priority over its decorative icon.
+                BoxWithConstraints(Modifier.weight(1f, fill = false)) {
+                    if (maxWidth >= iconSize + iconGap) {
+                        Icon(painterResource(universe.icon), null, Modifier.padding(end = iconGap).size(iconSize))
                     }
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                Text(stringResource(universe.label), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             SplitButtonLayout(
                 leadingButton = {
@@ -261,12 +263,15 @@ private fun BrowseActions(universe: FfiUniverse, open: (Header) -> Unit) {
                         onClick = { open(Header.Search) },
                         modifier = Modifier.heightIn(min = height),
                         shapes = SplitButtonDefaults.leadingButtonShapesFor(height),
-                        contentPadding = SplitButtonDefaults.leadingButtonContentPaddingFor(height),
+                        contentPadding = searchPadding,
                     ) {
-                        Icon(painterResource(R.drawable.ic_search), if (showLabel) null else search)
-                        if (showLabel) {
-                            Spacer(Modifier.width(ButtonDefaults.iconSpacingFor(height)))
-                            Text(search, style = style)
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(iconGap),
+                            itemVerticalAlignment = Alignment.CenterVertically,
+                            maxLines = 1,
+                        ) {
+                            Icon(painterResource(R.drawable.ic_search), search)
+                            Text(search, Modifier.clearAndSetSemantics {}, style = ButtonDefaults.textStyleFor(height))
                         }
                     }
                 },
