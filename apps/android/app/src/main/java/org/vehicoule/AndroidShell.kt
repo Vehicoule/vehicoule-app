@@ -113,7 +113,7 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)),
         ) {
             ShellHeader(header, universe) { header = it }
-            Box(Modifier.fillMaxSize()) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
                 Box(
                     Modifier.fillMaxSize().then(if (menuOpen) Modifier.clearAndSetSemantics {} else Modifier)
                         .hazeSource(haze)
@@ -127,11 +127,12 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                     } else {
                         Brush.verticalGradient(0f to Color.Transparent, 0.33f to colors.bgCanvas)
                     }
+                    val inset = ((maxWidth - 64.dp * Destination.entries.size) / 2).coerceIn(0.dp, 48.dp)
                     ShortNavigationBar(
                         modifier = Modifier.align(Alignment.BottomCenter)
                             .hazeBlur(HazeInput.Sources(haze), navigationBlur, HazePerformanceMode.Performance)
                             .background(veil)
-                            .padding(start = 48.dp, end = 48.dp, top = 32.dp),
+                            .padding(start = inset, end = inset, top = 32.dp),
                         containerColor = Color.Transparent,
                     ) {
                         Destination.entries.forEach { item ->
