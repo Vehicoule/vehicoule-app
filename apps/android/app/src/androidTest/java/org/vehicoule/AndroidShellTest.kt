@@ -2,13 +2,25 @@ package org.vehicoule
 
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertTextContains
@@ -24,7 +36,6 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
-import androidx.compose.ui.unit.dp
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import org.junit.Assert.assertEquals
@@ -150,5 +161,53 @@ class AndroidShellTest {
         text(R.string.books).assertExists()
         icon(R.string.library).assertIsSelected()
         icon(R.string.explore).performClick().assertIsSelected()
+    }
+
+    @Test
+    fun scrimDismissesUniverseMenuWithoutChangingSelection() {
+        text(R.string.music).performClick()
+        text(R.string.books).performClick()
+        text(R.string.books).performClick()
+        text(R.string.video).assertExists()
+        icon(R.string.close_menu).performClick()
+        text(R.string.video).assertDoesNotExist()
+        text(R.string.books).assertExists()
+    }
+
+    @Test
+    fun narrowHeaderAtLargeFontPreservesNonOverlappingTouchTargets() {
+        val activity = ui.activity
+        ui.runOnUiThread {
+            activity.setContent {
+                val base = LocalDensity.current
+                CompositionLocalProvider(
+                    LocalDensity provides Density(base.density, fontScale = 2f),
+                    LocalLayoutDirection provides LayoutDirection.Ltr,
+                ) {
+                    VehicouleTheme {
+                        Box(
+                            Modifier.width(320.dp)
+                                .consumeWindowInsets(TopAppBarDefaults.windowInsets.only(WindowInsetsSides.Horizontal)),
+                        ) {
+                            AndroidShell()
+                        }
+                    }
+                }
+            }
+        }
+        val minTouchPx = with(ui.density) { 48.dp.toPx() }
+        val maxWidthPx = with(ui.density) { 320.dp.toPx() }
+        val fab = text(R.string.music).fetchSemanticsNode().boundsInRoot
+        val search = icon(R.string.search).fetchSemanticsNode().boundsInRoot
+        val settings = icon(R.string.settings).fetchSemanticsNode().boundsInRoot
+        assertTrue("FAB width ${fab.width}px < ${minTouchPx}px", fab.width >= minTouchPx - 1f)
+        assertTrue("FAB height ${fab.height}px < ${minTouchPx}px", fab.height >= minTouchPx - 1f)
+        assertTrue("Search width ${search.width}px < ${minTouchPx}px", search.width >= minTouchPx - 1f)
+        assertTrue("Search height ${search.height}px < ${minTouchPx}px", search.height >= minTouchPx - 1f)
+        assertTrue("Settings width ${settings.width}px < ${minTouchPx}px", settings.width >= minTouchPx - 1f)
+        assertTrue("Settings height ${settings.height}px < ${minTouchPx}px", settings.height >= minTouchPx - 1f)
+        assertTrue("FAB ($fab) overlaps Search ($search)", fab.right <= search.left + 1f)
+        assertTrue("Search ($search) overlaps Settings ($settings)", search.right <= settings.left + 1f)
+        assertTrue("Settings ($settings) overflows ${maxWidthPx}px", settings.right <= maxWidthPx + 1f)
     }
 }
