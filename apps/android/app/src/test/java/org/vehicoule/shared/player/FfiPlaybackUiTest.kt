@@ -37,6 +37,24 @@ import org.vehicoule.ffi.VehicouleHostInterface
 
 class FfiPlaybackUiTest {
     @Test
+    fun mapsPendingToggleWithoutWaitingForATransportChange() = runBlocking {
+        val fake = FakeHost()
+        val loading = fake.playerSnap.get().copy(
+            state = FfiPlaybackState.LOADING,
+            toggleWillPause = true,
+            version = 1uL,
+        )
+        fake.playerSnap.set(loading)
+        FfiPlaybackUi(fake.host, { null }).use { ui ->
+            assertTrue(ui.player.value.toggleWillPause)
+            fake.playerSnap.set(loading.copy(toggleWillPause = false, version = 2uL))
+            fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
+            withTimeout(3_000) { ui.player.first { !it.toggleWillPause } }
+            assertEquals(TransportState.Loading, ui.player.value.state)
+        }
+    }
+
+    @Test
     fun loadsInitialSnapshotsPreservesMonotonicVersionsAndRefreshesLikes() = runBlocking {
         val fake = FakeHost()
         fake.liked["track-1"] = true
@@ -332,6 +350,7 @@ class FfiPlaybackUiTest {
         currentItem = item,
         loadId = loadId,
         state = state,
+        toggleWillPause = state == FfiPlaybackState.PLAYING,
         repeatMode = repeatMode,
         shuffle = false,
         volume = volume,
@@ -350,6 +369,7 @@ class FfiPlaybackUiTest {
                 currentItem = null,
                 loadId = null,
                 state = FfiPlaybackState.IDLE,
+                toggleWillPause = false,
                 repeatMode = FfiRepeatMode.OFF,
                 shuffle = false,
                 volume = 1f,

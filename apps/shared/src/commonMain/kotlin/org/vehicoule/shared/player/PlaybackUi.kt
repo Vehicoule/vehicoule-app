@@ -24,6 +24,7 @@ data class PlayerUiSnapshot(
     val track: PlayerTrack? = null,
     val loadId: ULong? = null,
     val state: TransportState = TransportState.Idle,
+    val toggleWillPause: Boolean = false,
     val liked: Boolean = false,
     val shuffle: Boolean = false,
     val repeat: RepeatMode = RepeatMode.Off,

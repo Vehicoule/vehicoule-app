@@ -10,12 +10,12 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.only
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.vehicoule.shared.player.PlaybackUi
 import org.vehicoule.shared.player.PlayerIntent
-import org.vehicoule.shared.player.TransportState
 import org.vehicoule.shared.theme.VehicouleTheme
 
 @Composable
@@ -52,10 +51,7 @@ internal fun MiniPlayer(playback: PlaybackUi) {
     val playhead = playback.playhead.collectAsState()
     val colors = VehicouleTheme.colors
     val compact = LocalDensity.current.fontScale >= 1.5f && LocalConfiguration.current.screenWidthDp < 400
-    val showPause = when (player.state) {
-        TransportState.Playing, TransportState.Loading, TransportState.Buffering -> true
-        TransportState.Idle, TransportState.Paused, TransportState.Error -> false
-    }
+    val showPause = player.toggleWillPause
 
     Row(
         Modifier.fillMaxWidth()
@@ -77,7 +73,7 @@ internal fun MiniPlayer(playback: PlaybackUi) {
                     top = 8.dp,
                     bottom = 8.dp,
                 ),
-                horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 0.dp else 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (!compact) {
@@ -85,7 +81,7 @@ internal fun MiniPlayer(playback: PlaybackUi) {
                         val artwork by produceState<ImageBitmap?>(null) {
                             value = playback.artwork(track.id)
                         }
-                        val cover = Modifier.size(52.dp).clip(MaterialTheme.shapes.medium)
+                        val cover = Modifier.size(52.dp).clip(MaterialTheme.shapes.small)
                         val bitmap = artwork
                         if (bitmap != null) {
                             Image(bitmap, null, cover, contentScale = ContentScale.Crop)
@@ -142,7 +138,7 @@ internal fun MiniPlayer(playback: PlaybackUi) {
                     }
                 },
                 modifier = Modifier.size(68.dp),
-                color = colors.bgStrong,
+                color = colors.fgPrimary,
                 trackColor = colors.trackInactive,
             )
             FilledIconButton(

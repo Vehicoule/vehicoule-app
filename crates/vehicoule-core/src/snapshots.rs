@@ -82,6 +82,8 @@ pub struct PlayerSnapshot {
     /// Saved playhead while the selected source has no backend sample yet.
     pub resume_position_ms: Option<u64>,
     pub state: PlaybackState,
+    /// Whether the next play/pause toggle requests a pause, including during loading.
+    pub toggle_will_pause: bool,
     pub repeat_mode: RepeatMode,
     pub shuffle: bool,
     pub volume: f32,
@@ -97,6 +99,7 @@ impl Default for PlayerSnapshot {
             load_id: None,
             resume_position_ms: None,
             state: PlaybackState::Idle,
+            toggle_will_pause: false,
             repeat_mode: RepeatMode::Off,
             shuffle: false,
             volume: 1.0,

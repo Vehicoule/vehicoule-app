@@ -24,9 +24,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.VehicouleHost
@@ -68,7 +71,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     val ui = withContext(Dispatchers.IO) { (application as VehicouleApplication).playback }
                     ui.player.map { it.track != null }.distinctUntilChanged().collectLatest { hasTrack ->
-                        if (hasTrack) connectPlayer(ui)
+                        if (hasTrack) maintainSession { connectPlayer(ui) }
                     }
                 } catch (error: CancellationException) {
                     throw error
@@ -100,5 +103,23 @@ class MainActivity : ComponentActivity() {
             connected = null
             MediaController.releaseFuture(future)
         }
+    }
+}
+
+// A controller can disappear while the same selection remains visible. Losing the
+// selection or stopping the activity cancels both the binding and its retry delay.
+internal suspend fun maintainSession(connect: suspend () -> Unit) {
+    var backoffMs = 250L
+    while (currentCoroutineContext().isActive) {
+        try {
+            connect()
+            backoffMs = 250L
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            Log.w("VehicoulePlayback", "Media3 connection failed", error)
+        }
+        delay(backoffMs)
+        backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
     }
 }

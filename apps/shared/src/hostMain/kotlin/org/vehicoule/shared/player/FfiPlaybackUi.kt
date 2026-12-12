@@ -393,6 +393,7 @@ private fun FfiPlayerSnapshot.toUiSnapshot(liked: Boolean): PlayerUiSnapshot = P
     track = currentItem?.toPlayerTrack(),
     loadId = loadId?.takeUnless { it == 0UL },
     state = state.toTransportState(),
+    toggleWillPause = toggleWillPause,
     liked = if (currentItem != null) liked else false,
     shuffle = shuffle,
     repeat = repeatMode.toRepeatMode(),

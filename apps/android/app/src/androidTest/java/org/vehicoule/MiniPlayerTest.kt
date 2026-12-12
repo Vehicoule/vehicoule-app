@@ -6,6 +6,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -14,6 +21,30 @@ import org.vehicoule.shared.player.TransportState
 
 class MiniPlayerTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun reconnectsAfterFailureAndDisconnectionUntilCancelled() = runBlocking {
+        val bound = CompletableDeferred<Unit>()
+        var attempts = 0
+        val job = launch {
+            maintainSession {
+                when (++attempts) {
+                    1 -> error("Connection rejected")
+                    2 -> Unit // The listener reported a disconnection.
+                    else -> {
+                        bound.complete(Unit)
+                        awaitCancellation()
+                    }
+                }
+            }
+        }
+        try {
+            withTimeout(5_000) { bound.await() }
+        } finally {
+            job.cancelAndJoin()
+        }
+        assertEquals(3, attempts)
+    }
 
     // check-session.sh prepares a real suspended queue on an isolated installation.
     @Test
