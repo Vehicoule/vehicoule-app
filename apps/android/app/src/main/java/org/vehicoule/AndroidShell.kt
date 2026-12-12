@@ -166,8 +166,10 @@ internal fun AndroidShell(content: @Composable () -> Unit) {
                     FfiUniverse.entries.filterNot { it == universe }.forEach { item ->
                         FloatingActionButtonMenuItem(
                             onClick = {
-                                universe = item
-                                close()
+                                if (header == Header.Universes) {
+                                    universe = item
+                                    close()
+                                }
                             },
                             icon = { Icon(painterResource(item.icon), null) },
                             text = { Text(stringResource(item.label)) },

@@ -33,6 +33,24 @@ class AndroidShellTest {
     }
 
     @Test
+    fun closingMenuIgnoresAnotherSelection() {
+        awaitHost()
+        text(R.string.music).performClick()
+        ui.waitForIdle()
+        ui.mainClock.autoAdvance = false
+        try {
+            text(R.string.video).performClick()
+            ui.mainClock.advanceTimeByFrame()
+            // The outgoing action at this position now points back to Music.
+            text(R.string.music).performClick()
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
+        text(R.string.video).assertExists()
+        text(R.string.music).assertDoesNotExist()
+    }
+
+    @Test
     fun backKeepsItsTouchBoundsAcrossHeaderModes() {
         awaitHost()
         text(R.string.music).performClick()
