@@ -215,6 +215,20 @@ impl DownloadManager {
         self.canonical_downloads_dir.join(scoped)
     }
 
+    /// A completed row may outlive its file. Probe only the selected item's managed files.
+    pub fn has_download(&self, media_id: &MediaId) -> Result<bool, CoreError> {
+        let records = self.store.completed_downloads_for_media(media_id)?;
+        Ok(records.iter().any(|record| {
+            validated_paths_in_dir(
+                &self.downloads_dir,
+                &self.canonical_downloads_dir,
+                &record.local_path,
+            )
+            .and_then(|(path, _)| std::fs::symlink_metadata(path).ok())
+            .is_some_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
+        }))
+    }
+
     /// Returns true if cancellation was requested before the final commit.
     pub fn cancel(&self, download_id: &str) -> bool {
         let active = self
@@ -1539,7 +1553,12 @@ mod tests {
             store.get_download("download").unwrap().unwrap().media_id,
             first
         );
-        assert_eq!(std::fs::read(completed.local_path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&completed.local_path).unwrap(), bytes);
+        assert!(manager.has_download(&first).unwrap());
+        std::fs::write(&completed.local_path, b"short").unwrap();
+        assert!(!manager.has_download(&first).unwrap());
+        std::fs::remove_file(&completed.local_path).unwrap();
+        assert!(!manager.has_download(&first).unwrap());
     }
 
     #[tokio::test]

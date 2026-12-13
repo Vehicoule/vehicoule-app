@@ -1273,6 +1273,10 @@ impl VehicouleHost {
         Ok(record.into())
     }
 
+    pub fn has_download(&self, media_id: String) -> Result<bool, FfiError> {
+        Ok(self.downloads.has_download(&MediaId(media_id))?)
+    }
+
     pub fn list_downloads(
         &self,
         universe: Option<FfiUniverse>,

@@ -256,7 +256,7 @@ class FfiPlaybackUiTest {
             completedDownload(id).also { fake.completed += it }
         }
         FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
-            assertFalse("listDownloads" in fake.calls)
+            assertFalse("hasDownload" in fake.calls)
             assertEquals(TrackDownload.Ready, withTimeout(3_000) { ui.trackDownload("track").first() })
             val waiter = launch(start = CoroutineStart.UNDISPATCHED) { ui.downloadTrack("track") }
             val changes = Channel<TrackDownload>(Channel.UNLIMITED)
@@ -635,11 +635,7 @@ class FfiPlaybackUiTest {
                         onAppend?.invoke()
                         null
                     }
-                    method.name == "listDownloads" -> {
-                        assertEquals(FfiUniverse.MUSIC, args[0])
-                        assertEquals(FfiDownloadStatus.COMPLETED, args[1])
-                        completed.toList()
-                    }
+                    method.name == "hasDownload" -> completed.any { it.mediaId == args[0] }
                     method.name == "downloadSavedTrack" -> download(args[0] as String)
                     method.name == "playerSnapshot" -> playerSnap.get()
                     method.name == "queueSnapshot" -> queueSnap.get()

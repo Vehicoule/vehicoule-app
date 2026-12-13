@@ -211,7 +211,7 @@ class FfiPlaybackUi(
                 withContext(ioDispatcher) {
                     if (closed.get()) return@withContext TrackDownload.Unknown
                     try {
-                        if (isDownloaded(mediaId)) TrackDownload.Completed else TrackDownload.Ready
+                        if (host.hasDownload(mediaId)) TrackDownload.Completed else TrackDownload.Ready
                     } catch (_: FfiException) {
                         TrackDownload.Unknown
                     } catch (_: IllegalStateException) {
@@ -221,9 +221,6 @@ class FfiPlaybackUi(
             }
         }
 
-    private fun isDownloaded(mediaId: String): Boolean =
-        host.listDownloads(FfiUniverse.MUSIC, FfiDownloadStatus.COMPLETED).any { it.mediaId == mediaId }
-
     // The adapter owns accepted writes. Leaving the player cancels only the wait for feedback.
     override suspend fun downloadTrack(mediaId: String): DownloadResult = scope.async {
         if (closed.get()) return@async DownloadResult.Unavailable
@@ -232,7 +229,7 @@ class FfiPlaybackUi(
             return@async DownloadResult.Busy
         }
         try {
-            if (isDownloaded(mediaId)) return@async DownloadResult.Completed
+            if (host.hasDownload(mediaId)) return@async DownloadResult.Completed
             ensureActive()
             val record = host.downloadSavedTrack(mediaId)
             if (record.mediaId == mediaId && record.status == FfiDownloadStatus.COMPLETED) {
