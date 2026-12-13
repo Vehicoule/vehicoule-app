@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +36,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onParent
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.core.view.ViewCompat
@@ -108,6 +110,26 @@ class AndroidShellTest {
         icon(R.string.back).performClick()
         assertEquals(viewport, viewportBounds())
         assertEquals(viewport.bottom, ui.onNodeWithTag("row-99").fetchSemanticsNode().boundsInRoot.bottom, 0f)
+    }
+
+    @Test
+    fun shortMenuKeepsLastActionInsideSystemBars() {
+        val activity = ui.activity
+        ui.runOnUiThread {
+            activity.setContent {
+                VehicouleTheme {
+                    Box(Modifier.height(192.dp).testTag("window")) { AndroidShell() }
+                }
+            }
+        }
+        text(R.string.music).performClick()
+        val last = text(R.string.books).performScrollTo().fetchSemanticsNode().boundsInRoot
+        val window = ui.onNodeWithTag("window").fetchSemanticsNode().boundsInRoot
+        val bottom = ui.runOnIdle {
+            checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
+                .getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+        }
+        assertTrue(last.height > 0 && last.bottom <= window.bottom - bottom + 1f)
     }
 
     @Test

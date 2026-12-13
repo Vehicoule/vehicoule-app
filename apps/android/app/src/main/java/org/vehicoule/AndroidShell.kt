@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -148,6 +150,7 @@ internal fun AndroidShell(
             }
             // M3's FAB menu expands upward above its button slot, so the trigger lives in the header.
             FloatingActionButtonMenu(
+                modifier = Modifier.padding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues()),
                 expanded = menuOpen,
                 button = {},
                 horizontalAlignment = Alignment.Start,
