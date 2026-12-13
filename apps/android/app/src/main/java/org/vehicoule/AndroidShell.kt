@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -56,11 +58,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.vehicoule.ffi.FfiUniverse
@@ -87,15 +92,30 @@ internal fun AndroidShell(
     var header by rememberSaveable { mutableStateOf(Header.Browse) }
     val contentState = rememberSaveableStateHolder()
     val menuOpen = header == Header.Universes
+    // Keep the same actions mounted throughout the FAB menu's exit animation.
+    var menuUniverse by remember { mutableStateOf(universe) }
     val close = { header = Header.Browse }
     BackHandler(enabled = header != Header.Browse, onBack = close)
 
     Scaffold(
-        topBar = { ShellHeader(header, universe) { header = it } },
+        topBar = {
+            ShellHeader(header, universe) {
+                if (it == Header.Universes) menuUniverse = universe
+                header = it
+            }
+        },
         bottomBar = {
-            if (header == Header.Browse || header == Header.Search) {
-                Column {
-                    if (header == Header.Browse && playback != null) {
+            if (header != Header.Settings) {
+                // Reserve the browse viewport without placing interactive controls over the scrim.
+                Column(
+                    Modifier.layout { measurable, constraints ->
+                        val bar = measurable.measure(constraints)
+                        layout(bar.width, bar.height) {
+                            if (!menuOpen) bar.place(0, 0)
+                        }
+                    },
+                ) {
+                    if (header != Header.Search && playback != null) {
                         MiniPlayer(playback)
                     }
                     ShellNavigation(destination) {
@@ -106,10 +126,13 @@ internal fun AndroidShell(
             }
         },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+        val insets = padding.asInsets()
+        val overlayPadding = insets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top).asPaddingValues()
+        Box(Modifier.fillMaxSize().padding(overlayPadding).consumeWindowInsets(padding)) {
             if (header != Header.Settings) {
                 Box(
                     Modifier.fillMaxSize()
+                        .padding(insets.only(WindowInsetsSides.Bottom).asPaddingValues())
                         .padding(start = 12.dp, end = 12.dp, top = 4.dp)
                         .clip(MaterialTheme.shapes.large)
                         .then(if (menuOpen) Modifier.clearAndSetSemantics {} else Modifier),
@@ -129,7 +152,7 @@ internal fun AndroidShell(
                 button = {},
                 horizontalAlignment = Alignment.Start,
             ) {
-                FfiUniverse.entries.filterNot { it == universe }.forEach { item ->
+                FfiUniverse.entries.filterNot { it == menuUniverse }.forEach { item ->
                     FloatingActionButtonMenuItem(
                         onClick = {
                             if (header == Header.Universes) {
@@ -301,7 +324,9 @@ private fun SearchField() {
         textFieldState = query,
         searchBarState = rememberSearchBarState(SearchBarValue.Expanded),
         onSearch = { keyboard?.hide() },
-        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        modifier = Modifier.fillMaxWidth().focusRequester(focus)
+            // This standalone field has no suggestions panel to announce.
+            .semantics { stateDescription = "" },
         placeholder = { Text(stringResource(R.string.search), maxLines = 1, overflow = TextOverflow.Ellipsis) },
         leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) },
         trailingIcon = {

@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -98,6 +99,10 @@ class AndroidShellTest {
         val viewport = viewportBounds()
         assertEquals(viewport.top, ui.onNodeWithTag("row-0").fetchSemanticsNode().boundsInRoot.top, 0f)
         list.performScrollToIndex(99)
+        text(R.string.music).performClick()
+        val background = ui.onNodeWithTag("list", useUnmergedTree = true)
+        assertEquals(viewport, background.fetchSemanticsNode().boundsInRoot)
+        icon(R.string.close_menu).performClick()
         icon(R.string.settings).performClick()
         list.assertDoesNotExist()
         icon(R.string.back).performClick()
@@ -113,8 +118,8 @@ class AndroidShellTest {
         try {
             text(R.string.video).performClick()
             ui.mainClock.advanceTimeByFrame()
-            // The outgoing action at this position now points back to Music.
-            text(R.string.music).performClick()
+            text(R.string.music).assertDoesNotExist()
+            text(R.string.books).performClick()
         } finally {
             ui.mainClock.autoAdvance = true
         }
@@ -149,7 +154,9 @@ class AndroidShellTest {
         icon(R.string.library).performClick()
         val search = ui.activity.getString(R.string.search)
         ui.onNode(hasText(search) or hasContentDescription(search)).performClick()
-        ui.onNode(hasSetTextAction()).assertIsFocused().performTextInput("Dune")
+        val field = ui.onNode(hasSetTextAction()).assertIsFocused()
+        assertEquals("", field.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        field.performTextInput("Dune")
         ui.activityRule.scenario.recreate()
         ui.onNode(hasSetTextAction()).assertTextContains("Dune")
         icon(R.string.clear_search).performClick()
