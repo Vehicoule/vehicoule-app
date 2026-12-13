@@ -12,6 +12,7 @@ These entry points match `androidx.compose.material3:material3-android:1.5.0` on
 | Track rows | `ListItem.kt`, `ListItemDefaults.kt` | `SegmentedListItem` has distinct `selected` and `checked` overloads. See `ListItemDefaults.segmentedShapes(index, count)` and `SegmentedGap`. |
 | Playback actions | `IconButton.kt` | Look for `IconButton` with plural `shapes` for pressed feedback and `FilledIconToggleButton` for checked state. |
 | Playback position | `ProgressIndicator.kt`, `Slider.kt` | The determinate `CircularProgressIndicator` takes a progress lambda. The `SliderState` overload of `Slider` exposes thumb and track slots. |
+| Animated progress | `WavyProgressIndicator.kt` | `LinearWavyProgressIndicator` exposes amplitude and speed. Its gap separates progress from the remaining track. A seekable `Slider` uses `SliderDefaults.Track` with `thumbTrackGapSize`. Version 1.5.0 has no built-in wavy slider track. |
 
 ## Verify a component against the resolved sources
 
