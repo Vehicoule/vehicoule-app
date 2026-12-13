@@ -1,6 +1,6 @@
 # Design language
 
-Android uses Material 3 Expressive. Zinc and Graphite define the identity across platforms. Zinc is the light theme and Graphite is the dark theme. The appearance setting offers System, Light and Dark. Artwork supplies the color on screen. Chrome, controls, focus and selection use neutral tokens in both themes.
+Android uses [Material 3 Expressive](ANDROID-M3E.md). Zinc and Graphite define the identity across platforms. Zinc is the light theme and Graphite is the dark theme. The appearance setting offers System, Light and Dark. Artwork supplies the color on screen. Chrome, controls, focus and selection use neutral tokens in both themes.
 
 Use the existing [theme](../apps/shared/src/commonMain/kotlin/org/vehicoule/shared/theme/VehicouleTheme.kt). Apply the rules below to the controls in the current slice. Leave other controls and interactions at their framework defaults.
 
