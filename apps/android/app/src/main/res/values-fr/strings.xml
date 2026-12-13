@@ -13,6 +13,6 @@
     <string name="library">Bibliothèque</string>
     <string name="play">Lire</string>
     <string name="pause">Mettre en pause</string>
-    <string name="like">Ajouter aux favoris</string>
-    <string name="unlike">Retirer des favoris</string>
+    <string name="favorite">Favori</string>
+    <string name="playback_progress">Progression de la lecture</string>
 </resources>

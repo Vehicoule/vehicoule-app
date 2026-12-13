@@ -4,8 +4,12 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -18,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -34,6 +39,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onParent
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performTextInput
 import androidx.core.view.ViewCompat
@@ -98,11 +104,42 @@ class AndroidShellTest {
         val viewport = viewportBounds()
         assertEquals(viewport.top, ui.onNodeWithTag("row-0").fetchSemanticsNode().boundsInRoot.top, 0f)
         list.performScrollToIndex(99)
+        text(R.string.music).performClick()
+        val background = ui.onNodeWithTag("list", useUnmergedTree = true)
+        assertEquals(viewport, background.fetchSemanticsNode().boundsInRoot)
+        icon(R.string.close_menu).performClick()
         icon(R.string.settings).performClick()
         list.assertDoesNotExist()
         icon(R.string.back).performClick()
         assertEquals(viewport, viewportBounds())
         assertEquals(viewport.bottom, ui.onNodeWithTag("row-99").fetchSemanticsNode().boundsInRoot.bottom, 0f)
+    }
+
+    @Test
+    fun shortMenuKeepsLastActionInsideSystemBars() {
+        val activity = ui.activity
+        ui.runOnUiThread {
+            activity.setContent {
+                VehicouleTheme {
+                    val bars = WindowInsets.safeDrawing.asPaddingValues()
+                    // Leave 84 dp below the 72 dp header, enough for one complete menu action.
+                    val height = bars.calculateTopPadding() + 156.dp + bars.calculateBottomPadding()
+                    Box(Modifier.height(height).testTag("window")) { AndroidShell() }
+                }
+            }
+        }
+        text(R.string.music).performClick()
+        val last = text(R.string.books).performScrollTo().fetchSemanticsNode()
+        val window = ui.onNodeWithTag("window").fetchSemanticsNode().boundsInRoot
+        val bottom = ui.runOnIdle {
+            checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
+                .getInsets(WindowInsetsCompat.Type.systemBars()).bottom
+        }
+        assertEquals(last.size.height.toFloat(), last.boundsInRoot.height, 1f)
+        assertTrue(last.positionInRoot.y + last.size.height <= window.bottom - bottom + 1f)
+        text(R.string.books).performClick()
+        text(R.string.music).assertDoesNotExist()
+        text(R.string.books).assertExists()
     }
 
     @Test
@@ -113,8 +150,8 @@ class AndroidShellTest {
         try {
             text(R.string.video).performClick()
             ui.mainClock.advanceTimeByFrame()
-            // The outgoing action at this position now points back to Music.
-            text(R.string.music).performClick()
+            text(R.string.music).assertDoesNotExist()
+            text(R.string.books).performClick()
         } finally {
             ui.mainClock.autoAdvance = true
         }
@@ -149,7 +186,9 @@ class AndroidShellTest {
         icon(R.string.library).performClick()
         val search = ui.activity.getString(R.string.search)
         ui.onNode(hasText(search) or hasContentDescription(search)).performClick()
-        ui.onNode(hasSetTextAction()).assertIsFocused().performTextInput("Dune")
+        val field = ui.onNode(hasSetTextAction()).assertIsFocused()
+        assertEquals("", field.fetchSemanticsNode().config[SemanticsProperties.StateDescription])
+        field.performTextInput("Dune")
         ui.activityRule.scenario.recreate()
         ui.onNode(hasSetTextAction()).assertTextContains("Dune")
         icon(R.string.clear_search).performClick()

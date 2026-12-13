@@ -13,6 +13,6 @@
     <string name="library">Library</string>
     <string name="play">Play</string>
     <string name="pause">Pause</string>
-    <string name="like">Add to favorites</string>
-    <string name="unlike">Remove from favorites</string>
+    <string name="favorite">Favorite</string>
+    <string name="playback_progress">Playback progress</string>
 </resources>
