@@ -54,13 +54,18 @@ class MiniPlayerTest {
             override val queue = MutableStateFlow(QueueUiSnapshot())
             override val playhead = MutableStateFlow(PlayheadUiSnapshot(positionMs = 500))
             override fun dispatch(intent: PlayerIntent) = error("Unexpected intent")
+            override fun queueLikes(mediaIds: Set<String>) = MutableStateFlow(emptyMap<String, Boolean>())
+            override suspend fun musicPlaylists() = error("Unexpected save action")
+            override suspend fun addToPlaylist(playlistId: String, mediaId: String) = error("Unexpected save action")
+            override suspend fun downloadTrack(mediaId: String) = error("Unexpected save action")
             override suspend fun lyrics(mediaId: String) = LyricsResult.Unavailable
             var artworkRequests = 0
-            override suspend fun artwork(mediaId: String): Nothing? {
+            override suspend fun artwork(mediaId: String, large: Boolean): Nothing? {
                 artworkRequests++
                 return null
             }
         }
+        val travel = Travel(androidx.compose.foundation.gestures.AnchoredDraggableState(Position.Mini, androidx.compose.foundation.gestures.DraggableAnchors { Position.Mini at 1f }), 1f)
         val width = mutableStateOf(320.dp)
         val activity = ui.activity
         ui.runOnUiThread {
@@ -72,7 +77,7 @@ class MiniPlayerTest {
                             Modifier.requiredWidth(width.value)
                                 .consumeWindowInsets(ShortNavigationBarDefaults.windowInsets.only(WindowInsetsSides.Horizontal)),
                         ) {
-                            MiniPlayer(playback)
+                            MiniPlayer(playback, travel) {}
                         }
                     }
                 }
@@ -80,7 +85,7 @@ class MiniPlayerTest {
         }
         fun checkTitle(lines: Int, artworkRequests: Int) {
             val results = mutableListOf<TextLayoutResult>()
-            ui.onNodeWithText(track.title).performSemanticsAction(SemanticsActions.GetTextLayoutResult) {
+            ui.onNodeWithText(track.title, useUnmergedTree = true).performSemanticsAction(SemanticsActions.GetTextLayoutResult) {
                 it(results)
             }
             assertEquals(lines, results.single().lineCount)

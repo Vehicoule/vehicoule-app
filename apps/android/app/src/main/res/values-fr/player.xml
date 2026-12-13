@@ -1,0 +1,20 @@
+<resources>
+    <string name="like">Ajouter aux favoris</string>
+    <string name="unlike">Retirer des favoris</string>
+    <string name="player_down">Réduire</string>
+    <string name="player_prev">Précédent</string>
+    <string name="player_next">Suivant</string>
+    <string name="player_shuffle">Aléatoire</string>
+    <string name="player_repeat">Répéter</string>
+    <string name="player_stop">Arrêter</string>
+    <string name="player_seek">Position</string>
+    <string name="player_open">Ouvrir le lecteur</string>
+    <string name="player_one">Répéter un titre</string>
+    <string name="close_words">Fermer</string>
+    <string name="flow_lyrics">Paroles</string>
+    <string name="queue_end">Fin de la file</string>
+    <string name="lyrics_instrumental">Instrumental</string>
+    <string name="lyrics_unavailable">Paroles indisponibles</string>
+    <string name="lyrics_offline">Paroles indisponibles hors connexion</string>
+    <string name="lyrics_failed">Impossible de charger les paroles</string>
+</resources>

@@ -20,6 +20,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
 import java.io.File
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -47,9 +48,17 @@ class VehicouleApplication : Application() {
 
     // One observer per native host, shared across activity and controller lifetimes.
     internal val playback: PlaybackUi by lazy {
-        FfiPlaybackUi(host, commandDispatcher = playbackExecutor.asCoroutineDispatcher(), decodeArtwork = { path ->
+        FfiPlaybackUi(host, commandDispatcher = playbackExecutor.asCoroutineDispatcher(), decodeArtwork = { path, large ->
             ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { decoder, info, _ ->
-                decoder.setTargetSampleSize((maxOf(info.size.width, info.size.height) / 256).coerceAtLeast(1))
+                val limit = if (large) 1200 else 256
+                val longest = maxOf(info.size.width, info.size.height)
+                if (longest > limit) {
+                    val scale = limit.toDouble() / longest
+                    decoder.setTargetSize(
+                        (info.size.width * scale).roundToInt().coerceAtLeast(1),
+                        (info.size.height * scale).roundToInt().coerceAtLeast(1),
+                    )
+                }
             }.asImageBitmap()
         })
     }
@@ -66,7 +75,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             VehicouleTheme {
-                AndroidShell(playback = connection?.playback)
+                PlayerShell(connection?.playback)
             }
         }
         lifecycleScope.launch {
@@ -79,7 +88,7 @@ class MainActivity : ComponentActivity() {
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Exception) {
-                    Log.e("VehicoulePlayback", "Could not connect the mini-player", error)
+                    Log.e("VehicoulePlayback", "Could not connect the player", error)
                 }
             }
         }

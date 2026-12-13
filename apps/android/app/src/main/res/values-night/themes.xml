@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.Vehicoule" parent="android:Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#0B0C0E</item>
+        <item name="android:windowBackground">#0D0F14</item>
     </style>
 </resources>

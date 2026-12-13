@@ -10,19 +10,20 @@ Map these roles once in the shared theme. Components consume the semantic role e
 
 | Role | Zinc | Graphite | Material slot or use |
 | --- | --- | --- | --- |
-| `bg.canvas` | `#E9ECF1` | `#0B0C0E` | `surface` · page, search backdrop, gaps between rows |
-| `bg.surface` | `#FFFFFF` | `#27292F` | `surfaceContainerLowest` (light), `surfaceContainerLow` (dark) · floating chrome and idle rows |
-| `bg.tonal` | `#D3D8E2` | `#3E414A` | `surfaceContainer`, `surfaceContainerHigh`, `secondaryContainer` · selection and secondary controls |
-| `bg.strong` | `#111215` | `#F4F6F9` | `primary`, `primaryContainer` · focal actions and active toggles |
-| `fg.primary` | `#111215` | `#F4F6F9` | `onSurface` · titles, liked heart, active dot and progress |
-| `fg.secondary` | `#454A54` | `#CCD1DC` | `onSurfaceVariant` · metadata, durations and idle icons |
-| `fg.onStrong` | `#FFFFFF` | `#0B0C0E` | `onPrimary`, `onPrimaryContainer` · content on strong fills |
+| `bg.canvas` | `#EFEFEF` | `#0D0F14` | `surface` · page, search backdrop, gaps between rows |
+| `bg.surface` | `#FFFFFF` | `#434853` | `surfaceContainerLowest` (light), `surfaceContainerLow` (dark) · floating chrome |
+| `row` | `#FFFFFF` | `#292D36` | Idle queue rows |
+| `bg.tonal` | `#E2E2E2` | `#383D47` | `surfaceContainer`, `surfaceContainerHigh`, `secondaryContainer` · selection and secondary controls |
+| `bg.strong` | `#191919` | `#F4F6F9` | `primary`, `primaryContainer` · focal actions and active toggles |
+| `fg.primary` | `#191919` | `#F4F6F9` | `onSurface` · titles, liked heart, active dot and progress |
+| `fg.secondary` | `#515151` | `#CCD1DC` | `onSurfaceVariant` · metadata, durations and idle icons |
+| `fg.onStrong` | `#FFFFFF` | `#0D0F14` | `onPrimary`, `onPrimaryContainer` · content on strong fills |
 | `border.chrome` | `fg.primary` at 12% | `fg.primary` at 18% | 1 dp outline on floating surface containers |
-| `border.subtle` | `#C4CAD6` | `#464A56` | `outlineVariant` · dividers |
-| `track.inactive` | `#B8BFC9` | `#5D6270` | `surfaceContainerHighest` · scrub rail, ring track, drag handle |
+| `border.subtle` | `#DADADA` | `#464A56` | `outlineVariant` · dividers |
+| `track.inactive` | `#8C8C8C` | `#787F91` | `surfaceContainerHighest` · scrub rail, ring track, drag handle |
 | `backdrop.veil` | `bg.canvas` at 68% | `bg.canvas` at 72% | Full-screen drawer over a 56 dp blur, with the veil feathered across 90% of the swipe width |
 
-Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#E9ECF1` and the tonal fill at or below `#D3D8E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
+Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#EFEFEF` and the tonal fill at or below `#E2E2E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
 ## Compact Android shell
 
@@ -35,10 +36,14 @@ Use only canvas and the three specified surface levels. In Zinc, keep the surfac
 ## Android player and selection
 
 - Show the mini-player above compact navigation in browse mode when a track is selected. Leave 12 dp of canvas above and on both sides. Put the artwork, title, artist and favorite toggle in a large rounded surface. A separate 56 dp play/pause button sits inside a 68 dp determinate progress ring. Use the Material medium pressed shape. At 200% font on a 320 dp screen, omit the artwork and allow two title lines.
-- The mini-player and floating settings cards use `bg.surface` with `border.chrome`. List rows share that fill and use canvas gaps for separation.
+- The mini-player and floating settings cards use `bg.surface` with `border.chrome`. Queue rows use `row` and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
-- Play/pause and the selected Player/Queue or appearance segment use strong fill. In the full player, Previous, Next, Collapse and the heart use tonal fill. The compact favorite toggle sits directly on the mini-player surface. Shuffle and Repeat switch from tonal to strong when enabled.
-- An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. Its player button retains the same tonal background. Keep progress and the mini-player ring monochrome.
+- Play/pause and the selected appearance segment use strong fill. In the full player, Previous, Next, Collapse and the heart use tonal fill. The compact favorite toggle sits directly on the mini-player surface. Shuffle and Repeat switch from tonal to strong when enabled.
+- An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. The full player uses a strong checked fill with contrasting ink. Keep progress and the mini-player ring monochrome.
+
+Tap the mini-player or drag up to open. Swipe sideways on its track to change the queue entry. A deliberate downward swipe stops playback. Full artwork only responds to vertical travel. Reveal upcoming tracks by dragging up, then scroll within the queue. Back leaves lyrics or the expanded queue before collapsing the player. Keep queue rows visible behind the gesture inset and pad the final row clear of it.
+
+The approved playback exception draws just the active waveform in the stock slider track slot. Keep Material input, thumb, inactive track and semantics. Flatten the wave on pause, focus and scrub.
 
 ## Type, artwork and spacing
 
@@ -60,7 +65,7 @@ Use these Android layouts when adapting the requested screen.
 
 | Window | Navigation and playback |
 | --- | --- |
-| Compact | Bottom navigation and mini-player. Expand the player in a modal sheet. |
+| Compact | Bottom navigation and mini-player. Expand the player over the shell. |
 | Medium | Navigation rail. Keep the current destination and queue as the window changes size. |
 | Expanded | Rail or sidebar with a collapsible player/queue pane on the right. |
 

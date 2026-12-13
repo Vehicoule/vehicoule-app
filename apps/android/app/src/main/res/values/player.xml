@@ -1,0 +1,20 @@
+<resources>
+    <string name="like">Add to favorites</string>
+    <string name="unlike">Remove from favorites</string>
+    <string name="player_down">Collapse</string>
+    <string name="player_prev">Previous</string>
+    <string name="player_next">Next</string>
+    <string name="player_shuffle">Shuffle</string>
+    <string name="player_repeat">Repeat</string>
+    <string name="player_stop">Stop</string>
+    <string name="player_seek">Seek</string>
+    <string name="player_open">Open player</string>
+    <string name="player_one">Repeat one</string>
+    <string name="close_words">Close</string>
+    <string name="flow_lyrics">Lyrics</string>
+    <string name="queue_end">End of queue</string>
+    <string name="lyrics_instrumental">Instrumental</string>
+    <string name="lyrics_unavailable">No lyrics available</string>
+    <string name="lyrics_offline">Lyrics unavailable offline</string>
+    <string name="lyrics_failed">Could not load lyrics</string>
+</resources>

@@ -15,13 +15,20 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
+import org.vehicoule.ffi.FfiCollectionKind
+import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLyrics
 import org.vehicoule.ffi.FfiMediaItem
@@ -33,6 +40,7 @@ import org.vehicoule.ffi.FfiQueueEntry
 import org.vehicoule.ffi.FfiQueueSnapshot
 import org.vehicoule.ffi.FfiRepeatMode
 import org.vehicoule.ffi.FfiSnapshotKind
+import org.vehicoule.ffi.FfiUniverse
 import org.vehicoule.ffi.SnapshotObserver
 import org.vehicoule.ffi.VehicouleHostInterface
 
@@ -58,7 +66,7 @@ import org.vehicoule.ffi.VehicouleHostInterface
  */
 class FfiPlaybackUi(
     private val host: VehicouleHostInterface,
-    private val decodeArtwork: (String) -> ImageBitmap?,
+    private val decodeArtwork: (path: String, large: Boolean) -> ImageBitmap?,
     commandDispatcher: CoroutineDispatcher? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowMs: () -> Long = System::currentTimeMillis,
@@ -66,6 +74,8 @@ class FfiPlaybackUi(
     private val closed = AtomicBoolean(false)
     private val observerAttached = AtomicBoolean(false)
 
+    private val downloading = AtomicBoolean(false)
+    private val playlistEdits = Mutex()
     private val playerLock = Any()
     private val queueLock = Any()
     private val playheadLock = Any()
@@ -96,6 +106,7 @@ class FfiPlaybackUi(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val intents = Channel<PlayerIntent>(Channel.UNLIMITED)
+    private val libraryVersion = MutableStateFlow(0uL)
     private val playerRefreshes = Channel<Unit>(Channel.CONFLATED)
     private val queueRefreshes = Channel<Unit>(Channel.CONFLATED)
     private val playheadRefreshes = Channel<Unit>(Channel.CONFLATED)
@@ -104,7 +115,11 @@ class FfiPlaybackUi(
         override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
             if (closed.get()) return
             when (kind) {
-                FfiSnapshotKind.PLAYER, FfiSnapshotKind.LIBRARY -> playerRefreshes.trySend(Unit)
+                FfiSnapshotKind.PLAYER -> playerRefreshes.trySend(Unit)
+                FfiSnapshotKind.LIBRARY -> {
+                    libraryVersion.value = version
+                    playerRefreshes.trySend(Unit)
+                }
                 FfiSnapshotKind.QUEUE -> queueRefreshes.trySend(Unit)
                 FfiSnapshotKind.PAUSED_PLAYHEAD -> playheadRefreshes.trySend(Unit)
                 FfiSnapshotKind.HOME -> Unit
@@ -131,6 +146,84 @@ class FfiPlaybackUi(
         intents.trySend(intent)
     }
 
+    override fun queueLikes(mediaIds: Set<String>): Flow<Map<String, Boolean>> =
+        libraryVersion.map {
+            withContext(ioDispatcher) {
+                buildMap {
+                    for (id in mediaIds) {
+                        ensureActive()
+                        if (closed.get()) break
+                        storedLike(id)?.let { put(id, it) }
+                    }
+                }
+            }
+        }
+
+    override suspend fun musicPlaylists(): List<MusicPlaylist>? = withContext(ioDispatcher) {
+        if (closed.get()) return@withContext null
+        try {
+            host.refreshLibrary(FfiUniverse.MUSIC).collections.mapNotNull {
+                if (it.universe == FfiUniverse.MUSIC && it.kind == FfiCollectionKind.PLAYLIST) {
+                    MusicPlaylist(it.id, it.title)
+                } else {
+                    null
+                }
+            }
+        } catch (_: FfiException) {
+            null
+        } catch (_: IllegalStateException) {
+            null
+        }
+    }
+
+    override suspend fun addToPlaylist(playlistId: String, mediaId: String): PlaylistResult =
+        withContext(ioDispatcher) {
+            // Serialize the membership check and append across player recreations.
+            playlistEdits.withLock {
+                if (closed.get()) return@withLock PlaylistResult.Failed
+                try {
+                    if (host.collectionItems(playlistId).any { it.id == mediaId }) {
+                        PlaylistResult.AlreadyPresent
+                    } else {
+                        ensureActive()
+                        if (closed.get()) return@withLock PlaylistResult.Failed
+                        host.addToCollection(playlistId, mediaId, nowMs())
+                        PlaylistResult.Added
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: FfiException) {
+                    PlaylistResult.Failed
+                } catch (_: IllegalStateException) {
+                    PlaylistResult.Failed
+                }
+            }
+        }
+
+    override suspend fun downloadTrack(mediaId: String): DownloadResult = withContext(ioDispatcher) {
+        if (closed.get()) return@withContext DownloadResult.Unavailable
+        // A dismissed player can leave a blocking Rust download running until it returns.
+        if (!downloading.compareAndSet(false, true)) return@withContext DownloadResult.Busy
+        try {
+            val record = host.downloadSavedTrack(mediaId)
+            if (record.mediaId == mediaId && record.status == FfiDownloadStatus.COMPLETED) {
+                DownloadResult.Completed
+            } else {
+                DownloadResult.Failed
+            }
+        } catch (_: FfiException.Offline) {
+            DownloadResult.Offline
+        } catch (_: FfiException.NoActiveProvider) {
+            DownloadResult.Unavailable
+        } catch (_: FfiException) {
+            DownloadResult.Failed
+        } catch (_: IllegalStateException) {
+            DownloadResult.Failed
+        } finally {
+            downloading.set(false)
+        }
+    }
+
     override suspend fun lyrics(mediaId: String): LyricsResult {
         if (closed.get()) return LyricsResult.Unavailable
         return withContext(ioDispatcher) {
@@ -145,7 +238,7 @@ class FfiPlaybackUi(
         }
     }
 
-    override suspend fun artwork(mediaId: String): ImageBitmap? {
+    override suspend fun artwork(mediaId: String, large: Boolean): ImageBitmap? {
         if (closed.get()) return null
         return withContext(ioDispatcher) {
             if (closed.get()) return@withContext null
@@ -158,7 +251,7 @@ class FfiPlaybackUi(
             } ?: return@withContext null
             if (closed.get()) return@withContext null
             try {
-                decodeArtwork(cached.path)
+                decodeArtwork(cached.path, large)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
@@ -213,6 +306,7 @@ class FfiPlaybackUi(
         runHostGuard {
             when (intent) {
                 PlayerIntent.TogglePlayback -> host.playbackTogglePlayPause()
+                PlayerIntent.Stop -> host.playbackStop()
                 PlayerIntent.Previous -> host.playbackPrevious()
                 PlayerIntent.Next -> host.playbackNext()
                 PlayerIntent.ToggleShuffle -> host.playbackToggleShuffle()
@@ -263,16 +357,15 @@ class FfiPlaybackUi(
         }
     }
 
-    private fun resolveAuthoritativeLiked(item: FfiMediaItem?): Boolean {
-        if (item == null) return false
-        val stored = try {
-            host.getMediaItem(item.id)
-        } catch (_: FfiException) {
-            null
-        } catch (_: IllegalStateException) {
-            null
-        }
-        return stored?.liked ?: item.liked
+    private fun resolveAuthoritativeLiked(item: FfiMediaItem?): Boolean =
+        item?.let { storedLike(it.id) ?: it.liked } ?: false
+
+    private fun storedLike(mediaId: String): Boolean? = try {
+        host.getMediaItem(mediaId)?.liked
+    } catch (_: FfiException) {
+        null
+    } catch (_: IllegalStateException) {
+        null
     }
 
     private fun refreshQueue() {

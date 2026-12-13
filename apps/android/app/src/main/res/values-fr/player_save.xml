@@ -1,0 +1,15 @@
+<resources>
+    <string name="player_playlist_add">Ajouter à une playlist</string>
+    <string name="player_playlist_added">Titre ajouté à la playlist</string>
+    <string name="player_playlist_present">Ce titre figure déjà dans cette playlist</string>
+    <string name="player_playlist_empty">Aucune playlist musicale pour le moment</string>
+    <string name="player_playlist_failed">Impossible d’accéder à la playlist</string>
+    <string name="player_playlist_previous">Playlists précédentes</string>
+    <string name="player_playlist_next">Autres playlists</string>
+    <string name="player_download">Télécharger le titre</string>
+    <string name="player_download_done">Titre téléchargé</string>
+    <string name="player_download_unavailable">Aucune source de téléchargement disponible pour ce titre</string>
+    <string name="player_download_offline">Connectez-vous à Internet pour télécharger ce titre</string>
+    <string name="player_download_failed">Impossible de télécharger ce titre</string>
+    <string name="player_download_busy">Un téléchargement est déjà en cours</string>
+</resources>

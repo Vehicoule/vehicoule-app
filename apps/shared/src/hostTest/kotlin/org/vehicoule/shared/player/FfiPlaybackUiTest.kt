@@ -6,8 +6,12 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -19,7 +23,12 @@ import org.mockito.Mockito.mock
 import org.mockito.stubbing.Answer
 import org.vehicoule.ffi.FfiAccentSeed
 import org.vehicoule.ffi.FfiCachedArtwork
+import org.vehicoule.ffi.FfiCollection
+import org.vehicoule.ffi.FfiCollectionKind
+import org.vehicoule.ffi.FfiDownloadRecord
+import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
+import org.vehicoule.ffi.FfiLibrarySnapshot
 import org.vehicoule.ffi.FfiLyrics
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
@@ -45,7 +54,7 @@ class FfiPlaybackUiTest {
             version = 1uL,
         )
         fake.playerSnap.set(loading)
-        FfiPlaybackUi(fake.host, { null }).use { ui ->
+        FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
             assertTrue(ui.player.value.toggleWillPause)
             fake.playerSnap.set(loading.copy(toggleWillPause = false, version = 2uL))
             fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
@@ -99,7 +108,7 @@ class FfiPlaybackUiTest {
         val executor = Executors.newSingleThreadExecutor()
         val ui = FfiPlaybackUi(
             host = fake.host,
-            decodeArtwork = { null },
+            decodeArtwork = { _, _ -> null },
             commandDispatcher = executor.asCoroutineDispatcher(),
             nowMs = { 1234L },
         )
@@ -148,6 +157,101 @@ class FfiPlaybackUiTest {
     }
 
     @Test
+    fun observesOnlyVisibleQueueLikesAndRefreshesAfterNonCurrentEdits() = runBlocking {
+        val fake = FakeHost()
+        fake.liked["visible"] = false
+        fake.liked["hidden"] = true
+        fake.queueSnap.set(
+            fake.queueSnap.get().copy(
+                entries = listOf("visible", "visible", "hidden", "missing").mapIndexed { index, id ->
+                    FfiQueueEntry(
+                        entryId = index.toULong() + 1uL,
+                        mediaId = id,
+                        title = id,
+                        artists = emptyList(),
+                        album = null,
+                        durationMs = null,
+                        artworkUrl = null,
+                    )
+                },
+            ),
+        )
+
+        FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
+            assertTrue(fake.mediaReads.isEmpty())
+            val visibleIds = ui.queue.value.entries.filterIndexed { index, _ -> index != 2 }
+                .map { it.track.id }.toSet()
+            val changes = Channel<Map<String, Boolean>>(Channel.UNLIMITED)
+            val subscription = launch {
+                ui.queueLikes(visibleIds).collect { changes.send(it) }
+            }
+            try {
+                withTimeout(3_000) {
+                    assertEquals(mapOf("visible" to false), changes.receive())
+                    assertEquals(listOf("visible", "missing"), fake.mediaReads)
+                    ui.dispatch(PlayerIntent.SetLiked("visible", true))
+                    assertEquals(mapOf("visible" to true), changes.receive())
+                    fake.liked["visible"] = false
+                    fake.observer.get()!!.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 10uL)
+                    assertEquals(mapOf("visible" to false), changes.receive())
+                    assertEquals(List(3) { listOf("visible", "missing") }.flatten(), fake.mediaReads)
+                }
+            } finally {
+                subscription.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun filtersMusicPlaylistsAndChecksMembershipOnlyOnSelection() = runBlocking {
+        val fake = FakeHost()
+        val playlist = FfiCollection("mix", FfiUniverse.MUSIC, FfiCollectionKind.PLAYLIST, "Mix", null, null, 0, 0)
+        fake.collections = listOf(playlist, playlist.copy(id = "album", kind = FfiCollectionKind.ALBUM))
+        FfiPlaybackUi(fake.host, { _, _ -> null }, nowMs = { 123L }).use { ui ->
+            withTimeout(3_000) {
+                assertEquals(listOf(MusicPlaylist("mix", "Mix")), ui.musicPlaylists())
+                assertFalse("collectionItems" in fake.calls)
+                assertEquals(PlaylistResult.Added, ui.addToPlaylist("mix", "track"))
+                assertEquals(listOf("mix", "track", 123L), fake.appendArgs)
+                fake.members = listOf(mediaItem("track", "Track", false))
+                assertEquals(PlaylistResult.AlreadyPresent, ui.addToPlaylist("mix", "track"))
+                assertEquals(1, fake.calls.count { it == "addToCollection" })
+            }
+        }
+    }
+
+    @Test
+    fun blockedDownloadDoesNotBlockTransportOrStartAnotherDownload() = runBlocking {
+        val fake = FakeHost()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        fake.onCommand = { stopped.countDown() }
+        fake.download = { id ->
+            started.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            FfiDownloadRecord(
+                "download", id, "plugin", "item", "https://example.org/audio", "audio",
+                10uL, 10uL, null, null, null, FfiDownloadStatus.COMPLETED, null, 1L,
+            )
+        }
+        FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
+            val download = async(start = CoroutineStart.UNDISPATCHED) { ui.downloadTrack("track") }
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                ui.dispatch(PlayerIntent.Stop)
+                assertTrue(stopped.await(3, TimeUnit.SECONDS))
+                assertEquals(DownloadResult.Busy, withTimeout(3_000) { ui.downloadTrack("another") })
+            } finally {
+                release.countDown()
+            }
+            assertEquals(DownloadResult.Completed, withTimeout(3_000) { download.await() })
+            fake.download = { throw FfiException.NoActiveProvider() }
+            assertEquals(DownloadResult.Unavailable, withTimeout(3_000) { ui.downloadTrack("local") })
+        }
+    }
+
+    @Test
     fun pollsPlayheadOnlyWhilePlayingAndMapsTypedLyricsAndArtwork() = runBlocking {
         val fake = FakeHost()
         fake.playerSnap.set(
@@ -180,13 +284,13 @@ class FfiPlaybackUiTest {
             )
         }
 
-        val decodedPaths = CopyOnWriteArrayList<String>()
+        val decodedArtwork = CopyOnWriteArrayList<Pair<String, Boolean>>()
         val refreshDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
         val ui = FfiPlaybackUi(
             ioDispatcher = refreshDispatcher,
             host = fake.host,
-            decodeArtwork = { path ->
-                decodedPaths += path
+            decodeArtwork = { path, large ->
+                decodedArtwork += path to large
                 null
             },
         )
@@ -237,7 +341,8 @@ class FfiPlaybackUiTest {
             assertEquals(LyricsResult.Offline, ui.lyrics("track-1"))
 
             assertNull(ui.artwork("track-1"))
-            assertEquals(listOf("/tmp/cover.jpg"), decodedPaths)
+            assertNull(ui.artwork("track-1", large = true))
+            assertEquals(listOf("/tmp/cover.jpg" to false, "/tmp/cover.jpg" to true), decodedArtwork)
         } finally {
             ui.close()
             refreshDispatcher.close()
@@ -257,10 +362,10 @@ class FfiPlaybackUiTest {
                 version = 1uL,
             ),
         )
-        val done = CountDownLatch(6)
+        val done = CountDownLatch(7)
         fake.onCommand = { done.countDown() }
 
-        val ui = FfiPlaybackUi(host = fake.host, decodeArtwork = { null })
+        val ui = FfiPlaybackUi(host = fake.host, decodeArtwork = { _, _ -> null })
         try {
             assertEquals(0.75f, ui.player.value.volume, 0.0001f)
 
@@ -270,6 +375,7 @@ class FfiPlaybackUiTest {
             ui.dispatch(PlayerIntent.Move(entryId = 42uL, toIndex = 1))
             ui.dispatch(PlayerIntent.SetVolume(0.4f))
             ui.dispatch(PlayerIntent.SetVolume(1.5f))
+            ui.dispatch(PlayerIntent.Stop)
 
             assertTrue(done.await(3, TimeUnit.SECONDS))
             assertEquals(
@@ -280,6 +386,7 @@ class FfiPlaybackUiTest {
                     "moveEntry:42:1",
                     "volume:0.4",
                     "volume:1.0",
+                    "stop",
                 ),
                 fake.commandLog,
             )
@@ -398,6 +505,11 @@ class FfiPlaybackUiTest {
             ),
         )
         val liked = mutableMapOf<String, Boolean>()
+        var collections = emptyList<FfiCollection>()
+        var members = emptyList<FfiMediaItem>()
+        var appendArgs = emptyList<Any?>()
+        var download: (String) -> FfiDownloadRecord = { error("Unexpected download") }
+        val mediaReads = CopyOnWriteArrayList<String>()
         val calls = CopyOnWriteArrayList<String>()
         val commandLog = CopyOnWriteArrayList<String>()
         var onSetLiked: (() -> Unit)? = null
@@ -440,6 +552,15 @@ class FfiPlaybackUiTest {
                         closeCount.incrementAndGet()
                         null
                     }
+                    method.name == "refreshLibrary" -> FfiLibrarySnapshot(
+                        args[0] as FfiUniverse, emptyList(), collections, emptyList(), emptyList(), 1uL,
+                    )
+                    method.name == "collectionItems" -> members
+                    method.name == "addToCollection" -> {
+                        appendArgs = args.toList()
+                        null
+                    }
+                    method.name == "downloadSavedTrack" -> download(args[0] as String)
                     method.name == "playerSnapshot" -> playerSnap.get()
                     method.name == "queueSnapshot" -> queueSnap.get()
                     method.name == "playheadSnapshot" -> {
@@ -448,6 +569,7 @@ class FfiPlaybackUiTest {
                     }
                     method.name == "getMediaItem" -> {
                         val id = args[0] as String
+                        mediaReads += id
                         val isLiked = liked[id] ?: return@Answer null
                         FfiMediaItem(
                             id = id,
@@ -475,6 +597,11 @@ class FfiPlaybackUiTest {
                         liked[args[0] as String] = args[1] as Boolean
                         observer.get()?.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 9uL)
                         onSetLiked?.invoke()
+                        null
+                    }
+                    method.name == "playbackStop" -> {
+                        commandLog += "stop"
+                        onCommand?.invoke()
                         null
                     }
                     method.name == "playbackCycleRepeat" -> {

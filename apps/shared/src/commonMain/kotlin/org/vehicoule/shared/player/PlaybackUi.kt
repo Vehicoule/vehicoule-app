@@ -2,6 +2,7 @@ package org.vehicoule.shared.player
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.ImageBitmap
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 @Immutable
@@ -50,6 +51,7 @@ data class PlayheadUiSnapshot(
 
 sealed interface PlayerIntent {
     data object TogglePlayback : PlayerIntent
+    data object Stop : PlayerIntent
     data object Previous : PlayerIntent
     data object Next : PlayerIntent
     data object ToggleShuffle : PlayerIntent
@@ -61,6 +63,12 @@ sealed interface PlayerIntent {
     data class Remove(val entryId: ULong) : PlayerIntent
     data class Move(val entryId: ULong, val toIndex: Int) : PlayerIntent
 }
+
+@Immutable
+data class MusicPlaylist(val id: String, val title: String)
+
+enum class PlaylistResult { Added, AlreadyPresent, Failed }
+enum class DownloadResult { Completed, Busy, Offline, Unavailable, Failed }
 
 sealed interface LyricsResult {
     data class Text(val plain: String?, val synced: String?) : LyricsResult
@@ -78,6 +86,14 @@ interface PlaybackUi {
 
     fun dispatch(intent: PlayerIntent)
 
+    /** Observe only visible rows. Missing IDs have no authoritative like state yet. */
+    fun queueLikes(mediaIds: Set<String>): Flow<Map<String, Boolean>>
+
+    /** Null indicates a failed read, an empty list means no playlists exist. */
+    suspend fun musicPlaylists(): List<MusicPlaylist>?
+    suspend fun addToPlaylist(playlistId: String, mediaId: String): PlaylistResult
+    suspend fun downloadTrack(mediaId: String): DownloadResult
+
     suspend fun lyrics(mediaId: String): LyricsResult
-    suspend fun artwork(mediaId: String): ImageBitmap?
+    suspend fun artwork(mediaId: String, large: Boolean = false): ImageBitmap?
 }

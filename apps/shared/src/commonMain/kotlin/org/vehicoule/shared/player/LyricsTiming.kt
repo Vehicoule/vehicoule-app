@@ -1,11 +1,11 @@
 package org.vehicoule.shared.player
 
-internal data class TimedLyric(val positionMs: Long, val text: String)
+data class TimedLyric(val positionMs: Long, val text: String)
 
 private val lyricOffset = Regex("""(?im)^\s*\[offset:([+-]?\d+)]\s*$""")
 private val lyricTimestamp = Regex("""\[(\d{1,5}):([0-5]?\d)(?:[.:](\d{1,3}))?]""")
 
-internal fun parseTimedLyrics(source: String): List<TimedLyric> {
+fun parseTimedLyrics(source: String): List<TimedLyric> {
     val offset = lyricOffset.find(source)?.groupValues?.get(1)?.toIntOrNull() ?: 0
     return buildList {
         for (line in source.lineSequence()) {
@@ -29,7 +29,7 @@ internal fun parseTimedLyrics(source: String): List<TimedLyric> {
     }.sortedBy(TimedLyric::positionMs)
 }
 
-internal fun List<TimedLyric>.activeLineAt(positionMs: Long): Int {
+fun List<TimedLyric>.activeLineAt(positionMs: Long): Int {
     var low = 0
     var high = size
     while (low < high) {

@@ -9,17 +9,17 @@ import kotlin.test.assertTrue
 class VehicouleThemeTest {
     @Test
     fun zincTokensAndMaterialSlotsMatchDesignSpec() {
-        assertEquals(Color(0xFFE9ECF1), ZincColors.bgCanvas)
+        assertEquals(Color(0xFFEFEFEF), ZincColors.bgCanvas)
         assertEquals(Color(0xFFFFFFFF), ZincColors.bgSurface)
-        assertEquals(Color(0xFFD3D8E2), ZincColors.bgTonal)
-        assertEquals(Color(0xFF111215), ZincColors.bgStrong)
-        assertEquals(Color(0xFF111215), ZincColors.fgPrimary)
-        assertEquals(Color(0xFF454A54), ZincColors.fgSecondary)
+        assertEquals(Color(0xFFE2E2E2), ZincColors.bgTonal)
+        assertEquals(Color(0xFF191919), ZincColors.bgStrong)
+        assertEquals(Color(0xFF191919), ZincColors.fgPrimary)
+        assertEquals(Color(0xFF515151), ZincColors.fgSecondary)
         assertEquals(Color(0xFFFFFFFF), ZincColors.fgOnStrong)
-        assertEquals(Color(0xFF111215).copy(alpha = 0.12f), ZincColors.borderChrome)
-        assertEquals(Color(0xFFC4CAD6), ZincColors.borderSubtle)
-        assertEquals(Color(0xFFB8BFC9), ZincColors.trackInactive)
-        assertEquals(Color(0xFFE9ECF1).copy(alpha = 0.68f), ZincColors.backdropVeil)
+        assertEquals(Color(0xFF191919).copy(alpha = 0.12f), ZincColors.borderChrome)
+        assertEquals(Color(0xFFDADADA), ZincColors.borderSubtle)
+        assertEquals(Color(0xFF8C8C8C), ZincColors.trackInactive)
+        assertEquals(Color(0xFFEFEFEF).copy(alpha = 0.68f), ZincColors.backdropVeil)
 
         assertEquals(ZincColors.bgCanvas, ZincColorScheme.surface)
         assertEquals(ZincColors.bgSurface, ZincColorScheme.surfaceContainerLowest)
@@ -39,17 +39,18 @@ class VehicouleThemeTest {
 
     @Test
     fun graphiteTokensAndMaterialSlotsMatchDesignSpec() {
-        assertEquals(Color(0xFF0B0C0E), GraphiteColors.bgCanvas)
-        assertEquals(Color(0xFF27292F), GraphiteColors.bgSurface)
-        assertEquals(Color(0xFF3E414A), GraphiteColors.bgTonal)
+        assertEquals(Color(0xFF0D0F14), GraphiteColors.bgCanvas)
+        assertEquals(Color(0xFF434853), GraphiteColors.bgSurface)
+        assertEquals(Color(0xFF292D36), GraphiteColors.row)
+        assertEquals(Color(0xFF383D47), GraphiteColors.bgTonal)
         assertEquals(Color(0xFFF4F6F9), GraphiteColors.bgStrong)
         assertEquals(Color(0xFFF4F6F9), GraphiteColors.fgPrimary)
         assertEquals(Color(0xFFCCD1DC), GraphiteColors.fgSecondary)
-        assertEquals(Color(0xFF0B0C0E), GraphiteColors.fgOnStrong)
+        assertEquals(Color(0xFF0D0F14), GraphiteColors.fgOnStrong)
         assertEquals(Color(0xFFF4F6F9).copy(alpha = 0.18f), GraphiteColors.borderChrome)
         assertEquals(Color(0xFF464A56), GraphiteColors.borderSubtle)
-        assertEquals(Color(0xFF5D6270), GraphiteColors.trackInactive)
-        assertEquals(Color(0xFF0B0C0E).copy(alpha = 0.72f), GraphiteColors.backdropVeil)
+        assertEquals(Color(0xFF787F91), GraphiteColors.trackInactive)
+        assertEquals(Color(0xFF0D0F14).copy(alpha = 0.72f), GraphiteColors.backdropVeil)
 
         assertEquals(GraphiteColors.bgCanvas, GraphiteColorScheme.surface)
         assertEquals(GraphiteColors.bgSurface, GraphiteColorScheme.surfaceContainerLow)

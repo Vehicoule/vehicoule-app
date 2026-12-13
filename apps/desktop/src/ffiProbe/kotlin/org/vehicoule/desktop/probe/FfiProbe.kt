@@ -25,7 +25,7 @@ fun main(args: Array<String>) {
     try {
         VehicouleHost.openDesktop(data.toString(), root.resolve("cache").toString()).use { host ->
             check(Files.isRegularFile(data.resolve("library.db")))
-            FfiPlaybackUi(host, decodeArtwork = { null }).use { playback ->
+            FfiPlaybackUi(host, decodeArtwork = { _, _ -> null }).use { playback ->
                 check(playback.player.value.track == null && playback.queue.value.entries.isEmpty())
                 val initial = playback.player.value.shuffle
                 playback.dispatch(PlayerIntent.ToggleShuffle)

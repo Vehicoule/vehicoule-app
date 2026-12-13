@@ -82,7 +82,7 @@ private enum class Header { Browse, Universes, Search, Settings }
 
 @Composable
 internal fun AndroidShell(
-    playback: PlaybackUi? = null,
+    miniPlayer: @Composable () -> Unit = {},
     content: @Composable () -> Unit = {
         Box(Modifier.fillMaxSize().background(VehicouleTheme.colors.bgSurface))
     },
@@ -115,8 +115,8 @@ internal fun AndroidShell(
                         }
                     },
                 ) {
-                    if (header != Header.Search && playback != null) {
-                        MiniPlayer(playback)
+                    if (header != Header.Search) {
+                        miniPlayer()
                     }
                     ShellNavigation(destination) {
                         destination = it

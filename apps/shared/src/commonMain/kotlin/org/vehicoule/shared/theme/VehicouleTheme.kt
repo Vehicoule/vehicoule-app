@@ -32,41 +32,43 @@ data class VehicouleColors(
     val borderSubtle: Color,
     val trackInactive: Color,
     val backdropVeil: Color,
+    val row: Color = bgSurface,
 )
 
-private val ZincCanvas = Color(0xFFE9ECF1)
-private val ZincFgPrimary = Color(0xFF111215)
+private val ZincCanvas = Color(0xFFEFEFEF)
+private val ZincFgPrimary = Color(0xFF191919)
 
 val ZincColors =
     VehicouleColors(
         bgCanvas = ZincCanvas,
         bgSurface = Color(0xFFFFFFFF),
-        bgTonal = Color(0xFFD3D8E2),
+        bgTonal = Color(0xFFE2E2E2),
         bgStrong = ZincFgPrimary,
         fgPrimary = ZincFgPrimary,
-        fgSecondary = Color(0xFF454A54),
+        fgSecondary = Color(0xFF515151),
         fgOnStrong = Color(0xFFFFFFFF),
         borderChrome = ZincFgPrimary.copy(alpha = 0.12f),
-        borderSubtle = Color(0xFFC4CAD6),
-        trackInactive = Color(0xFFB8BFC9),
+        borderSubtle = Color(0xFFDADADA),
+        trackInactive = Color(0xFF8C8C8C),
         backdropVeil = ZincCanvas.copy(alpha = 0.68f),
     )
 
-private val GraphiteCanvas = Color(0xFF0B0C0E)
+private val GraphiteCanvas = Color(0xFF0D0F14)
 private val GraphiteFgPrimary = Color(0xFFF4F6F9)
 
 val GraphiteColors =
     VehicouleColors(
         bgCanvas = GraphiteCanvas,
-        bgSurface = Color(0xFF27292F),
-        bgTonal = Color(0xFF3E414A),
+        bgSurface = Color(0xFF434853),
+        row = Color(0xFF292D36),
+        bgTonal = Color(0xFF383D47),
         bgStrong = GraphiteFgPrimary,
         fgPrimary = GraphiteFgPrimary,
         fgSecondary = Color(0xFFCCD1DC),
         fgOnStrong = GraphiteCanvas,
         borderChrome = GraphiteFgPrimary.copy(alpha = 0.18f),
         borderSubtle = Color(0xFF464A56),
-        trackInactive = Color(0xFF5D6270),
+        trackInactive = Color(0xFF787F91),
         backdropVeil = GraphiteCanvas.copy(alpha = 0.72f),
     )
 
@@ -187,7 +189,6 @@ fun VehicouleTheme(
         }
     val semanticColors = if (darkTheme) GraphiteColors else ZincColors
     val colorScheme = if (darkTheme) GraphiteColorScheme else ZincColorScheme
-
     CompositionLocalProvider(LocalVehicouleColors provides semanticColors) {
         MaterialExpressiveTheme(
             colorScheme = colorScheme,
