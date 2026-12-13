@@ -4,6 +4,9 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
@@ -118,7 +121,10 @@ class AndroidShellTest {
         ui.runOnUiThread {
             activity.setContent {
                 VehicouleTheme {
-                    Box(Modifier.height(192.dp).testTag("window")) { AndroidShell() }
+                    val bars = WindowInsets.safeDrawing.asPaddingValues()
+                    // Leave 84 dp below the 72 dp header, enough for one complete menu action.
+                    val height = bars.calculateTopPadding() + 156.dp + bars.calculateBottomPadding()
+                    Box(Modifier.height(height).testTag("window")) { AndroidShell() }
                 }
             }
         }
