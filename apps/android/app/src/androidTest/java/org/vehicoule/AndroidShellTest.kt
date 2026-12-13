@@ -123,13 +123,17 @@ class AndroidShellTest {
             }
         }
         text(R.string.music).performClick()
-        val last = text(R.string.books).performScrollTo().fetchSemanticsNode().boundsInRoot
+        val last = text(R.string.books).performScrollTo().fetchSemanticsNode()
         val window = ui.onNodeWithTag("window").fetchSemanticsNode().boundsInRoot
         val bottom = ui.runOnIdle {
             checkNotNull(ViewCompat.getRootWindowInsets(activity.window.decorView))
                 .getInsets(WindowInsetsCompat.Type.systemBars()).bottom
         }
-        assertTrue(last.height > 0 && last.bottom <= window.bottom - bottom + 1f)
+        assertEquals(last.size.height.toFloat(), last.boundsInRoot.height, 1f)
+        assertTrue(last.positionInRoot.y + last.size.height <= window.bottom - bottom + 1f)
+        text(R.string.books).performClick()
+        text(R.string.music).assertDoesNotExist()
+        text(R.string.books).assertExists()
     }
 
     @Test
