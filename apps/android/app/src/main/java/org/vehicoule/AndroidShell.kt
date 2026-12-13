@@ -12,8 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.asInsets
-import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -128,13 +126,11 @@ internal fun AndroidShell(
             }
         },
     ) { padding ->
-        val insets = padding.asInsets()
-        val overlayPadding = insets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top).asPaddingValues()
-        Box(Modifier.fillMaxSize().padding(overlayPadding).consumeWindowInsets(padding)) {
+        Box(Modifier.fillMaxSize()) {
             if (header != Header.Settings) {
                 Box(
                     Modifier.fillMaxSize()
-                        .padding(insets.only(WindowInsetsSides.Bottom).asPaddingValues())
+                        .padding(padding).consumeWindowInsets(padding)
                         .padding(start = 12.dp, end = 12.dp, top = 4.dp)
                         .clip(MaterialTheme.shapes.large)
                         .then(if (menuOpen) Modifier.clearAndSetSemantics {} else Modifier),
@@ -143,6 +139,7 @@ internal fun AndroidShell(
             }
             if (menuOpen) {
                 Scrim(
+                    modifier = Modifier.padding(top = padding.calculateTopPadding()),
                     contentDescription = stringResource(R.string.close_menu),
                     onClick = close,
                     color = VehicouleTheme.colors.bgCanvas.copy(alpha = 0.88f),
@@ -150,7 +147,8 @@ internal fun AndroidShell(
             }
             // M3's FAB menu expands upward above its button slot, so the trigger lives in the header.
             FloatingActionButtonMenu(
-                modifier = Modifier.padding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom).asPaddingValues()),
+                modifier = Modifier.padding(top = padding.calculateTopPadding())
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
                 expanded = menuOpen,
                 button = {},
                 horizontalAlignment = Alignment.Start,
