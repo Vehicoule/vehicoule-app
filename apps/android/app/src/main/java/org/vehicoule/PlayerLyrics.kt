@@ -162,7 +162,7 @@ private fun LyricList(lyrics: LyricsContent.Lines, loadId: ULong?, ui: PlaybackU
                 }
             }
             val opacity by animateFloatAsState(emphasis, label = "Lyric emphasis")
-            val seek = if (!timed || loadId == null) Modifier else Modifier.clickable {
+            val seek = if (!timed || loadId == null || loadId == 0uL) Modifier else Modifier.clickable {
                 seeking = index
                 manual.value = false
                 ui.dispatch(PlayerIntent.Seek(loadId, lines[index].positionMs))

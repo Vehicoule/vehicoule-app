@@ -23,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.vehicoule.shared.player.LyricsResult
 import org.vehicoule.shared.player.PlaybackUi
+import org.vehicoule.shared.player.TrackDownload
 import org.vehicoule.shared.player.PlayerIntent
 import org.vehicoule.shared.player.PlayerTrack
 import org.vehicoule.shared.player.PlayerUiSnapshot
@@ -113,6 +114,7 @@ class PlayerGestureTest {
         override suspend fun lyrics(mediaId: String) = LyricsResult.Unavailable
         override suspend fun musicPlaylists() = error("Unexpected playlist request")
         override suspend fun addToPlaylist(playlistId: String, mediaId: String) = error("Unexpected save")
+        override fun trackDownload(mediaId: String) = flowOf(TrackDownload.Ready)
         override suspend fun downloadTrack(mediaId: String) = error("Unexpected download")
     }
 }

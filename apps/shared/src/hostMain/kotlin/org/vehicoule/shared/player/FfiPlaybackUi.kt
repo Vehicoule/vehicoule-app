@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -74,7 +75,9 @@ class FfiPlaybackUi(
     private val closed = AtomicBoolean(false)
     private val observerAttached = AtomicBoolean(false)
 
-    private val downloading = AtomicBoolean(false)
+    // Distinct idle emissions ensure collectors refresh even if they missed a short download.
+    private class DownloadActivity(val mediaId: String? = null)
+    private val downloadActivity = MutableStateFlow(DownloadActivity())
     private val playlistEdits = Mutex()
     private val playerLock = Any()
     private val queueLock = Any()
@@ -177,7 +180,7 @@ class FfiPlaybackUi(
     }
 
     override suspend fun addToPlaylist(playlistId: String, mediaId: String): PlaylistResult =
-        withContext(ioDispatcher) {
+        scope.async {
             // Serialize the membership check and append across player recreations.
             playlistEdits.withLock {
                 if (closed.get()) return@withLock PlaylistResult.Failed
@@ -198,19 +201,47 @@ class FfiPlaybackUi(
                     PlaylistResult.Failed
                 }
             }
+        }.await()
+
+    override fun trackDownload(mediaId: String): Flow<TrackDownload> =
+        downloadActivity.map { activity ->
+            if (activity.mediaId == mediaId) {
+                TrackDownload.Downloading
+            } else {
+                withContext(ioDispatcher) {
+                    if (closed.get()) return@withContext TrackDownload.Unknown
+                    try {
+                        if (isDownloaded(mediaId)) TrackDownload.Completed else TrackDownload.Ready
+                    } catch (_: FfiException) {
+                        TrackDownload.Unknown
+                    } catch (_: IllegalStateException) {
+                        TrackDownload.Unknown
+                    }
+                }
+            }
         }
 
-    override suspend fun downloadTrack(mediaId: String): DownloadResult = withContext(ioDispatcher) {
-        if (closed.get()) return@withContext DownloadResult.Unavailable
-        // A dismissed player can leave a blocking Rust download running until it returns.
-        if (!downloading.compareAndSet(false, true)) return@withContext DownloadResult.Busy
+    private fun isDownloaded(mediaId: String): Boolean =
+        host.listDownloads(FfiUniverse.MUSIC, FfiDownloadStatus.COMPLETED).any { it.mediaId == mediaId }
+
+    // The adapter owns accepted writes. Leaving the player cancels only the wait for feedback.
+    override suspend fun downloadTrack(mediaId: String): DownloadResult = scope.async {
+        if (closed.get()) return@async DownloadResult.Unavailable
+        val current = downloadActivity.value
+        if (current.mediaId != null || !downloadActivity.compareAndSet(current, DownloadActivity(mediaId))) {
+            return@async DownloadResult.Busy
+        }
         try {
+            if (isDownloaded(mediaId)) return@async DownloadResult.Completed
+            ensureActive()
             val record = host.downloadSavedTrack(mediaId)
             if (record.mediaId == mediaId && record.status == FfiDownloadStatus.COMPLETED) {
                 DownloadResult.Completed
             } else {
                 DownloadResult.Failed
             }
+        } catch (error: CancellationException) {
+            throw error
         } catch (_: FfiException.Offline) {
             DownloadResult.Offline
         } catch (_: FfiException.NoActiveProvider) {
@@ -220,9 +251,9 @@ class FfiPlaybackUi(
         } catch (_: IllegalStateException) {
             DownloadResult.Failed
         } finally {
-            downloading.set(false)
+            downloadActivity.value = DownloadActivity()
         }
-    }
+    }.await()
 
     override suspend fun lyrics(mediaId: String): LyricsResult {
         if (closed.get()) return LyricsResult.Unavailable
@@ -329,12 +360,7 @@ class FfiPlaybackUi(
 
     private fun handleSeek(intent: PlayerIntent.Seek) {
         val targetPositionMs = intent.positionMs.coerceAtLeast(0L)
-        val scopedLoadId = intent.loadId?.takeUnless { it == 0UL }
-        if (scopedLoadId != null) {
-            host.playbackSeekForLoad(scopedLoadId, targetPositionMs.toULong())
-        } else {
-            host.playbackSeek(targetPositionMs.toULong())
-        }
+        if (intent.loadId != 0uL) host.playbackSeekForLoad(intent.loadId, targetPositionMs.toULong())
     }
 
     private fun refreshPlayer() {

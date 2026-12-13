@@ -9,11 +9,13 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.vehicoule.shared.player.LyricsResult
 import org.vehicoule.shared.player.PlaybackUi
+import org.vehicoule.shared.player.TrackDownload
 import org.vehicoule.shared.player.PlayerIntent
 import org.vehicoule.shared.player.PlayerUiSnapshot
 import org.vehicoule.shared.player.PlayheadUiSnapshot
@@ -89,6 +91,7 @@ class PlayerLyricsTest {
         override fun queueLikes(mediaIds: Set<String>) = error("Unexpected queue")
         override suspend fun musicPlaylists() = error("Unexpected save action")
         override suspend fun addToPlaylist(playlistId: String, mediaId: String) = error("Unexpected save action")
+        override fun trackDownload(mediaId: String) = flowOf(TrackDownload.Ready)
         override suspend fun downloadTrack(mediaId: String) = error("Unexpected save action")
         override suspend fun artwork(mediaId: String, large: Boolean) = error("Unexpected artwork")
     }

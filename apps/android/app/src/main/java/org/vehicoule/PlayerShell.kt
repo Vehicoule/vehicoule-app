@@ -1,11 +1,8 @@
 package org.vehicoule
 
-import androidx.compose.animation.*
 import androidx.compose.animation.core.*
-import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -14,7 +11,6 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.*
-import androidx.compose.ui.res.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.first
@@ -46,7 +42,7 @@ internal fun PlayerShell(ui: PlaybackUi?) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
         val available = maxHeight - bottom
-        val height = (available - 335.dp).coerceIn(220.dp, 610.dp)
+        val height = (available - 335.dp).coerceIn(280.dp, 610.dp)
         val px = with(LocalDensity.current) { (height - minOf(326.dp, height - 64.dp)).toPx() }
         val distance =
             with(LocalDensity.current) {

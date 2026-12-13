@@ -58,7 +58,7 @@ sealed interface PlayerIntent {
     data object CycleRepeat : PlayerIntent
     data class SetLiked(val mediaId: String, val liked: Boolean) : PlayerIntent
     data class SetVolume(val volume: Float) : PlayerIntent
-    data class Seek(val loadId: ULong?, val positionMs: Long) : PlayerIntent
+    data class Seek(val loadId: ULong, val positionMs: Long) : PlayerIntent
     data class JumpTo(val entryId: ULong) : PlayerIntent
     data class Remove(val entryId: ULong) : PlayerIntent
     data class Move(val entryId: ULong, val toIndex: Int) : PlayerIntent
@@ -68,6 +68,7 @@ sealed interface PlayerIntent {
 data class MusicPlaylist(val id: String, val title: String)
 
 enum class PlaylistResult { Added, AlreadyPresent, Failed }
+enum class TrackDownload { Ready, Downloading, Completed, Unknown }
 enum class DownloadResult { Completed, Busy, Offline, Unavailable, Failed }
 
 sealed interface LyricsResult {
@@ -92,6 +93,7 @@ interface PlaybackUi {
     /** Null indicates a failed read, an empty list means no playlists exist. */
     suspend fun musicPlaylists(): List<MusicPlaylist>?
     suspend fun addToPlaylist(playlistId: String, mediaId: String): PlaylistResult
+    fun trackDownload(mediaId: String): Flow<TrackDownload>
     suspend fun downloadTrack(mediaId: String): DownloadResult
 
     suspend fun lyrics(mediaId: String): LyricsResult

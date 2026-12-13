@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -35,6 +36,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.vehicoule.shared.player.LyricsResult
 import org.vehicoule.shared.player.PlaybackUi
+import org.vehicoule.shared.player.TrackDownload
 import org.vehicoule.shared.player.PlayerIntent
 import org.vehicoule.shared.player.PlayerTrack
 import org.vehicoule.shared.player.PlayerUiSnapshot
@@ -57,6 +59,7 @@ class MiniPlayerTest {
             override fun queueLikes(mediaIds: Set<String>) = MutableStateFlow(emptyMap<String, Boolean>())
             override suspend fun musicPlaylists() = error("Unexpected save action")
             override suspend fun addToPlaylist(playlistId: String, mediaId: String) = error("Unexpected save action")
+            override fun trackDownload(mediaId: String) = flowOf(TrackDownload.Ready)
             override suspend fun downloadTrack(mediaId: String) = error("Unexpected save action")
             override suspend fun lyrics(mediaId: String) = LyricsResult.Unavailable
             var artworkRequests = 0

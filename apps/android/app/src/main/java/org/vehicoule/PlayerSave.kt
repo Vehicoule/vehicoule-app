@@ -14,6 +14,7 @@ import androidx.compose.material3.SplitButtonLayout
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -26,11 +27,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 import org.vehicoule.shared.player.DownloadResult
 import org.vehicoule.shared.player.MusicPlaylist
 import org.vehicoule.shared.player.PlaybackUi
 import org.vehicoule.shared.player.PlaylistResult
+import org.vehicoule.shared.player.TrackDownload
 import org.vehicoule.shared.theme.VehicouleTheme
 
 @Composable
@@ -48,8 +51,9 @@ internal fun PlayerSave(ui: PlaybackUi, trackId: String) {
 
         var choices by remember { mutableStateOf<List<MusicPlaylist>>(emptyList()) }
         var editing by remember { mutableStateOf(false) }
-        var downloading by remember { mutableStateOf(false) }
-        var downloaded by remember { mutableStateOf(false) }
+        val status by remember { ui.trackDownload(trackId) }.collectAsState(initial = null)
+        val downloading = status == TrackDownload.Downloading
+        val downloaded = status == TrackDownload.Completed
         val palette = VehicouleTheme.colors
         val colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = palette.bgSurface,
@@ -91,11 +95,8 @@ internal fun PlayerSave(ui: PlaybackUi, trackId: String) {
                     SplitButtonDefaults.TrailingButton(
                         onClick = {
                             if (!downloading && !downloaded) {
-                                downloading = true
-                                scope.launch {
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                     val result = ui.downloadTrack(trackId)
-                                    downloading = false
-                                    downloaded = result == DownloadResult.Completed
                                     feedback(
                                         when (result) {
                                             DownloadResult.Completed -> R.string.player_download_done
@@ -108,7 +109,7 @@ internal fun PlayerSave(ui: PlaybackUi, trackId: String) {
                                 }
                             }
                         },
-                        enabled = !downloading && !downloaded,
+                        enabled = status != null && !downloading && !downloaded,
                         modifier = Modifier.height(height),
                         colors = colors,
                         shapes = SplitButtonDefaults.trailingButtonShapesFor(height),
@@ -131,7 +132,7 @@ internal fun PlayerSave(ui: PlaybackUi, trackId: String) {
                 PlaylistMenu(choices, dismiss = { choices = emptyList() }) { playlist ->
                     choices = emptyList()
                     editing = true
-                    scope.launch {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         feedback(
                             when (ui.addToPlaylist(playlist.id, trackId)) {
                                 PlaylistResult.Added -> R.string.player_playlist_added

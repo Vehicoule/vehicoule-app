@@ -73,6 +73,9 @@ internal fun FullPlayer(
     var lyrics by rememberSaveable { mutableStateOf(false) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+        // Preserve touch targets in a short window by scrolling the bounded player viewport.
+        val viewport = maxOf(maxHeight, 615.dp + bottom)
+        val short = viewport > maxHeight
         val queueOpen = drag.settledValue == Position.Queue
         val lift by remember(drag) { derivedStateOf { drag.requireOffset().coerceIn(-px, 0f) } }
         val fraction = travel.progress
@@ -86,9 +89,9 @@ internal fun FullPlayer(
             val underlay = (maxHeight - visibleHeight) * (1f - opening)
             // Keep the seek thumb clear of the gesture bar as the transport enters.
             val room =
-                maxHeight -
+                viewport -
                     bottom -
-                    visibleHeight -
+                    visibleHeight - with(LocalDensity.current) { lift.toDp() } -
                     with(LocalDensity.current) { travel.distance.toDp() } * (1f - progress)
             val seekAlpha = ((room - 104.dp) / 30.dp).coerceIn(0f, 1f)
             val optionsAlpha = ((room - 166.dp) / 38.dp).coerceIn(0f, 1f)
@@ -164,13 +167,14 @@ internal fun FullPlayer(
                         }
                     }
                     val artHeight =
-                        if (reading) (maxHeight - 155.dp - bottom).coerceAtLeast(0.dp)
+                        if (reading) (viewport - 155.dp - bottom).coerceAtLeast(0.dp)
                         else visibleHeight + with(LocalDensity.current) { lift.toDp() }
                     val collapse = (-lift / px).coerceIn(0f, 1f)
                     // Keep the queue viewport stable until the cover starts revealing rows.
                     val pageHeight =
-                        if (reading || lift < 0f) maxHeight else maxHeight - height + artHeight
-                    Column(Modifier.fillMaxWidth().height(pageHeight)) {
+                        if (reading || lift < 0f) viewport else viewport - height + artHeight
+                    val overflow = if(short) Modifier.verticalScroll(rememberScrollState()) else Modifier
+                    Column(Modifier.fillMaxWidth().then(overflow).height(pageHeight)) {
                         Box(Modifier.fillMaxWidth().height(artHeight + 53.dp)) {
                             Box(
                                 Modifier.fillMaxWidth()

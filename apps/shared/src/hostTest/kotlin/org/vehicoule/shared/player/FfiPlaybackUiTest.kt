@@ -9,6 +9,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -221,6 +222,70 @@ class FfiPlaybackUiTest {
     }
 
     @Test
+    fun leavingPlayerDuringMembershipReadKeepsAcceptedAppend() = runBlocking {
+        val fake = FakeHost()
+        val reading = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val appended = CountDownLatch(1)
+        fake.onReadMembers = {
+            reading.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }
+        fake.onAppend = { appended.countDown() }
+        FfiPlaybackUi(fake.host, { _, _ -> null }, nowMs = { 123L }).use { ui ->
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { ui.addToPlaylist("mix", "track") }
+            try {
+                assertTrue(reading.await(3, TimeUnit.SECONDS))
+                withTimeout(3_000) { waiter.cancelAndJoin() }
+            } finally {
+                release.countDown()
+            }
+            assertTrue(appended.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("mix", "track", 123L), fake.appendArgs)
+        }
+    }
+
+    @Test
+    fun recreatedPlayerObservesPendingAndStoredDownloadsWithoutResolvingAgain() = runBlocking {
+        val fake = FakeHost()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fake.download = { id ->
+            started.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            completedDownload(id).also { fake.completed += it }
+        }
+        FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
+            assertFalse("listDownloads" in fake.calls)
+            assertEquals(TrackDownload.Ready, withTimeout(3_000) { ui.trackDownload("track").first() })
+            val waiter = launch(start = CoroutineStart.UNDISPATCHED) { ui.downloadTrack("track") }
+            val changes = Channel<TrackDownload>(Channel.UNLIMITED)
+            try {
+                assertTrue(started.await(3, TimeUnit.SECONDS))
+                withTimeout(3_000) { waiter.cancelAndJoin() }
+                val collector = launch { ui.trackDownload("track").collect { changes.send(it) } }
+                try {
+                    assertEquals(TrackDownload.Downloading, withTimeout(3_000) { changes.receive() })
+                    release.countDown()
+                    assertEquals(TrackDownload.Completed, withTimeout(3_000) { changes.receive() })
+                } finally {
+                    collector.cancel()
+                }
+            } finally {
+                release.countDown()
+            }
+        }
+        FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
+            withTimeout(3_000) {
+                assertEquals(TrackDownload.Completed, ui.trackDownload("track").first())
+                assertEquals(TrackDownload.Ready, ui.trackDownload("other").first())
+                assertEquals(DownloadResult.Completed, ui.downloadTrack("track"))
+                assertEquals(1, fake.calls.count { it == "downloadSavedTrack" })
+            }
+        }
+    }
+
+    @Test
     fun blockedDownloadDoesNotBlockTransportOrStartAnotherDownload() = runBlocking {
         val fake = FakeHost()
         val started = CountDownLatch(1)
@@ -230,10 +295,7 @@ class FfiPlaybackUiTest {
         fake.download = { id ->
             started.countDown()
             check(release.await(5, TimeUnit.SECONDS))
-            FfiDownloadRecord(
-                "download", id, "plugin", "item", "https://example.org/audio", "audio",
-                10uL, 10uL, null, null, null, FfiDownloadStatus.COMPLETED, null, 1L,
-            )
+            completedDownload(id)
         }
         FfiPlaybackUi(fake.host, { _, _ -> null }).use { ui ->
             val download = async(start = CoroutineStart.UNDISPATCHED) { ui.downloadTrack("track") }
@@ -371,6 +433,7 @@ class FfiPlaybackUiTest {
 
             ui.dispatch(PlayerIntent.CycleRepeat)
             ui.dispatch(PlayerIntent.CycleRepeat)
+            ui.dispatch(PlayerIntent.Seek(loadId = 0uL, positionMs = 100L))
             ui.dispatch(PlayerIntent.Seek(loadId = 9uL, positionMs = 12_000L))
             ui.dispatch(PlayerIntent.Move(entryId = 42uL, toIndex = 1))
             ui.dispatch(PlayerIntent.SetVolume(0.4f))
@@ -415,6 +478,11 @@ class FfiPlaybackUiTest {
             ui.close()
         }
     }
+
+    private fun completedDownload(id: String) = FfiDownloadRecord(
+        "download", id, "plugin", "item", "https://example.org/audio", "audio",
+        10uL, 10uL, null, null, null, FfiDownloadStatus.COMPLETED, null, 1L,
+    )
 
     private fun fallbackAccent() = FfiAccentSeed(
         r = 0u,
@@ -507,6 +575,9 @@ class FfiPlaybackUiTest {
         val liked = mutableMapOf<String, Boolean>()
         var collections = emptyList<FfiCollection>()
         var members = emptyList<FfiMediaItem>()
+        var onReadMembers: (() -> Unit)? = null
+        var onAppend: (() -> Unit)? = null
+        val completed = CopyOnWriteArrayList<FfiDownloadRecord>()
         var appendArgs = emptyList<Any?>()
         var download: (String) -> FfiDownloadRecord = { error("Unexpected download") }
         val mediaReads = CopyOnWriteArrayList<String>()
@@ -555,10 +626,19 @@ class FfiPlaybackUiTest {
                     method.name == "refreshLibrary" -> FfiLibrarySnapshot(
                         args[0] as FfiUniverse, emptyList(), collections, emptyList(), emptyList(), 1uL,
                     )
-                    method.name == "collectionItems" -> members
+                    method.name == "collectionItems" -> {
+                        onReadMembers?.invoke()
+                        members
+                    }
                     method.name == "addToCollection" -> {
                         appendArgs = args.toList()
+                        onAppend?.invoke()
                         null
+                    }
+                    method.name == "listDownloads" -> {
+                        assertEquals(FfiUniverse.MUSIC, args[0])
+                        assertEquals(FfiDownloadStatus.COMPLETED, args[1])
+                        completed.toList()
                     }
                     method.name == "downloadSavedTrack" -> download(args[0] as String)
                     method.name == "playerSnapshot" -> playerSnap.get()

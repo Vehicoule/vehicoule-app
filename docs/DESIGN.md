@@ -23,7 +23,7 @@ Map these roles once in the shared theme. Components consume the semantic role e
 | `track.inactive` | `#8C8C8C` | `#787F91` | `surfaceContainerHighest` · scrub rail, ring track, drag handle |
 | `backdrop.veil` | `bg.canvas` at 68% | `bg.canvas` at 72% | Full-screen drawer over a 56 dp blur, with the veil feathered across 90% of the swipe width |
 
-Use only canvas and the three specified surface levels. In Zinc, keep the surface white, the canvas at or below `#EFEFEF` and the tonal fill at or below `#E2E2E2`. In Graphite, canvas to surface and surface to tonal each span about 11 or more CIELAB lightness units. On a tonal row, secondary text has a contrast ratio of 6.22:1 in Zinc and 6.66:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
+Keep Zinc controls white on the neutral canvas. In Graphite, reserve the lighter surface for controls and use the quieter row fill for queue items. On a tonal row, secondary text has a contrast ratio of 6.13:1 in Zinc and 7.12:1 in Graphite. Keep the respective floors at 6:1 and 6.5:1. Use `fg.onStrong` inside inverted controls.
 
 ## Compact Android shell
 
@@ -38,8 +38,8 @@ Use only canvas and the three specified surface levels. In Zinc, keep the surfac
 - Show the mini-player above compact navigation in browse mode when a track is selected. Leave 12 dp of canvas above and on both sides. Put the artwork, title, artist and favorite toggle in a large rounded surface. A separate 56 dp play/pause button sits inside a 68 dp determinate progress ring. Use the Material medium pressed shape. At 200% font on a 320 dp screen, omit the artwork and allow two title lines.
 - The mini-player and floating settings cards use `bg.surface` with `border.chrome`. Queue rows use `row` and use canvas gaps for separation.
 - Use M3E `SegmentedListItem` rows with `ListItemDefaults.SegmentedGap`. The current track takes the selected shape, tonal fill, a bold primary title and a 6 dp primary dot.
-- Play/pause and the selected appearance segment use strong fill. In the full player, Previous, Next, Collapse and the heart use tonal fill. The compact favorite toggle sits directly on the mini-player surface. Shuffle and Repeat switch from tonal to strong when enabled.
-- An unliked heart is outlined in secondary ink. A liked heart is filled in primary ink. The full player uses a strong checked fill with contrasting ink. Keep progress and the mini-player ring monochrome.
+- Play/pause and the selected appearance segment use strong fill. In the full player, Previous, Next, Collapse and inactive toggles use the surface fill. The compact favorite toggle sits directly on the mini-player surface. Shuffle and Repeat switch from tonal to strong when enabled.
+- An unliked heart is outlined. Use secondary ink on rows and primary ink over the cover. A liked heart is filled in primary ink. The full player uses a strong checked fill with contrasting ink. Keep progress and the mini-player ring monochrome.
 
 Tap the mini-player or drag up to open. Swipe sideways on its track to change the queue entry. A deliberate downward swipe stops playback. Full artwork only responds to vertical travel. Reveal upcoming tracks by dragging up, then scroll within the queue. Back leaves lyrics or the expanded queue before collapsing the player. Keep queue rows visible behind the gesture inset and pad the final row clear of it.
 

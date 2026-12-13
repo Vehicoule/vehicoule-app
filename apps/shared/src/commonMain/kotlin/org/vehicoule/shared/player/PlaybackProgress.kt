@@ -29,6 +29,8 @@ fun PlaybackProgress(ui: PlaybackUi, player: PlayerUiSnapshot, label: String) {
     var widthPx by remember { mutableIntStateOf(0) }
     val target = matching?.positionMs ?: 0L
     val playing = player.state == TransportState.Playing
+    val loadId = player.loadId?.takeUnless { it == 0uL }
+    val canSeek = duration > 0 && loadId != null
     val slider = remember(player.loadId, player.track?.id) { SliderState(0f) }
     var dragging by remember(slider) { mutableStateOf(false) }
     var pending by remember(slider) { mutableStateOf<Long?>(null) }
@@ -69,7 +71,7 @@ fun PlaybackProgress(ui: PlaybackUi, player: PlayerUiSnapshot, label: String) {
             SliderDefaults.Thumb(
                 interactionSource = interactions,
                 isVertical = false,
-                enabled = duration > 0,
+                enabled = canSeek,
                 colors = colors,
                 thumbSize = DpSize(8.dp, 44.dp),
             )
@@ -85,15 +87,15 @@ fun PlaybackProgress(ui: PlaybackUi, player: PlayerUiSnapshot, label: String) {
                     contentDescription = label
                     stateDescription = formatTime(seconds * 1000)
                 },
-        enabled = duration > 0,
+        enabled = canSeek,
         track = { state ->
-            PlaybackTrack(state, colors, duration > 0, playing && !dragging && !focused)
+            PlaybackTrack(state, colors, canSeek, playing && !dragging && !focused)
         },
         onValueChangeFinished = {
             val seek = (slider.value * duration).toLong()
             pending = seek
             dragging = false
-            ui.dispatch(PlayerIntent.Seek(player.loadId, seek))
+            if (canSeek && loadId != null) ui.dispatch(PlayerIntent.Seek(loadId, seek))
         },
         colors = colors,
     )
