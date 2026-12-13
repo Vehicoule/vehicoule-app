@@ -35,7 +35,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-`apps/android` contains the Compose navigation shell and Media3 service. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
+Android and Desktop use Compose Multiplatform. `apps/shared` separates portable UI in `commonMain` from Kotlin binding adapters in `hostMain`. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
 
 ## 4. Security invariants
 
@@ -60,7 +60,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
 | M2 · Android Shell & Player | In progress | Build on the existing Compose theme and playback adapter. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Verify Media3 playback and paused session restoration across restarts. |
 | M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
-| M4 · Desktop Music | Planned | Evaluate GPUI against the existing Compose prototype before choosing a UI. Deliver Music on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
+| M4 · Desktop Music | Planned | Deliver Music with Compose Multiplatform on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
 | M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
 | M6 · Books | Planned | Book plugins, Readium on Android, desktop EPUB/PDF/CBZ reading and reading while listening to music. |
 

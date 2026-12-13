@@ -1,16 +1,22 @@
 # UI direction
 
-## Android first
+## Compose Multiplatform for Android and Desktop
 
-Use Material 3 Expressive for Android and Media3 for playback. Keep the existing Compose Multiplatform module, Zinc and Graphite themes and UniFFI adapter. Android work can use Android-specific APIs in Android source sets. Keep platform integrations out of `commonMain`. The current slice needs no Desktop counterpart or source-set migration.
+M2 delivers Android Shell & Player first, using Material 3 Expressive and Media3. Desktop Music remains in M4. Share portable UI as needed without requiring a Desktop version of each Android slice.
+
+- `apps/shared/src/commonMain` holds the Zinc and Graphite themes, playback UI models, lyrics timing and reusable Compose controls. Keep generated bindings and platform APIs out of this code.
+- `apps/shared/src/hostMain` maps generated UniFFI playback types to UI models. Both apps compile this directory alongside their Kotlin bindings.
+- `apps/android` owns the Android lifecycle and Media3 service. `apps/desktop` owns windowing, OS integration and packaging. Rust owns playback state, including coordination with the libmpv backend on Desktop.
+
+GPUI remains a Desktop fallback if Compose proves unsuitable. Switching would require a new Desktop UI over the [Rust Desktop host](../crates/vehicoule-desktop/src/lib.rs). Android and the Rust domain can stay in place.
 
 Use the [design guide](DESIGN.md) for the controls in scope. Check resolved dependencies for available components. [Material 3 releases](https://developer.android.com/jetpack/androidx/releases/compose-material3) · [Media3](https://developer.android.com/media/media3)
 
-## Desktop decision deferred
+## Desktop prototype scope
 
-The December 7–8 prototype used Compose Multiplatform 1.13.0, Nucleus 3.0.4 (Tao) and GraalVM CE 25 Native Image. Keep the [FFI probe](../README.md#verify-the-desktop-native-bridge-optional-prototype) as evidence for that option. It exercises library loading and a versioned observer callback in a packaged executable.
+The December 7–8 JVM prototype used Compose Multiplatform 1.13.0 with Nucleus 3.0.4 for Tao windowing and GraalVM CE 25 Native Image for packaging. The [FFI probe](../README.md#verify-the-desktop-native-bridge-optional-prototype) verifies library loading, a shuffle command round trip and a versioned library callback in a packaged executable. Full playback, keyboard navigation, accessibility and release packaging still need validation in M4.
 
-When Desktop work starts, compare this path with GPUI over the [Rust Desktop host](../crates/vehicoule-desktop/src/lib.rs). Use the same library and playback flow. Check keyboard navigation, queue changes, restart and resume, artwork, packaging and the effort to change a stock control. Choose the renderer before committing to a distribution toolchain.
+A separate Kotlin/Native experiment (`bitsycore/compose-desktop-native 1.13.0-2`) used SDL3 windowing and called Skia directly through Kotlin interop to render with Metal on macOS. The tested build lacked accessibility and native media controls and had trackpad scaling issues. Its measurements apply only to that experiment.
 
 ## Prototype measurements
 
@@ -27,4 +33,4 @@ The December prototype used 500 items and four phases on a 120 Hz display: 3 s i
 
 The selected CE configuration used 0.6% CPU idle and 27.7% while scrolling. Frame work measured 1.07 ms at the median and 2.68 ms at p99. The Xiaomi 14 Android Compose prototype reached its first frame in 162 ms, ran at 120.3 FPS with 0.0% measured jank and used 103.3 MB PSS. PSS and macOS physical footprint are platform-specific metrics.
 
-Flutter sustained 120 Hz but used 225.8 MB PSS on the same Android workload. Qt Quick used 180.0 MB and would require separate mobile media integration. GPUI performed well on desktop but depended on a community Android port. The Kotlin/Native Desktop prototype showed lower CPU and startup costs, but its tested build lacked accessibility and native media integration and had trackpad scaling issues.
+Flutter sustained 120 Hz but used 225.8 MB PSS on the same Android workload. Qt Quick used 180.0 MB and would require separate mobile media integration. GPUI performed well on desktop but depended on a community Android port.

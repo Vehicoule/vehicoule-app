@@ -26,6 +26,8 @@ android {
         }
     }
 
+    sourceSets.getByName("test").kotlin.directories.add(rootProject.file("../shared/src/hostTest/kotlin").absolutePath)
+
     compileSdk {
         version = release(37) {
             minorApiLevel = 1

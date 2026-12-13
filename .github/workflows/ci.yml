@@ -373,6 +373,10 @@ jobs:
           test -s "$packaged/libvehicoule_ffi.so"
           apps/android/build-rust-ffi.sh verify
 
+      - name: Run Compose Desktop and shared playback adapter tests
+        working-directory: vehicoule-app/apps/desktop
+        run: gradle :shared:desktopTest :test --no-daemon
+
   weekly-mutation-test:
     name: Weekly Security Mutation Testing (egress)
     needs: [classify]

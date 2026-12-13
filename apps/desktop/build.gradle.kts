@@ -26,6 +26,8 @@ dependencies {
     implementation(libs.nucleus.application)
     implementation(libs.nucleus.graalvm.runtime)
     implementation(libs.jna.jvm)
+    testImplementation(libs.junit)
+    testImplementation(libs.mockito.core)
 }
 
 val ffi = layout.buildDirectory.dir("generated/ffi")
@@ -40,6 +42,9 @@ kotlin.sourceSets.main {
     kotlin.srcDir(buildRustFfi.map { ffi.get().dir("kotlin") })
     kotlin.srcDir("../shared/src/hostMain/kotlin")
     if (ffiProbe) kotlin.srcDir("src/ffiProbe/kotlin")
+}
+kotlin.sourceSets.test {
+    kotlin.srcDir("../shared/src/hostTest/kotlin")
 }
 sourceSets.main {
     resources.srcDir(buildRustFfi.map { ffi.get().dir("resources") })
