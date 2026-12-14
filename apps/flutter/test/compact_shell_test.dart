@@ -142,6 +142,21 @@ void main() {
     expect(find.text('Listen'), findsOneWidget);
   });
 
+  testWidgets('floating actions stay visible without opening provisional pages', (tester) async {
+    await mount(tester);
+    final search = find.byTooltip('Search');
+    final settings = find.byTooltip('Settings');
+    final position = tester.getCenter(search);
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -450));
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(search), position);
+    for (final action in [search, settings]) {
+      final button = find.ancestor(of: action, matching: find.byType(IconButton));
+      expect(tester.widget<IconButton>(button).onPressed, isNull);
+      expect(tester.getSize(button).shortestSide, greaterThanOrEqualTo(48));
+    }
+  });
+
   testWidgets('a resize during universe switching keeps all universes reachable', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.smart_display_rounded));

@@ -169,7 +169,7 @@ class _CompactShellState extends State<CompactShell> {
     ];
     Widget group(List<Widget> buttons) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(26),
-      child: BackdropFilter(
+      child: BackdropFilter.grouped(
         enabled: solid < 1,
         filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
         child: Material(
@@ -184,62 +184,80 @@ class _CompactShellState extends State<CompactShell> {
     );
     return LayoutBuilder(
       builder: (context, bounds) {
-        final label = bounds.maxWidth >= 214 && MediaQuery.textScalerOf(context).scale(14) <= 17;
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: group([
-            for (final (i, name) in s.universes.indexed)
-              Semantics(
-                selected: _world == i,
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween(end: label && _world == i ? 1 : 0),
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : Durations.medium2,
-                  curve: Curves.easeOutCubic,
-                  builder: (context, amount, _) => TextButton(
-                    style: TextButton.styleFrom(
-                      backgroundColor: _world == i ? face : Colors.transparent,
-                      foregroundColor: _world == i ? active : face,
-                      padding: EdgeInsets.zero,
-                      fixedSize: Size(label ? 48 + 64 * amount : 48, 48),
-                      animationDuration: Duration.zero,
-                      minimumSize: const Size.square(48),
-                    ),
-                    onPressed: () => setState(() => _world = i),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(icons[i], size: 22, semanticLabel: name),
-                        if (label)
-                          Flexible(
-                            child: ExcludeSemantics(
-                              child: ClipRect(
-                                child: Align(
-                                  widthFactor: amount,
-                                  alignment: Alignment.centerLeft,
-                                  child: Opacity(
-                                    opacity: amount,
-                                    child: Padding(
-                                      padding: const EdgeInsets.only(left: 4),
-                                      child: Text(
-                                        name,
-                                        maxLines: 1,
-                                        softWrap: false,
-                                        overflow: TextOverflow.fade,
+        final label = bounds.maxWidth >= 332 && MediaQuery.textScalerOf(context).scale(14) <= 17;
+        return BackdropGroup(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              group([
+                for (final (i, name) in s.universes.indexed)
+                  Semantics(
+                    selected: _world == i,
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween(end: label && _world == i ? 1 : 0),
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : Durations.medium2,
+                      curve: Curves.easeOutCubic,
+                      builder: (context, amount, _) => TextButton(
+                        style: TextButton.styleFrom(
+                          backgroundColor: _world == i ? face : Colors.transparent,
+                          foregroundColor: _world == i ? active : face,
+                          padding: EdgeInsets.zero,
+                          fixedSize: Size(label ? 48 + 64 * amount : 48, 48),
+                          animationDuration: Duration.zero,
+                          minimumSize: const Size.square(48),
+                        ),
+                        onPressed: () => setState(() => _world = i),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(icons[i], size: 22, semanticLabel: name),
+                            if (label)
+                              Flexible(
+                                child: ExcludeSemantics(
+                                  child: ClipRect(
+                                    child: Align(
+                                      widthFactor: amount,
+                                      alignment: Alignment.centerLeft,
+                                      child: Opacity(
+                                        opacity: amount,
+                                        child: Padding(
+                                          padding: const EdgeInsets.only(left: 4),
+                                          child: Text(
+                                            name,
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            overflow: TextOverflow.fade,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
                                 ),
                               ),
-                            ),
-                          ),
-                      ],
+                          ],
+                        ),
+                      ),
                     ),
                   ),
+              ]),
+              group([
+                IconButton(
+                  tooltip: s.search,
+                  onPressed: null,
+                  disabledColor: face,
+                  icon: const Icon(Icons.search_rounded),
                 ),
-              ),
-          ]),
+                IconButton(
+                  tooltip: s.settings,
+                  onPressed: null,
+                  disabledColor: face,
+                  icon: const Icon(Icons.settings_outlined, size: 22),
+                ),
+              ]),
+            ],
+          ),
         );
       },
     );

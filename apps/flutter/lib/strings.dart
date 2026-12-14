@@ -12,6 +12,8 @@ final class Strings {
   String get explore => _fr ? 'Explorer' : 'Explore';
   String get library => _fr ? 'Bibliothèque' : 'Library';
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
+  String get search => _fr ? 'Rechercher' : 'Search';
+  String get settings => _fr ? 'Réglages' : 'Settings';
   String get listen => _fr ? 'Écouter' : 'Listen';
   String get discovery => _fr ? 'Découverte du jour' : 'A new find';
   String get repeat => _fr ? 'En boucle' : 'On repeat';
