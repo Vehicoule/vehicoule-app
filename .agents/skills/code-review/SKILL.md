@@ -14,7 +14,7 @@ For a working-tree review, include the requested staged, unstaged and untracked 
 
 | Axis | Question and sources |
 | --- | --- |
-| Standards | Which change violates [repository rules](../../../AGENTS.md), [engineering invariants](../../../docs/NOTES.md) or, for UI, the [design guide](../../../docs/DESIGN.md)? Distinguish rules from maintainability judgments such as duplication, misplaced ownership or speculative abstractions. |
+| Standards | Which change violates [repository rules](../../../AGENTS.md), [engineering invariants](../../../docs/ARCHITECTURE.md) or, for UI, the [design guide](../../../docs/DESIGN.md)? Distinguish rules from maintainability judgments such as duplication, misplaced ownership or speculative abstractions. |
 | Spec | Compare the diff with the PR or linked issue, the user's brief and the relevant [plan](../../../docs/PLAN.md) or design decision. Identify missing requirements, incorrect behavior and scope creep. State if no spec is available. |
 | Concurrency & Seams | For async, state, I/O or lifecycle changes, trace simultaneous operations, cancellation racing with completion, non-atomic updates, incomplete invalidation and the real downstream consumer. Check deterministic integration coverage. |
 

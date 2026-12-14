@@ -1,4 +1,13 @@
-# Engineering notes
+# Architecture
+
+## Flutter transition
+
+Rust owns the library, plugins, network, downloads, artwork cache and playback state. Flutter renders scoped snapshots, sends intents and owns transient interaction state. Android keeps Media3 and its service. Desktop keeps the Rust libmpv host. Preserve the [security boundaries](PLAN.md#4-security-invariants) across every bridge.
+
+Start with Android and a desktop launch check. Share feature logic and theme roles. Let compact and expanded shells choose their own navigation and input. Design desktop after mobile Shell, Player and Home, then deliver new features across both.
+
+The Compose clients in `apps/android`, `apps/desktop` and `apps/shared` remain buildable references until replacements pass equivalent checks. The Flutter spike exercised a Kotlin channel into UniFFI. Evaluate `flutter_rust_bridge` on a real command, a scoped notification and teardown before choosing the production bridge. Keep one authority for the session across service and view lifetimes.
+
 
 ## Playback and snapshots
 
