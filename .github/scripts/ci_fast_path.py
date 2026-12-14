@@ -27,9 +27,9 @@ ALLOWED_FILE_MODES = frozenset({"000000", "100644"})
 # Host adapters, generated bindings, manifests and build inputs stay on full CI.
 UI_PATH_RE = re.compile(
     r"apps/(?:"
-    r"android/app/src/main/java/org/vehicoule/[A-Za-z0-9_]+\.kt"
+    r"android/app/src/main/java/org/vehicoule/(?:AndroidShell|MiniPlayer)\.kt"
     r"|android/app/src/main/res/(?:drawable|values|values-fr|values-night)/[a-z0-9_]+\.xml"
-    r"|desktop/src/main/kotlin/org/vehicoule/desktop/[A-Za-z0-9_]+\.kt"
+    r"|desktop/src/main/kotlin/org/vehicoule/desktop/Main\.kt"
     r"|shared/src/common(?:Main|Test)/kotlin/org/vehicoule/shared/(?:player|theme)/[A-Za-z0-9_]+\.kt"
     r"|shared/src/commonMain/composeResources/values(?:-fr)?/[a-z0-9_]+\.xml"
     r")"

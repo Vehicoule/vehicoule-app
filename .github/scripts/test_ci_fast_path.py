@@ -102,6 +102,8 @@ class ClassifyTests(unittest.TestCase):
         ]
         self.assertEqual(fp.classify_paths(paths)[0], "ui")
         for path in (
+            "apps/android/app/src/main/java/org/vehicoule/MainActivity.kt",
+            "apps/android/app/src/main/java/org/vehicoule/Unknown.kt",
             "apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
             "apps/android/app/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
             "apps/android/app/src/main/java/org/vehicoule/../Unknown.kt",
