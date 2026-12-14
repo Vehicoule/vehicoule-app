@@ -96,9 +96,9 @@ class _CompactShellState extends State<CompactShell> {
                       child: Opacity(opacity: amount, child: feed),
                     ),
                   ),
-                  if (amount < 1)
+                  if (amount < .5)
                     Center(
-                      child: Opacity(opacity: 1 - amount, child: Text(s.noContent)),
+                      child: Opacity(opacity: 1 - 2 * amount, child: Text(s.noContent)),
                     ),
                 ],
               ),
@@ -159,21 +159,7 @@ class _CompactShellState extends State<CompactShell> {
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: NavigationBar(
-                  height: 72,
                   animationDuration: media.disableAnimations ? Duration.zero : Durations.medium2,
-                  labelTextStyle: WidgetStateProperty.resolveWith((states) {
-                    final selected = states.contains(WidgetState.selected);
-                    return theme.textTheme.labelLarge!.copyWith(
-                      fontSize: 12,
-                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                      color: selected
-                          ? theme.colorScheme.onSurface
-                          : theme.colorScheme.onSurfaceVariant,
-                    );
-                  }),
-                  indicatorColor: theme.colorScheme.surface,
-                  elevation: 0,
-                  backgroundColor: theme.scaffoldBackgroundColor,
                   selectedIndex: _tab,
                   onDestinationSelected: _navigate,
                   destinations: [
@@ -267,20 +253,17 @@ class _CompactShellState extends State<CompactShell> {
       duration: MediaQuery.disableAnimationsOf(context) ? Duration.zero : Durations.medium2,
       curve: Easing.standard,
       builder: (context, shares, _) {
-        // Dim the capsule as it crosses an unselected middle destination.
-        final strength = 1.0 - 2.0 * math.min(shares.dx, shares.dy);
-        final left = 48 * (1 - shares.dx + shares.dy);
-        Widget button(int i, double before, double share) {
-          final width = 48 + extra * share;
-          final center = 48 * i + 24 + extra * before;
-          final overPill = strength > .5 && center >= left && center <= left + 48 + extra;
+        Widget button(int i, double share) {
+          // Keep the highlight inside its own target, even on a direct jump.
+          final fill = const Interval(.42, .78).transform(share);
           return Semantics(
             selected: _world == i,
             child: TextButton(
               style: TextButton.styleFrom(
-                foregroundColor: overPill ? Colors.black : Colors.white,
+                foregroundColor: fill > .3 ? Colors.black : Colors.white,
+                backgroundColor: Colors.white.withValues(alpha: fill),
                 padding: EdgeInsets.zero,
-                fixedSize: Size(width, 48),
+                fixedSize: Size(48 + extra * share, 48),
                 animationDuration: Duration.zero,
                 minimumSize: const Size.square(48),
               ),
@@ -291,13 +274,16 @@ class _CompactShellState extends State<CompactShell> {
                   Icon(icons[i], size: 22, semanticLabel: names[i]),
                   if (label)
                     ExcludeSemantics(
-                      child: SizedBox(
-                        width: extra * share,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(maxWidth: extra * share * share),
                         child: Opacity(
-                          opacity: const Interval(.84, 1).transform(share),
+                          opacity: const Interval(.66, 1).transform(share),
                           child: FittedBox(
                             fit: BoxFit.scaleDown,
-                            child: Text(names[i], maxLines: 1),
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 4),
+                              child: Text(names[i], maxLines: 1),
+                            ),
                           ),
                         ),
                       ),
@@ -308,28 +294,12 @@ class _CompactShellState extends State<CompactShell> {
           );
         }
 
-        return Stack(
+        return Row(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Positioned(
-              left: left,
-              width: 48 + extra,
-              top: 0,
-              bottom: 0,
-              child: Ink(
-                decoration: ShapeDecoration(
-                  color: Colors.white.withValues(alpha: strength),
-                  shape: const StadiumBorder(),
-                ),
-              ),
-            ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                button(0, 0, shares.dx),
-                button(1, shares.dx, (1 - shares.dx - shares.dy).clamp(0, 1)),
-                button(2, 1 - shares.dy, shares.dy),
-              ],
-            ),
+            button(0, shares.dx),
+            button(1, (1 - shares.dx - shares.dy).clamp(0, 1)),
+            button(2, shares.dy),
           ],
         );
       },

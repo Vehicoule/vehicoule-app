@@ -175,20 +175,51 @@ void main() {
     expect(actions, ['id0']);
   });
 
-  testWidgets('Music to Books slides the indicator without expanding Video', (tester) async {
+  testWidgets('Music to Books transfers the highlight without selecting Video', (tester) async {
     await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
     final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
-    final pill = find.descendant(of: find.byType(BackdropGroup), matching: find.byType(Ink));
-    final start = tester.getTopLeft(pill).dx;
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+
+    Color background(Finder button) =>
+        tester.widget<TextButton>(button).style!.backgroundColor!.resolve({})!;
+
+    bool? selected(Finder button) {
+      final target = tester.widget<TextButton>(button);
+      final wrapper = find.byWidgetPredicate(
+        (widget) => widget is Semantics && widget.child == target,
+      );
+      return tester.widget<Semantics>(wrapper).properties.selected;
+    }
+
+    void checkVideo() {
+      expect(background(video).a, 0);
+      expect(tester.getSize(video).width, closeTo(48, .01));
+      expect(selected(video), isFalse);
+    }
+
+    checkVideo();
+    expect(background(music), Colors.white);
+    expect(background(books).a, 0);
+    expect(selected(books), isFalse);
     await tester.tap(find.byIcon(Icons.auto_stories_rounded));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-    final middle = tester.getTopLeft(pill).dx;
-    expect(middle, greaterThan(start));
-    expect(tester.getSize(video).width, closeTo(48, .01));
-    expect(find.text('Listen').hitTestable(), findsNothing);
+    checkVideo();
+    var sawPartialHighlight = false;
+    for (var elapsed = 10; elapsed <= Durations.medium2.inMilliseconds; elapsed += 10) {
+      await tester.pump(const Duration(milliseconds: 10));
+      checkVideo();
+      final alpha = background(books).a;
+      if (alpha > 0 && alpha < 1) sawPartialHighlight = true;
+      if (elapsed == 80) expect(find.text('Listen').hitTestable(), findsNothing);
+    }
+    expect(sawPartialHighlight, isTrue);
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(pill).dx, greaterThan(middle));
+    checkVideo();
+    expect(background(music).a, 0);
+    expect(selected(music), isFalse);
+    expect(background(books), Colors.white);
+    expect(selected(books), isTrue);
     expect(find.text('No content yet'), findsOneWidget);
   });
 
