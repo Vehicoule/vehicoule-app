@@ -58,14 +58,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
     expect(tester.getCenter(find.text('Transport')), transport);
-    await tester.tap(find.byIcon(Icons.explore_rounded));
+    await tester.tap(find.byIcon(Icons.explore_outlined));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.library_books_rounded));
+    await tester.tap(find.byIcon(Icons.library_books_outlined));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
     expect(tester.getCenter(find.text('Transport')), transport);
-    await tester.tap(find.byIcon(Icons.home_rounded));
+    await tester.tap(find.byIcon(Icons.home_outlined));
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
   });
@@ -157,6 +157,41 @@ void main() {
     }
   });
 
+  testWidgets('the banner action stops receiving input before reaching the header', (tester) async {
+    await mount(tester);
+    final scroll = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    final action = find.text('Listen');
+    final header = find.byTooltip('Settings');
+    final distance = tester.getCenter(action).dy - tester.getBottomLeft(header).dy;
+    scroll.jumpTo(distance - 28);
+    await tester.pump();
+    expect(action.hitTestable(), findsNothing);
+    expect(header.hitTestable(), findsOneWidget);
+    scroll.jumpTo(0);
+    await tester.pump();
+    await tester.tap(action);
+    expect(actions, ['id0']);
+  });
+
+  testWidgets('Music to Books slides the indicator without expanding Video', (tester) async {
+    await mount(tester);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    final pill = find.descendant(of: find.byType(BackdropGroup), matching: find.byType(Ink));
+    final start = tester.getTopLeft(pill).dx;
+    await tester.tap(find.byIcon(Icons.auto_stories_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final middle = tester.getTopLeft(pill).dx;
+    expect(middle, greaterThan(start));
+    expect(tester.getSize(video).width, closeTo(48, .01));
+    expect(find.text('Listen').hitTestable(), findsNothing);
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(pill).dx, greaterThan(middle));
+    expect(find.text('No content yet'), findsOneWidget);
+  });
+
   testWidgets('a resize during universe switching keeps all universes reachable', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.smart_display_rounded));
@@ -185,7 +220,7 @@ void main() {
       await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -360));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      await tester.tap(find.byIcon(Icons.explore_rounded));
+      await tester.tap(find.byIcon(Icons.explore_outlined));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.binding.setSurfaceSize(const Size(460, 840));

@@ -26,6 +26,16 @@ class MiniPlayer extends StatelessWidget {
   final VoidCallback? onToggle;
   final VoidCallback? onLike;
 
+  static Widget _trackTransition(Widget child, Animation<double> animation) {
+    return FadeTransition(
+      opacity: animation,
+      child: SlideTransition(
+        position: Tween(begin: const Offset(0, .12), end: Offset.zero).animate(animation),
+        child: child,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final strings = Strings.of(context);
@@ -50,7 +60,9 @@ class MiniPlayer extends StatelessWidget {
                         duration: MediaQuery.disableAnimationsOf(context)
                             ? Duration.zero
                             : Durations.medium2,
-                        switchInCurve: Curves.easeOutCubic,
+                        switchInCurve: const Interval(.24, 1, curve: Curves.easeOutCubic),
+                        switchOutCurve: const Interval(.48, 1, curve: Curves.easeIn),
+                        transitionBuilder: _trackTransition,
                         child: Row(
                           key: ValueKey((artwork, title, artist)),
                           spacing: 10,

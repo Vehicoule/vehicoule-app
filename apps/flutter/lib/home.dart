@@ -21,7 +21,7 @@ class MusicHome extends StatelessWidget {
   });
   final ScrollController scroll;
   final double header, bannerHeight;
-  static double bannerOpacity(double remaining) => ((remaining - 26) / 98).clamp(0.0, 1.0);
+  static double bannerOpacity(double remaining) => ((remaining - 24) / 96).clamp(0.0, 1.0);
 
   bool get featured => tracks.length >= 5;
   final List<Track> tracks;
@@ -60,7 +60,7 @@ class MusicHome extends StatelessWidget {
                   builder: (_, child) {
                     final remaining = bannerHeight - header - scroll.offset;
                     final alpha = bannerOpacity(remaining);
-                    final hidden = alpha < .3;
+                    final hidden = remaining < 80;
                     return ExcludeFocus(
                       excluding: hidden,
                       child: ExcludeSemantics(
@@ -180,21 +180,28 @@ class MusicHome extends StatelessWidget {
           Positioned(
             right: 10,
             bottom: 0,
-            child: DecoratedBox(
-              decoration: ShapeDecoration(
-                shape: const StadiumBorder(),
-                color: theme.scaffoldBackgroundColor,
-              ),
-              child: Padding(
-                padding: const EdgeInsets.all(4),
-                child: FilledButton.icon(
-                  onPressed: play(lead),
-                  icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
-                  label: Text(active ? s.pause : s.listen),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(128, 54),
-                    padding: const EdgeInsets.symmetric(horizontal: 17),
-                    textStyle: text.titleMedium,
+            child: ListenableBuilder(
+              listenable: scroll,
+              builder: (_, child) {
+                final opacity = ((height - header - scroll.offset - 64) / 42).clamp(0.0, 1.0);
+                return Opacity(opacity: opacity, child: child);
+              },
+              child: DecoratedBox(
+                decoration: ShapeDecoration(
+                  shape: const StadiumBorder(),
+                  color: theme.scaffoldBackgroundColor,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: FilledButton.icon(
+                    onPressed: play(lead),
+                    icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
+                    label: Text(active ? s.pause : s.listen),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(128, 54),
+                      padding: const EdgeInsets.symmetric(horizontal: 17),
+                      textStyle: text.titleMedium,
+                    ),
                   ),
                 ),
               ),
@@ -210,58 +217,63 @@ class MusicHome extends StatelessWidget {
     final s = Strings.of(context);
     return _FeedWindow(
       header: header,
-      child: Material(
-        color: theme.colorScheme.surface,
-        child: Column(
-          children: [
-            for (final (index, t) in group.indexed) ...[
-              if (index > 0) Divider(height: 1, indent: 72, color: theme.scaffoldBackgroundColor),
-              ListTile(
-                contentPadding: const EdgeInsets.symmetric(horizontal: 9),
-                selected: t.id == current?.id,
-                minTileHeight: 68,
-                horizontalTitleGap: 13,
-                leading: _FeedWindow(
-                  header: header,
-                  radius: 15,
-                  child: Cover(asset: t.artworkAsset, size: 50),
-                ),
-                title: Text(
-                  t.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleMedium,
-                ),
-                subtitle: Text(
-                  t.artist,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.bodyMedium,
-                ),
-                enabled: play(t) != null,
-                onTap: play(t),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (t.id == current?.id)
-                      Icon(
-                        playing ? Icons.graphic_eq_rounded : Icons.pause_rounded,
-                        size: 18,
-                        semanticLabel: playing ? s.playing : null,
+      child: Column(
+        spacing: 2,
+        children: [
+          for (final t in group)
+            _FeedWindow(
+              header: header,
+              radius: 0,
+              child: Material(
+                color: theme.colorScheme.surface,
+                shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
+                clipBehavior: Clip.antiAlias,
+                child: ListTile(
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 9),
+                  selected: t.id == current?.id,
+                  minTileHeight: 68,
+                  horizontalTitleGap: 13,
+                  leading: _FeedWindow(
+                    header: header,
+                    radius: 15,
+                    child: Cover(asset: t.artworkAsset, size: 50),
+                  ),
+                  title: Text(
+                    t.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.titleMedium,
+                  ),
+                  subtitle: Text(
+                    t.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.bodyMedium,
+                  ),
+                  enabled: play(t) != null,
+                  onTap: play(t),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (t.id == current?.id)
+                        Icon(
+                          playing ? Icons.graphic_eq_rounded : Icons.pause_rounded,
+                          size: 18,
+                          semanticLabel: playing ? s.playing : null,
+                        ),
+                      IconButton(
+                        tooltip: t.liked ? s.removeFavorite : s.addFavorite,
+                        isSelected: t.liked,
+                        onPressed: favorite(t),
+                        selectedIcon: const Icon(Icons.favorite_rounded),
+                        icon: const Icon(Icons.favorite_border_rounded),
                       ),
-                    IconButton(
-                      tooltip: t.liked ? s.removeFavorite : s.addFavorite,
-                      isSelected: t.liked,
-                      onPressed: favorite(t),
-                      selectedIcon: const Icon(Icons.favorite_rounded),
-                      icon: const Icon(Icons.favorite_border_rounded),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
-            ],
-          ],
-        ),
+            ),
+        ],
       ),
     );
   }
@@ -289,26 +301,33 @@ class MusicHome extends StatelessWidget {
               _Photo(track),
               Padding(
                 padding: const EdgeInsets.all(14),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      track.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: text.titleLarge!.copyWith(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                      ),
+                child: Align(
+                  alignment: Alignment.bottomLeft,
+                  child: _FeedWindow(
+                    header: header,
+                    radius: 0,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          track.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: text.titleLarge!.copyWith(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        Text(
+                          track.artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: text.bodyMedium!.copyWith(color: Colors.white),
+                        ),
+                      ],
                     ),
-                    Text(
-                      track.artist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: text.bodyMedium!.copyWith(color: Colors.white),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               if (selected)
@@ -389,7 +408,7 @@ class _Photo extends StatelessWidget {
 }
 
 // Scroll moves the row relative to the viewport without laying it out again.
-// Fade the last sliver of a group and preserve the cover inset during paint.
+// Round group surfaces and fade their contents before the viewport cuts through them.
 class _FeedWindow extends SingleChildRenderObjectWidget {
   const _FeedWindow({required this.header, this.radius = 24, required super.child});
   final double header, radius;
@@ -409,6 +428,10 @@ class _FeedBox extends RenderProxyBox {
   _FeedBox(this.header, this.radius);
   double header, radius;
 
+  // Fading a child pushes an opacity layer. Ancestor clips must contain that layer.
+  @override
+  bool get alwaysNeedsCompositing => true;
+
   Rect get _visible {
     final inset = radius == 0 ? 0 : 24 - radius;
     final viewport = RenderAbstractViewport.of(this);
@@ -421,10 +444,17 @@ class _FeedBox extends RenderProxyBox {
     );
   }
 
+  // Keep the text, artwork and controls of a row together as they reach an edge.
+  double get _cutoff => switch (radius) {
+    0 => size.height * .68,
+    24 => 40,
+    _ => radius,
+  };
+
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     final rect = _visible;
-    return rect.height > radius &&
+    return rect.height > _cutoff &&
         rect.contains(position) &&
         super.hitTest(result, position: position);
   }
@@ -432,15 +462,16 @@ class _FeedBox extends RenderProxyBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     final rect = _visible;
-    if (rect.height <= radius) return;
+    if (rect.height <= _cutoff) return;
     void clip(PaintingContext context, Offset offset) {
+      if (radius == 0) return super.paint(context, offset);
       final shape = RSuperellipse.fromRectAndRadius(rect, Radius.circular(radius));
       context.pushClipRSuperellipse(needsCompositing, offset, rect, shape, super.paint);
     }
 
-    final full = math.min(size.height, math.max(54.0, radius * 2));
+    final full = radius == 0 ? size.height : math.min(size.height, 68.0);
     if (rect.height >= full) return clip(context, offset);
-    final opacity = (rect.height - radius) / (full - radius);
+    final opacity = (rect.height - _cutoff) / (full - _cutoff);
     context.pushOpacity(offset, (opacity * 255).round(), clip);
   }
 }

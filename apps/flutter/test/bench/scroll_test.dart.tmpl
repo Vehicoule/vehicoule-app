@@ -1,0 +1,171 @@
+import 'dart:ui' show FramePhase, FrameTiming;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/main.dart' as app;
+import 'package:vehicoule/mini_player.dart';
+import 'package:vehicoule/shell.dart';
+
+void main() {
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized()
+    ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+
+  testWidgets('Music Home scroll profile with Media3 playing', (tester) async {
+    final frames = <FrameTiming>[];
+    void onTimings(List<FrameTiming> batch) => frames.addAll(batch);
+
+    app.main();
+
+    Future<void> waitFor(bool Function() ready) async {
+      final timeout = Stopwatch()..start();
+      while (!ready()) {
+        if (timeout.elapsed.inSeconds > 15) {
+          fail('Playback or library unavailable');
+        }
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+    }
+
+    final mini = find.byType(MiniPlayer);
+    MiniPlayer player() => tester.widget<MiniPlayer>(mini);
+    CompactShell shell() => tester.widget<CompactShell>(find.byType(CompactShell));
+
+    await waitFor(
+      () =>
+          find.byType(CompactShell).evaluate().isNotEmpty &&
+          shell().tracks.length == 10 &&
+          shell().play(shell().tracks.first) != null,
+    );
+
+    final controller = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    // Start a fresh load even when the previous session was restored near its end.
+    final track = shell().tracks[shell().current?.id == shell().tracks.first.id ? 1 : 0];
+
+    binding.addTimingsCallback(onTimings);
+    try {
+      shell().play(track)!();
+      await waitFor(
+        () =>
+            mini.evaluate().isNotEmpty &&
+            player().title == track.title &&
+            player().playing &&
+            player().progress.value > 0 &&
+            player().onToggle != null,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+
+      final bottom = controller.position.maxScrollExtent;
+      expect(bottom, greaterThan(200));
+
+      final reportedHz = binding.platformDispatcher.views.first.display.refreshRate;
+      final refreshHz = reportedHz > 0 ? reportedHz : 60.0;
+      final phases = <String, Object>{};
+      binding.reportData = <String, Object>{
+        'schema': 1,
+        'refresh_rate_hz': refreshHz,
+        'budget_us': 1000000.0 / refreshHz,
+        'track': {'id': track.id, 'title': track.title},
+        'columns': ['vsync_start_us', 'build_us', 'raster_us', 'total_span_us'],
+        'phases': phases,
+      };
+
+      for (final (phase, legs) in const [
+        ('first', 2),
+        ('warm1', 6),
+        ('warm2', 6),
+        ('fling', 4),
+        ('paused', 4),
+      ]) {
+        final paused = phase == 'paused';
+        final fling = phase == 'fling';
+        if (paused) {
+          player().onToggle!();
+          await waitFor(() => !player().playing);
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        final initial = player().progress.value;
+        frames.clear();
+        final windows = <(int, int)>[];
+
+        for (var i = 0; i < legs; i++) {
+          final target = i.isEven ? bottom : 0.0;
+          final start = binding.currentSystemFrameTimeStamp.inMicroseconds;
+          if (fling) {
+            await tester.fling(
+              find.byType(SingleChildScrollView),
+              Offset(0, i.isEven ? -180 : 180),
+              4200,
+            );
+            await waitFor(() => !controller.position.isScrollingNotifier.value);
+          } else {
+            await controller.animateTo(
+              target,
+              duration: const Duration(milliseconds: 900),
+              curve: Curves.linear,
+            );
+          }
+          windows.add((start, binding.currentSystemFrameTimeStamp.inMicroseconds));
+          expect(controller.offset, closeTo(target, 1));
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+        }
+
+        await Future<void>.delayed(const Duration(milliseconds: 1100));
+        final endProgress = player().progress.value;
+        expect(player().title, track.title);
+        expect(player().playing, !paused);
+        if (paused) {
+          expect(endProgress, closeTo(initial, .001));
+        } else {
+          expect(endProgress, greaterThan(initial));
+        }
+        expect(frames.length, greaterThan(fling ? 12 : 50));
+
+        final samples = frames
+            .where((f) {
+              final t = f.timestampInMicroseconds(FramePhase.vsyncStart);
+              return windows.any((w) => t > w.$1 + 16000 && t < w.$2 - 16000);
+            })
+            .map(
+              (f) => [
+                f.timestampInMicroseconds(FramePhase.vsyncStart),
+                f.buildDuration.inMicroseconds,
+                f.rasterDuration.inMicroseconds,
+                f.totalSpan.inMicroseconds,
+              ],
+            )
+            .toList();
+
+        for (final (start, end) in windows) {
+          if (!fling) expect(end - start, inInclusiveRange(850000, 1100000));
+          expect(
+            samples.where((v) => v.first >= start && v.first <= end).length,
+            greaterThan(fling ? 3 : 20),
+          );
+        }
+
+        phases[phase] = {
+          'legs': legs,
+          'playing': player().playing,
+          'progress_start': initial,
+          'progress_end': endProgress,
+          'frames': samples,
+        };
+        // ignore: avoid_print
+        print(
+          'SCROLL $phase frames=${samples.length} '
+          'progress=${initial.toStringAsFixed(4)}->${endProgress.toStringAsFixed(4)} '
+          'hz=${refreshHz.toStringAsFixed(1)}',
+        );
+      }
+    } finally {
+      binding.removeTimingsCallback(onTimings);
+      if (mini.evaluate().isNotEmpty && player().playing) {
+        player().onToggle?.call();
+        await waitFor(() => !player().playing);
+      }
+    }
+  });
+}
