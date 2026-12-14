@@ -19,3 +19,9 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  fonts:
+    - family: Google Sans Flex
+      fonts:
+        - asset: fonts/GoogleSansFlex.ttf
+  assets:
+    - fonts/OFL.txt

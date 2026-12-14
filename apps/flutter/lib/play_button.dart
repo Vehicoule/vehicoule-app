@@ -53,59 +53,60 @@ class _PlayButtonState extends State<PlayButton> {
     final strings = Strings.of(context);
     final reduced = MediaQuery.disableAnimationsOf(context);
     // Material expressive medium radii. One tween drives the ink shape and its parallel track.
-    final radius = _pressed
-        ? 12.0
-        : widget.playing
-        ? 16.0
-        : 28.0;
-    return TweenAnimationBuilder<double>(
-      tween: Tween(end: radius),
+    final radius = widget.playing ? 16.0 : 28.0;
+    return AnimatedScale(
+      scale: reduced || !_pressed ? 1 : .93,
       duration: reduced
           ? Duration.zero
           : _pressed
           ? Durations.short2
           : Durations.medium2,
-      curve: _pressed ? Easing.standard : Easing.emphasizedDecelerate,
+      curve: _pressed ? Curves.easeOut : Curves.easeOutBack,
       child: TweenAnimationBuilder<double>(
-        tween: Tween(end: widget.playing ? 1 : 0),
+        tween: Tween(end: radius),
         duration: reduced ? Duration.zero : Durations.medium2,
-        curve: Easing.standard,
-        builder: (_, value, _) => AnimatedIcon(
-          icon: AnimatedIcons.play_pause,
-          progress: AlwaysStoppedAnimation(value),
-          size: 30,
+        curve: Curves.easeInOutCubicEmphasized,
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(end: widget.playing ? 1 : 0),
+          duration: reduced ? Duration.zero : Durations.medium2,
+          curve: Easing.standard,
+          builder: (_, value, _) => AnimatedIcon(
+            icon: AnimatedIcons.play_pause,
+            progress: AlwaysStoppedAnimation(value),
+            size: 30,
+          ),
         ),
-      ),
-      builder: (context, radius, icon) => SizedBox.square(
-        dimension: 68,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Positioned.fill(
-              child: ValueListenableBuilder<double>(
-                valueListenable: widget.progress,
-                builder: (_, value, _) => Semantics(
-                  label: strings.progress,
-                  value: '${(value * 100).round()}%',
-                  child: CustomPaint(
-                    painter: _Track(radius, value, colors.primary, colors.outline),
+        builder: (context, radius, icon) => SizedBox.square(
+          dimension: 68,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Positioned.fill(
+                child: ValueListenableBuilder<double>(
+                  valueListenable: widget.progress,
+                  builder: (_, value, _) => Semantics(
+                    label: strings.progress,
+                    value: '${(value * 100).round()}%',
+                    child: CustomPaint(
+                      painter: _Track(radius, value, colors.primary, colors.outline),
+                    ),
                   ),
                 ),
               ),
-            ),
-            IconButton.filled(
-              statesController: _states,
-              tooltip: widget.playing ? strings.pause : strings.play,
-              onPressed: widget.onPressed,
-              style: IconButton.styleFrom(
-                fixedSize: const Size.square(56),
-                padding: EdgeInsets.zero,
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),
-                animationDuration: Duration.zero,
+              IconButton.filled(
+                statesController: _states,
+                tooltip: widget.playing ? strings.pause : strings.play,
+                onPressed: widget.onPressed,
+                style: IconButton.styleFrom(
+                  fixedSize: const Size.square(56),
+                  padding: EdgeInsets.zero,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),
+                  animationDuration: Duration.zero,
+                ),
+                icon: icon!,
               ),
-              icon: icon!,
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

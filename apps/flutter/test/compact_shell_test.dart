@@ -45,7 +45,7 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('banner scrolls away, transport stays fixed and each tab opens at its heading', (
+  testWidgets('banner scrolls away, transport stays fixed and Home retains its position', (
     tester,
   ) async {
     await mount(tester);
@@ -54,35 +54,59 @@ void main() {
     await tester.tap(find.text('Track 1'));
     await tester.tap(find.bySemanticsLabel('Track 3, Artist 3'));
     expect(actions, ['id0', 'id1', 'id3']);
-    await tester.drag(find.byType(ListView), const Offset(0, -450));
+    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -450));
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
     expect(tester.getCenter(find.text('Transport')), transport);
     await tester.tap(find.byIcon(Icons.apps_rounded));
     await tester.pumpAndSettle();
-    expect(find.text('All').hitTestable(), findsOneWidget);
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Artist 1'));
+    expect(find.text('No content yet'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.library_books_rounded));
     await tester.pumpAndSettle();
-    expect(find.text('Track 0'), findsNothing);
-    await tester.tap(find.byIcon(Icons.library_music_rounded));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Favorites'));
-    await tester.pumpAndSettle();
-    expect(find.byType(ListTile), findsOneWidget);
-    expect(find.text('Track 2'), findsOneWidget);
+    expect(find.text('No content yet'), findsOneWidget);
     expect(tester.getCenter(find.text('Transport')), transport);
-  });
-
-  testWidgets('favorites filter stays in Library with a small catalog', (tester) async {
-    await mount(tester, count: 3);
-    await tester.tap(find.byIcon(Icons.library_music_rounded));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Favorites'));
-    await tester.pumpAndSettle();
-    expect(find.byType(ListTile), findsOneWidget);
     await tester.tap(find.byIcon(Icons.home_rounded));
     await tester.pumpAndSettle();
+    expect(find.text('Listen').hitTestable(), findsNothing);
+  });
+
+  testWidgets('the banner moves as one surface and the feed survives universe and search changes', (
+    tester,
+  ) async {
+    await mount(tester);
+    final title = find.text('Track 0');
+    final button = find.text('Listen');
+    final gap = tester.getCenter(button).dy - tester.getCenter(title).dy;
+    final gesture = await tester.startGesture(const Offset(160, 400));
+    await gesture.moveBy(const Offset(0, -62));
+    await tester.pump();
+    expect(tester.getCenter(button).dy - tester.getCenter(title).dy, closeTo(gap, .01));
+    await gesture.moveBy(const Offset(0, -272));
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    final position = tester.getTopLeft(find.text('For you'));
+    await tester.tap(find.byIcon(Icons.smart_display_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('For you'), findsNothing);
+    await tester.tap(find.byIcon(Icons.music_note_rounded));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('For you')), position);
+    await tester.tap(find.byIcon(Icons.search_rounded));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'absent');
+    await tester.pumpAndSettle();
+    expect(find.text('No results'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('For you')), position);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('small catalogs keep every track accessible', (tester) async {
+    await mount(tester, count: 3);
     expect(find.byType(ListTile), findsNWidgets(3));
+    await tester.tap(find.text('Track 2'));
+    expect(actions, ['id2']);
   });
 
   testWidgets('a disconnected selected cover exposes its state without an action', (tester) async {
@@ -110,9 +134,7 @@ void main() {
 
   testWidgets('universe and appearance menus preserve the transport', (tester) async {
     await mount(tester);
-    await tester.tap(find.text('Music'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Books'));
+    await tester.tap(find.byIcon(Icons.auto_stories_rounded));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
     expect(find.text('Track 1'), findsNothing);
@@ -125,11 +147,44 @@ void main() {
     expect(actions, isEmpty);
   });
 
+  testWidgets('a resize during universe switching keeps all five header actions reachable', (
+    tester,
+  ) async {
+    await mount(tester);
+    await tester.tap(find.byIcon(Icons.smart_display_rounded));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    for (final icon in [
+      Icons.music_note_rounded,
+      Icons.smart_display_rounded,
+      Icons.auto_stories_rounded,
+      Icons.search_rounded,
+      Icons.settings_outlined,
+    ]) {
+      expect(find.byIcon(icon).hitTestable(), findsOneWidget);
+    }
+    await tester.binding.setSurfaceSize(const Size(412, 800));
+    await tester.pumpAndSettle();
+    expect(find.text('Video'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
   for (final dark in [false, true]) {
     testWidgets('compact shell at 200% text and 320 dp, dark=$dark', (tester) async {
       await mount(tester, scale: 2, dark: dark);
       expect(tester.takeException(), isNull);
-      await tester.drag(find.byType(ListView), const Offset(0, -360));
+      await tester.tap(find.byIcon(Icons.search_rounded));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getBottomLeft(find.byType(SearchBar)).dy,
+        lessThanOrEqualTo(tester.getTopLeft(find.byType(ListTile).first).dy),
+      );
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -360));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.tap(find.byIcon(Icons.apps_rounded));

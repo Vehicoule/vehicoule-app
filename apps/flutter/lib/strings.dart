@@ -20,8 +20,6 @@ final class Strings {
   String get repeat => _fr ? 'En boucle' : 'On repeat';
   String get forYou => _fr ? 'Pour toi' : 'For you';
   String get more => _fr ? 'Hors des radars' : 'Off the radar';
-  String get favorites => _fr ? 'Favoris' : 'Favorites';
-  String get all => _fr ? 'Tout' : 'All';
   String get noResults => _fr ? 'Aucun résultat' : 'No results';
   String get noContent => _fr ? 'Aucun contenu pour le moment' : 'No content yet';
   String get play => _fr ? 'Lire' : 'Play';

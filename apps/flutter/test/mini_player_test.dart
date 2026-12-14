@@ -124,7 +124,7 @@ void main() {
     expect(tester.widget<Semantics>(semantics).properties.value, '75%');
   });
 
-  testWidgets('press and cancellation morph without admitting a command', (tester) async {
+  testWidgets('press and cancellation scale without admitting a command', (tester) async {
     var taps = 0;
     await pumpPlayer(tester, progress: progress, onToggle: () => taps++);
     double radius(String label) {
@@ -137,7 +137,7 @@ void main() {
     final press = await tester.startGesture(tester.getCenter(button('Play')));
     await tester.pump(const Duration(milliseconds: 150));
     await tester.pump(const Duration(milliseconds: 120));
-    expect(radius('Play'), 12);
+    expect(tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale, .93);
     await press.cancel();
     await tester.pumpAndSettle();
     expect(radius('Play'), 28);

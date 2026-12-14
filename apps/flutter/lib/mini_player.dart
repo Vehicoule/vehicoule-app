@@ -32,26 +32,33 @@ class MiniPlayer extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      padding: const EdgeInsets.fromLTRB(14, 9, 14, 0),
       child: Row(
-        spacing: 12,
+        spacing: 10,
         children: [
           Expanded(
             child: Material(
               color: colors.surfaceContainer,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(16),
-                side: BorderSide(color: colors.outlineVariant),
-              ),
+              shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(24)),
               child: Padding(
-                padding: const EdgeInsets.all(8),
+                padding: const EdgeInsets.fromLTRB(6, 6, 9, 6),
                 child: Row(
-                  spacing: 8,
+                  spacing: 10,
                   children: [
-                    Cover(asset: artwork, size: 52),
+                    AnimatedSwitcher(
+                      duration: MediaQuery.disableAnimationsOf(context)
+                          ? Duration.zero
+                          : Durations.medium2,
+                      child: ClipRSuperellipse(
+                        key: ValueKey(artwork),
+                        borderRadius: BorderRadius.circular(18),
+                        child: Cover(asset: artwork, size: 56),
+                      ),
+                    ),
                     Expanded(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
+                        spacing: 2,
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
@@ -94,21 +101,18 @@ class Cover extends StatelessWidget {
   final double size;
 
   @override
-  Widget build(BuildContext context) => ClipRRect(
-    borderRadius: BorderRadius.circular(9),
-    child: SizedBox.square(
-      dimension: size,
-      child: asset == null
-          ? ColoredBox(
-              color: Theme.of(context).colorScheme.surfaceContainerHigh,
-              child: const Icon(Icons.music_note_rounded),
-            )
-          : Image.asset(
-              asset!,
-              fit: BoxFit.cover,
-              excludeFromSemantics: true,
-              cacheWidth: (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
-            ),
-    ),
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: size,
+    child: asset == null
+        ? ColoredBox(
+            color: Theme.of(context).colorScheme.surfaceContainerHigh,
+            child: const Icon(Icons.music_note_rounded),
+          )
+        : Image.asset(
+            asset!,
+            fit: BoxFit.cover,
+            excludeFromSemantics: true,
+            cacheWidth: (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
+          ),
   );
 }

@@ -12,6 +12,11 @@ import 'theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks([
+      'Google Sans Flex',
+    ], await rootBundle.loadString('fonts/OFL.txt'));
+  });
   final android = defaultTargetPlatform == TargetPlatform.android;
   if (android) SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   runApp(

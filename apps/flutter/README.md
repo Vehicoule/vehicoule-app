@@ -12,7 +12,7 @@ flutter build apk --debug --target-platform android-arm64
 adb install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-On ARM64 Android, tap Listen or a cover to start playback. The debug build registers ten local synthesized tracks once, without replacing an existing selection. The recordings and artwork come from the Flutter handoff and HomeStudy. Release and profile builds exclude the fixtures. The compact shell supports artist browsing, local filtering, favorites and a temporary theme override. Video and Books are empty. Back from Home releases the view while the service can keep playing. The application ID is `org.vehicoule.flutter`, separate from Compose.
+On ARM64 Android, tap Listen or a cover to start playback. The debug build registers ten local synthesized tracks once, without replacing an existing selection. The recordings and artwork come from the Flutter handoff and HomeStudy. Release and profile builds exclude the fixtures. Music Home supports local search, favorites and a temporary theme override. Explore, Library, Video and Books are empty until designed. [Google Sans Flex](https://github.com/google/fonts/tree/main/ofl/googlesansflex) is bundled under the [SIL Open Font License](fonts/OFL.txt). Back from Home releases the view while the service can keep playing. The application ID is `org.vehicoule.flutter`, separate from Compose.
 
 After changing the playback schema, regenerate both bindings in the Flutter shell.
 

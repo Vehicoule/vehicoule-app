@@ -1,0 +1,450 @@
+import 'dart:math' as math;
+
+import 'package:flutter/rendering.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'mini_player.dart';
+import 'playback.g.dart';
+import 'strings.dart';
+
+class MusicHome extends StatelessWidget {
+  const MusicHome({
+    super.key,
+    required this.scroll,
+    required this.header,
+    required this.bannerHeight,
+    required this.searching,
+    required this.tracks,
+    required this.current,
+    required this.playing,
+    required this.play,
+    required this.favorite,
+  });
+  final ScrollController scroll;
+  final double header, bannerHeight;
+  static double bannerOpacity(double remaining) => ((remaining - 26) / 98).clamp(0.0, 1.0);
+
+  final bool searching;
+  bool get featured => !searching && tracks.length >= 5;
+  final List<Track> tracks;
+  final Track? current;
+  final bool playing;
+  final VoidCallback? Function(Track) play;
+  final VoidCallback? Function(Track) favorite;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Strings.of(context);
+    final text = Theme.of(context).textTheme;
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+
+    Widget heading(String name) => _FeedWindow(
+      header: header,
+      radius: 0,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(6, 0, 6, 11),
+        child: Text(name, style: text.headlineSmall),
+      ),
+    );
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final compact = bounds.maxWidth < 360 || scale > 1.3;
+        final height = math.max(180.0, 160 * scale);
+        return SingleChildScrollView(
+          controller: scroll,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (featured)
+                ListenableBuilder(
+                  listenable: scroll,
+                  child: _banner(context, bannerHeight),
+                  builder: (_, child) {
+                    final remaining = bannerHeight - header - scroll.offset;
+                    final alpha = bannerOpacity(remaining);
+                    final hidden = alpha < .3;
+                    return ExcludeFocus(
+                      excluding: hidden,
+                      child: ExcludeSemantics(
+                        excluding: hidden,
+                        child: IgnorePointer(
+                          ignoring: hidden,
+                          child: Opacity(opacity: alpha, child: child),
+                        ),
+                      ),
+                    );
+                  },
+                )
+              else
+                SizedBox(height: header),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (featured) ...[
+                      heading(s.repeat),
+                      _rows(context, tracks.sublist(1, 3)),
+                      const SizedBox(height: 21),
+                      heading(s.forYou),
+                      if (compact) ...[
+                        _card(context, tracks[3], height),
+                        const SizedBox(height: 12),
+                        _card(context, tracks[4], height),
+                      ] else
+                        Row(
+                          spacing: 10,
+                          children: [
+                            Expanded(flex: 6, child: _card(context, tracks[3], height)),
+                            Expanded(flex: 4, child: _card(context, tracks[4], height)),
+                          ],
+                        ),
+                      if (tracks.length > 5) ...[
+                        const SizedBox(height: 22),
+                        _card(context, tracks[5], height + 30),
+                      ],
+                      if (tracks.length > 6) ...[
+                        const SizedBox(height: 21),
+                        heading(s.more),
+                        _rows(context, tracks.sublist(6)),
+                      ],
+                    ] else if (tracks.isNotEmpty)
+                      _rows(context, tracks)
+                    else if (searching)
+                      heading(s.noResults),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _banner(BuildContext context, double height) {
+    final lead = tracks.first;
+    final active = current?.id == lead.id && playing;
+    final theme = Theme.of(context);
+    final text = theme.textTheme;
+    final s = Strings.of(context);
+    return SizedBox(
+      height: height,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            bottom: 28,
+            child: ClipRSuperellipse(
+              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(32)),
+              child: _Photo(lead, banner: true),
+            ),
+          ),
+          Positioned(
+            top: header,
+            left: 22,
+            right: 20,
+            bottom: 56 + math.max(0, MediaQuery.textScalerOf(context).scale(16) - 16),
+            child: ListenableBuilder(
+              listenable: scroll,
+              builder: (_, child) =>
+                  Opacity(opacity: (1 - scroll.offset / 76).clamp(0, 1), child: child),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  Text(
+                    s.discovery.toUpperCase(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.labelSmall!.copyWith(color: Colors.white),
+                  ),
+                  const SizedBox(height: 3),
+                  Flexible(
+                    child: Text(
+                      lead.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: text.displayMedium!.copyWith(color: Colors.white),
+                    ),
+                  ),
+                  Text(
+                    lead.artist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: text.titleMedium!.copyWith(
+                      color: Colors.white,
+                      fontSize: 17,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          Positioned(
+            right: 10,
+            bottom: 0,
+            child: DecoratedBox(
+              decoration: ShapeDecoration(
+                shape: const StadiumBorder(),
+                color: theme.scaffoldBackgroundColor,
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(4),
+                child: FilledButton.icon(
+                  onPressed: play(lead),
+                  icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
+                  label: Text(active ? s.pause : s.listen),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(128, 54),
+                    padding: const EdgeInsets.symmetric(horizontal: 17),
+                    textStyle: text.titleMedium,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _rows(BuildContext context, List<Track> group) {
+    final theme = Theme.of(context);
+    final s = Strings.of(context);
+    return _FeedWindow(
+      header: header,
+      child: Material(
+        color: theme.colorScheme.surface,
+        child: Column(
+          children: [
+            for (final (index, t) in group.indexed) ...[
+              if (index > 0) Divider(height: 1, indent: 72, color: theme.scaffoldBackgroundColor),
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(horizontal: 9),
+                selected: t.id == current?.id,
+                minTileHeight: 68,
+                horizontalTitleGap: 13,
+                leading: _FeedWindow(
+                  header: header,
+                  radius: 15,
+                  child: Cover(asset: t.artworkAsset, size: 50),
+                ),
+                title: Text(
+                  t.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium,
+                ),
+                subtitle: Text(
+                  t.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.bodyMedium,
+                ),
+                enabled: play(t) != null,
+                onTap: play(t),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (t.id == current?.id)
+                      Icon(
+                        playing ? Icons.graphic_eq_rounded : Icons.pause_rounded,
+                        size: 18,
+                        semanticLabel: playing ? s.playing : null,
+                      ),
+                    IconButton(
+                      tooltip: t.liked ? s.removeFavorite : s.addFavorite,
+                      isSelected: t.liked,
+                      onPressed: favorite(t),
+                      selectedIcon: const Icon(Icons.favorite_rounded),
+                      icon: const Icon(Icons.favorite_border_rounded),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _card(BuildContext context, Track track, double height) {
+    final text = Theme.of(context).textTheme;
+    final action = play(track);
+    final selected = track.id == current?.id;
+    final s = Strings.of(context);
+    return Semantics(
+      button: true,
+      enabled: action != null,
+      selected: selected,
+      onTapHint: selected && playing ? s.pause : s.play,
+      label: '${track.title}, ${track.artist}',
+      onTap: action,
+      excludeSemantics: true,
+      child: SizedBox(
+        height: height,
+        child: _FeedWindow(
+          header: header,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              _Photo(track),
+              Padding(
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      track.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: text.titleLarge!.copyWith(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    Text(
+                      track.artist,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: text.bodyMedium!.copyWith(color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              if (selected)
+                Positioned(
+                  right: 12,
+                  top: 12,
+                  child: CircleAvatar(
+                    radius: 16,
+                    backgroundColor: Theme.of(context).colorScheme.primary,
+                    foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                    child: Icon(playing ? Icons.graphic_eq_rounded : Icons.pause_rounded, size: 18),
+                  ),
+                ),
+              if (action == null) const ColoredBox(color: Colors.black38),
+              Material(
+                type: MaterialType.transparency,
+                child: InkWell(onTap: action),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Photo extends StatelessWidget {
+  const _Photo(this.track, {this.banner = false});
+  final Track track;
+  final bool banner;
+
+  @override
+  Widget build(BuildContext context) {
+    final asset = track.artworkAsset;
+    return LayoutBuilder(
+      builder: (context, size) => Stack(
+        fit: StackFit.expand,
+        children: [
+          if (asset == null)
+            const ColoredBox(color: Colors.black87)
+          else
+            Image.asset(
+              asset,
+              fit: BoxFit.cover,
+              excludeFromSemantics: true,
+              cacheWidth: math.max(
+                1,
+                (size.maxWidth * MediaQuery.devicePixelRatioOf(context)).ceil(),
+              ),
+            ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                stops: banner ? const [0, .43, 1] : null,
+                colors: banner
+                    ? const [Color(0x9e000000), Colors.transparent, Color(0xb0000000)]
+                    : const [Colors.transparent, Color(0x22000000), Colors.black87],
+              ),
+            ),
+          ),
+          if (banner)
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.bottomLeft,
+                  end: Alignment.topRight,
+                  colors: [Color(0xc0000000), Colors.transparent],
+                  stops: [.05, .64],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+// Scroll moves the row relative to the viewport without laying it out again.
+// Fade the last sliver of a group and preserve the cover inset during paint.
+class _FeedWindow extends SingleChildRenderObjectWidget {
+  const _FeedWindow({required this.header, this.radius = 24, required super.child});
+  final double header, radius;
+  @override
+  RenderObject createRenderObject(BuildContext context) => _FeedBox(header, radius);
+  @override
+  void updateRenderObject(BuildContext context, covariant _FeedBox box) {
+    if (box.header != header || box.radius != radius) {
+      box.header = header;
+      box.radius = radius;
+      box.markNeedsPaint();
+    }
+  }
+}
+
+class _FeedBox extends RenderProxyBox {
+  _FeedBox(this.header, this.radius);
+  double header, radius;
+
+  Rect get _visible {
+    final inset = radius == 0 ? 0 : 24 - radius;
+    final viewport = RenderAbstractViewport.of(this);
+    final y = localToGlobal(Offset.zero, ancestor: viewport).dy;
+    return Rect.fromLTRB(
+      0,
+      math.max(0, header + inset - y),
+      size.width,
+      math.min(size.height, viewport.paintBounds.height - inset - y),
+    );
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    final rect = _visible;
+    return rect.height > radius &&
+        rect.contains(position) &&
+        super.hitTest(result, position: position);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final rect = _visible;
+    if (rect.height <= radius) return;
+    void clip(PaintingContext context, Offset offset) {
+      final shape = RSuperellipse.fromRectAndRadius(rect, Radius.circular(radius));
+      context.pushClipRSuperellipse(needsCompositing, offset, rect, shape, super.paint);
+    }
+
+    final full = math.min(size.height, math.max(54.0, radius * 2));
+    if (rect.height >= full) return clip(context, offset);
+    final opacity = (rect.height - radius) / (full - radius);
+    context.pushOpacity(offset, (opacity * 255).round(), clip);
+  }
+}
