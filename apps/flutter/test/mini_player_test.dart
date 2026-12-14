@@ -11,6 +11,7 @@ Future<void> pumpPlayer(
   Locale locale = const Locale('en'),
   Brightness brightness = Brightness.light,
   bool playing = false,
+  bool settle = true,
   bool liked = false,
   VoidCallback? onToggle,
   VoidCallback? onLike,
@@ -42,7 +43,7 @@ Future<void> pumpPlayer(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
 Finder button(String tooltip) => find.byWidgetPredicate(
@@ -124,6 +125,70 @@ void main() {
     expect(tester.widget<Semantics>(semantics).properties.value, '75%');
   });
 
+  testWidgets('the painted ring advances between samples and stops at the last report', (
+    tester,
+  ) async {
+    await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
+    double paintedLength() {
+      final canvas = TestRecordingCanvas();
+      final ring = find.descendant(
+        of: find.bySemanticsLabel('Playback progress'),
+        matching: find.byType(CustomPaint),
+      );
+      tester.widget<CustomPaint>(ring).painter!.paint(canvas, const Size.square(68));
+      final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
+      return path.computeMetrics().first.length;
+    }
+
+    var previous = paintedLength();
+    progress.value = .26;
+    await tester.pump();
+    expect(paintedLength(), closeTo(previous, .001));
+    for (var i = 0; i < 5; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      final current = paintedLength();
+      expect(current, greaterThan(previous));
+      previous = current;
+    }
+    for (final sample in [.27, .28]) {
+      progress.value = sample;
+      for (var frame = 0; frame < 15; frame++) {
+        await tester.pump(const Duration(microseconds: 16667));
+        final current = paintedLength();
+        expect(current, greaterThan(previous));
+        previous = current;
+      }
+    }
+    await tester.pump(const Duration(seconds: 1));
+    expect(paintedLength(), previous);
+    progress.value = .29;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    progress.value = .05;
+    await tester.pump();
+    expect(paintedLength(), lessThan(previous / 2));
+    expect(tester.binding.transientCallbackCount, 0);
+    progress.value = .8;
+    await tester.pump();
+    expect(paintedLength(), greaterThan(previous * 2));
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
+  testWidgets('pause and reduced motion leave no ticker between position reports', (tester) async {
+    await pumpPlayer(tester, progress: progress, onToggle: () {});
+    progress.value = .26;
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
+    progress.value = .27;
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
   testWidgets('press and cancellation scale without admitting a command', (tester) async {
     var taps = 0;
     await pumpPlayer(tester, progress: progress, onToggle: () => taps++);
@@ -147,6 +212,26 @@ void main() {
   });
 
   for (final brightness in Brightness.values) {
+    testWidgets('the morph keeps contrasting ink on every frame ($brightness)', (tester) async {
+      await pumpPlayer(tester, progress: progress, brightness: brightness, onToggle: () {});
+      final theme = playerTheme(brightness);
+      await pumpPlayer(
+        tester,
+        progress: progress,
+        brightness: brightness,
+        playing: true,
+        onToggle: () {},
+        settle: false,
+      );
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 20));
+        final icon = find.byType(AnimatedIcon);
+        final ink =
+            tester.widget<AnimatedIcon>(icon).color ?? IconTheme.of(tester.element(icon)).color;
+        expect(ink?.toARGB32(), theme.colorScheme.onPrimary.toARGB32());
+      }
+    });
+
     testWidgets('long metadata leaves controls usable at 320 dp and 200% ($brightness)', (
       tester,
     ) async {

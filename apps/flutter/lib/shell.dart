@@ -214,13 +214,12 @@ class _CompactShellState extends State<CompactShell> {
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              group(
-                _Universes(
-                  names: s.universes,
-                  label: label,
-                  selected: _world,
-                  onSelected: (index) => setState(() => _world = index),
-                ),
+              _Universes(
+                group: group,
+                names: s.universes,
+                label: label,
+                selected: _world,
+                onSelected: (index) => setState(() => _world = index),
               ),
               group(
                 Row(
@@ -251,11 +250,13 @@ class _CompactShellState extends State<CompactShell> {
 
 class _Universes extends StatefulWidget {
   const _Universes({
+    required this.group,
     required this.names,
     required this.label,
     required this.selected,
     required this.onSelected,
   });
+  final Widget Function(Widget) group;
   final List<String> names;
   final bool label;
   final int selected;
@@ -266,6 +267,7 @@ class _Universes extends StatefulWidget {
 }
 
 class _UniversesState extends State<_Universes> {
+  int? _pointer;
   double? _drag;
   bool _sliding = false;
 
@@ -278,110 +280,147 @@ class _UniversesState extends State<_Universes> {
 
   @override
   Widget build(BuildContext context) {
+    final held = _pointer != null;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final position = (_drag ?? widget.selected.toDouble()).clamp(0.0, 2.0);
+    // Animate the outer labels' shares. A direct Music–Books switch skips Video's label.
+    return Listener(
+      onPointerDown: (event) {
+        if (_pointer == null) setState(() => _pointer = event.pointer);
+      },
+      onPointerUp: (event) {
+        if (event.pointer == _pointer) setState(() => _pointer = null);
+      },
+      // A pointer cancel after the drag wins the arena also reports dragEnd.
+      onPointerCancel: (event) {
+        if (event.pointer != _pointer) return;
+        setState(() => _pointer = null);
+        _finish(cancel: true);
+      },
+      child: TweenAnimationBuilder<double>(
+        tween: Tween(end: held && !reduced ? 1.0 : 0.0),
+        duration: reduced
+            ? Duration.zero
+            : held
+            ? Durations.short4
+            : Durations.medium3,
+        curve: held ? Curves.easeOutCubic : Curves.easeOutBack,
+        builder: (_, lift, _) => Transform.scale(
+          scale: 1 + .035 * lift,
+          transformHitTests: false,
+          child: widget.group(
+            TweenAnimationBuilder<Offset>(
+              tween: Tween(end: Offset(math.max(0, 1 - position), math.max(0, position - 1))),
+              duration: _drag != null || reduced ? Duration.zero : Durations.medium2,
+              curve: Easing.standard,
+              builder: (_, shares, _) => _buttons(shares, lift),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buttons(Offset shares, double lift) {
     final label = widget.label;
     final names = widget.names;
-    final position = (_drag ?? widget.selected.toDouble()).clamp(0.0, 2.0);
     const icons = [
       Icons.music_note_rounded,
       Icons.smart_display_rounded,
       Icons.auto_stories_rounded,
     ];
     final extra = label ? 64.0 : 0.0;
-    // Animate the outer labels' shares. A direct Music–Books switch skips Video's label.
-    return TweenAnimationBuilder<Offset>(
-      tween: Tween(end: Offset(math.max(0, 1 - position), math.max(0, position - 1))),
-      duration: _drag != null || MediaQuery.disableAnimationsOf(context)
-          ? Duration.zero
-          : Durations.medium2,
-      curve: Easing.standard,
-      builder: (context, shares, _) {
-        final progress = 1 - shares.dx + shares.dy;
-        final nearest = progress.round();
-        final delta = _sliding ? progress - nearest : 0.0;
-        Widget button(int i, double share) {
-          // Carry the entire selected button under the finger. Adjacent icons
-          // make room before its edge reaches them.
-          final carried = _sliding && nearest == i;
-          if (_sliding) share = carried ? 1 : 0;
-          // Skip mid-grey fills where the icon loses contrast over artwork.
-          final fill = share < .5 ? 0.0 : .55 + .45 * const Interval(.5, .82).transform(share);
-          final overlap = (i - nearest).abs() == 1 ? (i - nearest) * delta : 0.0;
-          return Transform.translate(
-            offset: Offset(carried ? 48 * delta : 0, 0),
-            child: Semantics(
-              selected: widget.selected == i,
-              child: TextButton(
-                style: TextButton.styleFrom(
-                  foregroundColor: fill > 0 ? Colors.black : Colors.white,
-                  backgroundColor: Colors.white.withValues(alpha: fill),
-                  padding: EdgeInsets.zero,
-                  fixedSize: Size(48 + extra * share, 48),
-                  animationDuration: Duration.zero,
-                  minimumSize: const Size.square(48),
-                ),
-                onPressed: () {
-                  if (_drag != null) return;
-                  _sliding = false;
-                  widget.onSelected(i);
-                },
-                child: Opacity(
-                  opacity: carried
-                      ? 1 - .75 * delta.abs()
-                      : 1 - const Interval(.12, .32).transform(overlap.clamp(0, 1)),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Icon(icons[i], size: 22, semanticLabel: names[i]),
-                      if (label)
-                        ExcludeSemantics(
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(maxWidth: extra * share * share),
-                            child: Opacity(
-                              opacity: const Interval(.66, 1).transform(share),
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Padding(
-                                  padding: const EdgeInsets.only(left: 4),
-                                  child: Text(names[i], maxLines: 1),
-                                ),
+    final progress = 1 - shares.dx + shares.dy;
+    final nearest = progress.round();
+    final delta = _sliding ? progress - nearest : 0.0;
+    Widget button(int i, double share) {
+      // Carry the entire selected button under the finger. Adjacent icons
+      // make room before its edge reaches them.
+      final carried = _sliding && nearest == i;
+      if (_sliding) share = carried ? 1 : 0;
+      // Skip mid-grey fills where the icon loses contrast over artwork.
+      final fill = share < .5 ? 0.0 : .55 + .45 * const Interval(.5, .82).transform(share);
+      final overlap = (i - nearest).abs() == 1 ? (i - nearest) * delta : 0.0;
+      return Transform.translate(
+        offset: Offset(carried ? 48 * delta : 0, 0),
+        child: Transform.scale(
+          scaleX: 1 + .035 * lift * share,
+          scaleY: 1 + .075 * lift * share,
+          child: Semantics(
+            selected: widget.selected == i,
+            child: TextButton(
+              style:
+                  TextButton.styleFrom(
+                    foregroundColor: fill > 0 ? Colors.black : Colors.white,
+                    backgroundColor: Colors.white.withValues(alpha: fill),
+                    padding: EdgeInsets.zero,
+                    fixedSize: Size(48 + extra * share, 48),
+                    animationDuration: Duration.zero,
+                    minimumSize: const Size.square(48),
+                    splashFactory: NoSplash.splashFactory,
+                  ).copyWith(
+                    overlayColor: WidgetStateProperty.resolveWith(
+                      (states) => states.contains(WidgetState.pressed) ? Colors.transparent : null,
+                    ),
+                  ),
+              onPressed: () {
+                if (_drag != null) return;
+                _sliding = false;
+                widget.onSelected(i);
+              },
+              child: Opacity(
+                opacity: carried
+                    ? 1 - .8 * Curves.easeIn.transform(2 * delta.abs())
+                    : 1 - const Interval(.12, .32).transform(overlap.clamp(0, 1)),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icons[i], size: 22, semanticLabel: names[i]),
+                    if (label)
+                      ExcludeSemantics(
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxWidth: extra * share * share),
+                          child: Opacity(
+                            opacity: const Interval(.66, 1).transform(share),
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: Padding(
+                                padding: const EdgeInsets.only(left: 4),
+                                child: Text(names[i], maxLines: 1),
                               ),
                             ),
                           ),
                         ),
-                    ],
-                  ),
+                      ),
+                  ],
                 ),
               ),
             ),
-          );
-        }
-
-        // A pointer cancel after the drag wins the arena also reports dragEnd.
-        return Listener(
-          onPointerCancel: (_) => _finish(cancel: true),
-          child: GestureDetector(
-            excludeFromSemantics: true,
-            dragStartBehavior: DragStartBehavior.down,
-            onHorizontalDragStart: (_) => setState(() {
-              _sliding = true;
-              _drag = progress;
-            }),
-            onHorizontalDragUpdate: (event) {
-              if (_drag != null) setState(() => _drag = _drag! + event.delta.dx / 48);
-            },
-            onHorizontalDragCancel: () => _finish(cancel: true),
-            onHorizontalDragEnd: (_) => _finish(),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                button(0, shares.dx),
-                button(1, (1 - shares.dx - shares.dy).clamp(0, 1)),
-                button(2, shares.dy),
-              ],
-            ),
           ),
-        );
+        ),
+      );
+    }
+
+    return GestureDetector(
+      excludeFromSemantics: true,
+      dragStartBehavior: DragStartBehavior.down,
+      onHorizontalDragStart: (_) => setState(() {
+        _sliding = true;
+        _drag = progress;
+      }),
+      onHorizontalDragUpdate: (event) {
+        if (_drag != null) setState(() => _drag = _drag! + event.delta.dx / 48);
       },
+      onHorizontalDragCancel: () => _finish(cancel: true),
+      onHorizontalDragEnd: (_) => _finish(),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          button(0, shares.dx),
+          button(1, (1 - shares.dx - shares.dy).clamp(0, 1)),
+          button(2, shares.dy),
+        ],
+      ),
     );
   }
 }

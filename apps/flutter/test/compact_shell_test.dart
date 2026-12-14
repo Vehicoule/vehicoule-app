@@ -45,6 +45,26 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('holding the selector lifts the pill without moving adjacent actions', (
+    tester,
+  ) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final search = find.byTooltip('Search');
+    final start = tester.getCenter(search);
+    double height() => tester.getBottomLeft(music).dy - tester.getTopLeft(music).dy;
+    final rest = height();
+    final finger = await tester.startGesture(tester.getCenter(music));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(height(), greaterThan(rest + 3));
+    expect(tester.getCenter(search), start);
+    await finger.cancel();
+    await tester.pumpAndSettle();
+    expect(height(), closeTo(rest, .01));
+    expect(find.text('Listen'), findsOneWidget);
+  });
+
   testWidgets('a drag previews each universe and commits only on release', (tester) async {
     await mount(tester);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
