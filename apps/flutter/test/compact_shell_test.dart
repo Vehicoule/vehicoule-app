@@ -51,6 +51,8 @@ void main() {
     final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
     final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
     for (final (from, dx, to) in [
+      (music, 48.0, video),
+      (video, -48.0, music),
       (music, 96.0, books),
       (books, -48.0, video),
       (video, -48.0, music),
@@ -59,10 +61,13 @@ void main() {
       await gesture.moveBy(Offset(dx, 0));
       await tester.pump();
       expect(tester.getSize(to).width, greaterThan(48));
+      expect(_selected(tester, from), isTrue);
+      expect(_selected(tester, to), isFalse);
       expect(find.text('Listen'), from == music ? findsOneWidget : findsNothing);
       await gesture.up();
       await tester.pumpAndSettle();
       expect(tester.getSize(to).width, greaterThan(48));
+      expect(_selected(tester, to), isTrue);
       expect(find.text('Listen'), to == music ? findsOneWidget : findsNothing);
     }
     expect(actions, isEmpty);
@@ -97,6 +102,7 @@ void main() {
     await tester.pump();
     await g.cancel();
     await tester.pumpAndSettle();
+    expect(_selected(tester, music), isTrue);
     expect(find.text('Listen'), findsOneWidget);
   });
 
@@ -249,24 +255,16 @@ void main() {
     Color background(Finder button) =>
         tester.widget<TextButton>(button).style!.backgroundColor!.resolve({})!;
 
-    bool? selected(Finder button) {
-      final target = tester.widget<TextButton>(button);
-      final wrapper = find.byWidgetPredicate(
-        (widget) => widget is Semantics && widget.child == target,
-      );
-      return tester.widget<Semantics>(wrapper).properties.selected;
-    }
-
     void checkVideo() {
       expect(background(video).a, 0);
       expect(tester.getSize(video).width, closeTo(48, .01));
-      expect(selected(video), isFalse);
+      expect(_selected(tester, video), isFalse);
     }
 
     checkVideo();
     expect(background(music), Colors.white);
     expect(background(books).a, 0);
-    expect(selected(books), isFalse);
+    expect(_selected(tester, books), isFalse);
     await tester.tap(find.byIcon(Icons.auto_stories_rounded));
     await tester.pump();
     checkVideo();
@@ -282,9 +280,9 @@ void main() {
     await tester.pumpAndSettle();
     checkVideo();
     expect(background(music).a, 0);
-    expect(selected(music), isFalse);
+    expect(_selected(tester, music), isFalse);
     expect(background(books), Colors.white);
-    expect(selected(books), isTrue);
+    expect(_selected(tester, books), isTrue);
     expect(find.text('No content yet'), findsOneWidget);
   });
 
@@ -326,4 +324,10 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+}
+
+bool? _selected(WidgetTester tester, Finder button) {
+  final target = tester.widget<TextButton>(button);
+  final wrapper = find.byWidgetPredicate((widget) => widget is Semantics && widget.child == target);
+  return tester.widget<Semantics>(wrapper).properties.selected;
 }
