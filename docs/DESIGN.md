@@ -12,7 +12,7 @@ Zinc (light) and Graphite (dark) share neutral controls and let media supply col
 
 ## Compact direction
 
-Keep all three universes one tap away. Label the active one when space allows. The two translucent control groups over the artwork turn opaque as it leaves. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
+Keep all three universes one tap away. Label the active one when space allows. The translucent universe selector turns opaque as the artwork leaves. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
 
 Give the feature title the strongest weight and scale. Pair a wide discovery cover with a narrower one. Use quiet, grouped rows for familiar media and a distinct tonal surface for the persistent player. Reserve the strongest monochrome contrast for playback.
 
@@ -36,7 +36,7 @@ Keep white controls distinct from the Zinc canvas. Check pressed, selected and d
 
 - Android first. Use Material 3 Expressive selectively, including shape changes for play/pause. Prefer existing widgets and natural composition. Discuss a custom control replacement before building it. Keep touch targets at least 48 dp, label icons and test large text, system insets and Back.
 - The immersive Home banner scrolls away at its natural size. Keep image, title and action moving together. Align the invisible rounded scrolling boundaries with adjacent controls. Check the spacing between nested corners as content passes through those boundaries.
-- Compact navigation places Home, Explore and Library below the mini-player. Search expands in the header. Keep Back in a consistent top-start position.
+- Compact navigation places Home, Explore and Library below the mini-player. Reserve search and settings for dedicated pages. Keep Back in a consistent top-start position.
 - Mini-player metadata and favorite sit beside a separate play/pause control. Progress follows its shape. Drag up to expand, down to stop, sideways to change tracks. Expansion and collapse follow the finger through pauses and reversals. Keep artwork and controls continuous.
 - Full player keeps artwork visible with lyrics, gives synced lines tap-to-seek and auto-follow, and reveals the queue through a partial next row. Let the queue settle before scrolling its rows. Back closes lyrics or queue first. Suspend lyric tracking during manual scroll. No horizontal track swipe on full artwork.
 - Desktop can use a denser sidebar and persistent player with keyboard focus and platform shortcuts. Preserve selection and playback across layout changes.

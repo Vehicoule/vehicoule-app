@@ -58,7 +58,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
     expect(tester.getCenter(find.text('Transport')), transport);
-    await tester.tap(find.byIcon(Icons.apps_rounded));
+    await tester.tap(find.byIcon(Icons.explore_rounded));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.library_books_rounded));
@@ -70,7 +70,7 @@ void main() {
     expect(find.text('Listen').hitTestable(), findsNothing);
   });
 
-  testWidgets('the banner moves as one surface and the feed survives universe and search changes', (
+  testWidgets('the banner moves as one surface and the feed survives universe changes', (
     tester,
   ) async {
     await mount(tester);
@@ -89,14 +89,6 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('For you'), findsNothing);
     await tester.tap(find.byIcon(Icons.music_note_rounded));
-    await tester.pumpAndSettle();
-    expect(tester.getTopLeft(find.text('For you')), position);
-    await tester.tap(find.byIcon(Icons.search_rounded));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'absent');
-    await tester.pumpAndSettle();
-    expect(find.text('No results'), findsOneWidget);
-    await tester.binding.handlePopRoute();
     await tester.pumpAndSettle();
     expect(tester.getTopLeft(find.text('For you')), position);
     expect(actions, isEmpty);
@@ -119,57 +111,17 @@ void main() {
     expect(cover.properties.onTap, isNull);
   });
 
-  testWidgets('search filters locally and Back returns to Home', (tester) async {
-    await mount(tester);
-    await tester.tap(find.byIcon(Icons.search_rounded));
-    await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'artist 8');
-    await tester.pumpAndSettle();
-    expect(find.byType(ListTile), findsOneWidget);
-    expect(find.text('Track 8'), findsOneWidget);
-    await tester.tap(find.byType(BackButton));
-    await tester.pumpAndSettle();
-    expect(find.text('Listen'), findsOneWidget);
-  });
-
-  testWidgets('universe and appearance menus preserve the transport', (tester) async {
+  testWidgets('universe changes preserve the transport', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.auto_stories_rounded));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
     expect(find.text('Track 1'), findsNothing);
-    await tester.tap(find.byTooltip('Settings'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(CheckedPopupMenuItem<ThemeMode>, 'Graphite'));
-    await tester.pumpAndSettle();
-    expect(Theme.of(tester.element(find.byType(Scaffold))).brightness, Brightness.dark);
     expect(find.text('Transport'), findsOneWidget);
     expect(actions, isEmpty);
   });
 
-  testWidgets('appearance stays below settings and marks the active theme at large text', (
-    tester,
-  ) async {
-    await mount(tester, dark: true, scale: 2);
-    final settings = find.byTooltip('Réglages');
-    final bottom = tester.getBottomLeft(settings).dy;
-    for (final selected in ['Système', 'Zinc']) {
-      await tester.tap(settings);
-      await tester.pumpAndSettle();
-      final items = find.byType(CheckedPopupMenuItem<ThemeMode>);
-      expect(tester.getTopLeft(items.first).dy, greaterThan(bottom));
-      final checked = tester
-          .widgetList<CheckedPopupMenuItem<ThemeMode>>(items)
-          .singleWhere((item) => item.checked);
-      expect((checked.child as Text).data, selected);
-      await tester.tap(find.widgetWithText(CheckedPopupMenuItem<ThemeMode>, 'Zinc'));
-      await tester.pumpAndSettle();
-    }
-  });
-
-  testWidgets('a resize during universe switching keeps all five header actions reachable', (
-    tester,
-  ) async {
+  testWidgets('a resize during universe switching keeps all universes reachable', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.smart_display_rounded));
     await tester.pump();
@@ -181,8 +133,6 @@ void main() {
       Icons.music_note_rounded,
       Icons.smart_display_rounded,
       Icons.auto_stories_rounded,
-      Icons.search_rounded,
-      Icons.settings_outlined,
     ]) {
       expect(find.byIcon(icon).hitTestable(), findsOneWidget);
     }
@@ -196,18 +146,10 @@ void main() {
     testWidgets('compact shell at 200% text and 320 dp, dark=$dark', (tester) async {
       await mount(tester, scale: 2, dark: dark);
       expect(tester.takeException(), isNull);
-      await tester.tap(find.byIcon(Icons.search_rounded));
-      await tester.pumpAndSettle();
-      expect(
-        tester.getBottomLeft(find.byType(SearchBar)).dy,
-        lessThanOrEqualTo(tester.getTopLeft(find.byType(ListTile).first).dy),
-      );
-      await tester.tap(find.byType(BackButton));
-      await tester.pumpAndSettle();
       await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -360));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      await tester.tap(find.byIcon(Icons.apps_rounded));
+      await tester.tap(find.byIcon(Icons.explore_rounded));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.binding.setSurfaceSize(const Size(460, 840));

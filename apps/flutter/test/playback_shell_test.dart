@@ -42,6 +42,45 @@ void main() {
 
   MiniPlayer player(WidgetTester tester) => tester.widget<MiniPlayer>(find.byType(MiniPlayer));
 
+  testWidgets('player enters above fixed navigation and replaces artwork and text together', (
+    tester,
+  ) async {
+    await mount(tester);
+    await tester.pumpAndSettle();
+    final nav = find.byType(NavigationBar);
+    final top = tester.getTopLeft(nav);
+    events.add(_player());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    final mini = find.byType(MiniPlayer);
+    final entering = tester.getTopLeft(mini).dy;
+    expect(entering, lessThan(top.dy));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(mini).dy, lessThan(entering));
+    expect(tester.getTopLeft(nav), top);
+
+    events.add(
+      Player(
+        track: Track(id: 'next', title: 'Rivages', artist: 'Lina Mora', liked: false),
+        selected: true,
+        playing: true,
+        loadId: 2,
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 90));
+    Finder inside(Finder child) => find.descendant(of: mini, matching: child);
+    expect(inside(find.byType(Cover)), findsNWidgets(2));
+    for (final text in ['Daybreak', 'Vehicoule', 'Rivages', 'Lina Mora']) {
+      expect(inside(find.text(text)), findsOneWidget);
+    }
+    await tester.pumpAndSettle();
+    expect(inside(find.byType(Cover)), findsOneWidget);
+    expect(inside(find.text('Daybreak')), findsNothing);
+    expect(inside(find.text('Rivages')), findsOneWidget);
+    expect(tester.getTopLeft(nav), top);
+  });
+
   testWidgets('a new load of the same track resets progress immediately', (tester) async {
     await mount(tester);
     events.add(_player());

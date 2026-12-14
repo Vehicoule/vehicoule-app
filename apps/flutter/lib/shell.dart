@@ -7,7 +7,6 @@ import 'package:material_ui/material_ui.dart';
 import 'home.dart';
 import 'playback.g.dart';
 import 'strings.dart';
-import 'theme.dart';
 
 class CompactShell extends StatefulWidget {
   const CompactShell({
@@ -36,33 +35,18 @@ class CompactShell extends StatefulWidget {
 class _CompactShellState extends State<CompactShell> {
   int _tab = 0;
   int _world = 0;
-  String? _query;
   final _scroll = ScrollController();
-  final _results = ScrollController(keepScrollOffset: false);
-  ThemeMode _mode = ThemeMode.system;
-  ThemeData? _theme;
 
   @override
   void dispose() {
     _scroll.dispose();
-    _results.dispose();
     super.dispose();
   }
 
-  void _navigate(int index) {
-    setState(() {
-      _tab = index;
-      _query = null;
-    });
-  }
+  void _navigate(int index) => setState(() => _tab = index);
 
   @override
-  Widget build(BuildContext context) => Theme(
-    data: _theme ?? Theme.of(context),
-    child: Builder(builder: _page),
-  );
-
-  Widget _page(BuildContext context) {
+  Widget build(BuildContext context) {
     final s = Strings.of(context);
     final theme = Theme.of(context);
     final media = MediaQuery.of(context);
@@ -70,28 +54,22 @@ class _CompactShellState extends State<CompactShell> {
     final header = top + 65;
     final bannerHeight = math.max(320.0, header + 64 + 8 * media.textScaler.scale(16));
     final home = _world == 0 && _tab == 0;
-    final featured = home && _query == null && widget.tracks.length >= 5;
+    final featured = home && widget.tracks.length >= 5;
     final dark = theme.brightness == Brightness.dark;
-    final query = _query?.trim().toLowerCase();
-    Widget feed({bool search = false}) => MusicHome(
-      scroll: search ? _results : _scroll,
-      header: search ? top + math.max(65.0, media.textScaler.scale(16) * 2 + 24) : header,
+    final feed = MusicHome(
+      scroll: _scroll,
+      header: header,
       bannerHeight: bannerHeight,
-      searching: search,
-      tracks: !search
-          ? widget.tracks
-          : widget.tracks
-                .where((t) => '${t.title} ${t.artist}'.toLowerCase().contains(query!))
-                .toList(),
+      tracks: widget.tracks,
       current: widget.current,
       playing: widget.playing,
       play: widget.play,
       favorite: widget.favorite,
     );
     return PopScope(
-      canPop: _query == null && _tab == 0,
+      canPop: _tab == 0,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped) _navigate(_query == null ? 0 : _tab);
+        if (!popped) _navigate(0);
       },
       child: Scaffold(
         body: SafeArea(
@@ -102,11 +80,8 @@ class _CompactShellState extends State<CompactShell> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                Visibility(visible: home && query == null, maintainState: true, child: feed()),
-                if (query != null && _world == 0)
-                  feed(search: true)
-                else if (!home)
-                  Center(child: Text(s.noContent)),
+                Visibility(visible: home, maintainState: true, child: feed),
+                if (!home) Center(child: Text(s.noContent)),
               ],
             ),
             builder: (context, child) {
@@ -128,19 +103,7 @@ class _CompactShellState extends State<CompactShell> {
                   fit: StackFit.expand,
                   children: [
                     child!,
-                    Positioned(
-                      top: top,
-                      left: 14,
-                      right: 14,
-                      child: query != null
-                          ? SearchBar(
-                              autoFocus: true,
-                              hintText: s.search,
-                              leading: BackButton(onPressed: () => _navigate(_tab)),
-                              onChanged: (value) => setState(() => _query = value),
-                            )
-                          : BackdropGroup(child: _header(context, solid)),
-                    ),
+                    Positioned(top: top, left: 14, right: 14, child: _header(context, solid)),
                   ],
                 ),
               );
@@ -157,19 +120,29 @@ class _CompactShellState extends State<CompactShell> {
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),
                 ),
-              if (widget.miniPlayer != null && media.viewInsets.bottom == 0) widget.miniPlayer!,
+              AnimatedSize(
+                duration: MediaQuery.disableAnimationsOf(context)
+                    ? Duration.zero
+                    : Durations.medium2,
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: widget.miniPlayer ?? const SizedBox(width: double.infinity),
+              ),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 32),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
                 child: NavigationBar(
-                  height: 64,
+                  height: 76,
+                  indicatorColor: theme.colorScheme.surface,
                   elevation: 0,
                   backgroundColor: theme.scaffoldBackgroundColor,
-                  labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
                   selectedIndex: _tab,
                   onDestinationSelected: _navigate,
                   destinations: [
                     NavigationDestination(icon: const Icon(Icons.home_rounded), label: s.home),
-                    NavigationDestination(icon: const Icon(Icons.apps_rounded), label: s.explore),
+                    NavigationDestination(
+                      icon: const Icon(Icons.explore_rounded),
+                      label: s.explore,
+                    ),
                     NavigationDestination(
                       icon: const Icon(Icons.library_books_rounded),
                       label: s.library,
@@ -196,7 +169,7 @@ class _CompactShellState extends State<CompactShell> {
     ];
     Widget group(List<Widget> buttons) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(26),
-      child: BackdropFilter.grouped(
+      child: BackdropFilter(
         enabled: solid < 1,
         filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
         child: Material(
@@ -211,91 +184,54 @@ class _CompactShellState extends State<CompactShell> {
     );
     return LayoutBuilder(
       builder: (context, bounds) {
-        final label = bounds.maxWidth >= 332 && MediaQuery.textScalerOf(context).scale(14) <= 17;
-        return Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            group([
-              for (final (i, name) in s.universes.indexed)
-                Semantics(
-                  selected: _world == i,
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween(end: label && _world == i ? 1 : 0),
-                    duration: MediaQuery.disableAnimationsOf(context)
-                        ? Duration.zero
-                        : Durations.medium2,
-                    curve: Curves.easeOutCubic,
-                    builder: (context, amount, _) => TextButton(
-                      style: TextButton.styleFrom(
-                        backgroundColor: _world == i ? face : Colors.transparent,
-                        foregroundColor: _world == i ? active : face,
-                        padding: EdgeInsets.zero,
-                        fixedSize: Size(label ? 48 + 64 * amount : 48, 48),
-                        animationDuration: Duration.zero,
-                        minimumSize: const Size.square(48),
-                      ),
-                      onPressed: () => setState(() => _world = i),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        spacing: 4,
-                        children: [
-                          Icon(icons[i], size: 22, semanticLabel: name),
-                          if (label && amount > 0)
-                            Flexible(
-                              child: ExcludeSemantics(
-                                child: Opacity(
-                                  opacity: amount,
-                                  child: Text(
-                                    name,
-                                    maxLines: 1,
-                                    softWrap: false,
-                                    overflow: TextOverflow.fade,
-                                  ),
+        final label = bounds.maxWidth >= 214 && MediaQuery.textScalerOf(context).scale(14) <= 17;
+        return Align(
+          alignment: Alignment.centerLeft,
+          child: group([
+            for (final (i, name) in s.universes.indexed)
+              Semantics(
+                selected: _world == i,
+                child: TweenAnimationBuilder<double>(
+                  tween: Tween(end: label && _world == i ? 1 : 0),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : Durations.medium2,
+                  curve: Curves.easeOutCubic,
+                  builder: (context, amount, _) => TextButton(
+                    style: TextButton.styleFrom(
+                      backgroundColor: _world == i ? face : Colors.transparent,
+                      foregroundColor: _world == i ? active : face,
+                      padding: EdgeInsets.zero,
+                      fixedSize: Size(label ? 48 + 64 * amount : 48, 48),
+                      animationDuration: Duration.zero,
+                      minimumSize: const Size.square(48),
+                    ),
+                    onPressed: () => setState(() => _world = i),
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      spacing: 4,
+                      children: [
+                        Icon(icons[i], size: 22, semanticLabel: name),
+                        if (label && amount > .82)
+                          Flexible(
+                            child: ExcludeSemantics(
+                              child: Opacity(
+                                opacity: ((amount - .82) / .18).clamp(0, 1),
+                                child: Text(
+                                  name,
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  overflow: TextOverflow.fade,
                                 ),
                               ),
                             ),
-                        ],
-                      ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
-            ]),
-            group([
-              IconButton(
-                style: IconButton.styleFrom(foregroundColor: face),
-                tooltip: s.search,
-                onPressed: () => setState(() => _query = ''),
-                icon: Icon(Icons.search_rounded, color: face),
               ),
-              PopupMenuButton<ThemeMode>(
-                style: IconButton.styleFrom(foregroundColor: face),
-                tooltip: s.settings,
-                icon: Icon(Icons.settings_outlined, size: 22, color: face),
-                position: PopupMenuPosition.under,
-                padding: EdgeInsets.zero,
-                offset: const Offset(3, 11),
-                clipBehavior: Clip.antiAlias,
-                onSelected: (mode) => setState(() {
-                  _mode = mode;
-                  if (mode == ThemeMode.system) {
-                    _theme = null;
-                  } else {
-                    _theme = playerTheme(
-                      mode == ThemeMode.dark ? Brightness.dark : Brightness.light,
-                    );
-                  }
-                }),
-                itemBuilder: (_) => [
-                  for (final (mode, title) in [
-                    (ThemeMode.system, s.system),
-                    (ThemeMode.light, 'Zinc'),
-                    (ThemeMode.dark, 'Graphite'),
-                  ])
-                    CheckedPopupMenuItem(value: mode, checked: _mode == mode, child: Text(title)),
-                ],
-              ),
-            ]),
-          ],
+          ]),
         );
       },
     );

@@ -45,35 +45,43 @@ class MiniPlayer extends StatelessWidget {
                 child: Row(
                   spacing: 10,
                   children: [
-                    AnimatedSwitcher(
-                      duration: MediaQuery.disableAnimationsOf(context)
-                          ? Duration.zero
-                          : Durations.medium2,
-                      child: ClipRSuperellipse(
-                        key: ValueKey(artwork),
-                        borderRadius: BorderRadius.circular(18),
-                        child: Cover(asset: artwork, size: 56),
-                      ),
-                    ),
                     Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        spacing: 2,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.titleMedium,
-                          ),
-                          Text(
-                            artist,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: theme.textTheme.bodyMedium,
-                          ),
-                        ],
+                      child: AnimatedSwitcher(
+                        duration: MediaQuery.disableAnimationsOf(context)
+                            ? Duration.zero
+                            : Durations.medium2,
+                        switchInCurve: Curves.easeOutCubic,
+                        child: Row(
+                          key: ValueKey((artwork, title, artist)),
+                          spacing: 10,
+                          children: [
+                            ClipRSuperellipse(
+                              borderRadius: BorderRadius.circular(18),
+                              child: Cover(asset: artwork, size: 56),
+                            ),
+                            Expanded(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 2,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.titleMedium,
+                                  ),
+                                  Text(
+                                    artist,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodyMedium,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                     IconButton(

@@ -12,15 +12,11 @@ final class Strings {
   String get explore => _fr ? 'Explorer' : 'Explore';
   String get library => _fr ? 'Bibliothèque' : 'Library';
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
-  String get search => _fr ? 'Rechercher' : 'Search';
-  String get settings => _fr ? 'Réglages' : 'Settings';
-  String get system => _fr ? 'Système' : 'System';
   String get listen => _fr ? 'Écouter' : 'Listen';
   String get discovery => _fr ? 'Découverte du jour' : 'A new find';
   String get repeat => _fr ? 'En boucle' : 'On repeat';
   String get forYou => _fr ? 'Pour toi' : 'For you';
   String get more => _fr ? 'Hors des radars' : 'Off the radar';
-  String get noResults => _fr ? 'Aucun résultat' : 'No results';
   String get noContent => _fr ? 'Aucun contenu pour le moment' : 'No content yet';
   String get play => _fr ? 'Lire' : 'Play';
   String get playing => _fr ? 'En lecture' : 'Now playing';

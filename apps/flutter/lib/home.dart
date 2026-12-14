@@ -13,7 +13,6 @@ class MusicHome extends StatelessWidget {
     required this.scroll,
     required this.header,
     required this.bannerHeight,
-    required this.searching,
     required this.tracks,
     required this.current,
     required this.playing,
@@ -24,8 +23,7 @@ class MusicHome extends StatelessWidget {
   final double header, bannerHeight;
   static double bannerOpacity(double remaining) => ((remaining - 26) / 98).clamp(0.0, 1.0);
 
-  final bool searching;
-  bool get featured => !searching && tracks.length >= 5;
+  bool get featured => tracks.length >= 5;
   final List<Track> tracks;
   final Track? current;
   final bool playing;
@@ -49,7 +47,7 @@ class MusicHome extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, bounds) {
         final compact = bounds.maxWidth < 360 || scale > 1.3;
-        final height = math.max(180.0, 160 * scale);
+        final height = math.max(bounds.maxWidth.clamp(360.0, 460.0) * .4, 150 * scale);
         return SingleChildScrollView(
           controller: scroll,
           child: Column(
@@ -101,7 +99,7 @@ class MusicHome extends StatelessWidget {
                         ),
                       if (tracks.length > 5) ...[
                         const SizedBox(height: 22),
-                        _card(context, tracks[5], height + 30),
+                        _card(context, tracks[5], height + 48),
                       ],
                       if (tracks.length > 6) ...[
                         const SizedBox(height: 21),
@@ -109,9 +107,7 @@ class MusicHome extends StatelessWidget {
                         _rows(context, tracks.sublist(6)),
                       ],
                     ] else if (tracks.isNotEmpty)
-                      _rows(context, tracks)
-                    else if (searching)
-                      heading(s.noResults),
+                      _rows(context, tracks),
                   ],
                 ),
               ),
