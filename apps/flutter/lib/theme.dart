@@ -9,6 +9,8 @@ ThemeData playerTheme(Brightness brightness) {
   final tonal = graphite ? const Color(0xff3e414a) : const Color(0xffd3d8e2);
   final colors = ColorScheme.fromSeed(seedColor: ink, brightness: brightness).copyWith(
     primary: ink,
+    secondaryContainer: tonal,
+    onSecondaryContainer: ink,
     onPrimary: graphite ? canvas : surface,
     surface: surface,
     onSurface: ink,

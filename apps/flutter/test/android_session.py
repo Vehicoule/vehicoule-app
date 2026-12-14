@@ -31,6 +31,15 @@ def wait_for(read):
     raise TimeoutError(read.__doc__)
 
 
+def bounds_of(node):
+    return tuple(map(int, re.findall(r"-?\d+", node.get("bounds"))))
+
+
+def center_y(node):
+    _, top, _, bottom = bounds_of(node)
+    return (top + bottom) // 2
+
+
 def button(*labels):
     def find():
         data = subprocess.check_output(
@@ -39,10 +48,19 @@ def button(*labels):
         if "</hierarchy>" not in data:
             return None
         root = ET.fromstring(data[:data.index("</hierarchy>") + len("</hierarchy>")])
-        for node in root.iter("node"):
+        # Only the paused mini-player has a Play action beside its heart.
+        nodes = list(root.iter("node"))
+        if labels in (ADD, REMOVE):
+            play = next((n for n in nodes if n.get("content-desc") in PLAY), None)
+            if play is None:
+                return None
+            _, top, _, bottom = bounds_of(play)
+            nodes = [n for n in nodes if top <= center_y(n) <= bottom]
+        for node in reversed(nodes):
             if node.get("package") != PACKAGE or node.get("enabled") != "true":
                 continue
-            if node.get("content-desc", "") in labels:
+            label = node.get("content-desc", "")
+            if label in labels:
                 return node.get("bounds")
         return None
 
@@ -96,15 +114,16 @@ def main():
     launch()
     try:
         # Either start the bundled track or resume an existing paused checkpoint.
-        tap(button("Daybreak\nVehicoule\nPlay", "Daybreak\nVehicoule\nLire"))
-        button("Pause")
+        tap(button(*PLAY, "Listen", "Écouter"))
         started = position("PLAYING")
         shell("input", "keyevent", "KEYCODE_BACK")
         wait_for(in_background)
         position("PLAYING", started)
-        launch()
-        tap(button("Pause"))
+        # Short tracks update progress too often for UIAutomator's idle wait.
+        # Pause through the background session, then check the reattached UI.
+        shell("cmd", "media_session", "dispatch", "pause")
         paused = position("PAUSED", started)
+        launch()
         button(*PLAY)
         tap(button(*ADD))
         button(*REMOVE)
@@ -113,11 +132,12 @@ def main():
         launch()
         tap(button(*REMOVE))
         button(*ADD)
-        tap(button(*PLAY))
+        transport = button(*PLAY)
+        tap(transport)
         resumed = position("PLAYING")
         if not paused <= resumed < paused + 2000:
             raise AssertionError((paused, resumed))
-        tap(button("Pause"))
+        tap(transport)
         position("PAUSED", resumed)
         suspend()
         print(f"Restored {paused} ms, resumed at {resumed} ms")

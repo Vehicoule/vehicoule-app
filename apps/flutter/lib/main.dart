@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'mini_player.dart';
 import 'playback.g.dart';
+import 'shell.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -32,7 +33,7 @@ class PlaybackShell extends StatefulWidget {
   const PlaybackShell({super.key, required this.events, required this.send});
 
   final Stream<PlaybackEvent> events;
-  final Future<PlaybackProblem?> Function(PlaybackAction, String) send;
+  final Future<PlaybackProblem?> Function(PlaybackCommand) send;
 
   @override
   State<PlaybackShell> createState() => _PlaybackShellState();
@@ -45,6 +46,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
   Object? _start;
   int _connections = 0;
   Player? _player;
+  List<Track> _choices = const [];
   PlaybackProblem? _problem;
   bool _favoriteFailed = false;
 
@@ -85,6 +87,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
             _start = null;
           }
           _player = event;
+          _choices = event.choices ?? _choices;
           _problem = event.problem;
           _favoriteFailed = false;
         });
@@ -98,17 +101,43 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.dispose();
   }
 
-  Future<void> _send(PlaybackAction action) async {
-    final player = _player!;
+  Future<void> _send(PlaybackAction action, Player displayed, [Track? target]) async {
+    // Events can replace the selection before Flutter rebuilds the controls.
+    final player = _player;
+    if (!mounted ||
+        player == null ||
+        player.track?.id != displayed.track?.id ||
+        player.loadId != displayed.loadId ||
+        player.selected != displayed.selected ||
+        (displayed.selected && !_ready)) {
+      return;
+    }
+    final item = target ?? displayed.track!;
+    if (target != null && !_choices.contains(target)) return;
+    if (action == PlaybackAction.toggle && player.playing != displayed.playing) return;
+    if (action == PlaybackAction.favorite &&
+        item.id == player.track?.id &&
+        item.liked != player.track?.liked) {
+      return;
+    }
     final connections = _connections;
-    final start = action == PlaybackAction.start ? Object() : null;
+    final start = action == PlaybackAction.start && !displayed.selected ? Object() : null;
     if (start != null) {
       if (_start != null) return;
       setState(() => _start = start);
     }
     PlaybackProblem? problem;
     try {
-      problem = await widget.send(action, player.track!.id);
+      problem = await widget.send(
+        PlaybackCommand(
+          action: action,
+          mediaId: item.id,
+          selectedId: displayed.selected ? displayed.track!.id : null,
+          loadId: displayed.loadId,
+          playing: displayed.playing,
+          liked: item.liked,
+        ),
+      );
     } on PlatformException {
       problem = PlaybackProblem.disconnected;
     }
@@ -129,15 +158,13 @@ class _PlaybackShellState extends State<PlaybackShell> {
   @override
   Widget build(BuildContext context) {
     final strings = Strings.of(context);
-    final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     final player = _player;
     final track = player?.track;
     final playing = player?.playing == true;
     final selected = player?.selected == true;
     final toggle = selected
-        ? (_ready ? () => _send(PlaybackAction.toggle) : null)
-        : (_start != null ? null : () => _send(PlaybackAction.start));
+        ? (_ready ? () => _send(PlaybackAction.toggle, player!) : null)
+        : (_start != null ? null : () => _send(PlaybackAction.start, player!));
     final message = switch (_problem) {
       null => player != null && track == null ? strings.empty : null,
       PlaybackProblem.disconnected => strings.disconnected,
@@ -146,78 +173,32 @@ class _PlaybackShellState extends State<PlaybackShell> {
       PlaybackProblem.unavailable => strings.unavailable,
       PlaybackProblem.failed => strings.failed,
     };
-    return AnnotatedRegion<SystemUiOverlayStyle>(
-      value:
-          (theme.brightness == Brightness.dark
-                  ? SystemUiOverlayStyle.light
-                  : SystemUiOverlayStyle.dark)
-              .copyWith(
-                statusBarColor: Colors.transparent,
-                systemNavigationBarColor: Colors.transparent,
-              ),
-      child: Scaffold(
-        body: SafeArea(
-          child: ListView(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 24),
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(left: 8, bottom: 20),
-                child: Row(
-                  spacing: 10,
-                  children: [
-                    const Icon(Icons.music_note_rounded),
-                    Flexible(child: Text(strings.localMusic, style: theme.textTheme.titleLarge)),
-                  ],
-                ),
-              ),
-              if (track != null)
-                Material(
-                  color: selected ? colors.surfaceContainerHigh : colors.surface,
-                  borderRadius: BorderRadius.circular(20),
-                  clipBehavior: Clip.antiAlias,
-                  child: ListTile(
-                    enabled: toggle != null,
-                    onTap: toggle,
-                    minTileHeight: 76,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 14),
-                    horizontalTitleGap: 12,
-                    leading: Cover(asset: track.artworkAsset, size: 54),
-                    title: Text(track.title, style: theme.textTheme.titleMedium),
-                    subtitle: Text(track.artist, style: theme.textTheme.bodyMedium),
-                    trailing: Icon(
-                      playing ? Icons.graphic_eq_rounded : Icons.play_arrow_rounded,
-                      semanticLabel: playing ? strings.pause : strings.play,
-                    ),
-                  ),
-                ),
-              if (message != null)
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Text(
-                    message,
-                    style: TextStyle(
-                      color: _problem == null ? colors.onSurfaceVariant : colors.error,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        bottomNavigationBar: !selected || track == null
-            ? null
-            : SafeArea(
-                child: MiniPlayer(
-                  title: track.title,
-                  artist: track.artist,
-                  artwork: track.artworkAsset,
-                  playing: playing,
-                  liked: track.liked,
-                  progress: _progress,
-                  onToggle: toggle,
-                  onLike: _ready ? () => _send(PlaybackAction.favorite) : null,
-                ),
-              ),
-      ),
+    return CompactShell(
+      tracks: _choices.isNotEmpty ? _choices : [?track],
+      current: selected ? track : null,
+      playing: playing,
+      message: message,
+      play: (item) {
+        if (player == null || toggle == null) return null;
+        if (item.id == track?.id) return toggle;
+        return () => _send(PlaybackAction.start, player, item);
+      },
+      favorite: (item) {
+        if (player == null || (selected && !_ready)) return null;
+        return () => _send(PlaybackAction.favorite, player, _choices.isEmpty ? null : item);
+      },
+      miniPlayer: !selected || track == null
+          ? null
+          : MiniPlayer(
+              title: track.title,
+              artist: track.artist,
+              artwork: track.artworkAsset,
+              playing: playing,
+              liked: track.liked,
+              progress: _progress,
+              onToggle: toggle,
+              onLike: _ready ? () => _send(PlaybackAction.favorite, player!) : null,
+            ),
     );
   }
 }

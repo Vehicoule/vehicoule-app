@@ -98,7 +98,6 @@ class _PlayButtonState extends State<PlayButton> {
               tooltip: widget.playing ? strings.pause : strings.play,
               onPressed: widget.onPressed,
               style: IconButton.styleFrom(
-                sizeVariant: ButtonSizeVariant.medium,
                 fixedSize: const Size.square(56),
                 padding: EdgeInsets.zero,
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),

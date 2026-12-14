@@ -206,7 +206,16 @@ class Track {
 }
 
 class Player extends PlaybackEvent {
-  Player({this.track, this.loadId, required this.playing, required this.selected, this.problem});
+  Player({
+    this.choices,
+    this.track,
+    this.loadId,
+    required this.playing,
+    required this.selected,
+    this.problem,
+  });
+
+  List<Track>? choices;
 
   Track? track;
 
@@ -219,7 +228,7 @@ class Player extends PlaybackEvent {
   PlaybackProblem? problem;
 
   List<Object?> _toList() {
-    return <Object?>[track, loadId, playing, selected, problem];
+    return <Object?>[choices, track, loadId, playing, selected, problem];
   }
 
   Object encode() {
@@ -229,11 +238,12 @@ class Player extends PlaybackEvent {
   static Player decode(Object result) {
     result as List<Object?>;
     return Player(
-      track: result[0] as Track?,
-      loadId: result[1] as int?,
-      playing: result[2]! as bool,
-      selected: result[3]! as bool,
-      problem: result[4] as PlaybackProblem?,
+      choices: (result[0] as List<Object?>?)?.cast<Track>(),
+      track: result[1] as Track?,
+      loadId: result[2] as int?,
+      playing: result[3]! as bool,
+      selected: result[4]! as bool,
+      problem: result[5] as PlaybackProblem?,
     );
   }
 
@@ -246,7 +256,8 @@ class Player extends PlaybackEvent {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(track, other.track) &&
+    return _deepEquals(choices, other.choices) &&
+        _deepEquals(track, other.track) &&
         _deepEquals(loadId, other.loadId) &&
         _deepEquals(playing, other.playing) &&
         _deepEquals(selected, other.selected) &&
@@ -259,7 +270,7 @@ class Player extends PlaybackEvent {
 
   @override
   String toString() {
-    return 'Player(track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem)';
+    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem)';
   }
 }
 
@@ -305,6 +316,75 @@ class Position extends PlaybackEvent {
   }
 }
 
+class PlaybackCommand {
+  PlaybackCommand({
+    required this.action,
+    required this.mediaId,
+    this.selectedId,
+    this.loadId,
+    required this.playing,
+    required this.liked,
+  });
+
+  PlaybackAction action;
+
+  String mediaId;
+
+  String? selectedId;
+
+  int? loadId;
+
+  bool playing;
+
+  bool liked;
+
+  List<Object?> _toList() {
+    return <Object?>[action, mediaId, selectedId, loadId, playing, liked];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PlaybackCommand decode(Object result) {
+    result as List<Object?>;
+    return PlaybackCommand(
+      action: result[0]! as PlaybackAction,
+      mediaId: result[1]! as String,
+      selectedId: result[2] as String?,
+      loadId: result[3] as int?,
+      playing: result[4]! as bool,
+      liked: result[5]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PlaybackCommand || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(action, other.action) &&
+        _deepEquals(mediaId, other.mediaId) &&
+        _deepEquals(selectedId, other.selectedId) &&
+        _deepEquals(loadId, other.loadId) &&
+        _deepEquals(playing, other.playing) &&
+        _deepEquals(liked, other.liked);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -330,6 +410,9 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is Position) {
       buffer.putUint8(134);
       writeValue(buffer, value.encode());
+    } else if (value is PlaybackCommand) {
+      buffer.putUint8(135);
+      writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
     }
@@ -352,6 +435,8 @@ class _PigeonCodec extends StandardMessageCodec {
         return Player.decode(readValue(buffer)!);
       case 134:
         return Position.decode(readValue(buffer)!);
+      case 135:
+        return PlaybackCommand.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -375,7 +460,7 @@ class PlaybackApi {
 
   final String pigeonVar_messageChannelSuffix;
 
-  Future<PlaybackProblem?> send(PlaybackAction action, String mediaId) async {
+  Future<PlaybackProblem?> send(PlaybackCommand command) async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.vehicoule.PlaybackApi.send$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
@@ -383,7 +468,7 @@ class PlaybackApi {
       pigeonChannelCodec,
       binaryMessenger: pigeonVar_binaryMessenger,
     );
-    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[action, mediaId]);
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[command]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
       pigeonVar_replyList,

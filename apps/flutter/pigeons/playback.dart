@@ -28,7 +28,8 @@ class Track {
 }
 
 class Player extends PlaybackEvent {
-  Player(this.track, this.loadId, this.playing, this.problem, this.selected);
+  Player(this.track, this.loadId, this.playing, this.problem, this.selected, this.choices);
+  List<Track>? choices;
   Track? track;
   int? loadId;
   bool playing;
@@ -42,10 +43,27 @@ class Position extends PlaybackEvent {
   double fraction;
 }
 
+class PlaybackCommand {
+  PlaybackCommand(
+    this.action,
+    this.mediaId,
+    this.selectedId,
+    this.loadId,
+    this.playing,
+    this.liked,
+  );
+  PlaybackAction action;
+  String mediaId;
+  String? selectedId;
+  int? loadId;
+  bool playing;
+  bool liked;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
-  PlaybackProblem? send(PlaybackAction action, String mediaId);
+  PlaybackProblem? send(PlaybackCommand command);
 }
 
 @EventChannelApi()

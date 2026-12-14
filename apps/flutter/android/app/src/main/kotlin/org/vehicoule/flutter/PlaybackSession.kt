@@ -8,13 +8,18 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vehicoule.ffi.FfiException
+import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayheadSnapshot
@@ -22,17 +27,46 @@ import org.vehicoule.ffi.FfiSnapshotKind
 import org.vehicoule.ffi.SnapshotObserver
 import org.vehicoule.maintainPlaybackConnection
 
+internal data class Sampling(val id: String, val load: Long?, val playing: Boolean, val duration: ULong?)
+
+private fun FfiMediaItem.track() = Track(id, title, artists.joinToString(", "), liked, artworkAsset(id))
+
 internal class PlaybackChanges : SnapshotObserver {
     val player = MutableStateFlow(0L)
+    val library = MutableStateFlow(0L)
     val paused = MutableStateFlow(0L)
 
     override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
         when (kind) {
-            FfiSnapshotKind.PLAYER, FfiSnapshotKind.LIBRARY -> player.update { it + 1 }
+            FfiSnapshotKind.PLAYER -> player.update { it + 1 }
+            FfiSnapshotKind.LIBRARY -> library.update { it + 1 }
             FfiSnapshotKind.PAUSED_PLAYHEAD -> paused.update { it + 1 }
             else -> Unit
         }
     }
+}
+
+internal suspend fun <S> PlaybackChanges.observeSnapshots(
+    readPlayer: suspend () -> S,
+    project: suspend (S, Long) -> Sampling?,
+    tick: suspend () -> Unit = { delay(250) },
+    readPosition: suspend (Sampling) -> Unit,
+) {
+    player.map { readPlayer() }
+        .combine(library) { snapshot, version -> project(snapshot, version) }
+        // Only changes to the active load or playback state should restart sampling.
+        .distinctUntilChanged()
+        .collectLatest { active ->
+            if (active == null) return@collectLatest
+            if (active.playing) {
+                while (true) {
+                    readPosition(active)
+                    tick()
+                }
+            } else {
+                paused.collectLatest { readPosition(active) }
+            }
+        }
 }
 
 // Pigeon launches commands independently of the activity. Stop waiting when its controller dies.
@@ -77,82 +111,105 @@ internal class PlaybackSession(
 
     suspend fun observe() {
         emit(Connection(false))
+        val ids = withContext(Dispatchers.IO) { app.preview }
         val changes = withContext(executor) { app.changes }
-        changes.player.collectLatest {
-            val (snapshot, item) = withContext(Dispatchers.IO) {
-                val preview = app.preview
-                val current = app.host.playerSnapshot()
-                current to (current.currentItem ?: preview)?.let { app.host.getMediaItem(it.id) }
-            }
-            val wasSelected = selected
-            selected = snapshot.currentItem != null
-            if (selected) connect() else if (wasSelected) connection?.cancel()
-            val track = item?.let { Track(it.id, it.title, it.artists.joinToString(", "), it.liked, artworkAsset(it.id)) }
-            val load = snapshot.loadId?.toLong()
-            emit(Player(track, load, snapshot.toggleWillPause, selected, snapshot.lastError?.problem()))
-            if (!selected) return@collectLatest
-            changes.paused.collectLatest {
-                do {
+        var sentLibrary: Long? = null
+        try {
+            changes.observeSnapshots(
+                readPlayer = { withContext(Dispatchers.IO) { app.host.playerSnapshot() } },
+                project = { snapshot, library ->
+                    val current = snapshot.currentItem
+                    val (item, choices) = withContext(Dispatchers.IO) {
+                        val host = app.host
+                        val item = (current?.id ?: ids.firstOrNull())?.let(host::getMediaItem)
+                        val choices = if (library == sentLibrary) null
+                            else ids.mapNotNull { host.getMediaItem(it)?.track() }
+                        item to choices
+                    }
+                    sentLibrary = library
+                    val wasSelected = selected
+                    selected = current != null
+                    if (selected) connect() else if (wasSelected) connection?.cancel()
+                    val load = snapshot.loadId?.toLong()
+                    emit(Player(choices, item?.track(), load, snapshot.toggleWillPause, selected, snapshot.lastError?.problem()))
+                    current?.let {
+                        Sampling(it.id, load, snapshot.state == FfiPlaybackState.PLAYING, item?.durationMs)
+                    }
+                },
+                readPosition = { active ->
                     val sample = withContext(Dispatchers.IO) { app.host.playheadSnapshot() }
-                    sample.position(load, item?.durationMs)?.let(emit)
-                    if (snapshot.state != FfiPlaybackState.PLAYING) break
-                    delay(250)
-                } while (true)
-            }
+                    sample.position(active.load, active.duration)?.let(emit)
+                },
+            )
+        } finally {
+            connection?.cancel()
         }
     }
 
-    suspend fun send(action: PlaybackAction, mediaId: String): PlaybackProblem? {
-        val start = action == PlaybackAction.START
+    suspend fun send(command: PlaybackCommand): PlaybackProblem? {
+        // Only a first selection can wait for Media3. Never replay a tap across reconnection.
+        if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
+        if (command.action == PlaybackAction.FAVORITE && command.selectedId == null) {
+            return withContext(executor) { dispatch(command) }
+        }
+        val start = command.action == PlaybackAction.START && command.selectedId == null
         val controller = (if (start) connect() else connection) ?: return PlaybackProblem.DISCONNECTED
         val token = if (start) controller.awaitGeneration(generation) else generation.value
-        val problem = if (token == null) PlaybackProblem.DISCONNECTED
-            else dispatch(action, mediaId, controller, token)
+        val problem = withContext(executor) {
+            if (token == null || !controller.isActive || generation.value !== token || app.playbackGeneration !== token) {
+                PlaybackProblem.DISCONNECTED
+            } else {
+                dispatch(command)
+            }
+        }
         if (start && problem != null && !selected) controller.cancel()
         return problem
     }
 
-    private suspend fun dispatch(
-        action: PlaybackAction,
-        mediaId: String,
-        controller: Job,
-        token: Any,
-    ): PlaybackProblem? {
-        return withContext(executor) {
-            if (!controller.isActive || generation.value !== token || app.playbackGeneration !== token) {
-                return@withContext PlaybackProblem.DISCONNECTED
+    private fun dispatch(command: PlaybackCommand): PlaybackProblem? {
+        if (!scope.isActive) return PlaybackProblem.DISCONNECTED
+        return try {
+            val host = app.host
+            val snapshot = host.playerSnapshot()
+            if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.toggleWillPause)) {
+                return PlaybackProblem.UNAVAILABLE
             }
-            try {
-                val host = app.host
-                val current = host.playerSnapshot().currentItem
-                if (action == PlaybackAction.START) {
-                    if (current != null || app.preview?.id != mediaId) return@withContext PlaybackProblem.UNAVAILABLE
-                    host.playbackSetQueue(listOf(mediaId), 0uL)
-                } else {
-                    if (current?.id != mediaId) return@withContext PlaybackProblem.UNAVAILABLE
-                    if (action == PlaybackAction.TOGGLE) host.playbackTogglePlayPause()
-                    else {
-                        val item = host.getMediaItem(mediaId) ?: return@withContext PlaybackProblem.UNAVAILABLE
-                        host.setLiked(mediaId, !item.liked, System.currentTimeMillis())
-                    }
+            val id = command.mediaId
+            when (command.action) {
+                PlaybackAction.START -> {
+                    if (id !in app.preview) return PlaybackProblem.UNAVAILABLE
+                    host.playbackSetQueue(listOf(id), 0uL)
                 }
-                null
-            } catch (error: FfiException) {
-                when (error) {
-                    is FfiException.Storage -> PlaybackProblem.STORAGE
-                    is FfiException.Offline -> PlaybackProblem.OFFLINE
-                    is FfiException.NotFound -> PlaybackProblem.UNAVAILABLE
-                    else -> PlaybackProblem.FAILED
+                PlaybackAction.TOGGLE -> host.playbackTogglePlayPause()
+                PlaybackAction.FAVORITE -> {
+                    if (id != command.selectedId && id !in app.preview) return PlaybackProblem.UNAVAILABLE
+                    val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
+                    if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())
                 }
             }
+            null
+        } catch (error: FfiException) {
+            error.problem()
         }
     }
 }
+
+// Revalidate after queuing on the service executor, including a reload of the same item.
+internal fun PlaybackCommand.matches(currentId: String?, load: Long?, willPause: Boolean): Boolean =
+    selectedId == currentId && loadId == load &&
+        (action != PlaybackAction.TOGGLE || (mediaId == currentId && playing == willPause))
 
 internal fun FfiPlayheadSnapshot.position(load: Long?, fallback: ULong?): Position? {
     if (loadId.toLong().takeUnless { it == 0L } != load) return null
     val duration = durationMs?.takeIf { it > 0uL } ?: fallback ?: 0uL
     return Position(load, if (duration == 0uL) 0.0 else positionMs.toDouble() / duration.toDouble())
+}
+
+private fun FfiException.problem() = when (this) {
+    is FfiException.Storage -> PlaybackProblem.STORAGE
+    is FfiException.Offline -> PlaybackProblem.OFFLINE
+    is FfiException.NotFound -> PlaybackProblem.UNAVAILABLE
+    else -> PlaybackProblem.FAILED
 }
 
 private fun FfiPlayerError.problem() = when (this) {

@@ -1,6 +1,6 @@
 # Design
 
-Zinc (light) and Graphite (dark) share neutral controls and let media supply color. Follow the system or choose either theme. G6s is the player reference. Home is still exploratory.
+Zinc (light) and Graphite (dark) share neutral controls and let media supply color. Follow the system or choose either theme. G6s is the player reference. The compact Home preview follows HomeStudy option D, with integrated controls and a scrolling feature image.
 
 ## Color tokens
 

@@ -32,7 +32,7 @@ class MiniPlayer extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     return Padding(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
       child: Row(
         spacing: 12,
         children: [

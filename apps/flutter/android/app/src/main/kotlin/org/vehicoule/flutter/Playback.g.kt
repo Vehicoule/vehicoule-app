@@ -325,6 +325,7 @@ data class Track (
 
 /** Generated class from Pigeon that represents data sent in messages. */
 data class Player (
+  val choices: List<Track>? = null,
   val track: Track? = null,
   val loadId: Long? = null,
   val playing: Boolean,
@@ -334,16 +335,18 @@ data class Player (
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): Player {
-      val track = pigeonVar_list[0] as Track?
-      val loadId = pigeonVar_list[1] as Long?
-      val playing = pigeonVar_list[2] as Boolean
-      val selected = pigeonVar_list[3] as Boolean
-      val problem = pigeonVar_list[4] as PlaybackProblem?
-      return Player(track, loadId, playing, selected, problem)
+      val choices = pigeonVar_list[0] as List<Track>?
+      val track = pigeonVar_list[1] as Track?
+      val loadId = pigeonVar_list[2] as Long?
+      val playing = pigeonVar_list[3] as Boolean
+      val selected = pigeonVar_list[4] as Boolean
+      val problem = pigeonVar_list[5] as PlaybackProblem?
+      return Player(choices, track, loadId, playing, selected, problem)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
+      choices,
       track,
       loadId,
       playing,
@@ -359,11 +362,12 @@ data class Player (
       return true
     }
     val other = other as Player
-    return PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+    return PlaybackPigeonUtils.deepEquals(this.choices, other.choices) && PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.choices)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.track)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.loadId)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playing)
@@ -372,7 +376,7 @@ data class Player (
     return result
   }
   override fun toString(): String {
-    return "Player(track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem)"
+    return "Player(choices=$choices, track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem)"
   }
 }
 
@@ -416,6 +420,63 @@ data class Position (
     return "Position(loadId=$loadId, fraction=$fraction)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PlaybackCommand (
+  val action: PlaybackAction,
+  val mediaId: String,
+  val selectedId: String? = null,
+  val loadId: Long? = null,
+  val playing: Boolean,
+  val liked: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PlaybackCommand {
+      val action = pigeonVar_list[0] as PlaybackAction
+      val mediaId = pigeonVar_list[1] as String
+      val selectedId = pigeonVar_list[2] as String?
+      val loadId = pigeonVar_list[3] as Long?
+      val playing = pigeonVar_list[4] as Boolean
+      val liked = pigeonVar_list[5] as Boolean
+      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      action,
+      mediaId,
+      selectedId,
+      loadId,
+      playing,
+      liked,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PlaybackCommand
+    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.action)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.mediaId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.selectedId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.loadId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.playing)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.liked)
+    return result
+  }
+  override fun toString(): String {
+    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -449,6 +510,11 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
           Position.fromList(it)
         }
       }
+      135.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PlaybackCommand.fromList(it)
+        }
+      }
       else -> super.readValueOfType(type, buffer)
     }
   }
@@ -478,6 +544,10 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(134)
         writeValue(stream, value.toList())
       }
+      is PlaybackCommand -> {
+        stream.write(135)
+        writeValue(stream, value.toList())
+      }
       else -> super.writeValue(stream, value)
     }
   }
@@ -488,7 +558,7 @@ val PlaybackPigeonMethodCodec = StandardMethodCodec(PlaybackPigeonCodec())
 
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface PlaybackApi {
-  suspend fun send(action: PlaybackAction, mediaId: String): PlaybackProblem?
+  suspend fun send(command: PlaybackCommand): PlaybackProblem?
 
   companion object {
     /** The codec used by PlaybackApi. */
@@ -504,11 +574,10 @@ interface PlaybackApi {
         if (api != null) {
           channel.setMessageHandler { message, reply ->
             val args = message as List<Any?>
-            val actionArg = args[0] as PlaybackAction
-            val mediaIdArg = args[1] as String
+            val commandArg = args[0] as PlaybackCommand
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
-                listOf(api.send(actionArg, mediaIdArg))
+                listOf(api.send(commandArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

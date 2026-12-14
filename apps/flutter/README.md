@@ -1,4 +1,4 @@
-# Flutter playback slice
+# Flutter compact shell
 
 Use the [Flutter shell](../../README.md#flutter-shell) and the pinned sibling checkout. From this directory run
 
@@ -12,7 +12,7 @@ flutter build apk --debug --target-platform android-arm64
 adb install -r build/app/outputs/flutter-apk/app-debug.apk
 ```
 
-On an ARM64 Android device, open Vehicoule and tap Daybreak. The synthesized recording and cover come from the Flutter handoff (track 0 and plate 0). Only debug builds bundle them. Other builds show the restored selection or an empty state. The app registers it in the private local library once. The mini-player reflects the current Rust selection. Back releases the view while the service can keep playing. The application ID is `org.vehicoule.flutter`, separate from Compose.
+On ARM64 Android, tap Listen or a cover to start playback. The debug build registers ten local synthesized tracks once, without replacing an existing selection. The recordings and artwork come from the Flutter handoff and HomeStudy. Release and profile builds exclude the fixtures. The compact shell supports artist browsing, local filtering, favorites and a temporary theme override. Video and Books are empty. Back from Home releases the view while the service can keep playing. The application ID is `org.vehicoule.flutter`, separate from Compose.
 
 After changing the playback schema, regenerate both bindings in the Flutter shell.
 

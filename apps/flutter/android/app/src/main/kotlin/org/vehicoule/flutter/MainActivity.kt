@@ -13,7 +13,7 @@ import org.vehicoule.PlaybackApplication
 class FlutterPlaybackApplication : PlaybackApplication() {
     // One observer for the process. No UI, controller or sampling job is retained here.
     internal val changes by lazy { PlaybackChanges().also { host.attachSnapshotObserver(it) } }
-    internal val preview by lazy { previewTrack() }
+    internal val preview by lazy { installPreview() }
 }
 
 class MainActivity : FlutterActivity(), PlaybackApi {
@@ -53,9 +53,9 @@ class MainActivity : FlutterActivity(), PlaybackApi {
         })
     }
 
-    override suspend fun send(action: PlaybackAction, mediaId: String): PlaybackProblem? {
+    override suspend fun send(command: PlaybackCommand): PlaybackProblem? {
         val session = active ?: return PlaybackProblem.DISCONNECTED
-        return session.send(action, mediaId)
+        return session.send(command)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
