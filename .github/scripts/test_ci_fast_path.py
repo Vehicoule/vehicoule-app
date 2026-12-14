@@ -86,7 +86,7 @@ class ClassifyTests(unittest.TestCase):
             _git(repo, "commit", "-m", "update UI and docs")
             head = _git(repo, "rev-parse", "HEAD")
             self.assertEqual(fp.classify_git_pr("pull_request", base, head, repo)[0], "ui")
-            _git(repo, "mv", "crates/core/lib.rs", str(ui / "Moved.kt"))
+            _git(repo, "mv", "crates/core/lib.rs", str(ui / "MiniPlayer.kt"))
             _git(repo, "commit", "-m", "move Rust source")
             head = _git(repo, "rev-parse", "HEAD")
             self.assertEqual(fp.classify_git_pr("pull_request", base, head, repo)[0], "full")
