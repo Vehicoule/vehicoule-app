@@ -171,7 +171,7 @@ class _CompactShellState extends State<CompactShell> {
       borderRadius: BorderRadius.circular(26),
       child: BackdropFilter(
         enabled: solid < 1,
-        filter: ImageFilter.blur(sigmaX: 14, sigmaY: 14),
+        filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
         child: Material(
           animationDuration: Duration.zero,
           color: Color.lerp(const Color(0x94080a0e), colors.surfaceContainerLow, solid),
@@ -209,19 +209,27 @@ class _CompactShellState extends State<CompactShell> {
                     onPressed: () => setState(() => _world = i),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.center,
-                      spacing: 4,
                       children: [
                         Icon(icons[i], size: 22, semanticLabel: name),
-                        if (label && amount > .82)
+                        if (label)
                           Flexible(
                             child: ExcludeSemantics(
-                              child: Opacity(
-                                opacity: ((amount - .82) / .18).clamp(0, 1),
-                                child: Text(
-                                  name,
-                                  maxLines: 1,
-                                  softWrap: false,
-                                  overflow: TextOverflow.fade,
+                              child: ClipRect(
+                                child: Align(
+                                  widthFactor: amount,
+                                  alignment: Alignment.centerLeft,
+                                  child: Opacity(
+                                    opacity: amount,
+                                    child: Padding(
+                                      padding: const EdgeInsets.only(left: 4),
+                                      child: Text(
+                                        name,
+                                        maxLines: 1,
+                                        softWrap: false,
+                                        overflow: TextOverflow.fade,
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),

@@ -121,6 +121,27 @@ void main() {
     expect(actions, isEmpty);
   });
 
+  testWidgets('universe icons move continuously through a mid-flight reversal', (tester) async {
+    await mount(tester);
+    final music = find.byWidgetPredicate((w) => w is Icon && w.semanticLabel == 'Music');
+    final video = find.byIcon(Icons.smart_display_rounded);
+    final start = tester.getCenter(music).dx;
+    var previous = start;
+    for (final target in [video, music]) {
+      await tester.tap(target);
+      await tester.pump();
+      for (var frame = 0; frame < 10; frame++) {
+        await tester.pump(const Duration(milliseconds: 8));
+        final x = tester.getCenter(music).dx;
+        expect((x - previous).abs(), lessThan(9));
+        previous = x;
+      }
+    }
+    await tester.pumpAndSettle();
+    expect(tester.getCenter(music).dx, closeTo(start, .01));
+    expect(find.text('Listen'), findsOneWidget);
+  });
+
   testWidgets('a resize during universe switching keeps all universes reachable', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.smart_display_rounded));
