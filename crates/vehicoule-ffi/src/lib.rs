@@ -1058,6 +1058,29 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn playback_set_queue_for_selection(
+        &self,
+        media_ids: Vec<String>,
+        start_index: u64,
+        expected_media_id: Option<String>,
+        expected_load_id: Option<u64>,
+    ) -> Result<bool, FfiError> {
+        let start = checked_index(start_index)?;
+        let _guard = self.lock_queue_admission();
+        let domain_items = self
+            .store
+            .queue_items(media_ids.into_iter().map(MediaId).collect())?;
+        let applied = self
+            .tokio
+            .block_on(self.coordinator.set_queue_for_selection(
+                domain_items,
+                start,
+                expected_media_id.map(MediaId),
+                expected_load_id,
+            ))?;
+        Ok(applied)
+    }
+
     pub fn playback_enqueue_next(&self, media_id: String) -> Result<(), FfiError> {
         let _guard = self.lock_queue_admission();
         let item = self.queue_item(media_id)?;
@@ -1117,6 +1140,22 @@ impl VehicouleHost {
     pub fn playback_toggle_play_pause(&self) -> Result<(), FfiError> {
         self.tokio.block_on(self.coordinator.toggle_play_pause())?;
         Ok(())
+    }
+
+    pub fn playback_toggle_play_pause_for_selection(
+        &self,
+        expected_media_id: String,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+    ) -> Result<bool, FfiError> {
+        let applied = self
+            .tokio
+            .block_on(self.coordinator.toggle_play_pause_for_selection(
+                MediaId(expected_media_id),
+                expected_load_id,
+                expected_will_pause,
+            ))?;
+        Ok(applied)
     }
 
     pub fn playback_stop(&self) -> Result<(), FfiError> {
@@ -1761,9 +1800,18 @@ mod tests {
 
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
-        host.playback_set_queue(vec![track.id.clone()], 0).unwrap();
+        assert!(
+            host.playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
         let (load_id, start) = receive_load(&load_rx);
         assert_eq!(start, 0);
+        // A second initial selection must not replace the first after it has loaded.
+        assert!(
+            !host
+                .playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
         host.playback_set_volume(0.25).unwrap();
         assert_eq!(
             load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
@@ -1862,7 +1910,23 @@ mod tests {
         ));
         let mut player = reopened.snapshots.subscribe_player();
         std::fs::remove_file(&local).unwrap();
-        reopened.playback_play().unwrap();
+        // The restored selection has no live load. Reject the old load and
+        // a different media ID before accepting resume from its displayed state.
+        assert!(
+            !reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), Some(load_id), false)
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .playback_toggle_play_pause_for_selection("other".into(), None, false)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
         reopened.tokio.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(3),

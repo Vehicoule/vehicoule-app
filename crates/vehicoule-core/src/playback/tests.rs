@@ -4110,3 +4110,109 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
 
     coord.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn guarded_commands_recheck_loading_intent_and_selection_when_dequeued() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "Track A", Some("ra"));
+    let b = make_track(&store, "Track B", Some("rb"));
+    let c = make_track(&store, "Track C", Some("rc"));
+    let gateway = Arc::new(MockGateway::new());
+    let (mut resolving, release) = gateway.block_resolve("ra");
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.wait_until_ready().await.unwrap();
+
+    assert!(
+        coord
+            .set_queue_for_selection(vec![a.clone()], 0, None, None)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut resolving, |started| *started).await;
+    let loading = wait_watch(&mut player, |s| s.state == PlaybackState::Loading).await;
+    let load1 = loading.load_id.expect("loading gen");
+    assert!(loading.toggle_will_pause);
+
+    // Two concurrent pause toggles for the same loading state: only one may apply, never flipping back.
+    let (first, second) = tokio::join!(
+        coord.toggle_play_pause_for_selection(a.id.clone(), Some(load1), true),
+        coord.toggle_play_pause_for_selection(a.id.clone(), Some(load1), true),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let paused_intent = wait_watch(&mut player, |s| !s.toggle_will_pause).await;
+    assert_eq!(paused_intent.state, PlaybackState::Loading);
+    assert_eq!(paused_intent.load_id, Some(load1));
+
+    // Valid resume intent while still loading flips toggle_will_pause back to true.
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load1), false)
+            .await
+            .unwrap()
+    );
+    release.notify_one();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(playing.load_id, Some(load1));
+
+    // RepeatMode::One reloads the same track with a new load_id on Ended(load1).
+    coord.set_repeat_mode(RepeatMode::One).await.unwrap();
+    wait_watch(&mut player, |s| s.repeat_mode == RepeatMode::One).await;
+    backend.emit_ended();
+    let reloaded = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id.is_some_and(|id| id != load1)
+    })
+    .await;
+    let load2 = reloaded.load_id.expect("reloaded gen");
+    assert_eq!(reloaded.current_item.as_ref().unwrap().id, a.id);
+
+    // Stale toggle and queue replacement captured before RepeatOne reload must be rejected.
+    assert!(
+        !coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load1), true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .set_queue_for_selection(vec![b.clone()], 0, Some(a.id.clone()), Some(load1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(player.borrow().state, PlaybackState::Playing);
+    assert_eq!(player.borrow().load_id, Some(load2));
+
+    // Two concurrent queue replacements targeting (A, load2): only one wins; the loser cannot clobber it.
+    let (replace_b, replace_c) = tokio::join!(
+        coord.set_queue_for_selection(vec![b.clone()], 0, Some(a.id.clone()), Some(load2)),
+        coord.set_queue_for_selection(vec![c.clone()], 0, Some(a.id.clone()), Some(load2)),
+    );
+    let (won_b, won_c) = (replace_b.unwrap(), replace_c.unwrap());
+    assert_ne!(won_b, won_c);
+    // A pause sent from the previous screen cannot apply to the winning load.
+    assert!(
+        !coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load2), true)
+            .await
+            .unwrap()
+    );
+    let expected_winner = if won_b { b.id } else { c.id };
+    let final_snap = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item
+                .as_ref()
+                .is_some_and(|item| item.id == expected_winner)
+    })
+    .await;
+    assert_eq!(final_snap.current_item.unwrap().id, expected_winner);
+
+    coord.shutdown().await.unwrap();
+}

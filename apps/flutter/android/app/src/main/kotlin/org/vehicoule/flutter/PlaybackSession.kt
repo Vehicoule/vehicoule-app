@@ -178,9 +178,15 @@ internal class PlaybackSession(
             when (command.action) {
                 PlaybackAction.START -> {
                     if (id !in app.preview) return PlaybackProblem.UNAVAILABLE
-                    host.playbackSetQueue(listOf(id), 0uL)
+                    if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
+                        return PlaybackProblem.UNAVAILABLE
+                    }
                 }
-                PlaybackAction.TOGGLE -> host.playbackTogglePlayPause()
+                PlaybackAction.TOGGLE -> {
+                    if (!host.playbackTogglePlayPauseForSelection(id, snapshot.loadId, command.playing)) {
+                        return PlaybackProblem.UNAVAILABLE
+                    }
+                }
                 PlaybackAction.FAVORITE -> {
                     if (id != command.selectedId && id !in app.preview) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE

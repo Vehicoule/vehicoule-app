@@ -913,6 +913,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue_for_selection(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_repeat_mode(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_volume(
@@ -922,6 +924,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_suspend(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause_for_selection(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_shuffle(
     ): Int
@@ -1128,6 +1132,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue(`ptr`: Long,`mediaIds`: RustBuffer.ByValue,`startIndex`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue_for_selection(`ptr`: Long,`mediaIds`: RustBuffer.ByValue,`startIndex`: Long,`expectedMediaId`: RustBuffer.ByValue,`expectedLoadId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_repeat_mode(`ptr`: Long,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_volume(`ptr`: Long,`volume`: Float,uniffi_out_err: Pointer, 
@@ -1138,6 +1144,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_toggle_play_pause(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_toggle_play_pause_for_selection(`ptr`: Long,`expectedMediaId`: RustBuffer.ByValue,`expectedLoadId`: RustBuffer.ByValue,`expectedWillPause`: Byte,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_toggle_shuffle(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_player_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1466,6 +1474,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue() and 0xFFFF) != 13395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_queue_for_selection() and 0xFFFF) != 57175) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_set_repeat_mode() and 0xFFFF) != 6367) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1479,6 +1490,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause() and 0xFFFF) != 24103) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_play_pause_for_selection() and 0xFFFF) != 21104) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playback_toggle_shuffle() and 0xFFFF) != 49452) {
@@ -2596,6 +2610,8 @@ public interface VehicouleHostInterface {
     
     fun `playbackSetQueue`(`mediaIds`: List<kotlin.String>, `startIndex`: kotlin.ULong)
     
+    fun `playbackSetQueueForSelection`(`mediaIds`: List<kotlin.String>, `startIndex`: kotlin.ULong, `expectedMediaId`: kotlin.String?, `expectedLoadId`: kotlin.ULong?): kotlin.Boolean
+    
     fun `playbackSetRepeatMode`(`mode`: FfiRepeatMode)
     
     fun `playbackSetVolume`(`volume`: kotlin.Float)
@@ -2608,6 +2624,8 @@ public interface VehicouleHostInterface {
     fun `playbackSuspend`()
     
     fun `playbackTogglePlayPause`()
+    
+    fun `playbackTogglePlayPauseForSelection`(`expectedMediaId`: kotlin.String, `expectedLoadId`: kotlin.ULong?, `expectedWillPause`: kotlin.Boolean): kotlin.Boolean
     
     fun `playbackToggleShuffle`()
     
@@ -3554,6 +3572,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    @Throws(FfiException::class)override fun `playbackSetQueueForSelection`(`mediaIds`: List<kotlin.String>, `startIndex`: kotlin.ULong, `expectedMediaId`: kotlin.String?, `expectedLoadId`: kotlin.ULong?): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_set_queue_for_selection(
+        it,
+        
+        FfiConverterSequenceString.lower(`mediaIds`),
+        FfiConverterULong.lower(`startIndex`),
+        FfiConverterOptionalString.lower(`expectedMediaId`),
+        FfiConverterOptionalULong.lower(`expectedLoadId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `playbackSetRepeatMode`(`mode`: FfiRepeatMode)
         = 
     callWithHandle {
@@ -3621,6 +3657,23 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `playbackTogglePlayPauseForSelection`(`expectedMediaId`: kotlin.String, `expectedLoadId`: kotlin.ULong?, `expectedWillPause`: kotlin.Boolean): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_playback_toggle_play_pause_for_selection(
+        it,
+        
+        FfiConverterString.lower(`expectedMediaId`),
+        FfiConverterOptionalULong.lower(`expectedLoadId`),
+        FfiConverterBoolean.lower(`expectedWillPause`),_status)
+}
+    }
+    )
+    }
     
 
     

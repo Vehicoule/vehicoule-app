@@ -28,6 +28,13 @@ pub(super) enum PlaybackCommand {
         items: Vec<MediaItem>,
         start_index: usize,
     },
+    SetQueueForSelection {
+        items: Vec<MediaItem>,
+        start_index: usize,
+        expected_media_id: Option<MediaId>,
+        expected_load_id: Option<u64>,
+        ack: oneshot::Sender<bool>,
+    },
     EnqueueNext(MediaItem),
     EnqueueEnd(MediaItem),
     RemoveAt(usize),
@@ -48,6 +55,12 @@ pub(super) enum PlaybackCommand {
     Play,
     Pause,
     TogglePlayPause,
+    TogglePlayPauseForSelection {
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+        ack: oneshot::Sender<bool>,
+    },
     Stop,
     Suspend(oneshot::Sender<Result<(), CoreError>>),
     Next,
@@ -209,6 +222,28 @@ impl PlaybackCoordinator {
             .await
     }
 
+    /// Replaces the queue only if the actor still displays `expected_media_id` and
+    /// `expected_load_id` when the command executes. Returns `true` when applied.
+    pub async fn set_queue_for_selection(
+        &self,
+        items: Vec<MediaItem>,
+        start_index: usize,
+        expected_media_id: Option<MediaId>,
+        expected_load_id: Option<u64>,
+    ) -> Result<bool, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::SetQueueForSelection {
+            items,
+            start_index,
+            expected_media_id,
+            expected_load_id,
+            ack,
+        })
+        .await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+
     pub async fn enqueue_next(&self, item: MediaItem) -> Result<(), CoreError> {
         self.send(PlaybackCommand::EnqueueNext(item)).await
     }
@@ -257,6 +292,27 @@ impl PlaybackCoordinator {
 
     pub async fn toggle_play_pause(&self) -> Result<(), CoreError> {
         self.send(PlaybackCommand::TogglePlayPause).await
+    }
+
+    /// Toggles playback only if the actor still displays `expected_media_id`, `expected_load_id`,
+    /// and toggle direction `expected_will_pause` when the command executes. Returns `true` when
+    /// applied.
+    pub async fn toggle_play_pause_for_selection(
+        &self,
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+    ) -> Result<bool, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::TogglePlayPauseForSelection {
+            expected_media_id,
+            expected_load_id,
+            expected_will_pause,
+            ack,
+        })
+        .await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
     }
 
     pub async fn stop(&self) -> Result<(), CoreError> {
@@ -651,12 +707,20 @@ impl CoordinatorActor {
     ) {
         match cmd {
             PlaybackCommand::SetQueue { items, start_index } => {
-                self.wants_pause = false;
-                self.accent = AccentSeed::brand_fallback();
-                match self.queue.replace(items, start_index) {
-                    None => self.stop_transport(PlaybackState::Idle, None).await,
-                    Some(idx) => self.switch_track(idx, load_done_tx).await,
+                self.apply_set_queue(items, start_index, load_done_tx).await;
+            }
+            PlaybackCommand::SetQueueForSelection {
+                items,
+                start_index,
+                expected_media_id,
+                expected_load_id,
+                ack,
+            } => {
+                let matched = self.matches_selection(expected_media_id.as_ref(), expected_load_id);
+                if matched {
+                    self.apply_set_queue(items, start_index, load_done_tx).await;
                 }
+                let _ = ack.send(matched);
             }
             PlaybackCommand::EnqueueNext(item) => {
                 self.queue.enqueue_next(item);
@@ -732,11 +796,20 @@ impl CoordinatorActor {
             PlaybackCommand::Play => self.play(load_done_tx).await,
             PlaybackCommand::Pause => self.pause().await,
             PlaybackCommand::TogglePlayPause => {
-                if self.toggle_will_pause() {
-                    self.pause().await;
-                } else if !self.queue.is_empty() {
-                    self.play(load_done_tx).await;
+                self.apply_toggle_play_pause(load_done_tx).await;
+            }
+            PlaybackCommand::TogglePlayPauseForSelection {
+                expected_media_id,
+                expected_load_id,
+                expected_will_pause,
+                ack,
+            } => {
+                let matched = self.matches_selection(Some(&expected_media_id), expected_load_id)
+                    && self.toggle_will_pause() == expected_will_pause;
+                if matched {
+                    self.apply_toggle_play_pause(load_done_tx).await;
                 }
+                let _ = ack.send(matched);
             }
             PlaybackCommand::Stop => {
                 self.stop_transport(PlaybackState::Idle, None).await;
@@ -901,6 +974,44 @@ impl CoordinatorActor {
             PlaybackCommand::Ready(_)
             | PlaybackCommand::Suspend(_)
             | PlaybackCommand::Shutdown(_) => {}
+        }
+    }
+
+    fn active_load_id(&self) -> Option<u64> {
+        self.pending_load
+            .as_ref()
+            .map(|load| load.generation)
+            .or_else(|| self.loaded_track.as_ref().map(|track| track.load_id))
+    }
+
+    fn matches_selection(
+        &self,
+        expected_media_id: Option<&MediaId>,
+        expected_load_id: Option<u64>,
+    ) -> bool {
+        self.queue.current_item().map(|item| &item.id) == expected_media_id
+            && self.active_load_id() == expected_load_id
+    }
+
+    async fn apply_set_queue(
+        &mut self,
+        items: Vec<MediaItem>,
+        start_index: usize,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+    ) {
+        self.wants_pause = false;
+        self.accent = AccentSeed::brand_fallback();
+        match self.queue.replace(items, start_index) {
+            None => self.stop_transport(PlaybackState::Idle, None).await,
+            Some(idx) => self.switch_track(idx, load_done_tx).await,
+        }
+    }
+
+    async fn apply_toggle_play_pause(&mut self, load_done_tx: &mpsc::Sender<LoadCompletion>) {
+        if self.toggle_will_pause() {
+            self.pause().await;
+        } else if !self.queue.is_empty() {
+            self.play(load_done_tx).await;
         }
     }
 
@@ -1455,11 +1566,7 @@ impl CoordinatorActor {
         let current_item = self.queue.current_item().cloned();
         self.snapshots.publish_player(PlayerSnapshot {
             current_item,
-            load_id: self
-                .pending_load
-                .as_ref()
-                .map(|load| load.generation)
-                .or_else(|| self.loaded_track.as_ref().map(|track| track.load_id)),
+            load_id: self.active_load_id(),
             resume_position_ms: if self.loaded_track.is_none() {
                 self.resume_position_ms
             } else {
