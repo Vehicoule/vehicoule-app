@@ -140,11 +140,31 @@ void main() {
     expect(find.text('Track 1'), findsNothing);
     await tester.tap(find.byTooltip('Settings'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Graphite'));
+    await tester.tap(find.widgetWithText(CheckedPopupMenuItem<ThemeMode>, 'Graphite'));
     await tester.pumpAndSettle();
     expect(Theme.of(tester.element(find.byType(Scaffold))).brightness, Brightness.dark);
     expect(find.text('Transport'), findsOneWidget);
     expect(actions, isEmpty);
+  });
+
+  testWidgets('appearance stays below settings and marks the active theme at large text', (
+    tester,
+  ) async {
+    await mount(tester, dark: true, scale: 2);
+    final settings = find.byTooltip('Réglages');
+    final bottom = tester.getBottomLeft(settings).dy;
+    for (final selected in ['Système', 'Zinc']) {
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      final items = find.byType(CheckedPopupMenuItem<ThemeMode>);
+      expect(tester.getTopLeft(items.first).dy, greaterThan(bottom));
+      final checked = tester
+          .widgetList<CheckedPopupMenuItem<ThemeMode>>(items)
+          .singleWhere((item) => item.checked);
+      expect((checked.child as Text).data, selected);
+      await tester.tap(find.widgetWithText(CheckedPopupMenuItem<ThemeMode>, 'Zinc'));
+      await tester.pumpAndSettle();
+    }
   });
 
   testWidgets('a resize during universe switching keeps all five header actions reachable', (

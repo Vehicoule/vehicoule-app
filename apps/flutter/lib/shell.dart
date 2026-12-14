@@ -271,7 +271,10 @@ class _CompactShellState extends State<CompactShell> {
                 style: IconButton.styleFrom(foregroundColor: face),
                 tooltip: s.settings,
                 icon: Icon(Icons.settings_outlined, size: 22, color: face),
-                initialValue: _mode,
+                position: PopupMenuPosition.under,
+                padding: EdgeInsets.zero,
+                offset: const Offset(3, 11),
+                clipBehavior: Clip.antiAlias,
                 onSelected: (mode) => setState(() {
                   _mode = mode;
                   if (mode == ThemeMode.system) {
@@ -283,9 +286,12 @@ class _CompactShellState extends State<CompactShell> {
                   }
                 }),
                 itemBuilder: (_) => [
-                  PopupMenuItem(value: ThemeMode.system, child: Text(s.system)),
-                  const PopupMenuItem(value: ThemeMode.light, child: Text('Zinc')),
-                  const PopupMenuItem(value: ThemeMode.dark, child: Text('Graphite')),
+                  for (final (mode, title) in [
+                    (ThemeMode.system, s.system),
+                    (ThemeMode.light, 'Zinc'),
+                    (ThemeMode.dark, 'Graphite'),
+                  ])
+                    CheckedPopupMenuItem(value: mode, checked: _mode == mode, child: Text(title)),
                 ],
               ),
             ]),

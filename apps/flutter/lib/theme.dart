@@ -39,6 +39,10 @@ ThemeData playerTheme(Brightness brightness) {
     color: ink,
   );
   return base.copyWith(
+    popupMenuTheme: PopupMenuThemeData(
+      color: surface,
+      shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(24)),
+    ),
     iconButtonTheme: const IconButtonThemeData(variant: StyleVariant.material3Expressive),
     textTheme: base.textTheme.copyWith(
       displayMedium: type(58, FontWeight.w700, -1.7),
