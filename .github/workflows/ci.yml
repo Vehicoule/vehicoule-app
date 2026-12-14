@@ -291,11 +291,11 @@ jobs:
         run: cargo nextest run -p vehicoule-egress -p vehicoule-core -p vehicoule-plugins-host --locked
 
   android:
-    name: Android FFI, Bindings Freshness, Unit Tests & APK
+    name: Android FFI, Bindings, Compose & Flutter
     needs: [classify]
     if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:
@@ -376,6 +376,28 @@ jobs:
       - name: Run Compose Desktop and shared playback adapter tests
         working-directory: vehicoule-app/apps/desktop
         run: gradle :shared:desktopTest :test --no-daemon
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+
+      - name: Check Flutter formatting, analysis and widget tests
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze --no-pub
+          flutter test --no-pub
+
+      - name: Build Flutter debug APK for Android arm64
+        working-directory: vehicoule-app/apps/flutter
+        run: flutter build apk --debug --target-platform android-arm64 --no-pub
+
+      - name: Test Flutter Android playback adapter
+        working-directory: vehicoule-app/apps/flutter/android
+        run: ./gradlew -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon
 
   weekly-mutation-test:
     name: Weekly Security Mutation Testing (egress)

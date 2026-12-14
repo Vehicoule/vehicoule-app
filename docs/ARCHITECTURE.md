@@ -6,7 +6,9 @@ Rust owns the library, plugins, network, downloads, artwork cache and playback s
 
 Start with Android and a desktop launch check. Share feature logic and theme roles. Let compact and expanded shells choose their own navigation and input. Design desktop after mobile Shell, Player and Home, then deliver new features across both.
 
-The Compose clients in `apps/android`, `apps/desktop` and `apps/shared` remain buildable references until replacements pass equivalent checks. The Flutter spike exercised a Kotlin channel into UniFFI. Evaluate `flutter_rust_bridge` on a real command, a scoped notification and teardown before choosing the production bridge. Keep one authority for the session across service and view lifetimes.
+The Compose clients in `apps/android`, `apps/desktop` and `apps/shared` remain buildable references until replacements pass equivalent checks. The [Flutter Android activity](../apps/flutter/android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt) reuses the Media3 service, application and UniFFI 0.33 host sources. A MethodChannel admits commands on the service executor. The EventChannel forwards connection readiness, Player updates and separate position fractions from the existing observer. Only the progress ring listens to fractions. Load changes cancel collection of the previous playhead and mismatched samples are ignored. Stopping the activity releases the controller and collectors, leaving service-owned playback intact.
+
+A standalone macOS experiment with `flutter_rust_bridge` 2.13.0 delivered a Player notification after a repeat command and restored a paused 4000 ms seek after reopening. Cancelling an idle Dart subscription timed out until Rust detached the observer. On Android a direct binding would need access to that same Kotlin-owned host and its single observer, or a redesign of Media3 attachment and background lifetime. Keep UniFFI on Android for this slice. No Rust pointers, file paths or playback tokens cross into Dart.
 
 
 ## Playback and snapshots

@@ -2,7 +2,7 @@
 
 Local-first music, video and books without an account or app backend. Music comes first. The Rust engine supports library search, playlists, signed providers, playback and resumable downloads.
 
-We are moving to Flutter, starting with Android. This checkout still builds the Compose Android shell with Media3 and the desktop prototype with libmpv. The Flutter application and its production bridge are pending.
+We are moving to Flutter, starting with Android. This checkout still builds the Compose Android shell with Media3 and the desktop prototype with libmpv. The [Flutter mini-player](apps/flutter/README.md) uses the same Android service and Rust host in a separate APK.
 
 ## Development on Apple Silicon
 
@@ -28,7 +28,7 @@ The ARM64 APK is in `apps/android/app/build/outputs/apk/debug/`. Both hosts comp
 
 ## Flutter shell
 
-From the repository root use `nix develop .#flutter --profile .nix/flutter` for the optional Flutter SDK alongside the existing tools. Check `flutter --version`. The pinned shell supplies Android API 37.1 and NDK 30. Check the first Android Gradle project against these installed versions before building.
+From the repository root use `nix develop .#flutter --profile .nix/flutter` for the optional Flutter SDK alongside the existing tools. Check `flutter --version`. The pinned shell supplies Android API 37.1 and NDK 30. The Flutter APK targets ARM64 with these versions. See the [build and device checks](apps/flutter/README.md).
 
 ## Project guide
 

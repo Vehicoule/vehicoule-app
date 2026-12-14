@@ -1,5 +1,6 @@
 package org.vehicoule.playback
 
+import android.content.pm.ApplicationInfo
 import android.os.Process
 import android.util.Log
 import androidx.media3.common.AudioAttributes
@@ -48,6 +49,7 @@ class VehicoulePlaybackService : MediaSessionService() {
                     return@addListener
                 }
                 bridge = Media3PlayerBridge(host, player).also { host.attachPlayerBridge(it) }
+                app.playbackGeneration = Any()
                 ready.set(host)
             }
         }, mainExecutor)
@@ -58,6 +60,7 @@ class VehicoulePlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         destroyed = true
+        app.playbackGeneration = null
         val currentSession = session
         session = null
         currentSession?.release()
@@ -70,6 +73,11 @@ class VehicoulePlaybackService : MediaSessionService() {
             // before a new service can attach its bridge.
             app.playbackExecutor.execute {
                 runCatching { host.playbackSuspend() }
+                    .onSuccess {
+                        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                            Log.d(TAG, "Playback checkpoint committed")
+                        }
+                    }
                     .onFailure { Log.w(TAG, "Could not suspend native playback", it) }
             }
         } else {
