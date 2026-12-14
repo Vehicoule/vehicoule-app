@@ -20,6 +20,7 @@ pluginManagement {
 plugins {
     id("dev.flutter.flutter-plugin-loader") version "1.0.0"
     id("com.android.application") version "9.3.1" apply false
+    id("com.android.library") version "9.3.1" apply false
 }
 
 dependencyResolutionManagement {
@@ -28,4 +29,5 @@ dependencyResolutionManagement {
     }
 }
 
-include(":app")
+include(":app", ":playback")
+project(":playback").projectDir = file("../../android/playback")

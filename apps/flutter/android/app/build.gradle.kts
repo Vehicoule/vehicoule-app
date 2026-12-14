@@ -19,15 +19,11 @@ android {
     ndkVersion = "30.0.16248370"
 
     sourceSets.getByName("main").apply {
-        val androidHost = rootProject.file("../../android/app/src/main/java/org/vehicoule")
-        val shared = rootProject.file("../../shared/src")
-        kotlin.directories.addAll(listOf(
-            androidHost.resolve("ffi").absolutePath,
-            androidHost.resolve("playback").absolutePath,
-            shared.resolve("hostMain/kotlin").absolutePath,
-            shared.resolve("commonMain/kotlin/org/vehicoule/shared/player").absolutePath,
-        ))
         jniLibs.directories.add(rustJniLibs.get().asFile.absolutePath)
+    }
+
+    sourceSets.matching { it.name == "release" || it.name == "profile" }.configureEach {
+        kotlin.directories.add("src/nonDebug/kotlin")
     }
 
     compileOptions {
@@ -47,12 +43,8 @@ android {
 
 dependencies {
     testImplementation(libs.junit)
-    implementation(platform(libs.androidx.compose.bom))
-    implementation(libs.androidx.compose.ui)
-    implementation(libs.androidx.media3.datasource)
-    implementation(libs.androidx.media3.exoplayer)
-    implementation(libs.androidx.media3.session)
-    implementation("${libs.jna.aar.get()}@aar")
+    implementation(project(":playback"))
+    implementation(libs.androidx.lifecycle.runtime.ktx)
 }
 
 kotlin {

@@ -1,14 +1,15 @@
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
-bool french(BuildContext context) =>
-    Localizations.localeOf(context).languageCode == 'fr';
+import 'play_button.dart';
+import 'strings.dart';
 
 class MiniPlayer extends StatelessWidget {
   const MiniPlayer({
     super.key,
     required this.title,
     required this.artist,
+    this.artwork,
     required this.playing,
     required this.liked,
     required this.progress,
@@ -18,6 +19,7 @@ class MiniPlayer extends StatelessWidget {
 
   final String title;
   final String artist;
+  final String? artwork;
   final bool playing;
   final bool liked;
   final ValueListenable<double> progress;
@@ -26,29 +28,27 @@ class MiniPlayer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final fr = french(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final colors = Theme.of(context).colorScheme;
-    final favorite = liked
-        ? (fr ? 'Retirer des favoris' : 'Remove from favorites')
-        : (fr ? 'Ajouter aux favoris' : 'Add to favorites');
+    final strings = Strings.of(context);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Padding(
       padding: const EdgeInsets.all(12),
       child: Row(
+        spacing: 12,
         children: [
           Expanded(
             child: Material(
-              color: dark ? const Color(0xff3e414a) : colors.surface,
+              color: colors.surfaceContainer,
               shape: RoundedRectangleBorder(
                 borderRadius: BorderRadius.circular(16),
                 side: BorderSide(color: colors.outlineVariant),
               ),
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(8, 8, 4, 8),
+                padding: const EdgeInsets.all(8),
                 child: Row(
+                  spacing: 8,
                   children: [
-                    const DaybreakCover(),
-                    const SizedBox(width: 8),
+                    Cover(asset: artwork, size: 52),
                     Expanded(
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
@@ -58,113 +58,57 @@ class MiniPlayer extends StatelessWidget {
                             title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 15,
-                              color: colors.onSurface,
-                            ),
+                            style: theme.textTheme.titleMedium,
                           ),
                           Text(
                             artist,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: colors.onSurfaceVariant,
-                            ),
+                            style: theme.textTheme.bodyMedium,
                           ),
                         ],
                       ),
                     ),
                     IconButton(
-                      tooltip: favorite,
+                      tooltip: liked ? strings.removeFavorite : strings.addFavorite,
+                      isSelected: liked,
                       onPressed: onLike,
-                      color: liked ? colors.primary : colors.onSurfaceVariant,
-                      icon: Icon(
-                        liked
-                            ? Icons.favorite_rounded
-                            : Icons.favorite_border_rounded,
-                      ),
+                      icon: const Icon(Icons.favorite_border_rounded),
+                      selectedIcon: const Icon(Icons.favorite_rounded),
                     ),
                   ],
                 ),
               ),
             ),
           ),
-          const SizedBox(width: 12),
-          SizedBox.square(
-            dimension: 68,
-            child: Stack(
-              alignment: Alignment.center,
-              children: [
-                Positioned.fill(
-                  child: Padding(
-                    padding: const EdgeInsets.all(2),
-                    child: ValueListenableBuilder<double>(
-                      valueListenable: progress,
-                      builder: (_, value, _) => CircularProgressIndicator(
-                        value: value,
-                        strokeWidth: 4,
-                        strokeCap: StrokeCap.round,
-                        color: colors.primary,
-                        backgroundColor: colors.outline,
-                      ),
-                    ),
-                  ),
-                ),
-                IconButton.filled(
-                  tooltip: playing ? 'Pause' : (fr ? 'Lire' : 'Play'),
-                  onPressed: onToggle,
-                  style: IconButton.styleFrom(
-                    fixedSize: const Size.square(56),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(playing ? 24 : 28),
-                    ),
-                  ),
-                  iconSize: 32,
-                  icon: Icon(
-                    playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                  ),
-                ),
-              ],
-            ),
-          ),
+          PlayButton(playing: playing, progress: progress, onPressed: onToggle),
         ],
       ),
     );
   }
 }
 
-class DaybreakCover extends StatelessWidget {
-  const DaybreakCover({super.key});
+class Cover extends StatelessWidget {
+  const Cover({super.key, required this.asset, required this.size});
+  final String? asset;
+  final double size;
 
   @override
-  Widget build(BuildContext context) => Container(
-    width: 52,
-    height: 52,
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(9),
-      gradient: const LinearGradient(
-        begin: Alignment.topLeft,
-        end: Alignment.bottomRight,
-        colors: [
-          Color(0xff372776),
-          Color(0xff9865bf),
-          Color(0xffff9072),
-          Color(0xffffca76),
-          Color(0xffd95349),
-          Color(0xff54244c),
-        ],
-        stops: [0, .28, .50, .59, .60, 1],
-      ),
-    ),
-    alignment: const Alignment(.24, -.25),
-    child: const DecoratedBox(
-      decoration: BoxDecoration(
-        color: Color(0xffffedb1),
-        shape: BoxShape.circle,
-      ),
-      child: SizedBox.square(dimension: 15),
+  Widget build(BuildContext context) => ClipRRect(
+    borderRadius: BorderRadius.circular(9),
+    child: SizedBox.square(
+      dimension: size,
+      child: asset == null
+          ? ColoredBox(
+              color: Theme.of(context).colorScheme.surfaceContainerHigh,
+              child: const Icon(Icons.music_note_rounded),
+            )
+          : Image.asset(
+              asset!,
+              fit: BoxFit.cover,
+              excludeFromSemantics: true,
+              cacheWidth: (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
+            ),
     ),
   );
 }

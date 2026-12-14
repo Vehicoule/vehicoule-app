@@ -9,9 +9,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  material_ui: ^1.1.0
+  material_ui: ^1.13.0
 
 dev_dependencies:
+  pigeon: 29.2.0
   flutter_test:
     sdk: flutter
   flutter_lints: ^6.0.0

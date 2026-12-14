@@ -9,7 +9,7 @@ cd "$ROOT_DIR"
 mode="${1:-generate}"
 jni_dir="${2:-$ROOT_DIR/apps/android/app/build/rust/jniLibs}"
 library="$jni_dir/arm64-v8a/libvehicoule_ffi.so"
-bindings_dir="apps/android/app/src/main/java"
+bindings_dir="apps/android/playback/src/main/java"
 
 case "$mode" in
     build|generate)

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/mini_player.dart';
+import 'package:vehicoule/theme.dart';
 
 Future<void> pumpPlayer(
   WidgetTester tester, {
@@ -20,7 +21,7 @@ Future<void> pumpPlayer(
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('en'), Locale('fr')],
       locale: locale,
-      theme: ThemeData(brightness: brightness),
+      theme: playerTheme(brightness),
       builder: (context, child) => MediaQuery.withClampedTextScaling(
         minScaleFactor: textScale,
         maxScaleFactor: textScale,
@@ -61,99 +62,115 @@ void main() {
     ('en', 'Play', 'Add to favorites', 'Remove from favorites'),
     ('fr', 'Lire', 'Ajouter aux favoris', 'Retirer des favoris'),
   ]) {
-    testWidgets(
-      'localized actions follow playback and favorite state ($language)',
-      (tester) async {
-        final actions = <String>[];
-        Future<void> showPlayer({bool playing = false, bool liked = false}) =>
-            pumpPlayer(
-              tester,
-              progress: progress,
-              locale: Locale(language),
-              playing: playing,
-              liked: liked,
-              onToggle: () => actions.add('toggle'),
-              onLike: () => actions.add('like'),
-            );
+    testWidgets('localized actions follow playback and favorite state ($language)', (tester) async {
+      final actions = <String>[];
+      Future<void> showPlayer({bool playing = false, bool liked = false}) => pumpPlayer(
+        tester,
+        progress: progress,
+        locale: Locale(language),
+        playing: playing,
+        liked: liked,
+        onToggle: () => actions.add('toggle'),
+        onLike: () => actions.add('like'),
+      );
 
-        await showPlayer();
-        expect(find.text('Night Train'), findsOneWidget);
-        expect(find.text('The Quartet'), findsOneWidget);
-        await tester.tap(button(play));
-        expect(actions, ['toggle']);
+      await showPlayer();
+      expect(find.text('Night Train'), findsOneWidget);
+      expect(find.text('The Quartet'), findsOneWidget);
+      await tester.tap(button(play));
+      expect(actions, ['toggle']);
 
-        await showPlayer(playing: true);
-        await tester.tap(button(add));
-        expect(actions, ['toggle', 'like']);
+      await showPlayer(playing: true);
+      await tester.tap(button(add));
+      expect(actions, ['toggle', 'like']);
 
-        await showPlayer(playing: true, liked: true);
-        await tester.tap(button('Pause'));
-        await tester.tap(button(remove));
-        expect(actions, ['toggle', 'like', 'toggle', 'like']);
-      },
-    );
+      await showPlayer(playing: true, liked: true);
+      await tester.tap(button('Pause'));
+      await tester.tap(button(remove));
+      expect(actions, ['toggle', 'like', 'toggle', 'like']);
+    });
   }
 
-  testWidgets('each null callback disables only its own button', (
-    tester,
-  ) async {
+  testWidgets('disconnecting during a press cancels the action', (tester) async {
+    var count = 0;
+    await pumpPlayer(tester, progress: progress, onToggle: () => count++);
+    final press = await tester.startGesture(tester.getCenter(button('Play')));
+    await tester.pump(const Duration(milliseconds: 140));
+    await pumpPlayer(tester, progress: progress);
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(count, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('each null callback disables only its own button', (tester) async {
     await pumpPlayer(tester, progress: progress, onLike: () {});
     expect(tester.widget<IconButton>(button('Play')).onPressed, isNull);
-    expect(
-      tester.widget<IconButton>(button('Add to favorites')).onPressed,
-      isNotNull,
-    );
+    expect(tester.widget<IconButton>(button('Add to favorites')).onPressed, isNotNull);
 
     await pumpPlayer(tester, progress: progress, onToggle: () {});
     expect(tester.widget<IconButton>(button('Play')).onPressed, isNotNull);
-    expect(
-      tester.widget<IconButton>(button('Add to favorites')).onPressed,
-      isNull,
-    );
+    expect(tester.widget<IconButton>(button('Add to favorites')).onPressed, isNull);
   });
 
-  testWidgets('progress follows the notifier without repumping the app', (
-    tester,
-  ) async {
+  testWidgets('progress follows the notifier without repumping the app', (tester) async {
     await pumpPlayer(tester, progress: progress);
-    double? value() => tester
-        .widget<CircularProgressIndicator>(
-          find.byType(CircularProgressIndicator),
-        )
-        .value;
-
-    expect(value(), 0.25);
+    final semantics = find.byWidgetPredicate(
+      (w) => w is Semantics && w.properties.label == 'Playback progress',
+    );
+    expect(tester.widget<Semantics>(semantics).properties.value, '25%');
     progress.value = 0.75;
+    await tester.pump();
+    expect(tester.widget<Semantics>(semantics).properties.value, '75%');
+  });
+
+  testWidgets('press and cancellation morph without admitting a command', (tester) async {
+    var taps = 0;
+    await pumpPlayer(tester, progress: progress, onToggle: () => taps++);
+    double radius(String label) {
+      final style = tester.widget<IconButton>(button(label)).style!;
+      final shape = style.shape!.resolve({}) as RoundedRectangleBorder;
+      return (shape.borderRadius as BorderRadius).topLeft.x;
+    }
+
+    expect(radius('Play'), 28);
+    final press = await tester.startGesture(tester.getCenter(button('Play')));
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump(const Duration(milliseconds: 120));
+    expect(radius('Play'), 12);
+    await press.cancel();
     await tester.pumpAndSettle();
-    expect(value(), 0.75);
+    expect(radius('Play'), 28);
+    expect(taps, 0);
+    await pumpPlayer(tester, progress: progress, playing: true, onToggle: () => taps++);
+    expect(radius('Pause'), 16);
   });
 
   for (final brightness in Brightness.values) {
-    testWidgets(
-      'long metadata leaves controls usable at 320 dp and 200% ($brightness)',
-      (tester) async {
-        await tester.binding.setSurfaceSize(const Size(320, 640));
-        addTearDown(() => tester.binding.setSurfaceSize(null));
-        const title = 'Le dernier train de nuit vers la mer Méditerranée';
-        const artist = 'Le grand orchestre symphonique de la côte Atlantique';
-        await pumpPlayer(
-          tester,
-          progress: progress,
-          title: title,
-          artist: artist,
-          locale: const Locale('fr'),
-          brightness: brightness,
-          textScale: 2,
-          onToggle: () {},
-          onLike: () {},
-        );
+    testWidgets('long metadata leaves controls usable at 320 dp and 200% ($brightness)', (
+      tester,
+    ) async {
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const title = 'Le dernier train de nuit vers la mer Méditerranée';
+      const artist = 'Le grand orchestre symphonique de la côte Atlantique';
+      await pumpPlayer(
+        tester,
+        progress: progress,
+        title: title,
+        artist: artist,
+        locale: const Locale('fr'),
+        brightness: brightness,
+        textScale: 2,
+        onToggle: () {},
+        onLike: () {},
+      );
 
-        expect(tester.takeException(), isNull);
-        expect(find.text(title), findsOneWidget);
-        expect(find.text(artist), findsOneWidget);
-        expect(button('Lire').hitTestable(), findsOneWidget);
-        expect(button('Ajouter aux favoris').hitTestable(), findsOneWidget);
-      },
-    );
+      expect(tester.takeException(), isNull);
+      expect(find.text(title), findsOneWidget);
+      expect(find.text(artist), findsOneWidget);
+      expect(button('Lire').hitTestable(), findsOneWidget);
+      expect(button('Ajouter aux favoris').hitTestable(), findsOneWidget);
+    });
   }
 }

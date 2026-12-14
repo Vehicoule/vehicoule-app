@@ -2,14 +2,15 @@ package org.vehicoule.flutter
 
 import java.io.File
 import org.json.JSONObject
-import org.vehicoule.VehicouleApplication
+import org.vehicoule.PlaybackApplication
+import org.vehicoule.ffi.FfiMediaItem
 
-internal const val SAMPLE_ID = "vehicoule-daybreak"
-internal const val SAMPLE_TITLE = "Daybreak"
-internal const val SAMPLE_ARTIST = "Vehicoule"
+private const val SAMPLE_ID = "vehicoule-daybreak"
+private const val SAMPLE_TITLE = "Daybreak"
+private const val SAMPLE_ARTIST = "Vehicoule"
 
 // Register the bundled recording once. Never replace a restored queue or start automatically.
-internal fun VehicouleApplication.installSample() {
+private fun PlaybackApplication.installSample() {
     val file = File(filesDir, "downloads/daybreak.mp3")
     file.parentFile!!.mkdirs()
     if (!file.exists()) {
@@ -38,3 +39,10 @@ internal fun VehicouleApplication.installSample() {
         """.trimIndent(),
     )
 }
+
+internal fun PlaybackApplication.previewTrack(): FfiMediaItem? {
+    installSample()
+    return host.getMediaItem(SAMPLE_ID)
+}
+
+internal fun artworkAsset(id: String): String? = "daybreak.jpg".takeIf { id == SAMPLE_ID }

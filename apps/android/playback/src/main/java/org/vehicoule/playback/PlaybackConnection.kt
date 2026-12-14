@@ -3,47 +3,33 @@ package org.vehicoule
 import android.app.Application
 import android.content.ComponentName
 import android.content.Context
-import android.graphics.ImageDecoder
 import android.util.Log
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.MoreExecutors
-import java.io.File
 import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import org.vehicoule.ffi.VehicouleHost
 import org.vehicoule.playback.VehicoulePlaybackService
-import org.vehicoule.shared.player.FfiPlaybackUi
-import org.vehicoule.shared.player.PlaybackUi
 
-class VehicouleApplication : Application() {
-    internal val playbackExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
+open class PlaybackApplication : Application() {
+    val playbackExecutor = MoreExecutors.listeningDecorator(Executors.newSingleThreadExecutor())
 
     // Controller disconnect callbacks may arrive after service teardown.
-    @Volatile internal var playbackGeneration: Any? = null
+    @Volatile var playbackGeneration: Any? = null
+        internal set
 
     val host: VehicouleHost by lazy {
         VehicouleHost.open(filesDir.absolutePath, cacheDir.absolutePath)
     }
-
-    // One observer per native host, shared across activity and controller lifetimes.
-    internal val playback: PlaybackUi by lazy {
-        FfiPlaybackUi(host, commandDispatcher = playbackExecutor.asCoroutineDispatcher(), decodeArtwork = { path ->
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(File(path))) { decoder, info, _ ->
-                decoder.setTargetSampleSize((maxOf(info.size.width, info.size.height) / 256).coerceAtLeast(1))
-            }.asImageBitmap()
-        })
-    }
 }
 
 // Controller acceptance means the Rust bridge is attached, including for a restored queue.
-internal suspend fun Context.maintainPlaybackConnection(
+suspend fun Context.maintainPlaybackConnection(
     onConnected: (MediaController) -> Unit,
     onDisconnected: () -> Unit,
 ) = maintainSession {

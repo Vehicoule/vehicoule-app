@@ -111,8 +111,8 @@ class ClassifyTests(unittest.TestCase):
         for path in (
             "apps/android/app/src/main/java/org/vehicoule/MainActivity.kt",
             "apps/android/app/src/main/java/org/vehicoule/Unknown.kt",
-            "apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
-            "apps/android/app/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
+            "apps/android/playback/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
+            "apps/android/playback/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
             "apps/android/app/src/main/java/org/vehicoule/../Unknown.kt",
             "apps/android/app/src/main/AndroidManifest.xml",
             "apps/android/build-rust-ffi.sh",

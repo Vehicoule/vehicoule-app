@@ -15,13 +15,13 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import java.util.concurrent.CancellationException
-import org.vehicoule.VehicouleApplication
+import org.vehicoule.PlaybackApplication
 import org.vehicoule.ffi.VehicouleHostInterface
 
 /** Owns playback independently of the test activity and exposes Android's system controls. */
 @UnstableApi
 class VehicoulePlaybackService : MediaSessionService() {
-    private val app get() = application as VehicouleApplication
+    private val app get() = application as PlaybackApplication
     private val ready = SettableFuture.create<VehicouleHostInterface>()
     private lateinit var player: ExoPlayer
     private var bridge: Media3PlayerBridge? = null

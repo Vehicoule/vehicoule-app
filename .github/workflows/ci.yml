@@ -359,7 +359,7 @@ jobs:
 
       - name: Run Android and shared JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/apps/android
-        run: gradle :app:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :playback:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
 
       - name: Verify Android native library and UniFFI bindings
         working-directory: vehicoule-app
@@ -387,7 +387,7 @@ jobs:
         working-directory: vehicoule-app/apps/flutter
         run: |
           flutter pub get --enforce-lockfile
-          dart format --output=none --set-exit-if-changed lib test
+          dart format --output=none --set-exit-if-changed lib test pigeons
           flutter analyze --no-pub
           flutter test --no-pub
 

@@ -5,93 +5,90 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'mini_player.dart';
+import 'playback.g.dart';
+import 'strings.dart';
+import 'theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  if (defaultTargetPlatform == TargetPlatform.android) {
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
-  }
-  runApp(const Vehicoule());
-}
-
-ThemeData _theme(Brightness brightness) {
-  final dark = brightness == Brightness.dark;
-  final ink = dark ? const Color(0xfff4f6f9) : const Color(0xff111215);
-  final canvas = dark ? const Color(0xff0b0c0e) : const Color(0xffe9ecf1);
-  return ThemeData(
-    scaffoldBackgroundColor: canvas,
-    colorScheme: ColorScheme.fromSeed(seedColor: ink, brightness: brightness)
-        .copyWith(
-          primary: ink,
-          onPrimary: dark ? canvas : Colors.white,
-          surface: dark ? const Color(0xff27292f) : Colors.white,
-          onSurface: ink,
-          onSurfaceVariant: dark
-              ? const Color(0xffccd1dc)
-              : const Color(0xff454a54),
-          outline: dark ? const Color(0xff5d6270) : const Color(0xffb8bfc9),
-          outlineVariant: dark
-              ? const Color(0xff5d6270)
-              : const Color(0xffd3d8e2),
-        ),
-  );
-}
-
-class Vehicoule extends StatelessWidget {
-  const Vehicoule({super.key});
-
-  @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'Vehicoule',
-    debugShowCheckedModeBanner: false,
-    theme: _theme(Brightness.light),
-    darkTheme: _theme(Brightness.dark),
-    localizationsDelegates: GlobalMaterialLocalizations.delegates,
-    supportedLocales: const [Locale('en'), Locale('fr')],
-    home: defaultTargetPlatform == TargetPlatform.android
-        ? const PlaybackShell()
-        : const Scaffold(body: Center(child: Text('Vehicoule'))),
+  final android = defaultTargetPlatform == TargetPlatform.android;
+  if (android) SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  runApp(
+    MaterialApp(
+      title: 'Vehicoule',
+      debugShowCheckedModeBanner: false,
+      theme: playerTheme(Brightness.light),
+      darkTheme: playerTheme(Brightness.dark),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en'), Locale('fr')],
+      home: android
+          ? PlaybackShell(events: playbackEvents(), send: PlaybackApi().send)
+          : const Scaffold(body: Center(child: Text('Vehicoule'))),
+    ),
   );
 }
 
 class PlaybackShell extends StatefulWidget {
-  const PlaybackShell({super.key});
+  const PlaybackShell({super.key, required this.events, required this.send});
+
+  final Stream<PlaybackEvent> events;
+  final Future<PlaybackProblem?> Function(PlaybackAction, String) send;
 
   @override
   State<PlaybackShell> createState() => _PlaybackShellState();
 }
 
 class _PlaybackShellState extends State<PlaybackShell> {
-  static const _events = EventChannel('org.vehicoule/player');
-  static const _commands = MethodChannel('org.vehicoule/commands');
   final _progress = ValueNotifier(0.0);
-  late final StreamSubscription<dynamic> _subscription;
+  late final StreamSubscription<PlaybackEvent> _subscription;
   bool _ready = false;
-  bool _starting = false;
-  Map<Object?, Object?>? _player;
-  String? _problem;
+  Object? _start;
+  int _connections = 0;
+  Player? _player;
+  PlaybackProblem? _problem;
+  bool _favoriteFailed = false;
 
   @override
   void initState() {
     super.initState();
-    _subscription = _events.receiveBroadcastStream().listen((event) {
-      switch (event) {
-        case double progress:
-          _progress.value = progress.clamp(0, 1);
-        case bool ready:
-          setState(() {
-            _ready = ready;
-            if (ready && _problem == 'Disconnected') _problem = null;
-            if (!ready) _starting = false;
-          });
-        case Map<Object?, Object?> player:
-          setState(() {
-            _player = player;
-            _starting = false;
-            _problem = player['problem'] as String?;
-          });
-      }
-    }, onError: (Object error) => setState(() => _problem = 'Storage'));
+    _subscription = widget.events.listen(
+      _receive,
+      onError: (Object error) => setState(() => _problem = PlaybackProblem.disconnected),
+    );
+  }
+
+  void _receive(PlaybackEvent event) {
+    switch (event) {
+      case Position():
+        if (_player?.selected == true && event.loadId == _player?.loadId) {
+          _progress.value = event.fraction.clamp(0, 1);
+        }
+      case Connection():
+        setState(() {
+          if (event.ready) {
+            _connections++;
+            if (_problem == PlaybackProblem.disconnected) _problem = null;
+          } else if (!_ready) {
+            // A new activity starts disconnected, even if the old one never connected.
+            _start = null;
+          }
+          _ready = event.ready;
+        });
+      case Player():
+        if (!event.selected ||
+            _player?.loadId != event.loadId ||
+            _player?.track?.id != event.track?.id) {
+          _progress.value = 0;
+        }
+        setState(() {
+          if (event.selected || event.problem != null || _player?.track?.id != event.track?.id) {
+            _start = null;
+          }
+          _player = event;
+          _problem = event.problem;
+          _favoriteFailed = false;
+        });
+    }
   }
 
   @override
@@ -101,109 +98,123 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.dispose();
   }
 
-  Future<void> _send(String command) async {
-    if (command == 'start') {
-      if (_starting) return;
-      setState(() => _starting = true);
+  Future<void> _send(PlaybackAction action) async {
+    final player = _player!;
+    final connections = _connections;
+    final start = action == PlaybackAction.start ? Object() : null;
+    if (start != null) {
+      if (_start != null) return;
+      setState(() => _start = start);
     }
+    PlaybackProblem? problem;
     try {
-      await _commands.invokeMethod<void>(command);
-    } on PlatformException catch (error) {
-      if (!mounted) return;
-      setState(() {
-        if (command == 'start') _starting = false;
-        _problem = switch (error.code) {
-          'disconnected' => 'Disconnected',
-          'offline' => 'Offline',
-          'unavailable' => 'Unavailable',
-          _ when command == 'like' => 'Favorite',
-          'storage' => 'Storage',
-          _ => 'Failed',
-        };
-      });
+      problem = await widget.send(action, player.track!.id);
+    } on PlatformException {
+      problem = PlaybackProblem.disconnected;
     }
+    // A reply acknowledges admission. Only a snapshot changes transport.
+    if (!mounted || problem == null) return;
+    if (start != null) {
+      if (_start != start) return;
+    } else if (_player != player || (_ready && connections != _connections)) {
+      return;
+    }
+    setState(() {
+      if (start != null) _start = null;
+      _problem = problem;
+      _favoriteFailed = action == PlaybackAction.favorite && problem == PlaybackProblem.storage;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final fr = french(context);
-    final colors = Theme.of(context).colorScheme;
+    final strings = Strings.of(context);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final player = _player;
-    final playing = player?['playing'] == true;
-    final toggle = _ready && !_starting
-        ? () => _send(player?['selected'] == true ? 'toggle' : 'start')
-        : null;
+    final track = player?.track;
+    final playing = player?.playing == true;
+    final selected = player?.selected == true;
+    final toggle = selected
+        ? (_ready ? () => _send(PlaybackAction.toggle) : null)
+        : (_start != null ? null : () => _send(PlaybackAction.start));
     final message = switch (_problem) {
-      null => null,
-      'Disconnected' => fr ? 'Lecteur déconnecté' : 'Player disconnected',
-      'Storage' => fr ? 'Bibliothèque inaccessible' : 'Cannot access library',
-      'Favorite' =>
-        fr
-            ? 'Impossible de modifier les favoris'
-            : 'Could not update favorites',
-      'Offline' => fr ? 'Hors connexion' : 'Offline',
-      'Unavailable' => fr ? 'Piste indisponible' : 'Track unavailable',
-      _ => fr ? 'Échec de la lecture' : 'Playback failed',
+      null => player != null && track == null ? strings.empty : null,
+      PlaybackProblem.disconnected => strings.disconnected,
+      PlaybackProblem.storage => _favoriteFailed ? strings.favoriteFailed : strings.storage,
+      PlaybackProblem.offline => strings.offline,
+      PlaybackProblem.unavailable => strings.unavailable,
+      PlaybackProblem.failed => strings.failed,
     };
-    final dark = Theme.of(context).brightness == Brightness.dark;
     return AnnotatedRegion<SystemUiOverlayStyle>(
-      value: (dark ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
-          .copyWith(
-            statusBarColor: Colors.transparent,
-            systemNavigationBarColor: Colors.transparent,
-          ),
+      value:
+          (theme.brightness == Brightness.dark
+                  ? SystemUiOverlayStyle.light
+                  : SystemUiOverlayStyle.dark)
+              .copyWith(
+                statusBarColor: Colors.transparent,
+                systemNavigationBarColor: Colors.transparent,
+              ),
       child: Scaffold(
         body: SafeArea(
           child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 32, 16, 0),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 24),
             children: [
-              Text(
-                fr ? 'Musique locale' : 'Local music',
-                style: Theme.of(context).textTheme.headlineMedium
-                    ?.copyWith(fontWeight: FontWeight.w600),
+              Padding(
+                padding: const EdgeInsets.only(left: 8, bottom: 20),
+                child: Row(
+                  spacing: 10,
+                  children: [
+                    const Icon(Icons.music_note_rounded),
+                    Flexible(child: Text(strings.localMusic, style: theme.textTheme.titleLarge)),
+                  ],
+                ),
               ),
-              const SizedBox(height: 20),
-              if (player != null)
+              if (track != null)
                 Material(
+                  color: selected ? colors.surfaceContainerHigh : colors.surface,
                   borderRadius: BorderRadius.circular(20),
                   clipBehavior: Clip.antiAlias,
                   child: ListTile(
                     enabled: toggle != null,
                     onTap: toggle,
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: 14,
-                      vertical: 6,
-                    ),
-                    leading: const DaybreakCover(),
-                    title: Text(player['title'] as String),
-                    subtitle: Text(player['artist'] as String),
+                    minTileHeight: 76,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 14),
+                    horizontalTitleGap: 12,
+                    leading: Cover(asset: track.artworkAsset, size: 54),
+                    title: Text(track.title, style: theme.textTheme.titleMedium),
+                    subtitle: Text(track.artist, style: theme.textTheme.bodyMedium),
                     trailing: Icon(
-                      playing
-                          ? Icons.graphic_eq_rounded
-                          : Icons.play_arrow_rounded,
-                      semanticLabel: playing ? 'Pause' : (fr ? 'Lire' : 'Play'),
+                      playing ? Icons.graphic_eq_rounded : Icons.play_arrow_rounded,
+                      semanticLabel: playing ? strings.pause : strings.play,
                     ),
                   ),
                 ),
               if (message != null)
                 Padding(
-                  padding: const EdgeInsets.only(top: 16),
-                  child: Text(message, style: TextStyle(color: colors.error)),
+                  padding: const EdgeInsets.all(16),
+                  child: Text(
+                    message,
+                    style: TextStyle(
+                      color: _problem == null ? colors.onSurfaceVariant : colors.error,
+                    ),
+                  ),
                 ),
             ],
           ),
         ),
-        bottomNavigationBar: player == null || player['selected'] != true
+        bottomNavigationBar: !selected || track == null
             ? null
             : SafeArea(
                 child: MiniPlayer(
-                  title: player['title'] as String,
-                  artist: player['artist'] as String,
+                  title: track.title,
+                  artist: track.artist,
+                  artwork: track.artworkAsset,
                   playing: playing,
-                  liked: player['liked'] as bool,
+                  liked: track.liked,
                   progress: _progress,
                   onToggle: toggle,
-                  onLike: _ready ? () => _send('like') : null,
+                  onLike: _ready ? () => _send(PlaybackAction.favorite) : null,
                 ),
               ),
       ),

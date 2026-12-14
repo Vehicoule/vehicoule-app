@@ -1,0 +1,54 @@
+import 'package:pigeon/pigeon.dart';
+
+@ConfigurePigeon(
+  PigeonOptions(
+    dartOut: 'lib/playback.g.dart',
+    kotlinOut: 'android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt',
+    kotlinOptions: KotlinOptions(package: 'org.vehicoule.flutter'),
+  ),
+)
+enum PlaybackAction { start, toggle, favorite }
+
+enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
+
+sealed class PlaybackEvent {}
+
+class Connection extends PlaybackEvent {
+  Connection(this.ready);
+  bool ready;
+}
+
+class Track {
+  Track(this.id, this.title, this.artist, this.liked, this.artworkAsset);
+  String id;
+  String title;
+  String artist;
+  bool liked;
+  String? artworkAsset;
+}
+
+class Player extends PlaybackEvent {
+  Player(this.track, this.loadId, this.playing, this.problem, this.selected);
+  Track? track;
+  int? loadId;
+  bool playing;
+  bool selected;
+  PlaybackProblem? problem;
+}
+
+class Position extends PlaybackEvent {
+  Position(this.loadId, this.fraction);
+  int? loadId;
+  double fraction;
+}
+
+@HostApi()
+abstract class PlaybackApi {
+  @async
+  PlaybackProblem? send(PlaybackAction action, String mediaId);
+}
+
+@EventChannelApi()
+abstract class PlaybackEvents {
+  PlaybackEvent playbackEvents();
+}
