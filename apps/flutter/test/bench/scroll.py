@@ -65,7 +65,7 @@ def summarize(data):
     phases = {name: phase["frames"] for name, phase in data["phases"].items()}
     phases["warm"] = phases["warm1"] + phases["warm2"]
     for phase, frames in phases.items():
-        for index, name in ((1, "UI"), (2, "raster")):
+        for index, name in ((1, "UI"), (2, "raster"), (3, "span")):
             times = sorted(frame[index] for frame in frames)
             values = [times[math.ceil(q * len(times)) - 1] / 1000 for q in (.5, .95, .99)]
             print(f"{phase:7} {name:6} {len(times):7}", *(f"{v:6.2f}" for v in values),
