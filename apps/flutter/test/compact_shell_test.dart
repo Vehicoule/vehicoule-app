@@ -114,6 +114,22 @@ void main() {
     expect(actions, isEmpty);
   });
 
+  testWidgets('reversing a drag beyond the end moves the pill immediately', (tester) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final gesture = await tester.startGesture(tester.getCenter(music));
+    await gesture.moveBy(const Offset(150, 0));
+    await tester.pumpAndSettle();
+    final edge = tester.getCenter(books).dx;
+    await gesture.moveBy(const Offset(-12, 0));
+    await tester.pump();
+    expect(tester.getCenter(books).dx, lessThan(edge - 10));
+    await gesture.cancel();
+    await tester.pumpAndSettle();
+    expect(_selected(tester, music), isTrue);
+  });
+
   testWidgets('a cancelled pointer cannot commit a preview after winning the drag', (tester) async {
     await mount(tester);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);

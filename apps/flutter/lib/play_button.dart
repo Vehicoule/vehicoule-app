@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' show PathMetric;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart' show Ticker;
@@ -144,14 +145,15 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
               Positioned.fill(
                 child: ValueListenableBuilder<double>(
                   valueListenable: widget.progress,
-                  builder: (_, value, _) => Semantics(
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      painter: _Track(radius, _ring, colors.primary, colors.outline),
+                    ),
+                  ),
+                  builder: (_, value, ring) => Semantics(
                     label: strings.progress,
                     value: '${(value * 100).round()}%',
-                    child: RepaintBoundary(
-                      child: CustomPaint(
-                        painter: _Track(radius, _ring, colors.primary, colors.outline),
-                      ),
-                    ),
+                    child: ring,
                   ),
                 ),
               ),
@@ -182,10 +184,11 @@ class _Track extends CustomPainter {
   final Color active;
   final Color inactive;
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final value = progress.value;
-    const stroke = 4.0;
+  static const stroke = 4.0;
+  Size? _size;
+  late PathMetric _metric;
+
+  PathMetric _outline(Size size) {
     final rect = (Offset.zero & size).deflate(stroke / 2);
     final r = radius + 4;
     final corners = rect.deflate(r);
@@ -201,15 +204,29 @@ class _Track extends CustomPainter {
       angle += math.pi / 2;
     }
     path.close();
+    return path.computeMetrics().first;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Each shape tween creates a new painter. Progress alone reuses the contour.
+    if (_size != size) {
+      _metric = _outline(size);
+      _size = size;
+    }
+    final metric = _metric;
+    final value = progress.value;
     final pen = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = stroke
       ..strokeCap = StrokeCap.round;
     if (value <= 0 || value >= 1) {
-      canvas.drawPath(path, pen..color = value <= 0 ? inactive : active);
+      canvas.drawPath(
+        metric.extractPath(0, metric.length),
+        pen..color = value <= 0 ? inactive : active,
+      );
       return;
     }
-    final metric = path.computeMetrics().first;
     final end = metric.length * value;
     // Fade the last rounded dot while there is still room for both gaps.
     final gap = math.min(stroke + 3, end);

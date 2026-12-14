@@ -129,18 +129,20 @@ void main() {
     tester,
   ) async {
     await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
-    double paintedLength() {
+    double paintedLength([double size = 68]) {
       final canvas = TestRecordingCanvas();
       final ring = find.descendant(
         of: find.bySemanticsLabel('Playback progress'),
         matching: find.byType(CustomPaint),
       );
-      tester.widget<CustomPaint>(ring).painter!.paint(canvas, const Size.square(68));
+      tester.widget<CustomPaint>(ring).painter!.paint(canvas, Size.square(size));
       final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
       return path.computeMetrics().first.length;
     }
 
     var previous = paintedLength();
+    expect(paintedLength(88), greaterThan(previous));
+    expect(paintedLength(), closeTo(previous, .001));
     progress.value = .26;
     await tester.pump();
     expect(paintedLength(), closeTo(previous, .001));

@@ -271,18 +271,18 @@ class _UniversesState extends State<_Universes> {
   double? _drag;
   bool _sliding = false;
 
-  void _finish({bool cancel = false}) {
+  void _finish(DragEndDetails _) {
     final drag = _drag;
     if (drag == null) return;
     setState(() => _drag = null);
-    if (!cancel) widget.onSelected(drag.round().clamp(0, 2));
+    widget.onSelected(drag.round());
   }
 
   @override
   Widget build(BuildContext context) {
     final held = _pointer != null;
     final reduced = MediaQuery.disableAnimationsOf(context);
-    final position = (_drag ?? widget.selected.toDouble()).clamp(0.0, 2.0);
+    final position = _drag ?? widget.selected.toDouble();
     // Animate the outer labels' shares. A direct Music–Books switch skips Video's label.
     return Listener(
       onPointerDown: (event) {
@@ -294,8 +294,10 @@ class _UniversesState extends State<_Universes> {
       // A pointer cancel after the drag wins the arena also reports dragEnd.
       onPointerCancel: (event) {
         if (event.pointer != _pointer) return;
-        setState(() => _pointer = null);
-        _finish(cancel: true);
+        setState(() {
+          _pointer = null;
+          _drag = null;
+        });
       },
       child: TweenAnimationBuilder<double>(
         tween: Tween(end: held && !reduced ? 1.0 : 0.0),
@@ -409,10 +411,10 @@ class _UniversesState extends State<_Universes> {
         _drag = progress;
       }),
       onHorizontalDragUpdate: (event) {
-        if (_drag != null) setState(() => _drag = _drag! + event.delta.dx / 48);
+        final drag = _drag;
+        if (drag != null) setState(() => _drag = (drag + event.delta.dx / 48).clamp(0.0, 2.0));
       },
-      onHorizontalDragCancel: () => _finish(cancel: true),
-      onHorizontalDragEnd: (_) => _finish(),
+      onHorizontalDragEnd: _finish,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
