@@ -77,8 +77,10 @@ void main() {
         ('warm1', 6),
         ('warm2', 6),
         ('fling', 4),
+        ('selector', 6),
         ('paused', 4),
       ]) {
+        final selector = phase == 'selector';
         final paused = phase == 'paused';
         final fling = phase == 'fling';
         if (paused) {
@@ -93,7 +95,14 @@ void main() {
         for (var i = 0; i < legs; i++) {
           final target = i.isEven ? bottom : 0.0;
           final start = binding.currentSystemFrameTimeStamp.inMicroseconds;
-          if (fling) {
+          if (selector) {
+            await tester.timedDrag(
+              find.byIcon(i.isEven ? Icons.music_note_rounded : Icons.auto_stories_rounded),
+              Offset(i.isEven ? 96 : -96, 0),
+              const Duration(milliseconds: 600),
+              frequency: refreshHz,
+            );
+          } else if (fling) {
             await tester.fling(
               find.byType(SingleChildScrollView),
               Offset(0, i.isEven ? -180 : 180),
@@ -108,7 +117,10 @@ void main() {
             );
           }
           windows.add((start, binding.currentSystemFrameTimeStamp.inMicroseconds));
-          expect(controller.offset, closeTo(target, 1));
+          if (selector) {
+            await waitFor(() => find.byType(SingleChildScrollView).evaluate().isEmpty == i.isEven);
+          }
+          expect(controller.offset, closeTo(selector ? 0 : target, 1));
           await Future<void>.delayed(const Duration(milliseconds: 200));
         }
 
@@ -139,7 +151,7 @@ void main() {
             .toList();
 
         for (final (start, end) in windows) {
-          if (!fling) expect(end - start, inInclusiveRange(850000, 1100000));
+          if (!fling && !selector) expect(end - start, inInclusiveRange(850000, 1100000));
           expect(
             samples.where((v) => v.first >= start && v.first <= end).length,
             greaterThan(fling ? 3 : 20),

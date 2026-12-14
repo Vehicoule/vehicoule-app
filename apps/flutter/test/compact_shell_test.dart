@@ -45,6 +45,71 @@ void main() {
     await tester.pumpAndSettle();
   }
 
+  testWidgets('a drag previews each universe and commits only on release', (tester) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    for (final (from, dx, to) in [
+      (music, 96.0, books),
+      (books, -48.0, video),
+      (video, -48.0, music),
+    ]) {
+      final gesture = await tester.startGesture(tester.getCenter(from));
+      await gesture.moveBy(Offset(dx, 0));
+      await tester.pump();
+      expect(tester.getSize(to).width, greaterThan(48));
+      expect(find.text('Listen'), from == music ? findsOneWidget : findsNothing);
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(tester.getSize(to).width, greaterThan(48));
+      expect(find.text('Listen'), to == music ? findsOneWidget : findsNothing);
+    }
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('the compact thumb follows the finger through a reversal at large text', (
+    tester,
+  ) async {
+    await mount(tester, scale: 2);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final start = tester.getCenter(music);
+    final gesture = await tester.startGesture(start);
+    for (final (distance, button) in [(81.0, books), (36.0, video), (0.0, music)]) {
+      await gesture.moveTo(start + Offset(distance, 0));
+      await tester.pump();
+      expect(tester.getCenter(button).dx, closeTo(start.dx + distance, .01));
+      expect(find.text('Listen'), findsOneWidget);
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(find.text('Listen'), findsOneWidget);
+    expect(actions, isEmpty);
+  });
+
+  testWidgets('a cancelled pointer cannot commit a preview after winning the drag', (tester) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final g = await tester.startGesture(tester.getCenter(music));
+    await g.moveBy(const Offset(76, 0));
+    await tester.pump();
+    await g.cancel();
+    await tester.pumpAndSettle();
+    expect(find.text('Listen'), findsOneWidget);
+  });
+
+  testWidgets('icon navigation keeps named, reachable destinations', (tester) async {
+    await mount(tester, dark: true, scale: 2);
+    expect(tester.getSize(find.byType(NavigationBar)).height, 56);
+    for (final name in ['Accueil', 'Explorer', 'Bibliothèque']) {
+      final destination = find.byWidgetPredicate((w) => w is Tooltip && w.message == name);
+      expect(tester.getSize(destination).shortestSide, greaterThanOrEqualTo(48));
+      expect(tester.getSemantics(destination).label, contains(name));
+    }
+  });
+
   testWidgets('banner scrolls away, transport stays fixed and Home retains its position', (
     tester,
   ) async {

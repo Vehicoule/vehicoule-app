@@ -40,24 +40,16 @@ ThemeData playerTheme(Brightness brightness) {
   );
   return base.copyWith(
     navigationBarTheme: NavigationBarThemeData(
-      height: 72,
+      height: 56,
+      labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
       elevation: 0,
       backgroundColor: canvas,
       indicatorColor: colors.surfaceContainer,
       indicatorShape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(14)),
-      labelPadding: const EdgeInsets.only(top: 3),
       iconTheme: WidgetStateProperty.resolveWith(
         (states) =>
             IconThemeData(size: 26, color: states.contains(WidgetState.selected) ? ink : secondary),
       ),
-      labelTextStyle: WidgetStateProperty.resolveWith((states) {
-        final selected = states.contains(WidgetState.selected);
-        return type(
-          12,
-          selected ? FontWeight.w700 : FontWeight.w500,
-          0,
-        ).copyWith(color: selected ? ink : secondary);
-      }),
     ),
     iconButtonTheme: const IconButtonThemeData(variant: StyleVariant.material3Expressive),
     textTheme: base.textTheme.copyWith(
