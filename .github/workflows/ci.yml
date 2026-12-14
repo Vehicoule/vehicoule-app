@@ -162,7 +162,7 @@ jobs:
   rust-workspace:
     name: Rust Workspace & Live libmpv Tests
     needs: [classify]
-    if: needs.classify.outputs.mode != 'docs'
+    if: needs.classify.outputs.mode == 'full'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -241,7 +241,7 @@ jobs:
   cross-platform:
     name: Cross-Platform Check (${{ matrix.os }})
     needs: [classify]
-    if: needs.classify.outputs.mode != 'docs'
+    if: needs.classify.outputs.mode == 'full'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     permissions:

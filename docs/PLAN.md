@@ -8,7 +8,7 @@ The Android shell has a compact universe switcher with Home, Explore and Library
 
 | Music destination | Intended user flow |
 | --- | --- |
-| Home | Resume listening, discover music on device, pick a random library item, browse artists or open a shelf attributed to its catalog plugin. |
+| Home | Offer a playable choice immediately, mix familiar favorites with discovery and attribute provider shelves. |
 | Explore | Browse genres, themes and charts, then search tracks, albums, artists, playlists or lyrics in one field across active sources. |
 | Library | Find liked tracks and albums, favorite artists, downloads, history, personal Top 50, local files and watched folders. Create, rename, edit or delete playlists. Open the same album, artist or playlist detail view as in Explore. |
 | Player | Play, seek, like, view the effective queue and read synced or plain lyrics, including full-screen lyrics. |
@@ -35,14 +35,14 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-Android and Desktop use Compose Multiplatform. `apps/shared` separates portable UI in `commonMain` from Kotlin binding adapters in `hostMain`. Compose screens render immutable Rust state and dispatch user intents. Platform shells own OS integration. See the [UI decision record](UI-DECISION.md) for platform scope.
+Flutter is the target UI for Android and desktop. See [architecture](ARCHITECTURE.md) for the transition from Compose and existing host contracts.
 
 ## 4. Security invariants
 
 1. **Verify before activation.** The offline pinned root signs `keys.json`. An authorized catalog key signs `index.json`. Verify canonical JSON with strict Ed25519 verification, enforce expiry and monotonic revisions, and persist the three-step crash-safe trust state. Contract, schemas, keys and signed artifacts belong to the independent plugins repository.
 2. **Bound Wasm execution.** Before instantiation, reject start sections, undeclared imports, WASI, SIMD, threads, GC, exceptions and oversized memories or tables. Enforce fuel and wall-clock deadlines.
 3. **Mediate every remote request.** Plugins, players, downloads, verification audio and artwork use the same HTTP/1.1 egress policy with proxies disabled. Check each redirect against the activation's exact or wildcard host allowlist. Reject loopback, private and link-local addresses and dial the verified IP. Forward only cross-origin-safe headers when the origin changes and refuse cross-origin 307/308 body replay.
-4. **Give players opaque sources.** libmpv uses the restricted `vehicoule://` stream callback. Media3 opens host-issued stream tokens through `VehicouleDataSource`. Neither opens remote URLs or sockets. Bind streams to revocable activation grants, check `ResourceIdentity` on range reopens, and zero bytes read across a revocation. Keep libmpv script loading and external references disabled. See the [backend options](NOTES.md#desktop-playback).
+4. **Give players opaque sources.** libmpv uses the restricted `vehicoule://` stream callback. Media3 opens host-issued stream tokens through `VehicouleDataSource`. Neither opens remote URLs or sockets. Bind streams to revocable activation grants, check `ResourceIdentity` on range reopens, and zero bytes read across a revocation. Keep libmpv script loading and external references disabled. See the [backend options](ARCHITECTURE.md#desktop-playback).
 
 ## 5. Runtime behavior
 
@@ -58,9 +58,9 @@ Android and Desktop use Compose Multiplatform. `apps/shared` separates portable 
 | --- | --- | --- |
 | M0 · Workspace and contracts | Complete | Pinned Nix shell and plugin contract, verified Wasm host, UniFFI bindings, Android stream bridge and debug APK. |
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
-| M2 · Android Shell & Player | In progress | Build on the existing Compose theme and playback adapter. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Verify Media3 playback and paused session restoration across restarts. |
-| M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
-| M4 · Desktop Music | Planned | Deliver Music with Compose Multiplatform on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
+| M2 · Android Shell & Player | In progress | Validate Flutter with real Rust playback on Android and a desktop startup check. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Verify Media3 playback and paused session restoration across restarts. |
+| M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Start the desktop layout after mobile Home approval. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
+| M4 · Desktop Music | Planned | Deliver Music with Flutter on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
 | M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
 | M6 · Books | Planned | Book plugins, Readium on Android, desktop EPUB/PDF/CBZ reading and reading while listening to music. |
 

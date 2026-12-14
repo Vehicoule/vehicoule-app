@@ -74,6 +74,48 @@ def _docs_pass_results() -> dict[str, str]:
 
 
 class ClassifyTests(unittest.TestCase):
+    def test_compose_pr_with_docs_then_renamed_rust_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            base = _init_fixture_repo(repo)
+            ui = repo / "apps/android/app/src/main/java/org/vehicoule"
+            ui.mkdir(parents=True)
+            (ui / "AndroidShell.kt").write_text("class AndroidShell")
+            (repo / "docs/PLAN.md").write_text("# Updated")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "update UI and docs")
+            head = _git(repo, "rev-parse", "HEAD")
+            self.assertEqual(fp.classify_git_pr("pull_request", base, head, repo)[0], "ui")
+            _git(repo, "mv", "crates/core/lib.rs", str(ui / "Moved.kt"))
+            _git(repo, "commit", "-m", "move Rust source")
+            head = _git(repo, "rev-parse", "HEAD")
+            self.assertEqual(fp.classify_git_pr("pull_request", base, head, repo)[0], "full")
+
+    def test_ui_allowlist_and_mixed_changes(self) -> None:
+        paths = [
+            "apps/android/app/src/main/res/drawable/ic_play.xml",
+            "apps/android/app/src/main/res/values-fr/strings.xml",
+            "apps/desktop/src/main/kotlin/org/vehicoule/desktop/Main.kt",
+            "apps/shared/src/commonMain/composeResources/values/strings.xml",
+            "apps/shared/src/commonMain/kotlin/org/vehicoule/shared/player/PlaybackUi.kt",
+            "apps/shared/src/commonTest/kotlin/org/vehicoule/shared/theme/ThemeTest.kt",
+        ]
+        self.assertEqual(fp.classify_paths(paths)[0], "ui")
+        for path in (
+            "apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
+            "apps/android/app/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
+            "apps/android/app/src/main/java/org/vehicoule/../Unknown.kt",
+            "apps/android/app/src/main/AndroidManifest.xml",
+            "apps/android/build-rust-ffi.sh",
+            "apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt",
+            "apps/shared/build.gradle.kts",
+            "apps/flutter/lib/main.dart",
+            ".github/workflows/ci.yml",
+            "Cargo.lock",
+            "VEHICOULE_PLUGINS_REV",
+        ):
+            self.assertEqual(fp.classify_paths([*paths, path])[0], "full", path)
+
     def test_docs_only_pr_takes_fast_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -239,6 +281,22 @@ class SkillMetadataTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
+    def test_ui_pr_allows_skips_only_for_rust_platform_and_mutation_jobs(self) -> None:
+        results = _full_pass_results()
+        results["rust-workspace"] = results["cross-platform"] = "skipped"
+        ok, failures = fp.evaluate_ci_gate("pull_request", "ui", results)
+        self.assertTrue(ok, failures)
+        for event in ("push", "workflow_dispatch", "schedule"):
+            self.assertFalse(fp.evaluate_ci_gate(event, "ui", results)[0])
+        for job, expected in results.items():
+            for status in ("failure", "cancelled", "", "skipped"):
+                if status == expected:
+                    continue
+                invalid = {**results, job: status}
+                ok, _ = fp.evaluate_ci_gate("pull_request", "ui", invalid)
+                self.assertFalse(ok, f"expected gate failure when {job}={status}")
+        self.assertFalse(fp.evaluate_ci_gate("pull_request", "unknown", _full_pass_results())[0])
+
     def test_docs_route_passes_when_docs_check_succeeds_and_heavy_skipped(self) -> None:
         ok, failures = fp.evaluate_ci_gate("pull_request", "docs", _docs_pass_results())
         self.assertTrue(ok, failures)

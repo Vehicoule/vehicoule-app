@@ -268,7 +268,7 @@
           (l.pkg.patches or (libSrc l).patches or [ ])
       ) desktopNativeLibs);
 
-      mkVehicouleShell = { androidSdk }: pkgs.mkShell {
+      mkVehicouleShell = { androidSdk, extraPackages ? [] }: pkgs.mkShell {
         # Link macOS desktop builds against SDK 27.0 (while keeping minos 14.0) so macOS 26/27
         # renders modern native window chrome, traffic lights, and concentric corner radii.
         buildInputs = [
@@ -276,7 +276,7 @@
           pkgs.zlib # GraalVM native-image links libzip against zlib.
         ];
 
-        packages = [
+        packages = extraPackages ++ [
           rust
           pkgs.cargo-ndk
           pkgs.binaryen
@@ -288,6 +288,8 @@
           pkgs.git
           pkgs.bun
           pkgs.shellcheck
+          pkgs.actionlint
+          (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
           pkgs.ktfmt
         ];
 
@@ -314,6 +316,7 @@
       devShells.${system} = {
         ci = mkVehicouleShell { androidSdk = androidSdkFor false; };
         default = mkVehicouleShell { androidSdk = androidSdkFor true; };
+        flutter = mkVehicouleShell { androidSdk = androidSdkFor true; extraPackages = [ pkgs.flutter ]; };
       };
     };
 }

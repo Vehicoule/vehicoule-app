@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conservative docs/skills CI fast-path classifier, skill metadata checker, and final CI gate.
+"""Conservative docs/skills and UI CI fast-path classifier, skill metadata checker, and final CI gate.
 
 - `classify` and `gate` use Python stdlib only.
 - `check-skills` uses `yaml.safe_load` (PyYAML, preinstalled on `ubuntu-latest`) and `json.loads`
@@ -22,8 +22,18 @@ HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ROOT_DOCS_ALLOWLIST = frozenset({"README.md", "AGENTS.md"})
-VALID_RESULT_VALUES = frozenset({"success", "failure", "cancelled", "skipped"})
 ALLOWED_FILE_MODES = frozenset({"000000", "100644"})
+# Only Compose sources and resources covered by the Android + desktop job.
+# Host adapters, generated bindings, manifests and build inputs stay on full CI.
+UI_PATH_RE = re.compile(
+    r"apps/(?:"
+    r"android/app/src/main/java/org/vehicoule/[A-Za-z0-9_]+\.kt"
+    r"|android/app/src/main/res/(?:drawable|values|values-fr|values-night)/[a-z0-9_]+\.xml"
+    r"|desktop/src/main/kotlin/org/vehicoule/desktop/[A-Za-z0-9_]+\.kt"
+    r"|shared/src/common(?:Main|Test)/kotlin/org/vehicoule/shared/(?:player|theme)/[A-Za-z0-9_]+\.kt"
+    r"|shared/src/commonMain/composeResources/values(?:-fr)?/[a-z0-9_]+\.xml"
+    r")"
+)
 REQUIRED_FULL_JOBS = (
     "lint-and-security",
     "rust-workspace",
@@ -74,18 +84,17 @@ def is_allowlisted_docs_path(raw_path: str) -> bool:
 
 
 def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
-    """Classify changed repository-relative paths into ('docs' | 'full', reason)."""
+    """Only allowlisted PR paths can skip Rust workspace and platform checks."""
     path_list = list(paths)
     if not path_list:
         return "full", "empty diff (fail-closed)"
 
     non_docs = [p for p in path_list if not is_allowlisted_docs_path(p)]
+    for path in non_docs:
+        if not UI_PATH_RE.fullmatch(path):
+            return "full", f"path outside docs and UI allowlists: {path!r}"
     if non_docs:
-        sample = non_docs[0]
-        return (
-            "full",
-            f"non-docs/unrecognized path in diff ({sample}; {len(non_docs)}/{len(path_list)} outside allowlist)",
-        )
+        return "ui", f"all {len(non_docs)} non-docs file(s) match Compose UI allowlist"
     return "docs", f"all {len(path_list)} changed file(s) match inert docs/skills allowlist"
 
 
@@ -272,43 +281,26 @@ def evaluate_ci_gate(
 ) -> tuple[bool, list[str]]:
     """Evaluate final CI gate status; fails closed on any failure, cancellation, or unexpected skip."""
     failures: list[str] = []
+    allowed_skips: set[str] = set()
+    if event_name not in ("schedule", "workflow_dispatch"):
+        allowed_skips.add("weekly-mutation-test")
+
+    if classify_mode in ("docs", "ui"):
+        if event_name != "pull_request":
+            failures.append(f"{classify_mode} fast path is forbidden for event '{event_name}'")
+        if classify_mode == "docs":
+            allowed_skips.update(REQUIRED_FULL_JOBS)
+        else:
+            allowed_skips.update(("rust-workspace", "cross-platform"))
+    elif classify_mode != "full":
+        failures.append(f"unrecognized classify mode '{classify_mode}'")
 
     for name in ALL_GATE_JOBS:
         status = job_results.get(name, "")
-        if status not in VALID_RESULT_VALUES:
-            failures.append(f"job '{name}' reported unexpected status '{status}'")
-
-    if job_results.get("classify") != "success":
-        failures.append(f"classify job did not succeed (status={job_results.get('classify', '')})")
-    if job_results.get("docs-check") != "success":
-        failures.append(
-            f"docs-check job did not succeed (status={job_results.get('docs-check', '')})"
-        )
-
-    if classify_mode == "docs":
-        if event_name != "pull_request":
-            failures.append(f"docs fast path is forbidden for event '{event_name}'")
-        for name in (*REQUIRED_FULL_JOBS, "weekly-mutation-test"):
-            status = job_results.get(name, "")
-            if status not in ("skipped", "success"):
-                failures.append(f"job '{name}' did not skip/succeed in docs mode (status={status})")
-    elif classify_mode == "full":
-        for name in REQUIRED_FULL_JOBS:
-            status = job_results.get(name, "")
-            if status != "success":
-                failures.append(f"required job '{name}' did not succeed in full mode (status={status})")
-        mutation_status = job_results.get("weekly-mutation-test", "")
-        if event_name in ("schedule", "workflow_dispatch"):
-            if mutation_status != "success":
-                failures.append(
-                    f"weekly-mutation-test must succeed on '{event_name}' (status={mutation_status})"
-                )
-        elif mutation_status not in ("skipped", "success"):
-            failures.append(
-                f"weekly-mutation-test had unexpected status '{mutation_status}' on '{event_name}'"
-            )
-    else:
-        failures.append(f"unrecognized classify mode '{classify_mode}'")
+        if status == "skipped" and name in allowed_skips:
+            continue
+        if status != "success":
+            failures.append(f"job '{name}' did not succeed in {classify_mode} mode (status={status})")
 
     return (len(failures) == 0), failures
 
@@ -324,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Vehicoule CI fast-path helper")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_cls = sub.add_parser("classify", help="Classify PR diff as docs or full")
+    p_cls = sub.add_parser("classify", help="Classify PR diff as docs, ui or full")
     p_cls.add_argument("--event-name", default=os.environ.get("GITHUB_EVENT_NAME", ""))
     p_cls.add_argument("--base-sha", default=os.environ.get("PR_BASE_SHA", ""))
     p_cls.add_argument("--head-sha", default=os.environ.get("PR_HEAD_SHA", ""))
