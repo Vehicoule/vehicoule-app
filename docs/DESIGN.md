@@ -16,6 +16,8 @@ Use semantic roles. These values come from the [Compose theme](../apps/shared/sr
 | Secondary ink | #454A54 | #CCD1DC |
 | Inactive track | #B8BFC9 | #5D6270 |
 
+The Flutter preview follows G6s with a white Zinc and tonal Graphite mini-player, a stronger inactive track (#858B95 / #767C89) and a selected row (#DFE3EA / #3E414A). These overrides await visual approval.
+
 Keep white controls distinct from the Zinc canvas. Check pressed, selected and disabled states together. Reserve strong contrast for playback and active actions. Use the same interaction treatment for equivalent controls.
 
 ## Layout and interaction
