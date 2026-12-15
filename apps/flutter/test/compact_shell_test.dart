@@ -16,6 +16,7 @@ void main() {
     bool dark = false,
     int count = 10,
     bool ready = true,
+    bool playing = false,
   }) async {
     actions.clear();
     await tester.binding.setSurfaceSize(Size(scale > 1 ? 320 : 412, 800));
@@ -34,7 +35,7 @@ void main() {
         home: CompactShell(
           tracks: tracks.take(count).toList(),
           current: tracks[count - 1],
-          playing: true,
+          playing: playing,
           play: (item) => ready ? () => actions.add(item.id) : null,
           favorite: (item) =>
               () => actions.add('like ${item.id}'),
@@ -42,8 +43,66 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    if (!playing) await tester.pumpAndSettle();
   }
+
+  testWidgets('only the playing artwork animates, without shifting the row or card', (
+    tester,
+  ) async {
+    for (final count in [2, 5]) {
+      await mount(tester, count: count);
+      final title = find.text('Track ${count - 1}');
+      final position = tester.getCenter(title);
+      await mount(tester, count: count, playing: true);
+      final bars = find.byKey(const ValueKey('playing-bars'));
+      expect(bars, findsOneWidget);
+      expect(tester.getSemantics(title).value, 'Now playing');
+      List<Offset> tips() {
+        final canvas = TestRecordingCanvas();
+        tester.widget<CustomPaint>(bars).painter!.paint(canvas, tester.getSize(bars));
+        return [
+          for (final call in canvas.invocations)
+            call.invocation.positionalArguments.first as Offset,
+        ];
+      }
+
+      final initial = tips();
+      expect(initial, hasLength(4));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+      expect(tips(), isNot(initial));
+      expect(tester.getCenter(title), position);
+      await mount(tester, count: count);
+      expect(bars, findsNothing);
+      expect(find.byIcon(Icons.pause_rounded), findsNothing);
+      expect(tester.binding.transientCallbackCount, 0);
+    }
+  });
+
+  testWidgets('reduced motion keeps the playing cue still', (tester) async {
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    await mount(tester, count: 2, playing: true);
+    await tester.pumpAndSettle();
+    expect(tester.getSemantics(find.text('Track 1')).value, 'Now playing');
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
+  testWidgets('the equalizer sleeps outside the feed and resumes on return', (tester) async {
+    await mount(tester, playing: true);
+    await tester.pumpAndSettle();
+    final scroll = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    scroll.jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
 
   testWidgets('holding the selector lifts the pill without moving adjacent actions', (
     tester,

@@ -215,6 +215,8 @@ class MusicHome extends StatelessWidget {
   Widget _rows(BuildContext context, List<Track> group) {
     final theme = Theme.of(context);
     final s = Strings.of(context);
+    final track = current;
+    final activeId = playing && track != null && play(track) != null ? track.id : null;
     return _FeedWindow(
       header: header,
       child: Column(
@@ -236,13 +238,28 @@ class MusicHome extends StatelessWidget {
                   leading: _FeedWindow(
                     header: header,
                     radius: 15,
-                    child: Cover(asset: t.artworkAsset, size: 50),
+                    child: SizedBox.square(
+                      dimension: 50,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          if (t.artworkAsset != null || activeId != t.id)
+                            Cover(asset: t.artworkAsset, size: 50)
+                          else
+                            ColoredBox(color: theme.colorScheme.surfaceContainerHigh),
+                          if (activeId == t.id) const _Equalizer(),
+                        ],
+                      ),
+                    ),
                   ),
-                  title: Text(
-                    t.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.titleMedium,
+                  title: Semantics(
+                    value: activeId == t.id ? s.playing : null,
+                    child: Text(
+                      t.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium,
+                    ),
                   ),
                   subtitle: Text(
                     t.artist,
@@ -252,23 +269,12 @@ class MusicHome extends StatelessWidget {
                   ),
                   enabled: play(t) != null,
                   onTap: play(t),
-                  trailing: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (t.id == current?.id)
-                        Icon(
-                          playing ? Icons.graphic_eq_rounded : Icons.pause_rounded,
-                          size: 18,
-                          semanticLabel: playing ? s.playing : null,
-                        ),
-                      IconButton(
-                        tooltip: t.liked ? s.removeFavorite : s.addFavorite,
-                        isSelected: t.liked,
-                        onPressed: favorite(t),
-                        selectedIcon: const Icon(Icons.favorite_rounded),
-                        icon: const Icon(Icons.favorite_border_rounded),
-                      ),
-                    ],
+                  trailing: IconButton(
+                    tooltip: t.liked ? s.removeFavorite : s.addFavorite,
+                    isSelected: t.liked,
+                    onPressed: favorite(t),
+                    selectedIcon: const Icon(Icons.favorite_rounded),
+                    icon: const Icon(Icons.favorite_border_rounded),
                   ),
                 ),
               ),
@@ -282,6 +288,7 @@ class MusicHome extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final action = play(track);
     final selected = track.id == current?.id;
+    final active = selected && playing && action != null;
     final s = Strings.of(context);
     return Semantics(
       button: true,
@@ -289,6 +296,7 @@ class MusicHome extends StatelessWidget {
       selected: selected,
       onTapHint: selected && playing ? s.pause : s.play,
       label: '${track.title}, ${track.artist}',
+      value: active ? s.playing : null,
       onTap: action,
       excludeSemantics: true,
       child: SizedBox(
@@ -299,6 +307,7 @@ class MusicHome extends StatelessWidget {
             fit: StackFit.expand,
             children: [
               _Photo(track),
+              if (active) const _Equalizer(card: true),
               Padding(
                 padding: const EdgeInsets.all(14),
                 child: Align(
@@ -330,17 +339,6 @@ class MusicHome extends StatelessWidget {
                   ),
                 ),
               ),
-              if (selected)
-                Positioned(
-                  right: 12,
-                  top: 12,
-                  child: CircleAvatar(
-                    radius: 16,
-                    backgroundColor: Theme.of(context).colorScheme.primary,
-                    foregroundColor: Theme.of(context).colorScheme.onPrimary,
-                    child: Icon(playing ? Icons.graphic_eq_rounded : Icons.pause_rounded, size: 18),
-                  ),
-                ),
               if (action == null) const ColoredBox(color: Colors.black38),
               Material(
                 type: MaterialType.transparency,
@@ -352,6 +350,87 @@ class MusicHome extends StatelessWidget {
       ),
     );
   }
+}
+
+class _Equalizer extends StatefulWidget {
+  const _Equalizer({this.card = false});
+  final bool card;
+
+  @override
+  State<_Equalizer> createState() => _EqualizerState();
+}
+
+class _EqualizerState extends State<_Equalizer> with SingleTickerProviderStateMixin {
+  late final _beat = AnimationController(vsync: this, duration: const Duration(milliseconds: 2400));
+
+  ScrollPosition? _scroll;
+  bool _reduced = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduced = MediaQuery.of(context).disableAnimations;
+    _scroll?.removeListener(_sync);
+    _scroll = Scrollable.of(context).position..addListener(_sync);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _sync();
+    });
+  }
+
+  void _sync() {
+    // The compact feed keeps off-screen covers mounted. Use the same clip as painting.
+    final window = context.findAncestorRenderObjectOfType<_FeedBox>();
+    if (_reduced || window == null || !window.hasSize || window._visible.height <= window._cutoff) {
+      _beat.stop();
+    } else if (!_beat.isAnimating) {
+      _beat.repeat();
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll?.removeListener(_sync);
+    _beat.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+    color: widget.card ? Colors.black26 : Colors.black45,
+    child: Align(
+      alignment: widget.card ? const Alignment(0, -.32) : Alignment.center,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          key: const ValueKey('playing-bars'),
+          size: const Size.square(22),
+          painter: _Bars(_beat),
+        ),
+      ),
+    ),
+  );
+}
+
+class _Bars extends CustomPainter {
+  _Bars(this.beat) : super(repaint: beat);
+  final Animation<double> beat;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final pen = Paint()
+      ..color = Colors.white
+      ..strokeCap = StrokeCap.round
+      ..strokeWidth = 3;
+    final angle = beat.value * 2 * math.pi;
+    var x = 2.0;
+    for (final (cycles, phase) in const [(3, -1.0), (5, 1.5), (4, .1), (6, -2.4)]) {
+      final amplitude = 5 + 4 * math.sin(angle * cycles + phase);
+      canvas.drawLine(Offset(x, 11 - amplitude), Offset(x, 11 + amplitude), pen);
+      x += 6;
+    }
+  }
+
+  @override
+  bool shouldRepaint(_Bars old) => old.beat != beat;
 }
 
 class _Photo extends StatelessWidget {

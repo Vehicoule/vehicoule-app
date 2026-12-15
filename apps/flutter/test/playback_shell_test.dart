@@ -75,7 +75,8 @@ void main() {
     for (final text in ['Daybreak', 'Vehicoule', 'Rivages', 'Lina Mora']) {
       expect(inside(find.text(text)), findsOneWidget);
     }
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
     expect(inside(find.byType(Cover)), findsOneWidget);
     expect(inside(find.text('Daybreak')), findsNothing);
     expect(inside(find.text('Rivages')), findsOneWidget);
@@ -182,7 +183,8 @@ void main() {
     await tester.tap(toggle);
     await tester.tap(favorite);
     expect(commands, isEmpty);
-    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
     await tester.tap(toggle);
     await tester.tap(find.descendant(of: mini, matching: find.byIcon(Icons.favorite_rounded)));
     expect(commands, [(PlaybackAction.toggle, _mediaId), (PlaybackAction.favorite, _mediaId)]);
