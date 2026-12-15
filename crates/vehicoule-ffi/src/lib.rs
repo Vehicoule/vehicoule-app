@@ -1196,6 +1196,20 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn playback_seek_for_selection(
+        &self,
+        expected_media_id: String,
+        expected_load_id: Option<u64>,
+        position_ms: u64,
+    ) -> Result<bool, FfiError> {
+        let accepted = self.tokio.block_on(self.coordinator.seek_for_selection(
+            MediaId(expected_media_id),
+            expected_load_id,
+            position_ms,
+        ))?;
+        Ok(accepted)
+    }
+
     pub fn playback_set_volume(&self, volume: f32) -> Result<(), FfiError> {
         self.tokio.block_on(self.coordinator.set_volume(volume))?;
         Ok(())
@@ -2022,6 +2036,203 @@ mod tests {
         host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
+    }
+
+    #[test]
+    fn playback_seek_for_selection_enforces_selection_confirmation_and_wakes_suspended_playhead() {
+        #[derive(Debug, PartialEq)]
+        enum Output {
+            Load(u64, u64),
+            Seek(u64),
+        }
+        fn receive_load(rx: &mpsc::Receiver<Output>) -> (u64, u64) {
+            let Output::Load(id, start) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                panic!("expected load");
+            };
+            (id, start)
+        }
+        struct Bridge(mpsc::Sender<Output>);
+        impl PlatformPlayerBridge for Bridge {
+            fn on_load(&self, id: u64, _: FfiPlaybackSource, _: bool, position_ms: u64) {
+                self.0.send(Output::Load(id, position_ms)).unwrap();
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, target: u64) {
+                self.0.send(Output::Seek(target)).unwrap();
+            }
+            fn on_set_volume(&self, _: f32) {}
+        }
+        struct PausedPlayheadObserver(mpsc::Sender<u64>, std::sync::Weak<VehicouleHost>);
+        impl SnapshotObserver for PausedPlayheadObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, _: u64) {
+                if kind == FfiSnapshotKind::PausedPlayhead
+                    && let Some(host) = self.1.upgrade()
+                {
+                    let _ = self.0.send(host.playhead_snapshot().position_ms);
+                }
+            }
+        }
+
+        let timeout = Duration::from_secs(3);
+        let root = TempDirGuard::new("vehicoule-ffi-seek-for-selection");
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let local = data.join("downloads").join("track.opus");
+        std::fs::write(&local, b"platform playback fixture").unwrap();
+        let local = std::fs::canonicalize(local).unwrap();
+        let track = sample_ffi_item("seek-track", "Seek track");
+        host.store
+            .ingest_local_file_item(local.to_str().unwrap(), track.clone().into())
+            .unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        host.attach_player_bridge(Box::new(Bridge(cmd_tx)));
+        assert!(
+            host.playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
+        let (load_id, start) = receive_load(&cmd_rx);
+        assert_eq!(start, 0);
+
+        // Unconfirmed load must reject selection-guarded seeks.
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 2_000)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), None, 2_000)
+                .unwrap()
+        );
+
+        // Confirm the load and verify mismatches/None reject while matching load accepts.
+        host.report_playback_loaded(load_id);
+        let mut player = host.snapshots.subscribe_player();
+        host.report_playback_state(load_id, FfiPlaybackState::Paused);
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Paused),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), None, 4_500)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id + 1), 4_500)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection("other".into(), Some(load_id), 4_500)
+                .unwrap()
+        );
+        assert!(
+            host.playback_seek_for_selection(track.id.clone(), Some(load_id), 4_500)
+                .unwrap()
+        );
+        assert_eq!(cmd_rx.recv_timeout(timeout).unwrap(), Output::Seek(4_500));
+        // Accepted means dispatched, not yet rendered by the platform player.
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
+
+        // Suspend to Paused with no load; only expected_load_id=None is accepted and wakes observer.
+        host.detach_player_bridge();
+        host.playback_suspend().unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(PausedPlayheadObserver(
+            paused_tx,
+            Arc::downgrade(&host),
+        )));
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 9_000)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection("other".into(), None, 9_000)
+                .unwrap()
+        );
+        assert!(
+            host.playback_seek_for_selection(track.id.clone(), None, 9_000)
+                .unwrap()
+        );
+        assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), 9_000);
+        assert_eq!(host.playhead_snapshot().position_ms, 9_000);
+        assert_eq!(host.playhead_snapshot().load_id, 0);
+        host.detach_snapshot_observer();
+        host.playback_suspend().unwrap();
+
+        // A reopened host restores the suspended seek position and supports Error-state seeks.
+        let reopened = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
+        assert_eq!(reopened.player_snapshot().load_id, None);
+        assert_eq!(reopened.playhead_snapshot().position_ms, 9_000);
+
+        let mut reopened_player = reopened.snapshots.subscribe_player();
+        std::fs::remove_file(&local).unwrap();
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
+        reopened.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                reopened_player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Error),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+
+        let (err_paused_tx, err_paused_rx) = mpsc::channel();
+        reopened.attach_snapshot_observer(Box::new(PausedPlayheadObserver(
+            err_paused_tx,
+            Arc::downgrade(&reopened),
+        )));
+        assert!(
+            !reopened
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 3_000)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .playback_seek_for_selection(track.id.clone(), None, 3_000)
+                .unwrap()
+        );
+        assert_eq!(err_paused_rx.recv_timeout(timeout).unwrap(), 3_000);
+        assert_eq!(reopened.playhead_snapshot().position_ms, 3_000);
+        reopened.detach_snapshot_observer();
+
+        std::fs::write(&local, b"platform playback fixture").unwrap();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        reopened.attach_player_bridge(Box::new(Bridge(resume_tx)));
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
+        let (_, resumed_start) = receive_load(&resume_rx);
+        assert_eq!(resumed_start, 3_000);
     }
 
     #[derive(Debug)]
