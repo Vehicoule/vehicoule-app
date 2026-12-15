@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter;
 
-import 'package:flutter/gestures.dart' show DragStartBehavior;
+import 'package:flutter/gestures.dart' show DeviceGestureSettings, DragStartBehavior;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -192,9 +192,6 @@ class _CompactShellState extends State<CompactShell> {
   Widget _header(BuildContext context, double solid) {
     final s = Strings.of(context);
     final colors = Theme.of(context).colorScheme;
-    final smoke = colors.brightness == Brightness.dark
-        ? colors.surfaceContainerLow
-        : colors.onSurfaceVariant;
     Widget group(Widget child) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(26),
       child: BackdropFilter.grouped(
@@ -202,7 +199,7 @@ class _CompactShellState extends State<CompactShell> {
         filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
         child: Material(
           animationDuration: Duration.zero,
-          color: Color.lerp(const Color(0x94080a0e), smoke, solid),
+          color: colors.primary.withValues(alpha: .70 + .30 * solid),
           child: Padding(padding: const EdgeInsets.all(3), child: child),
         ),
       ),
@@ -228,13 +225,13 @@ class _CompactShellState extends State<CompactShell> {
                     IconButton(
                       tooltip: s.search,
                       onPressed: null,
-                      disabledColor: Colors.white,
+                      disabledColor: colors.onPrimary,
                       icon: const Icon(Icons.search_rounded),
                     ),
                     IconButton(
                       tooltip: s.settings,
                       onPressed: null,
-                      disabledColor: Colors.white,
+                      disabledColor: colors.onPrimary,
                       icon: const Icon(Icons.settings_outlined, size: 22),
                     ),
                   ],
@@ -283,39 +280,43 @@ class _UniversesState extends State<_Universes> {
     final held = _pointer != null;
     final reduced = MediaQuery.disableAnimationsOf(context);
     final position = _drag ?? widget.selected.toDouble();
-    // Animate the outer labels' shares. A direct Music–Books switch skips Video's label.
-    return Listener(
-      onPointerDown: (event) {
-        if (_pointer == null) setState(() => _pointer = event.pointer);
-      },
-      onPointerUp: (event) {
-        if (event.pointer == _pointer) setState(() => _pointer = null);
-      },
-      // A pointer cancel after the drag wins the arena also reports dragEnd.
-      onPointerCancel: (event) {
-        if (event.pointer != _pointer) return;
-        setState(() {
-          _pointer = null;
-          _drag = null;
-        });
-      },
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(end: held && !reduced ? 1.0 : 0.0),
-        duration: reduced
-            ? Duration.zero
-            : held
-            ? Durations.short4
-            : Durations.medium3,
-        curve: held ? Curves.easeOutCubic : Curves.easeOutBack,
-        builder: (_, lift, _) => Transform.scale(
-          scale: 1 + .035 * lift,
-          transformHitTests: false,
-          child: widget.group(
-            TweenAnimationBuilder<Offset>(
-              tween: Tween(end: Offset(math.max(0, 1 - position), math.max(0, position - 1))),
-              duration: _drag != null || reduced ? Duration.zero : Durations.medium2,
-              curve: Easing.standard,
-              builder: (_, shares, _) => _buttons(shares, lift),
+    // Subsequent fingers must not take over a drag or commit a cancelled preview.
+    return AbsorbPointer(
+      absorbing: held,
+      child: Listener(
+        onPointerDown: (event) {
+          if (_pointer == null) setState(() => _pointer = event.pointer);
+        },
+        onPointerUp: (event) {
+          if (event.pointer == _pointer) setState(() => _pointer = null);
+        },
+        // A pointer cancel after the drag wins the arena also reports dragEnd.
+        onPointerCancel: (event) {
+          if (event.pointer != _pointer) return;
+          setState(() {
+            _pointer = null;
+            _drag = null;
+          });
+        },
+        child: TweenAnimationBuilder<double>(
+          tween: Tween(end: held && !reduced ? 1.0 : 0.0),
+          duration: reduced
+              ? Duration.zero
+              : held
+              ? Durations.short4
+              : Durations.medium3,
+          curve: held ? Curves.easeOutCubic : Curves.easeOutBack,
+          // Animate the outer labels' shares so Music–Books skips the Video label.
+          builder: (_, lift, _) => TweenAnimationBuilder<Offset>(
+            tween: Tween(end: Offset(math.max(0, 1 - position), math.max(0, position - 1))),
+            duration: _drag != null || reduced ? Duration.zero : Durations.medium2,
+            curve: Easing.standard,
+            builder: (_, shares, _) => Transform.scale(
+              // Grow around the moving pill so a long press doesn't push it sideways.
+              origin: Offset(48 * (shares.dy - shares.dx), 0),
+              scale: 1 + .035 * lift,
+              transformHitTests: false,
+              child: widget.group(_buttons(shares, lift)),
             ),
           ),
         ),
@@ -324,6 +325,7 @@ class _UniversesState extends State<_Universes> {
   }
 
   Widget _buttons(Offset shares, double lift) {
+    final colors = Theme.of(context).colorScheme;
     final label = widget.label;
     final names = widget.names;
     const icons = [
@@ -353,8 +355,9 @@ class _UniversesState extends State<_Universes> {
             child: TextButton(
               style:
                   TextButton.styleFrom(
-                    foregroundColor: fill > 0 ? Colors.black : Colors.white,
-                    backgroundColor: Colors.white.withValues(alpha: fill),
+                    foregroundColor: fill > 0 ? colors.primary : colors.onPrimary,
+                    backgroundColor: colors.onPrimary.withValues(alpha: fill),
+                    shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(23)),
                     padding: EdgeInsets.zero,
                     fixedSize: Size(48 + extra * share, 48),
                     animationDuration: Duration.zero,
@@ -372,7 +375,7 @@ class _UniversesState extends State<_Universes> {
               },
               child: Opacity(
                 opacity: carried
-                    ? 1 - .8 * Curves.easeIn.transform(2 * delta.abs())
+                    ? 1 - const Interval(.12, 1, curve: Curves.easeIn).transform(2 * delta.abs())
                     : 1 - const Interval(.12, .32).transform(overlap.clamp(0, 1)),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
@@ -403,25 +406,30 @@ class _UniversesState extends State<_Universes> {
       );
     }
 
-    return GestureDetector(
-      excludeFromSemantics: true,
-      dragStartBehavior: DragStartBehavior.down,
-      onHorizontalDragStart: (_) => setState(() {
-        _sliding = true;
-        _drag = progress;
-      }),
-      onHorizontalDragUpdate: (event) {
-        final drag = _drag;
-        if (drag != null) setState(() => _drag = (drag + event.delta.dx / 48).clamp(0.0, 2.0));
-      },
-      onHorizontalDragEnd: _finish,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          button(0, shares.dx),
-          button(1, (1 - shares.dx - shares.dy).clamp(0, 1)),
-          button(2, shares.dy),
-        ],
+    // A standard drag threshold can skip most of the first 24 dp to the midpoint.
+    return MediaQuery(
+      data: MediaQuery.of(context)
+          .copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 5)),
+      child: GestureDetector(
+        excludeFromSemantics: true,
+        dragStartBehavior: DragStartBehavior.down,
+        onHorizontalDragStart: (_) => setState(() {
+          _sliding = true;
+          _drag = progress;
+        }),
+        onHorizontalDragUpdate: (event) {
+          final drag = _drag;
+          if (drag != null) setState(() => _drag = (drag + event.delta.dx / 48).clamp(0.0, 2.0));
+        },
+        onHorizontalDragEnd: _finish,
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            button(0, shares.dx),
+            button(1, (1 - shares.dx - shares.dy).clamp(0, 1)),
+            button(2, shares.dy),
+          ],
+        ),
       ),
     );
   }

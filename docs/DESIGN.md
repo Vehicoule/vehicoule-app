@@ -12,9 +12,9 @@ Zinc (light) and Graphite (dark) share neutral controls and let media supply col
 
 ## Compact direction
 
-Keep all three universes one tap away. Label the active one when space allows. The translucent universe selector turns opaque as the artwork leaves. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
+Keep all three universes one tap away. Label the active one when space allows. Reserve frosted surfaces for controls floating over immersive artwork. The selector and actions share a monochrome tint at 70% opacity that turns solid as the artwork leaves. Keep the active pill, mini-player and navigation opaque. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
 
-Give the feature title the strongest weight and scale. Pair a wide discovery cover with a narrower one. Use quiet, grouped rows for familiar media and a distinct tonal surface for the persistent player. Reserve the strongest monochrome contrast for playback.
+Give the feature title the strongest weight and scale. Pair a wide discovery cover with a narrower one. Use quiet, grouped rows for familiar media and a monochrome surface for the persistent player. Reserve the strongest monochrome contrast for playback.
 
 The exact curves, Explore and Library layouts, and music resumption after video remain open.
 
@@ -24,7 +24,7 @@ The exact curves, Explore and Library layouts, and music resumption after video 
 | --- | --- | --- |
 | Canvas | #ECEEF2 | #0D0E11 |
 | Surface | #FFFFFF | #23252B |
-| Mini-player | #D3D9E3 | #373A42 |
+| Mini-player | #FFFFFF | #000000 |
 | Strong / primary ink | #101114 | #F6F7FA |
 | On strong | #FFFFFF | #0D0E11 |
 | Secondary ink | #464A54 | #C7CBD4 |

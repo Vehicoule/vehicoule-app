@@ -15,7 +15,7 @@ ThemeData playerTheme(Brightness brightness) {
     surface: surface,
     onSurface: ink,
     onSurfaceVariant: secondary,
-    surfaceContainer: graphite ? const Color(0xff373a42) : const Color(0xffd3d9e3),
+    surfaceContainer: graphite ? Colors.black : Colors.white,
     surfaceContainerLow: graphite ? const Color(0xff303238) : const Color(0xffd9dde5),
     surfaceContainerHigh: graphite ? tonal : const Color(0xffdfe3ea),
     outline: graphite ? const Color(0xff8a919c) : const Color(0xff707783),
@@ -44,11 +44,13 @@ ThemeData playerTheme(Brightness brightness) {
       labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
       elevation: 0,
       backgroundColor: canvas,
-      indicatorColor: colors.surfaceContainer,
+      indicatorColor: colors.primary,
       indicatorShape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(14)),
       iconTheme: WidgetStateProperty.resolveWith(
-        (states) =>
-            IconThemeData(size: 28, color: states.contains(WidgetState.selected) ? ink : secondary),
+        (states) => IconThemeData(
+          size: 28,
+          color: states.contains(WidgetState.selected) ? colors.onPrimary : ink,
+        ),
       ),
     ),
     iconButtonTheme: const IconButtonThemeData(variant: StyleVariant.material3Expressive),

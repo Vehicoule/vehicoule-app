@@ -113,15 +113,39 @@ void main() {
     final start = tester.getCenter(search);
     double height() => tester.getBottomLeft(music).dy - tester.getTopLeft(music).dy;
     final rest = height();
+    final center = tester.getCenter(music);
     final finger = await tester.startGesture(tester.getCenter(music));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 180));
     expect(height(), greaterThan(rest + 3));
+    expect(tester.getCenter(music).dx, closeTo(center.dx, .01));
     expect(tester.getCenter(search), start);
     await finger.cancel();
     await tester.pumpAndSettle();
     expect(height(), closeTo(rest, .01));
     expect(find.text('Listen'), findsOneWidget);
+  });
+
+  testWidgets('the pill follows a short drag and ignores a second finger', (tester) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final start = tester.getCenter(music);
+    final first = await tester.startGesture(start);
+    await tester.pump();
+    await first.moveBy(const Offset(7, 0));
+    await tester.pump();
+    expect(tester.getCenter(music).dx, closeTo(start.dx + 7, .01));
+    final other = await tester.startGesture(start + const Offset(80, 0));
+    await other.moveBy(const Offset(48, 0));
+    await other.up();
+    await tester.pump();
+    expect(tester.getCenter(music).dx, closeTo(start.dx + 7, .01));
+    await first.cancel();
+    await tester.pumpAndSettle();
+    expect(_selected(tester, music), isTrue);
+    await tester.tap(find.byIcon(Icons.smart_display_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('No content yet'), findsOneWidget);
   });
 
   testWidgets('a drag previews each universe and commits only on release', (tester) async {
@@ -403,6 +427,36 @@ void main() {
   });
 
   for (final dark in [false, true]) {
+    testWidgets('floating groups turn solid together beyond the banner, dark=$dark', (
+      tester,
+    ) async {
+      await mount(tester, dark: dark);
+      final colors = Theme.of(tester.element(find.byType(CompactShell))).colorScheme;
+      final filters = find.byType(BackdropFilter);
+      void check(double alpha) {
+        expect(filters, findsNWidgets(2));
+        for (final filter in tester.widgetList<BackdropFilter>(filters)) {
+          expect(filter.enabled, alpha < 1);
+          expect((filter.child! as Material).color, colors.primary.withValues(alpha: alpha));
+        }
+        final button = tester.widget<TextButton>(
+          find.widgetWithIcon(TextButton, Icons.music_note_rounded),
+        );
+        expect(button.style!.backgroundColor!.resolve({}), colors.onPrimary);
+      }
+
+      check(.70);
+      final scroll = tester
+          .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+          .controller!;
+      scroll.jumpTo(300);
+      await tester.pumpAndSettle();
+      check(1);
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      check(.70);
+    });
+
     testWidgets('compact shell at 200% text and 320 dp, dark=$dark', (tester) async {
       await mount(tester, scale: 2, dark: dark);
       expect(tester.takeException(), isNull);
