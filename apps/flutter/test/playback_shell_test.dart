@@ -3,8 +3,9 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
-import 'package:vehicoule/mini_player.dart';
+import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
+import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/playback.g.dart';
 
 const _mediaId = 'local/daybreak';
@@ -41,7 +42,7 @@ void main() {
     ),
   );
 
-  MiniPlayer player(WidgetTester tester) => tester.widget<MiniPlayer>(find.byType(MiniPlayer));
+  PlayerSheet player(WidgetTester tester) => tester.widget<PlayerSheet>(find.byType(PlayerSheet));
 
   testWidgets('player enters above fixed navigation and replaces artwork and text together', (
     tester,
@@ -53,7 +54,7 @@ void main() {
     events.add(_player());
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 80));
-    final mini = find.byType(MiniPlayer);
+    final mini = find.byType(PlayButton);
     final entering = tester.getTopLeft(mini).dy;
     expect(entering, lessThan(top.dy));
     await tester.pumpAndSettle();
@@ -70,16 +71,21 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 90));
-    Finder inside(Finder child) => find.descendant(of: mini, matching: child);
-    expect(inside(find.byType(Cover)), findsNWidgets(2));
+    Finder metadata(String label) =>
+        find.descendant(of: find.byType(AnimatedSwitcher), matching: find.text(label));
     for (final text in ['Daybreak', 'Vehicoule', 'Rivages', 'Lina Mora']) {
-      expect(inside(find.text(text)), findsOneWidget);
+      expect(metadata(text), findsOneWidget);
     }
+    Finder cover(String id) =>
+        find.descendant(of: find.byKey(ValueKey(id)), matching: find.byType(ColoredBox));
+    expect(cover(_mediaId), findsWidgets);
+    expect(cover('next'), findsWidgets);
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
-    expect(inside(find.byType(Cover)), findsOneWidget);
-    expect(inside(find.text('Daybreak')), findsNothing);
-    expect(inside(find.text('Rivages')), findsOneWidget);
+    expect(cover(_mediaId), findsNothing);
+    expect(cover('next'), findsWidgets);
+    expect(metadata('Daybreak'), findsNothing);
+    expect(metadata('Rivages'), findsOneWidget);
     expect(tester.getTopLeft(nav), top);
   });
 
@@ -116,7 +122,7 @@ void main() {
     events.add(Position(positionMs: 400, durationMs: 1000, advancing: false));
     expect(progress.value.fraction, 0);
     await tester.pump();
-    expect(find.byType(MiniPlayer), findsNothing);
+    expect(player(tester).current, isNull);
     expect(find.byType(ListTile), findsNothing);
     expect(find.text('No track selected'), findsOneWidget);
   });
@@ -130,12 +136,12 @@ void main() {
     player(tester).onLike!();
     await tester.pump();
     expect(commands, [(PlaybackAction.favorite, _mediaId)]);
-    expect(player(tester).liked, isFalse);
+    expect(player(tester).current!.liked, isFalse);
     expect(player(tester).progress.value.fraction, .3);
 
     events.add(_player(liked: true));
     await tester.pump();
-    expect(player(tester).liked, isTrue);
+    expect(player(tester).current!.liked, isTrue);
     expect(player(tester).progress.value.fraction, .3);
   });
 
@@ -160,12 +166,11 @@ void main() {
     events.add(Connection(ready: true));
     events.add(_player());
     await tester.pumpAndSettle();
-    final mini = find.byType(MiniPlayer);
+    final mini = find.byType(PlayerSheet);
     final toggle = find.descendant(of: mini, matching: find.byType(AnimatedIcon));
-    final favorite = find.descendant(
-      of: mini,
-      matching: find.byIcon(Icons.favorite_border_rounded),
-    );
+    final favorite = find
+        .descendant(of: mini, matching: find.byIcon(Icons.favorite_border_rounded))
+        .last;
     for (final event in <PlaybackEvent>[
       _player(loadId: 2),
       _player(id: 'other'),
@@ -186,7 +191,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
     await tester.tap(toggle);
-    await tester.tap(find.descendant(of: mini, matching: find.byIcon(Icons.favorite_rounded)));
+    await tester.tap(find.descendant(of: mini, matching: find.byIcon(Icons.favorite_rounded)).last);
     expect(commands, [(PlaybackAction.toggle, _mediaId), (PlaybackAction.favorite, _mediaId)]);
   });
 
@@ -206,7 +211,7 @@ void main() {
     events.add(Connection(ready: true));
     admission.complete(null);
     await tester.pump();
-    expect(find.byType(MiniPlayer), findsNothing);
+    expect(player(tester).current, isNull);
     await tester.tap(tile);
     await tester.pump();
     expect(commands, [(PlaybackAction.start, _mediaId)]);

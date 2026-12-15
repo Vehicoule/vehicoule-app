@@ -1,70 +1,215 @@
+import 'dart:math' as math;
 import 'dart:ui' show FramePhase, FrameTiming;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart' as app;
-import 'package:vehicoule/mini_player.dart';
 import 'package:vehicoule/play_button.dart';
-import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/playback.g.dart';
 
 void main() {
   final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized()
     ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
 
-  testWidgets('Music Home scroll profile with Media3 playing', (tester) async {
+  testWidgets('Music Home, player sheet and timeline profile with Media3 playing', (
+    tester,
+  ) async {
     final frames = <FrameTiming>[];
     void onTimings(List<FrameTiming> batch) => frames.addAll(batch);
+    int nowUs() => binding.currentSystemFrameTimeStamp.inMicroseconds;
 
     app.main();
 
-    Future<void> waitFor(bool Function() ready) async {
+    Future<void> waitFor(
+      bool Function() ready, {
+      String what = 'playback or library',
+      int seconds = 15,
+    }) async {
       final timeout = Stopwatch()..start();
       while (!ready()) {
-        if (timeout.elapsed.inSeconds > 15) {
-          fail('Playback or library unavailable');
+        if (timeout.elapsed.inSeconds > seconds) {
+          fail('Timed out waiting for $what');
         }
         await tester.pump(const Duration(milliseconds: 100));
       }
     }
 
-    final mini = find.byType(MiniPlayer);
-    MiniPlayer player() => tester.widget<MiniPlayer>(mini);
-    CompactShell shell() => tester.widget<CompactShell>(find.byType(CompactShell));
+    bool hasSheet() => find.byType(PlayerSheet).evaluate().isNotEmpty;
+    PlayerSheet sheet() => tester.widget<PlayerSheet>(find.byType(PlayerSheet));
+    Position? position() => hasSheet() ? sheet().progress.value : null;
+    double fraction(Position? sample) {
+      if (sample == null || sample.durationMs <= 0) return 0;
+      return (sample.positionMs / sample.durationMs).clamp(0.0, 1.0).toDouble();
+    }
 
-    await waitFor(
-      () =>
-          find.byType(CompactShell).evaluate().isNotEmpty &&
-          shell().tracks.length == 10 &&
-          shell().play(shell().tracks.first) != null,
-    );
+    await waitFor(() {
+      if (!hasSheet()) return false;
+      final player = sheet();
+      return player.tracks.length == 10 && player.play(player.tracks.first) != null;
+    });
 
     final controller = tester
         .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
         .controller!;
-    // Start a fresh load even when the previous session was restored near its end.
-    final track = shell().tracks[shell().current?.id == shell().tracks.first.id ? 1 : 0];
 
+    Track freshTrack() {
+      final player = sheet();
+      final tracks = player.tracks;
+      expect(tracks.length, greaterThanOrEqualTo(2));
+      // Start a fresh load even when the previous session was restored near its end.
+      return tracks[player.current?.id == tracks.first.id ? 1 : 0];
+    }
+
+    Future<void> loadFresh(Track pick) async {
+      final start = sheet().play(pick);
+      expect(start, isNotNull, reason: 'Playback bridge not ready for ${pick.id}');
+      start!();
+      await waitFor(() {
+        if (!hasSheet()) return false;
+        final player = sheet();
+        final sample = player.progress.value;
+        return player.current?.id == pick.id &&
+            player.playing &&
+            player.onToggle != null &&
+            sample != null &&
+            sample.advancing &&
+            sample.durationMs > 0 &&
+            sample.positionMs > 0 &&
+            sample.positionMs < sample.durationMs * .8;
+      }, what: 'fresh playback of ${pick.id}', seconds: 10);
+    }
+
+    final collapseIcon = find.byIcon(Icons.keyboard_arrow_down_rounded);
+    double closedY = 0;
+    double openY = 0;
+    double? playY() {
+      final finder = find.byType(PlayButton);
+      if (finder.evaluate().isEmpty) return null;
+      return tester.getCenter(finder).dy;
+    }
+
+    bool hasSlider() => find.byType(Slider).evaluate().isNotEmpty;
+    bool sliderHit() => find.byType(Slider).hitTestable().evaluate().isNotEmpty;
+    bool collapseHit() => collapseIcon.hitTestable().evaluate().isNotEmpty;
+    bool isOpen() => sliderHit() && collapseHit();
+    bool isClosed() =>
+        closedY > 0 &&
+        !hasSlider() &&
+        !collapseHit() &&
+        playY() != null &&
+        (playY()! - closedY).abs() < 1.5;
+
+    MediaQueryData media() => MediaQuery.of(tester.element(find.byType(PlayerSheet)));
+
+    Future<int> settleMotion({
+      required String what,
+      required bool Function() target,
+      required double Function() value,
+      Duration timeout = const Duration(milliseconds: 2800),
+    }) async {
+      final watch = Stopwatch()..start();
+      var last = value();
+      var lastChangeUs = nowUs();
+      var stableSince = watch.elapsed;
+      while (watch.elapsed < timeout) {
+        await Future<void>.delayed(const Duration(milliseconds: 16));
+        final current = value();
+        if (!current.isFinite) continue;
+        if (!last.isFinite) {
+          last = current;
+          lastChangeUs = nowUs();
+          stableSince = watch.elapsed;
+          continue;
+        }
+        if ((current - last).abs() > 0.2) {
+          last = current;
+          lastChangeUs = nowUs();
+          stableSince = watch.elapsed;
+        } else if (target() &&
+            watch.elapsed - stableSince >= const Duration(milliseconds: 120)) {
+          return lastChangeUs;
+        }
+      }
+      fail(
+        'Timed out waiting for $what '
+        '(playY=${value().toStringAsFixed(1)} closed=${closedY.toStringAsFixed(1)} '
+        'open=${openY.toStringAsFixed(1)} slider=${hasSlider()})',
+      );
+    }
+
+    Future<int> waitOpen() async {
+      final end = await settleMotion(
+        what: 'player to open',
+        target: () => isOpen() && playY() != null,
+        value: () => playY() ?? double.nan,
+      );
+      openY = playY()!;
+      return end;
+    }
+
+    Future<int> waitClosed() => settleMotion(
+      what: 'player to close',
+      target: isClosed,
+      value: () => playY() ?? double.nan,
+    );
+
+    Offset miniPoint() {
+      final rect = tester.getRect(find.byType(PlayButton));
+      final x = math.min(media().size.width * .30, rect.left - 48);
+      if (x < 24) fail('Mini-player tap point unavailable (x=$x)');
+      return Offset(x, rect.center.dy);
+    }
+
+    Offset sheetDragStart() {
+      expect(collapseIcon, findsOneWidget, reason: 'Collapse control missing');
+      final collapse = tester.getRect(collapseIcon);
+      final play = tester.getRect(find.byType(PlayButton));
+      final top = collapse.bottom + 24;
+      final bottom = play.top - 56;
+      expect(bottom - top, greaterThan(60), reason: 'No clear sheet drag area');
+      return Offset(media().size.width * .5, top + (bottom - top) * .35);
+    }
+
+    Future<void> ensureOpen() async {
+      if (isOpen()) return;
+      await tester.tapAt(miniPoint());
+      await waitOpen();
+    }
+
+    Future<void> ensureClosed() async {
+      if (closedY > 0 && isClosed()) return;
+      if (isOpen()) {
+        await tester.tapAt(tester.getCenter(collapseIcon));
+        await waitClosed();
+        return;
+      }
+      await settleMotion(
+        what: 'player to settle closed',
+        target: isClosed,
+        value: () => playY() ?? double.nan,
+      );
+    }
+
+    var track = freshTrack();
     binding.addTimingsCallback(onTimings);
     try {
-      shell().play(track)!();
+      await loadFresh(track);
+      await Future.delayed(const Duration(milliseconds: 500));
       await waitFor(
-        () =>
-            mini.evaluate().isNotEmpty &&
-            player().title == track.title &&
-            player().playing &&
-            player().progress.value.fraction > 0 &&
-            player().onToggle != null,
+        () => playY() != null && !hasSlider() && !collapseHit(),
+        what: 'initial collapsed player',
       );
-      await Future<void>.delayed(const Duration(milliseconds: 500));
+      closedY = playY()!;
 
       final bottom = controller.position.maxScrollExtent;
       expect(bottom, greaterThan(200));
 
       final reportedHz = binding.platformDispatcher.views.first.display.refreshRate;
-      final refreshHz = reportedHz > 0 ? reportedHz : 60.0;
+      final refreshHz = reportedHz.isFinite && reportedHz > 1 ? reportedHz : 60.0;
       final phases = <String, Object>{};
-      binding.reportData = <String, Object>{
+      final reportData = <String, Object>{
         'schema': 1,
         'refresh_rate_hz': refreshHz,
         'budget_us': 1000000.0 / refreshHz,
@@ -72,69 +217,55 @@ void main() {
         'columns': ['vsync_start_us', 'build_us', 'raster_us', 'total_span_us'],
         'phases': phases,
       };
+      binding.reportData = reportData;
 
-      for (final (phase, legs) in const [
-        ('first', 2),
-        ('warm1', 6),
-        ('warm2', 6),
-        ('fling', 4),
-        ('selector', 6),
-        ('paused', 4),
-      ]) {
-        final selector = phase == 'selector';
-        final paused = phase == 'paused';
-        final fling = phase == 'fling';
-        if (paused) {
-          player().onToggle!();
-          await waitFor(() => !player().playing);
+      void expectContinuity() {
+        final player = sheet();
+        final sample = player.progress.value;
+        expect(player.current?.id, track.id, reason: 'Track changed');
+        expect(player.playing, isTrue, reason: 'Playback stopped');
+        expect(sample?.advancing, isTrue, reason: 'Progress stopped advancing');
+      }
+
+      Future<void> runPhase(
+        String phase,
+        int legs, {
+        required bool active,
+        bool expectGrowth = true,
+        int minFramesPerWindow = 20,
+        int minPhaseFrames = 50,
+        required Future<void> Function(List<(int, int)> windows) body,
+      }) async {
+        if (!active) {
+          sheet().onToggle!();
+          await waitFor(() => !sheet().playing, what: '$phase pause', seconds: 5);
         }
         await Future<void>.delayed(const Duration(milliseconds: 1100));
-        final initial = player().progress.value.fraction;
+        final startSample = position();
+        final initial = fraction(startSample);
+        final initialTrack = sheet().current;
+        expect(initialTrack, isNotNull, reason: '$phase needs an active track');
+        final loadId = startSample?.loadId;
         frames.clear();
         final windows = <(int, int)>[];
-
-        for (var i = 0; i < legs; i++) {
-          final target = i.isEven ? bottom : 0.0;
-          final start = binding.currentSystemFrameTimeStamp.inMicroseconds;
-          if (selector) {
-            await tester.timedDrag(
-              find.byIcon(i.isEven ? Icons.music_note_rounded : Icons.auto_stories_rounded),
-              Offset(i.isEven ? 96 : -96, 0),
-              const Duration(milliseconds: 600),
-              frequency: refreshHz,
-            );
-          } else if (fling) {
-            await tester.fling(
-              find.byType(SingleChildScrollView),
-              Offset(0, i.isEven ? -180 : 180),
-              4200,
-            );
-            await waitFor(() => !controller.position.isScrollingNotifier.value);
-          } else {
-            await controller.animateTo(
-              target,
-              duration: const Duration(milliseconds: 900),
-              curve: Curves.linear,
-            );
-          }
-          windows.add((start, binding.currentSystemFrameTimeStamp.inMicroseconds));
-          if (selector) {
-            await waitFor(() => find.byType(SingleChildScrollView).evaluate().isEmpty == i.isEven);
-          }
-          expect(controller.offset, closeTo(selector ? 0 : target, 1));
-          await Future<void>.delayed(const Duration(milliseconds: 200));
-        }
-
+        await body(windows);
         await Future<void>.delayed(const Duration(milliseconds: 1100));
-        final endProgress = player().progress.value.fraction;
-        expect(player().title, track.title);
-        expect(player().playing, !paused);
-        if (paused) {
-          expect(endProgress, closeTo(initial, .001));
+        final endSample = position();
+        final endProgress = fraction(endSample);
+        expect(sheet().current?.id, initialTrack!.id, reason: '$phase changed track');
+        expect(sheet().playing, active, reason: '$phase playing state');
+        if (active) {
+          expect(endSample?.advancing, isTrue, reason: '$phase stopped advancing');
+          if (expectGrowth) {
+            expect(endProgress, greaterThan(initial), reason: '$phase did not advance');
+          }
         } else {
-          expect(endProgress, greaterThan(initial));
+          expect(endProgress, closeTo(initial, .001), reason: '$phase moved while paused');
         }
-        expect(frames.length, greaterThan(fling ? 12 : 50));
+        if (loadId != null) {
+          expect(endSample?.loadId, loadId, reason: '$phase reloaded track');
+        }
+        expect(frames.length, greaterThan(minPhaseFrames));
 
         final samples = frames
             .where((f) {
@@ -152,16 +283,17 @@ void main() {
             .toList();
 
         for (final (start, end) in windows) {
-          if (!fling && !selector) expect(end - start, inInclusiveRange(850000, 1100000));
+          expect(end, greaterThan(start));
           expect(
             samples.where((v) => v.first >= start && v.first <= end).length,
-            greaterThan(fling ? 3 : 20),
+            greaterThan(minFramesPerWindow),
+            reason: '$phase window has too few samples',
           );
         }
 
         phases[phase] = {
           'legs': legs,
-          'playing': player().playing,
+          'playing': sheet().playing,
           'progress_start': initial,
           'progress_end': endProgress,
           'frames': samples,
@@ -173,11 +305,290 @@ void main() {
           'hz=${refreshHz.toStringAsFixed(1)}',
         );
       }
+
+      for (final (phase, legs, fling) in <(String, int, bool)>[
+        ('first', 2, false),
+        ('warm1', 6, false),
+        ('warm2', 6, false),
+        ('fling', 4, true),
+      ]) {
+        await runPhase(
+          phase,
+          legs,
+          active: true,
+          minFramesPerWindow: fling ? 3 : 20,
+          minPhaseFrames: fling ? 12 : 50,
+          body: (windows) async {
+            for (var i = 0; i < legs; i++) {
+              final target = i.isEven ? bottom : 0.0;
+              final start = nowUs();
+              if (fling) {
+                await tester.fling(
+                  find.byType(SingleChildScrollView),
+                  Offset(0, i.isEven ? -180 : 180),
+                  4200,
+                );
+                await waitFor(
+                  () => !controller.position.isScrollingNotifier.value,
+                  what: '$phase scroll settle',
+                  seconds: 5,
+                );
+              } else {
+                await controller.animateTo(
+                  target,
+                  duration: const Duration(milliseconds: 900),
+                  curve: Curves.linear,
+                );
+              }
+              final end = nowUs();
+              windows.add((start, end));
+              if (!fling) expect(end - start, inInclusiveRange(850000, 1100000));
+              expect(controller.offset, closeTo(target, 1));
+              expectContinuity();
+              await Future<void>.delayed(const Duration(milliseconds: 200));
+            }
+          },
+        );
+      }
+
+      await runPhase(
+        'selector',
+        6,
+        active: true,
+        body: (windows) async {
+          for (var i = 0; i < 6; i++) {
+            final start = nowUs();
+            await tester.timedDrag(
+              find.byIcon(i.isEven ? Icons.music_note_rounded : Icons.auto_stories_rounded),
+              Offset(i.isEven ? 96 : -96, 0),
+              const Duration(milliseconds: 600),
+              frequency: refreshHz,
+            );
+            final end = nowUs();
+            windows.add((start, end));
+            await waitFor(
+              () => find.byType(SingleChildScrollView).evaluate().isEmpty == i.isEven,
+              what: 'selector leg $i',
+              seconds: 3,
+            );
+            expect(controller.offset, closeTo(0, 1));
+            expectContinuity();
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+          }
+        },
+      );
+
+      // Reload so both the sheet gestures and timeline drags have a full track ahead.
+      track = freshTrack();
+      reportData['track'] = {'id': track.id, 'title': track.title};
+      await loadFresh(track);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await ensureClosed();
+
+      await runPhase(
+        'open_close',
+        4,
+        active: true,
+        minFramesPerWindow: 4,
+        minPhaseFrames: 30,
+        body: (windows) async {
+          final openTapStart = nowUs();
+          await tester.tapAt(miniPoint());
+          await waitOpen();
+          windows.add((openTapStart, nowUs()));
+          expect(isOpen(), isTrue, reason: 'Mini-player tap did not open the sheet');
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          expectContinuity();
+
+          final closeDragStart = nowUs();
+          final dragStart = sheetDragStart();
+          final metrics = media();
+          final dragDown = math.min(
+            metrics.size.height * .42,
+            metrics.size.height - metrics.padding.bottom - 48 - dragStart.dy,
+          );
+          expect(dragDown, greaterThan(120), reason: 'Not enough room to drag the player closed');
+          await tester.timedDragFrom(
+            dragStart,
+            Offset(0, dragDown),
+            const Duration(milliseconds: 380),
+            frequency: refreshHz,
+          );
+          await waitClosed();
+          windows.add((closeDragStart, nowUs()));
+          expect(hasSlider(), isFalse, reason: 'Timeline still mounted after close drag');
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          expectContinuity();
+
+          final openDragStart = nowUs();
+          final mini = miniPoint();
+          final lift = math.min(
+            metrics.size.height * .52,
+            mini.dy - (metrics.padding.top + 80),
+          );
+          expect(lift, greaterThan(120), reason: 'Not enough room to drag the player open');
+          await tester.timedDragFrom(
+            mini,
+            Offset(0, -lift),
+            const Duration(milliseconds: 380),
+            frequency: refreshHz,
+          );
+          await waitOpen();
+          windows.add((openDragStart, nowUs()));
+          expect(isOpen(), isTrue, reason: 'Mini-player drag did not open the sheet');
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          expectContinuity();
+
+          final closeTapStart = nowUs();
+          expect(collapseIcon, findsOneWidget, reason: 'Collapse control missing');
+          await tester.tapAt(tester.getCenter(collapseIcon));
+          await waitClosed();
+          windows.add((closeTapStart, nowUs()));
+          expect(isClosed(), isTrue, reason: 'Collapse tap did not close the sheet');
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          expectContinuity();
+        },
+      );
+
+      await ensureOpen();
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      await waitFor(
+        () {
+          final finder = find.byType(Slider);
+          return finder.evaluate().isNotEmpty &&
+              finder.hitTestable().evaluate().isNotEmpty &&
+              tester.widget<Slider>(finder).onChanged != null;
+        },
+        what: 'timeline enabled',
+        seconds: 5,
+      );
+
+      Future<double> scrub(Offset start, Offset delta, Duration duration) async {
+        final gesture = await tester.startGesture(start);
+        final intervals = math.max(
+          2,
+          (duration.inMicroseconds * refreshHz / 1000000).round(),
+        );
+        var elapsedUs = 0;
+        try {
+          for (var i = 1; i <= intervals; i++) {
+            final targetUs = duration.inMicroseconds * i ~/ intervals;
+            await Future<void>.delayed(Duration(microseconds: targetUs - elapsedUs));
+            elapsedUs = targetUs;
+            await gesture.moveTo(
+              start + delta * (i / intervals),
+              timeStamp: Duration(microseconds: targetUs),
+            );
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 48));
+          await tester.pump();
+          final preview = tester.widget<Slider>(find.byType(Slider)).value;
+          await gesture.up(
+            timeStamp: Duration(microseconds: duration.inMicroseconds + 48000),
+          );
+          return preview;
+        } catch (_) {
+          await gesture.cancel();
+          rethrow;
+        }
+      }
+
+      await runPhase(
+        'timeline',
+        2,
+        active: true,
+        expectGrowth: false,
+        minFramesPerWindow: 8,
+        minPhaseFrames: 30,
+        body: (windows) async {
+          final rect = tester.getRect(find.byType(Slider));
+          await tester.tapAt(rect.center);
+          await waitFor(() {
+            final sample = position();
+            return sample != null &&
+                sample.advancing &&
+                sample.durationMs > 0 &&
+                (fraction(sample) - .5).abs() < .12;
+          }, what: 'timeline mid-track seek', seconds: 5);
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+
+          Future<void> leg(int direction) async {
+            final before = position();
+            expect(before, isNotNull, reason: 'No position sample before timeline drag');
+            final beforeFraction = fraction(before);
+            final sliderRect = tester.getRect(find.byType(Slider));
+            final startUs = nowUs();
+            final preview = await scrub(
+              sliderRect.center,
+              Offset(sliderRect.width * .22 * direction, 0),
+              const Duration(milliseconds: 440),
+            );
+            expect(
+              (preview - beforeFraction) * direction,
+              greaterThan(.04),
+              reason: 'Timeline preview did not follow drag',
+            );
+            await waitFor(() {
+              final sample = position();
+              if (sample == null || !sample.advancing || sample.durationMs <= 0) {
+                return false;
+              }
+              final value = fraction(sample);
+              return (value - beforeFraction) * direction > .04 &&
+                  (value - preview).abs() < .12;
+            }, what: 'timeline seek confirmation', seconds: 5);
+            final confirmed = position()!;
+            final confirmedMs = confirmed.positionMs;
+            await waitFor(() {
+              final sample = position();
+              return sample != null &&
+                  sample.advancing &&
+                  sample.loadId == confirmed.loadId &&
+                  sample.positionMs > confirmedMs;
+            }, what: 'playback after timeline seek', seconds: 5);
+            await Future<void>.delayed(const Duration(milliseconds: 220));
+            windows.add((startUs, nowUs()));
+            expectContinuity();
+            expect(isOpen(), isTrue, reason: 'Player closed during timeline drag');
+          }
+
+          await leg(1);
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+          await leg(-1);
+          await Future<void>.delayed(const Duration(milliseconds: 220));
+        },
+      );
+
+      await ensureClosed();
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+
+      await runPhase(
+        'paused',
+        4,
+        active: false,
+        body: (windows) async {
+          for (var i = 0; i < 4; i++) {
+            final target = i.isEven ? bottom : 0.0;
+            final start = nowUs();
+            await controller.animateTo(
+              target,
+              duration: const Duration(milliseconds: 900),
+              curve: Curves.linear,
+            );
+            final end = nowUs();
+            windows.add((start, end));
+            expect(end - start, inInclusiveRange(850000, 1100000));
+            expect(controller.offset, closeTo(target, 1));
+            expect(sheet().playing, isFalse, reason: 'Playback resumed while paused');
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+          }
+        },
+      );
     } finally {
       binding.removeTimingsCallback(onTimings);
-      if (mini.evaluate().isNotEmpty && player().playing) {
-        player().onToggle?.call();
-        await waitFor(() => !player().playing);
+      if (hasSheet() && sheet().playing) {
+        sheet().onToggle?.call();
+        await waitFor(() => !sheet().playing, what: 'pause on exit', seconds: 5);
       }
     }
   });

@@ -1,0 +1,561 @@
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/play_button.dart';
+import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/transport.dart';
+
+class _Fake {
+  _Fake(this.current);
+  Track current;
+  bool playing = false;
+  late StateSetter refresh;
+  int plays = 0;
+  int toggles = 0;
+  int likes = 0;
+  String? message;
+  final progress = ValueNotifier<Position?>(
+    Position(positionMs: 17400, durationMs: 45000, advancing: true),
+  );
+}
+
+void main() {
+  const size = Size(400, 890);
+  final tracks = [
+    for (final (id, title) in [
+      ('sillage', 'Sillage'),
+      ('outside', 'Outside In'),
+      ('mauve', 'Mauve'),
+      ('altitude', 'Altitude'),
+      ('vallee', 'Vallée'),
+    ])
+      Track(id: id, title: title, artist: 'Artist', liked: false),
+  ];
+
+  Future<void> settle(WidgetTester t) async {
+    await t.pump();
+    await t.pump(const Duration(seconds: 2));
+    await t.pumpAndSettle();
+  }
+
+  Future<void> mount(WidgetTester t, _Fake fake) async {
+    await t.binding.setSurfaceSize(size);
+    await t.runAsync(() async {
+      for (final (name, path) in [
+        ('Google Sans Flex', 'fonts/GoogleSansFlex.ttf'),
+        ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
+      ]) {
+        final f = FontLoader(name)..addFont(rootBundle.load(path));
+        await f.load();
+      }
+    });
+    await t.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: playerTheme(Brightness.light),
+        locale: const Locale('en'),
+        supportedLocales: const [Locale('en'), Locale('fr')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: MediaQuery(
+          data: const MediaQueryData(
+            disableAnimations: false,
+            size: size,
+            padding: EdgeInsets.only(top: 44, bottom: 24),
+            devicePixelRatio: 3,
+          ),
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              fake.refresh = setState;
+              return PlayerSheet(
+                tracks: tracks,
+                message: fake.message,
+                current: fake.current,
+                playing: fake.playing,
+                play: (track) =>
+                    () => setState(() {
+                      fake.plays++;
+                      fake.current = track;
+                    }),
+                favorite: (_) => () {},
+                progress: fake.progress,
+                onToggle: () => setState(() {
+                  fake.toggles++;
+                  fake.playing = !fake.playing;
+                }),
+                onLike: () => setState(() => fake.likes++),
+              );
+            },
+          ),
+        ),
+      ),
+    );
+    await t.pump();
+  }
+
+  Future<void> open(WidgetTester t) async {
+    await t.tapAt(Offset(89, size.height - 114));
+    await settle(t);
+    expect(find.byTooltip('Collapse'), findsOneWidget);
+    expect(find.byTooltip('Previous'), findsOneWidget);
+    expect(find.byTooltip('Next'), findsOneWidget);
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 513, 149, 62));
+  }
+
+  testWidgets('expanded player exposes one visible live status', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    fake.refresh(() => fake.message = 'Track unavailable');
+    await t.pump();
+    final status = find.text('Track unavailable').last;
+    expect(t.getRect(status).bottom, lessThan(size.height));
+    expect(t.getSemantics(status), isSemantics(label: 'Track unavailable', isLiveRegion: true));
+  });
+
+  testWidgets('A tap on the incoming lyrics slot does not interrupt opening', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final lyrics = find.byIcon(Icons.lyrics_outlined);
+    await t.tap(lyrics);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 85));
+    final slot = t.getCenter(lyrics);
+    expect(slot.dy, lessThan(180));
+    await t.tapAt(slot);
+    await settle(t);
+    expect(find.text('When the evening falls'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Lyrics stays out of playback controls during both transitions', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final lyrics = find.byIcon(Icons.lyrics_outlined);
+    final button = find.ancestor(of: lyrics, matching: find.byType(FilledButton));
+    for (final opening in [true, false]) {
+      await t.tap(lyrics);
+      await t.pump();
+      for (var frame = 0; frame < 38; frame++) {
+        await t.pump(const Duration(milliseconds: 12));
+        final chip = t.getRect(button);
+        expect(
+          chip.top > t.getBottomLeft(find.byType(Slider)).dy ||
+              chip.bottom < t.getTopLeft(find.text(fake.current.title).last).dy,
+          isTrue,
+          reason: 'Lyrics crossed playback at frame $frame, opening=$opening',
+        );
+        expect(chip.overlaps(t.getRect(find.byType(TransportGroup))), isFalse);
+      }
+      await settle(t);
+      expect(find.byIcon(Icons.download_rounded), opening ? findsNothing : findsOneWidget);
+    }
+    expect(fake.plays, 0);
+    expect(fake.toggles, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Queue heading takes the lyrics slot and remains a return target', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final heading = find.text('Up next');
+    final lyrics = find.byIcon(Icons.lyrics_outlined);
+    final start = t.getCenter(heading);
+    final peek = find.byType(ListView).last;
+    final row = find.descendant(of: peek, matching: find.byType(InkWell)).first;
+    expect(t.getBottomLeft(row).dy, lessThanOrEqualTo(size.height - 24));
+    expect(t.widget<ListView>(peek).childrenDelegate.estimatedChildCount, 1);
+    expect(t.getBottomLeft(peek).dy, size.height - 24 - 12);
+    final headingNode = t.getSemantics(heading);
+    expect(headingNode.rect.height, 48);
+    expect(headingNode.getSemanticsData().flagsCollection.isButton, isTrue);
+    await t.tap(heading);
+    await t.pump();
+    for (var frame = 0; frame < 25; frame++) {
+      await t.pump(const Duration(milliseconds: 16));
+      final titleButton = find.ancestor(of: heading, matching: find.byType(InkWell)).first;
+      final shuffle = find.byIcon(Icons.shuffle_rounded);
+      expect(
+        t
+            .getRect(titleButton)
+            .overlaps(Rect.fromCenter(center: t.getCenter(shuffle), width: 48, height: 48)),
+        isFalse,
+      );
+      if (lyrics.evaluate().isNotEmpty) {
+        expect(
+          t.getBottomLeft(find.ancestor(of: lyrics, matching: find.byType(FilledButton))).dy,
+          lessThan(t.getTopLeft(heading).dy),
+        );
+      }
+    }
+    await settle(t);
+    expect(lyrics, findsNothing);
+    expect(t.getCenter(heading).dy, closeTo(t.getCenter(find.byIcon(Icons.shuffle_rounded)).dy, 1));
+    await t.tap(heading);
+    await settle(t);
+    expect(t.getCenter(heading), start);
+    expect(lyrics, findsOneWidget);
+    expect(fake.plays, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Pause and unrelated updates preserve the shared slider and ring position', (
+    t,
+  ) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    fake.refresh(() => fake.playing = true);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 16));
+    fake.progress.value = Position(positionMs: 18000, durationMs: 45000, advancing: true);
+    await t.pump(const Duration(milliseconds: 170));
+    final ring = t.widget<PlayButton>(find.byType(PlayButton)).clock;
+    final held = ring.value;
+    expect(held, greaterThan(.4));
+    fake.refresh(() => fake.playing = false);
+    await t.pump();
+    fake.refresh(() {});
+    await t.pump(const Duration(milliseconds: 400));
+    expect(ring.value, held);
+    expect(t.widget<Slider>(find.byType(Slider)).value, held);
+    await t.tap(find.byTooltip('Collapse'));
+    await settle(t);
+    expect(ring.value, held);
+    await open(t);
+    expect(t.widget<Slider>(find.byType(Slider)).value, held);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Horizontal movement on artwork never moves the title or selects a track', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    expect(find.byType(Slider), findsNothing);
+    await open(t);
+    expect(find.byType(Slider), findsOneWidget);
+    final title = find.byWidgetPredicate(
+      (w) => w is Text && w.data == 'Mauve' && w.style?.fontSize == 42,
+    );
+    final origin = t.getTopLeft(title);
+    final artist = find.byWidgetPredicate(
+      (w) => w is Text && w.data == 'Artist' && w.style?.fontSize == 18,
+    );
+    final labelCenter = (origin.dy + t.getBottomLeft(artist).dy) / 2;
+    expect(
+      labelCenter,
+      closeTo(t.getCenter(find.byTooltip('Add to favorites').hitTestable().first).dy, 1),
+    );
+    for (final direction in [-1, 1]) {
+      final g = await t.startGesture(Offset(direction < 0 ? 310 : 90, 340));
+      for (var i = 0; i < 8; i++) {
+        await g.moveBy(Offset(direction * 24.0, 0));
+        await t.pump(const Duration(milliseconds: 35));
+        expect(t.getTopLeft(title), origin);
+      }
+      await g.up();
+      await settle(t);
+      expect(fake.plays, 0);
+      expect(fake.current, tracks[2]);
+      expect(t.getTopLeft(title), origin);
+    }
+    await t.tap(find.byTooltip('Collapse'));
+    await settle(t);
+    expect(find.byType(Slider), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Previous and next follow the fake selection and wrap', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    for (final (label, expected) in [
+      ('Next', tracks[3]),
+      ('Next', tracks[4]),
+      ('Next', tracks[0]),
+      ('Previous', tracks[4]),
+      ('Previous', tracks[3]),
+      ('Previous', tracks[2]),
+    ]) {
+      await t.tap(find.byTooltip(label));
+      await settle(t);
+      expect(fake.current, expected);
+    }
+    expect(fake.plays, 6);
+    expect(find.byTooltip('Collapse'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  BuildContext? focused() => FocusManager.instance.primaryFocus?.context;
+  bool onBackground(BuildContext? context) =>
+      context?.findAncestorWidgetOfExactType<CompactShell>() != null;
+  String? focusedSheetTooltip() {
+    final context = focused();
+    if (context == null || onBackground(context)) return null;
+    return context.findAncestorWidgetOfExactType<Tooltip>()?.message;
+  }
+
+  testWidgets('Collapsed traversal excludes hidden sheet actions in both directions', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    const hidden = {
+      'Collapse',
+      'Previous',
+      'Next',
+      'Add to playlist',
+      'Download',
+      'Shuffle',
+      'Repeat',
+    };
+    Future<Set<String>> walk({required bool reverse}) async {
+      final seen = <String>{};
+      if (reverse) await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      for (var i = 0; i < 40; i++) {
+        await t.sendKeyEvent(LogicalKeyboardKey.tab);
+        await t.pump();
+        final tooltip = focusedSheetTooltip();
+        if (tooltip != null) seen.add(tooltip);
+      }
+      if (reverse) await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      return seen;
+    }
+
+    final forward = await walk(reverse: false);
+    expect(forward.intersection(hidden), isEmpty);
+    expect(forward, containsAll(['Play', 'Add to favorites']));
+    final backward = await walk(reverse: true);
+    expect(backward.intersection(hidden), isEmpty);
+    expect(backward, containsAll(['Play', 'Add to favorites']));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Open player keeps keyboard focus inside and restores it on close', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    FocusNode? background;
+    for (var i = 0; i < 40 && background == null; i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+      final context = focused();
+      if (context != null &&
+          onBackground(context) &&
+          context.findAncestorWidgetOfExactType<FilledButton>()?.onPressed != null) {
+        background = FocusManager.instance.primaryFocus;
+      }
+    }
+    expect(background, isNotNull);
+    final anchor = background!;
+    expect(onBackground(focused()), isTrue);
+
+    await open(t);
+    expect(onBackground(focused()), isFalse);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pump();
+    expect(fake.plays, 0);
+    expect(fake.toggles, 0);
+    expect(fake.current, tracks[2]);
+    expect(find.text('No content yet'), findsNothing);
+
+    final openSeen = <String>{};
+    for (var i = 0; i < 40; i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+      expect(onBackground(focused()), isFalse, reason: 'Tab $i left the open sheet');
+      final tooltip = focusedSheetTooltip();
+      if (tooltip != null) openSeen.add(tooltip);
+    }
+    expect(
+      openSeen,
+      containsAll([
+        'Play',
+        'Add to favorites',
+        'Collapse',
+        'Previous',
+        'Next',
+        'Shuffle',
+        'Repeat',
+      ]),
+    );
+    await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    for (var i = 0; i < 20; i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+      expect(onBackground(focused()), isFalse, reason: 'Shift+Tab $i left the open sheet');
+    }
+    await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+
+    await t.binding.handlePopRoute();
+    await settle(t);
+    expect(FocusManager.instance.primaryFocus, same(anchor));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Shuffle and repeat expose selected toggle semantics', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    final semantics = t.ensureSemantics();
+    try {
+      await mount(t, fake);
+      await open(t);
+      for (final label in ['Shuffle', 'Repeat']) {
+        final finder = find.byTooltip(label);
+        expect(
+          t.getSemantics(finder),
+          isSemantics(tooltip: label, isButton: true, isSelected: false, hasSelectedState: true),
+        );
+        await t.tap(finder);
+        await t.pumpAndSettle();
+        expect(
+          t.getSemantics(finder),
+          isSemantics(tooltip: label, isButton: true, isSelected: true, hasSelectedState: true),
+        );
+        await t.tap(finder);
+        await t.pumpAndSettle();
+        expect(
+          t.getSemantics(finder),
+          isSemantics(tooltip: label, isButton: true, isSelected: false, hasSelectedState: true),
+        );
+      }
+    } finally {
+      semantics.dispose();
+    }
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Vertical drags from play, favorite and transport move the sheet', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    final collapse = find.byTooltip('Collapse');
+    double top() => t.getTopLeft(collapse).dy;
+    final closed = top();
+    Future<void> drag(Offset start, double dy) async {
+      final g = await t.startGesture(start);
+      await g.moveBy(Offset(0, dy.sign * 24), timeStamp: const Duration(milliseconds: 20));
+      await t.pump();
+      for (var i = 1; i <= 6; i++) {
+        await g.moveBy(Offset(0, dy / 6), timeStamp: Duration(milliseconds: 20 + i * 16));
+        await t.pump(const Duration(milliseconds: 16));
+      }
+      await g.up(timeStamp: const Duration(milliseconds: 140));
+      await settle(t);
+    }
+
+    await drag(t.getCenter(find.byType(PlayButton)), -400);
+    expect(top(), lessThan(closed - 400));
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
+
+    await t.binding.handlePopRoute();
+    await settle(t);
+    expect(top(), closeTo(closed, .01));
+
+    await open(t);
+    await drag(t.getCenter(find.byTooltip('Add to favorites').hitTestable().first), 400);
+    expect(top(), closeTo(closed, .01));
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
+
+    await open(t);
+    await drag(t.getCenter(find.byTooltip('Next')), 400);
+    expect(top(), closeTo(closed, .01));
+    expect(fake.plays, 0);
+    expect(fake.toggles, 0);
+    expect(fake.current, tracks[2]);
+
+    await open(t);
+    await t.tap(find.byTooltip('Add to favorites').hitTestable().first);
+    await settle(t);
+    expect(fake.likes, 1);
+    expect(top(), lessThan(closed - 400));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('A second pointer cannot activate controls during a sheet drag', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final before = t.getCenter(find.byType(PlayButton));
+    final g = await t.startGesture(const Offset(180, 300), pointer: 11);
+    for (var i = 0; i < 6; i++) {
+      await g.moveBy(const Offset(0, 20));
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    final movingPlay = t.getCenter(find.byType(PlayButton));
+    final movingNext = t.getCenter(find.byTooltip('Next'));
+    expect(movingPlay.dy, greaterThan(before.dy + 10));
+    await t.tapAt(movingPlay, pointer: 12);
+    await t.tapAt(movingNext, pointer: 13);
+    await t.pump();
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
+    expect(fake.current, tracks[2]);
+    await g.up();
+    await settle(t);
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Vertical drags and pointer cancels do not trigger transport or play', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final panel = t.getTopLeft(find.byTooltip('Collapse')).dy;
+
+    Future<void> dragVertical(Finder target, double dy) async {
+      final g = await t.startGesture(t.getCenter(target));
+      await t.pump();
+      for (var i = 0; i < 3; i++) {
+        await g.moveBy(Offset(0, dy / 3));
+        await t.pump();
+      }
+      await g.up();
+      await settle(t);
+      expect(t.getTopLeft(find.byTooltip('Collapse')).dy, closeTo(panel, .01));
+      expect(fake.current, tracks[2]);
+      expect(fake.plays, 0);
+    }
+
+    await dragVertical(find.byTooltip('Next'), -72);
+    await dragVertical(find.byTooltip('Previous'), 72);
+    await dragVertical(find.byType(PlayButton), -72);
+    expect(fake.toggles, 0);
+    expect(fake.playing, isFalse);
+
+    for (final target in [find.byTooltip('Next'), find.byType(PlayButton)]) {
+      final g = await t.startGesture(t.getCenter(target));
+      await t.pump();
+      await g.cancel();
+      await settle(t);
+    }
+    expect(fake.plays, 0);
+    expect(fake.toggles, 0);
+    expect(fake.current, tracks[2]);
+
+    await t.tap(find.byTooltip('Next'));
+    await settle(t);
+    expect(fake.current, tracks[3]);
+    expect(fake.plays, 1);
+    await t.tap(find.byTooltip('Play'));
+    await settle(t);
+    expect(fake.toggles, 1);
+    expect(fake.playing, isTrue);
+    await t.pumpWidget(const SizedBox());
+  });
+}

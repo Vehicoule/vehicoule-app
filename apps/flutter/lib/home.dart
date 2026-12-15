@@ -3,9 +3,20 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'mini_player.dart';
+import 'cover.dart';
 import 'playback.g.dart';
 import 'strings.dart';
+
+/// Horizontal inset that keeps the two header groups apart on narrow screens.
+double compactGutter(double width) => math.min(14.0, math.max(0.0, (width - 264.0) / 2));
+
+// Match the accessibility overrides applied by Text.build to the rendered span.
+TextStyle measuredStyle(BuildContext context, TextStyle style) => style.copyWith(
+  fontWeight: MediaQuery.boldTextOf(context) ? FontWeight.bold : null,
+  height: MediaQuery.maybeLineHeightScaleFactorOverrideOf(context),
+  letterSpacing: MediaQuery.maybeLetterSpacingOverrideOf(context),
+  wordSpacing: MediaQuery.maybeWordSpacingOverrideOf(context),
+);
 
 class MusicHome extends StatelessWidget {
   const MusicHome({
@@ -23,6 +34,53 @@ class MusicHome extends StatelessWidget {
   final double header, bannerHeight;
   static double bannerOpacity(double remaining) => ((remaining - 24) / 96).clamp(0.0, 1.0);
 
+  /// Reserve the measured banner text height, keeping the existing floor for
+  /// shorter titles. The bottom inset leaves the floating action overlapping
+  /// the text column by the same 6 dp as before.
+  static double bannerHeightFor(
+    BuildContext context, {
+    required double header,
+    required double width,
+    required Track lead,
+  }) {
+    final s = Strings.of(context);
+    final text = Theme.of(context).textTheme;
+    final scaler = MediaQuery.textScalerOf(context);
+    final direction = Directionality.of(context);
+    final locale = Localizations.maybeLocaleOf(context);
+    final gutter = compactGutter(width);
+    final measureWidth = width - 2 * gutter - 14;
+    double measure(String value, TextStyle style, int maxLines) {
+      final painter = TextPainter(
+        text: TextSpan(text: value, style: measuredStyle(context, style)),
+        textDirection: direction,
+        textScaler: scaler,
+        locale: locale,
+        maxLines: maxLines,
+        ellipsis: '…',
+      )..layout(maxWidth: measureWidth);
+      final height = painter.height;
+      painter.dispose();
+      return height;
+    }
+
+    final label = measure(
+      s.discovery.toUpperCase(),
+      text.labelSmall!.copyWith(color: Colors.white),
+      1,
+    );
+    final title = measure(lead.title, text.displayMedium!.copyWith(color: Colors.white), 2);
+    final artist = measure(
+      lead.artist,
+      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500),
+      1,
+    );
+    final bottom = 56 + math.max(0.0, scaler.scale(16) - 16);
+    final required = header + bottom + label + 3 + title + artist;
+    final baseline = math.max(320.0, header + 64 + 8 * scaler.scale(16));
+    return math.max(baseline, required.ceilToDouble());
+  }
+
   bool get featured => tracks.length >= 5;
   final List<Track> tracks;
   final Track? current;
@@ -38,7 +96,7 @@ class MusicHome extends StatelessWidget {
 
     Widget heading(String name) => _FeedWindow(
       header: header,
-      radius: 0,
+      part: _FeedPart.label,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(6, 0, 6, 11),
         child: Text(name, style: text.headlineSmall),
@@ -47,6 +105,7 @@ class MusicHome extends StatelessWidget {
     return LayoutBuilder(
       builder: (context, bounds) {
         final compact = bounds.maxWidth < 360 || scale > 1.3;
+        final gutter = compactGutter(bounds.maxWidth);
         final height = math.max(bounds.maxWidth.clamp(360.0, 460.0) * .4, 150 * scale);
         return SingleChildScrollView(
           controller: scroll,
@@ -56,7 +115,7 @@ class MusicHome extends StatelessWidget {
               if (featured)
                 ListenableBuilder(
                   listenable: scroll,
-                  child: _banner(context, bannerHeight),
+                  child: _banner(context, bannerHeight, gutter),
                   builder: (_, child) {
                     final remaining = bannerHeight - header - scroll.offset;
                     final alpha = bannerOpacity(remaining);
@@ -76,7 +135,7 @@ class MusicHome extends StatelessWidget {
               else
                 SizedBox(height: header),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
+                padding: EdgeInsets.symmetric(horizontal: gutter),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -118,7 +177,7 @@ class MusicHome extends StatelessWidget {
     );
   }
 
-  Widget _banner(BuildContext context, double height) {
+  Widget _banner(BuildContext context, double height, double gutter) {
     final lead = tracks.first;
     final active = current?.id == lead.id && playing;
     final theme = Theme.of(context);
@@ -137,8 +196,8 @@ class MusicHome extends StatelessWidget {
           ),
           Positioned(
             top: header,
-            left: 22,
-            right: 20,
+            left: gutter + 8,
+            right: gutter + 6,
             bottom: 56 + math.max(0, MediaQuery.textScalerOf(context).scale(16) - 16),
             child: ListenableBuilder(
               listenable: scroll,
@@ -219,13 +278,14 @@ class MusicHome extends StatelessWidget {
     final activeId = playing && track != null && play(track) != null ? track.id : null;
     return _FeedWindow(
       header: header,
+      part: _FeedPart.group,
       child: Column(
         spacing: 2,
         children: [
           for (final t in group)
             _FeedWindow(
               header: header,
-              radius: 0,
+              part: _FeedPart.row,
               child: Material(
                 color: theme.colorScheme.surface,
                 shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
@@ -237,7 +297,7 @@ class MusicHome extends StatelessWidget {
                   horizontalTitleGap: 13,
                   leading: _FeedWindow(
                     header: header,
-                    radius: 15,
+                    part: _FeedPart.artwork,
                     child: SizedBox.square(
                       dimension: 50,
                       child: Stack(
@@ -314,7 +374,7 @@ class MusicHome extends StatelessWidget {
                   alignment: Alignment.bottomLeft,
                   child: _FeedWindow(
                     header: header,
-                    radius: 0,
+                    part: _FeedPart.label,
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -380,7 +440,7 @@ class _EqualizerState extends State<_Equalizer> with SingleTickerProviderStateMi
   void _sync() {
     // The compact feed keeps off-screen covers mounted. Use the same clip as painting.
     final window = context.findAncestorRenderObjectOfType<_FeedBox>();
-    if (_reduced || window == null || !window.hasSize || window._visible.height <= window._cutoff) {
+    if (_reduced || window == null || !window.hasSize || !window._isVisible) {
       _beat.stop();
     } else if (!_beat.isAnimating) {
       _beat.repeat();
@@ -486,53 +546,58 @@ class _Photo extends StatelessWidget {
   }
 }
 
+enum _FeedPart { label, row, artwork, group, card }
+
 // Scroll moves the row relative to the viewport without laying it out again.
 // Round group surfaces and fade their contents before the viewport cuts through them.
 class _FeedWindow extends SingleChildRenderObjectWidget {
-  const _FeedWindow({required this.header, this.radius = 24, required super.child});
-  final double header, radius;
+  const _FeedWindow({required this.header, this.part = _FeedPart.card, required super.child});
+  final double header;
+  final _FeedPart part;
   @override
-  RenderObject createRenderObject(BuildContext context) => _FeedBox(header, radius);
+  RenderObject createRenderObject(BuildContext context) => _FeedBox(header, part);
   @override
   void updateRenderObject(BuildContext context, covariant _FeedBox box) {
-    if (box.header != header || box.radius != radius) {
+    if (box.header != header || box.part != part) {
       box.header = header;
-      box.radius = radius;
+      box.part = part;
       box.markNeedsPaint();
     }
   }
 }
 
 class _FeedBox extends RenderProxyBox {
-  _FeedBox(this.header, this.radius);
-  double header, radius;
+  _FeedBox(this.header, this.part);
+  _FeedPart part;
+  double header;
 
   // Fading a child pushes an opacity layer. Ancestor clips must contain that layer.
   @override
   bool get alwaysNeedsCompositing => true;
 
-  Rect get _visible {
-    final inset = radius == 0 ? 0 : 24 - radius;
+  Rect get _window {
+    final inset = part == _FeedPart.artwork ? 9.0 : 0.0;
     final viewport = RenderAbstractViewport.of(this);
     final y = localToGlobal(Offset.zero, ancestor: viewport).dy;
     return Rect.fromLTRB(
       0,
-      math.max(0, header + inset - y),
+      header + inset - y,
       size.width,
-      math.min(size.height, viewport.paintBounds.height - inset - y),
+      viewport.paintBounds.height - inset - y,
     );
   }
 
   // Keep the text, artwork and controls of a row together as they reach an edge.
-  double get _cutoff => switch (radius) {
-    0 => size.height * .68,
-    24 => 40,
-    _ => radius,
+  double get _cutoff => switch (part) {
+    _FeedPart.label || _FeedPart.row => size.height * .68,
+    _FeedPart.artwork => 15,
+    _ => 40,
   };
+  bool get _isVisible => _window.intersect(Offset.zero & size).height > _cutoff;
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final rect = _visible;
+    final rect = _window.intersect(Offset.zero & size);
     return rect.height > _cutoff &&
         rect.contains(position) &&
         super.hitTest(result, position: position);
@@ -540,15 +605,43 @@ class _FeedBox extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    final rect = _visible;
+    final window = _window;
+    final rect = window.intersect(Offset.zero & size);
     if (rect.height <= _cutoff) return;
     void clip(PaintingContext context, Offset offset) {
-      if (radius == 0) return super.paint(context, offset);
-      final shape = RSuperellipse.fromRectAndRadius(rect, Radius.circular(radius));
-      context.pushClipRSuperellipse(needsCompositing, offset, rect, shape, super.paint);
+      if (part == _FeedPart.label) return super.paint(context, offset);
+      final row = part == _FeedPart.row;
+      final bounds = row ? Offset.zero & size : rect;
+      final RSuperellipse shape;
+      if (row) {
+        // A row inherits the outside corners as its neighbour fades out.
+        Radius corner(double gap) {
+          final fade = ((size.height + 2 - gap) / (size.height - _cutoff)).clamp(0, 1);
+          return Radius.circular(9.0 + 15 * fade);
+        }
+
+        final top = corner(-window.top);
+        final bottom = corner(window.bottom - size.height);
+        if (top.x <= 9 && bottom.x <= 9) return super.paint(context, offset);
+        shape = RSuperellipse.fromRectAndCorners(
+          bounds,
+          topLeft: top,
+          topRight: top,
+          bottomLeft: bottom,
+          bottomRight: bottom,
+        );
+      } else {
+        shape = RSuperellipse.fromRectAndRadius(
+          bounds,
+          Radius.circular(part == _FeedPart.artwork ? 15 : 24),
+        );
+      }
+      context.pushClipRSuperellipse(needsCompositing, offset, bounds, shape, super.paint);
     }
 
-    final full = radius == 0 ? size.height : math.min(size.height, 68.0);
+    // Only the row fades. Its group and inset cover provide the concentric clips.
+    if (part == _FeedPart.artwork || part == _FeedPart.group) return clip(context, offset);
+    final full = part == _FeedPart.card ? math.min(size.height, 68.0) : size.height;
     if (rect.height >= full) return clip(context, offset);
     final opacity = (rect.height - _cutoff) / (full - _cutoff);
     context.pushOpacity(offset, (opacity * 255).round(), clip);

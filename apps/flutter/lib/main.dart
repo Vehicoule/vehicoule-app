@@ -1,12 +1,12 @@
+import 'player_sheet.dart';
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'mini_player.dart';
 import 'playback.g.dart';
-import 'shell.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -49,10 +49,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
   late final StreamSubscription<PlaybackEvent> _subscription;
   bool _ready = false;
   Object? _start;
+  int _startMaxConnections = 0;
   int _connections = 0;
+  int _snapshots = 0;
   Player? _player;
   List<Track> _choices = const [];
-  PlaybackProblem? _problem;
+  PlaybackProblem? _commandProblem;
   bool _favoriteFailed = false;
 
   @override
@@ -60,21 +62,30 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.initState();
     _subscription = widget.events.listen(
       _receive,
-      onError: (Object error) => setState(() => _problem = PlaybackProblem.disconnected),
+      onError: (Object error) => setState(() {
+        _commandProblem = PlaybackProblem.disconnected;
+        _favoriteFailed = false;
+      }),
     );
   }
 
   void _receive(PlaybackEvent event) {
     switch (event) {
       case Position():
-        if (_player?.selected == true && event.loadId == _player?.loadId) {
+        if (_player?.selected == true &&
+            _player?.track != null &&
+            event.loadId == _player?.loadId) {
           _progress.value = event;
         }
       case Connection():
         setState(() {
           if (event.ready) {
             _connections++;
-            if (_problem == PlaybackProblem.disconnected) _problem = null;
+            if (_start != null && _connections > _startMaxConnections) {
+              _start = null;
+            }
+            _commandProblem = null;
+            _favoriteFailed = false;
           } else if (!_ready) {
             // A new activity starts disconnected, even if the old one never connected.
             _start = null;
@@ -88,12 +99,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _progress.value = null;
         }
         setState(() {
-          if (event.selected || event.problem != null || _player?.track?.id != event.track?.id) {
+          if (event.selected ||
+              (event.problem != null && event.problem != _player?.problem) ||
+              _player?.track?.id != event.track?.id) {
             _start = null;
           }
+          _snapshots++;
           _player = event;
           _choices = event.choices ?? _choices;
-          _problem = event.problem;
+          _commandProblem = null;
           _favoriteFailed = false;
         });
     }
@@ -106,30 +120,53 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.dispose();
   }
 
-  Future<void> _send(PlaybackAction action, Player displayed, [Track? target]) async {
+  static bool _seekable(Player player) => player.seekable ?? ((player.loadId ?? 0) > 0);
+
+  Future<void> _send(
+    PlaybackAction action,
+    Player displayed, {
+    Track? target,
+    int? positionMs,
+  }) async {
     // Events can replace the selection before Flutter rebuilds the controls.
     final player = _player;
+    final selectedId = displayed.selected ? displayed.track?.id : null;
+    final item = target ?? displayed.track;
     if (!mounted ||
         player == null ||
+        item == null ||
         player.track?.id != displayed.track?.id ||
         player.loadId != displayed.loadId ||
         player.selected != displayed.selected ||
-        (displayed.selected && !_ready)) {
+        (displayed.selected && (!_ready || selectedId == null))) {
       return;
     }
-    final item = target ?? displayed.track!;
     if (target != null && !_choices.contains(target)) return;
-    if (action == PlaybackAction.toggle && player.playing != displayed.playing) return;
+    if (action == PlaybackAction.toggle && player.playing != displayed.playing) {
+      return;
+    }
     if (action == PlaybackAction.favorite &&
         item.id == player.track?.id &&
         item.liked != player.track?.liked) {
       return;
     }
+    if (action == PlaybackAction.seek &&
+        (!displayed.selected ||
+            !_seekable(displayed) ||
+            !_seekable(player) ||
+            positionMs == null ||
+            positionMs < 0)) {
+      return;
+    }
     final connections = _connections;
+    final snapshot = _snapshots;
     final start = action == PlaybackAction.start && !displayed.selected ? Object() : null;
     if (start != null) {
       if (_start != null) return;
-      setState(() => _start = start);
+      setState(() {
+        _start = start;
+        _startMaxConnections = _ready ? _connections : _connections + 1;
+      });
     }
     PlaybackProblem? problem;
     try {
@@ -137,10 +174,11 @@ class _PlaybackShellState extends State<PlaybackShell> {
         PlaybackCommand(
           action: action,
           mediaId: item.id,
-          selectedId: displayed.selected ? displayed.track!.id : null,
+          selectedId: selectedId,
           loadId: displayed.loadId,
           playing: displayed.playing,
           liked: item.liked,
+          positionMs: positionMs,
         ),
       );
     } on PlatformException {
@@ -150,12 +188,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
     if (!mounted || problem == null) return;
     if (start != null) {
       if (_start != start) return;
-    } else if (_player != player || (_ready && connections != _connections)) {
+    } else if (snapshot != _snapshots || connections != _connections) {
       return;
     }
     setState(() {
       if (start != null) _start = null;
-      _problem = problem;
+      _commandProblem = problem;
       _favoriteFailed = action == PlaybackAction.favorite && problem == PlaybackProblem.storage;
     });
   }
@@ -167,10 +205,14 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final track = player?.track;
     final playing = player?.playing == true;
     final selected = player?.selected == true;
-    final toggle = selected
-        ? (_ready ? () => _send(PlaybackAction.toggle, player!) : null)
-        : (_start != null ? null : () => _send(PlaybackAction.start, player!));
-    final message = switch (_problem) {
+    final canCommand = player != null && (!selected || (_ready && track != null));
+    final toggle = !canCommand
+        ? null
+        : selected
+        ? () => _send(PlaybackAction.toggle, player)
+        : (_start != null ? null : () => _send(PlaybackAction.start, player));
+    final problem = _commandProblem ?? player?.problem;
+    final message = switch (problem) {
       null => player != null && track == null ? strings.empty : null,
       PlaybackProblem.disconnected => strings.disconnected,
       PlaybackProblem.storage => _favoriteFailed ? strings.favoriteFailed : strings.storage,
@@ -178,7 +220,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
       PlaybackProblem.unavailable => strings.unavailable,
       PlaybackProblem.failed => strings.failed,
     };
-    return CompactShell(
+    return PlayerSheet(
       tracks: _choices.isNotEmpty ? _choices : [?track],
       current: selected ? track : null,
       playing: playing,
@@ -186,24 +228,19 @@ class _PlaybackShellState extends State<PlaybackShell> {
       play: (item) {
         if (player == null || toggle == null) return null;
         if (item.id == track?.id) return toggle;
-        return () => _send(PlaybackAction.start, player, item);
+        return () => _send(PlaybackAction.start, player, target: item);
       },
       favorite: (item) {
-        if (player == null || (selected && !_ready)) return null;
-        return () => _send(PlaybackAction.favorite, player, _choices.isEmpty ? null : item);
+        if (!canCommand) return null;
+        return () => _send(PlaybackAction.favorite, player, target: _choices.isEmpty ? null : item);
       },
-      miniPlayer: !selected || track == null
-          ? null
-          : MiniPlayer(
-              title: track.title,
-              artist: track.artist,
-              artwork: track.artworkAsset,
-              playing: playing,
-              liked: track.liked,
-              progress: _progress,
-              onToggle: toggle,
-              onLike: _ready ? () => _send(PlaybackAction.favorite, player!) : null,
-            ),
+      progress: _progress,
+      onToggle: toggle,
+      onLike: _ready ? () => _send(PlaybackAction.favorite, player!) : null,
+
+      onSeek: canCommand && selected && _seekable(player)
+          ? (ms) => _send(PlaybackAction.seek, player, positionMs: ms)
+          : null,
     );
   }
 }

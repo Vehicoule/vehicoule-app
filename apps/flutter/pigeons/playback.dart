@@ -7,7 +7,7 @@ import 'package:pigeon/pigeon.dart';
     kotlinOptions: KotlinOptions(package: 'org.vehicoule.flutter'),
   ),
 )
-enum PlaybackAction { start, toggle, favorite }
+enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
@@ -28,13 +28,22 @@ class Track {
 }
 
 class Player extends PlaybackEvent {
-  Player(this.track, this.loadId, this.playing, this.problem, this.selected, this.choices);
+  Player(
+    this.track,
+    this.loadId,
+    this.playing,
+    this.problem,
+    this.selected,
+    this.choices,
+    this.seekable,
+  );
   List<Track>? choices;
   Track? track;
   int? loadId;
   bool playing;
   bool selected;
   PlaybackProblem? problem;
+  bool? seekable;
 }
 
 class Position extends PlaybackEvent {
@@ -53,6 +62,7 @@ class PlaybackCommand {
     this.loadId,
     this.playing,
     this.liked,
+    this.positionMs,
   );
   PlaybackAction action;
   String mediaId;
@@ -60,6 +70,7 @@ class PlaybackCommand {
   int? loadId;
   bool playing;
   bool liked;
+  int? positionMs;
 }
 
 @HostApi()

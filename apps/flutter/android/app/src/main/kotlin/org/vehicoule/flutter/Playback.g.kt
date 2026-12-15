@@ -201,7 +201,8 @@ class FlutterError (
 enum class PlaybackAction(val raw: Int) {
   START(0),
   TOGGLE(1),
-  FAVORITE(2);
+  FAVORITE(2),
+  SEEK(3);
 
   companion object {
     private val pigeonValues = values()
@@ -330,7 +331,8 @@ data class Player (
   val loadId: Long? = null,
   val playing: Boolean,
   val selected: Boolean,
-  val problem: PlaybackProblem? = null
+  val problem: PlaybackProblem? = null,
+  val seekable: Boolean? = null
 ) : PlaybackEvent()
  {
   companion object {
@@ -341,7 +343,8 @@ data class Player (
       val playing = pigeonVar_list[3] as Boolean
       val selected = pigeonVar_list[4] as Boolean
       val problem = pigeonVar_list[5] as PlaybackProblem?
-      return Player(choices, track, loadId, playing, selected, problem)
+      val seekable = pigeonVar_list[6] as Boolean?
+      return Player(choices, track, loadId, playing, selected, problem, seekable)
     }
   }
   fun toList(): List<Any?> {
@@ -352,6 +355,7 @@ data class Player (
       playing,
       selected,
       problem,
+      seekable,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -362,7 +366,7 @@ data class Player (
       return true
     }
     val other = other as Player
-    return PlaybackPigeonUtils.deepEquals(this.choices, other.choices) && PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+    return PlaybackPigeonUtils.deepEquals(this.choices, other.choices) && PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem) && PlaybackPigeonUtils.deepEquals(this.seekable, other.seekable)
   }
 
   override fun hashCode(): Int {
@@ -373,10 +377,11 @@ data class Player (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playing)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.selected)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.seekable)
     return result
   }
   override fun toString(): String {
-    return "Player(choices=$choices, track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem)"
+    return "Player(choices=$choices, track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem, seekable=$seekable)"
   }
 }
 
@@ -436,7 +441,8 @@ data class PlaybackCommand (
   val selectedId: String? = null,
   val loadId: Long? = null,
   val playing: Boolean,
-  val liked: Boolean
+  val liked: Boolean,
+  val positionMs: Long? = null
 )
  {
   companion object {
@@ -447,7 +453,8 @@ data class PlaybackCommand (
       val loadId = pigeonVar_list[3] as Long?
       val playing = pigeonVar_list[4] as Boolean
       val liked = pigeonVar_list[5] as Boolean
-      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked)
+      val positionMs = pigeonVar_list[6] as Long?
+      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked, positionMs)
     }
   }
   fun toList(): List<Any?> {
@@ -458,6 +465,7 @@ data class PlaybackCommand (
       loadId,
       playing,
       liked,
+      positionMs,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -468,7 +476,7 @@ data class PlaybackCommand (
       return true
     }
     val other = other as PlaybackCommand
-    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked)
+    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs)
   }
 
   override fun hashCode(): Int {
@@ -479,10 +487,11 @@ data class PlaybackCommand (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.loadId)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playing)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.liked)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.positionMs)
     return result
   }
   override fun toString(): String {
-    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked)"
+    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs)"
   }
 }
 private open class PlaybackPigeonCodec : StandardMessageCodec() {

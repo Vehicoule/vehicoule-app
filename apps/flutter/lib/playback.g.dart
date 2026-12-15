@@ -95,7 +95,7 @@ int _deepHash(Object? value) {
   return value.hashCode;
 }
 
-enum PlaybackAction { start, toggle, favorite }
+enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
@@ -213,6 +213,7 @@ class Player extends PlaybackEvent {
     required this.playing,
     required this.selected,
     this.problem,
+    this.seekable,
   });
 
   List<Track>? choices;
@@ -227,8 +228,10 @@ class Player extends PlaybackEvent {
 
   PlaybackProblem? problem;
 
+  bool? seekable;
+
   List<Object?> _toList() {
-    return <Object?>[choices, track, loadId, playing, selected, problem];
+    return <Object?>[choices, track, loadId, playing, selected, problem, seekable];
   }
 
   Object encode() {
@@ -244,6 +247,7 @@ class Player extends PlaybackEvent {
       playing: result[3]! as bool,
       selected: result[4]! as bool,
       problem: result[5] as PlaybackProblem?,
+      seekable: result[6] as bool?,
     );
   }
 
@@ -261,7 +265,8 @@ class Player extends PlaybackEvent {
         _deepEquals(loadId, other.loadId) &&
         _deepEquals(playing, other.playing) &&
         _deepEquals(selected, other.selected) &&
-        _deepEquals(problem, other.problem);
+        _deepEquals(problem, other.problem) &&
+        _deepEquals(seekable, other.seekable);
   }
 
   @override
@@ -270,7 +275,7 @@ class Player extends PlaybackEvent {
 
   @override
   String toString() {
-    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem)';
+    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem, seekable: $seekable)';
   }
 }
 
@@ -341,6 +346,7 @@ class PlaybackCommand {
     this.loadId,
     required this.playing,
     required this.liked,
+    this.positionMs,
   });
 
   PlaybackAction action;
@@ -355,8 +361,10 @@ class PlaybackCommand {
 
   bool liked;
 
+  int? positionMs;
+
   List<Object?> _toList() {
-    return <Object?>[action, mediaId, selectedId, loadId, playing, liked];
+    return <Object?>[action, mediaId, selectedId, loadId, playing, liked, positionMs];
   }
 
   Object encode() {
@@ -372,6 +380,7 @@ class PlaybackCommand {
       loadId: result[3] as int?,
       playing: result[4]! as bool,
       liked: result[5]! as bool,
+      positionMs: result[6] as int?,
     );
   }
 
@@ -389,7 +398,8 @@ class PlaybackCommand {
         _deepEquals(selectedId, other.selectedId) &&
         _deepEquals(loadId, other.loadId) &&
         _deepEquals(playing, other.playing) &&
-        _deepEquals(liked, other.liked);
+        _deepEquals(liked, other.liked) &&
+        _deepEquals(positionMs, other.positionMs);
   }
 
   @override
@@ -398,7 +408,7 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs)';
   }
 }
 

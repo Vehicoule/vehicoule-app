@@ -1,8 +1,10 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/mini_player.dart';
-import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/theme.dart';
 
 Position sample(int ms) => Position(positionMs: ms, durationMs: 45000, advancing: true);
 
@@ -20,8 +22,10 @@ Future<void> pumpPlayer(
   VoidCallback? onLike,
   double textScale = 1,
 }) async {
+  final track = Track(id: 'night-train', title: title, artist: artist, liked: liked);
   await tester.pumpWidget(
     MaterialApp(
+      debugShowCheckedModeBanner: false,
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('en'), Locale('fr')],
       locale: locale,
@@ -31,27 +35,35 @@ Future<void> pumpPlayer(
         maxScaleFactor: textScale,
         child: child!,
       ),
-      home: Scaffold(
-        bottomNavigationBar: SafeArea(
-          child: MiniPlayer(
-            title: title,
-            artist: artist,
-            playing: playing,
-            liked: liked,
-            progress: progress,
-            onToggle: onToggle,
-            onLike: onLike,
-          ),
-        ),
+      home: PlayerSheet(
+        tracks: [track],
+        current: track,
+        playing: playing,
+        play: (_) => null,
+        favorite: (_) => null,
+        progress: progress,
+        onToggle: onToggle,
+        onLike: onLike,
       ),
     ),
   );
   if (settle) await tester.pumpAndSettle();
 }
 
-Finder button(String tooltip) => find.byWidgetPredicate(
-  (widget) => widget is IconButton && widget.tooltip == tooltip,
-  description: 'IconButton with tooltip "$tooltip"',
+bool _outsideHome(Element element) => element.findAncestorWidgetOfExactType<CompactShell>() == null;
+
+Finder button(String tooltip) => find.byElementPredicate(
+  (element) =>
+      _outsideHome(element) &&
+      element.widget is IconButton &&
+      (element.widget as IconButton).tooltip == tooltip,
+  description: 'live player IconButton with tooltip "$tooltip"',
+);
+
+Finder sheetText(String data) => find.byElementPredicate(
+  (element) =>
+      _outsideHome(element) && element.widget is Text && (element.widget as Text).data == data,
+  description: 'live player Text "$data"',
 );
 
 void main() {
@@ -62,9 +74,9 @@ void main() {
     addTearDown(progress.dispose);
   });
 
-  for (final (language, play, add, remove) in [
-    ('en', 'Play', 'Add to favorites', 'Remove from favorites'),
-    ('fr', 'Lire', 'Ajouter aux favoris', 'Retirer des favoris'),
+  for (final (language, play, add, remove, collapse, previous, next) in [
+    ('en', 'Play', 'Add to favorites', 'Remove from favorites', 'Collapse', 'Previous', 'Next'),
+    ('fr', 'Lire', 'Ajouter aux favoris', 'Retirer des favoris', 'Réduire', 'Précédent', 'Suivant'),
   ]) {
     testWidgets('localized actions follow playback and favorite state ($language)', (tester) async {
       final actions = <String>[];
@@ -79,8 +91,8 @@ void main() {
       );
 
       await showPlayer();
-      expect(find.text('Night Train'), findsOneWidget);
-      expect(find.text('The Quartet'), findsOneWidget);
+      expect(sheetText('Night Train'), findsOneWidget);
+      expect(sheetText('The Quartet'), findsOneWidget);
       await tester.tap(button(play));
       expect(actions, ['toggle']);
 
@@ -92,6 +104,23 @@ void main() {
       await tester.tap(button('Pause'));
       await tester.tap(button(remove));
       expect(actions, ['toggle', 'like', 'toggle', 'like']);
+
+      // Expand the real sheet and use its live controls.
+      await tester.tapAt(tester.getCenter(sheetText('Night Train')));
+      await tester.pumpAndSettle();
+      expect(find.byTooltip(collapse).hitTestable(), findsOneWidget);
+      expect(find.byTooltip(previous).hitTestable(), findsOneWidget);
+      expect(find.byTooltip(next).hitTestable(), findsOneWidget);
+      expect(find.byType(Slider).hitTestable(), findsOneWidget);
+      await tester.tap(button('Pause'));
+      await tester.tap(button(remove));
+      expect(actions, ['toggle', 'like', 'toggle', 'like', 'toggle', 'like']);
+      await tester.tap(find.byTooltip(collapse));
+      await tester.pumpAndSettle();
+      expect(find.byType(Slider), findsNothing);
+      expect(find.byTooltip(collapse).hitTestable(), findsNothing);
+      expect(button('Pause').hitTestable(), findsOneWidget);
+      expect(button(remove).hitTestable(), findsOneWidget);
     });
   }
 
@@ -117,15 +146,16 @@ void main() {
     expect(tester.widget<IconButton>(button('Add to favorites')).onPressed, isNull);
   });
 
+  final ringSemantics = find.byWidgetPredicate(
+    (w) => w is Semantics && w.properties.label == 'Playback progress',
+  );
+
   testWidgets('progress follows the notifier without repumping the app', (tester) async {
     await pumpPlayer(tester, progress: progress);
-    final semantics = find.byWidgetPredicate(
-      (w) => w is Semantics && w.properties.label == 'Playback progress',
-    );
-    expect(tester.widget<Semantics>(semantics).properties.value, '25%');
+    expect(tester.widget<Semantics>(ringSemantics).properties.value, '25%');
     progress.value = sample(33750);
     await tester.pump();
-    expect(tester.widget<Semantics>(semantics).properties.value, '75%');
+    expect(tester.widget<Semantics>(ringSemantics).properties.value, '75%');
   });
 
   testWidgets(
@@ -134,10 +164,7 @@ void main() {
       await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
       double paintedLength([double size = 68]) {
         final canvas = TestRecordingCanvas();
-        final ring = find.descendant(
-          of: find.bySemanticsLabel('Playback progress'),
-          matching: find.byType(CustomPaint),
-        );
+        final ring = find.descendant(of: ringSemantics, matching: find.byType(CustomPaint));
         tester.widget<CustomPaint>(ring).painter!.paint(canvas, Size.square(size));
         final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
         return path.computeMetrics().first.length;
@@ -216,14 +243,21 @@ void main() {
       return (shape.borderRadius as BorderRadius).topLeft.x;
     }
 
+    double scale() {
+      final live = tester.getRect(button('Play'));
+      return live.width / (68 - 2 * 6);
+    }
+
     expect(radius('Play'), 28);
+    expect(scale(), closeTo(1, .001));
     final press = await tester.startGesture(tester.getCenter(button('Play')));
     await tester.pump(const Duration(milliseconds: 150));
     await tester.pump(const Duration(milliseconds: 120));
-    expect(tester.widget<AnimatedScale>(find.byType(AnimatedScale)).scale, .93);
+    expect(scale(), closeTo(.93, .004));
     await press.cancel();
     await tester.pumpAndSettle();
     expect(radius('Play'), 28);
+    expect(scale(), closeTo(1, .001));
     expect(taps, 0);
     await pumpPlayer(tester, progress: progress, playing: true, onToggle: () => taps++);
     expect(radius('Pause'), 16);
@@ -243,7 +277,10 @@ void main() {
       );
       for (var i = 0; i < 16; i++) {
         await tester.pump(const Duration(milliseconds: 20));
-        final icon = find.byType(AnimatedIcon);
+        final icon = find.descendant(
+          of: find.byType(PlayButton),
+          matching: find.byType(AnimatedIcon),
+        );
         final ink =
             tester.widget<AnimatedIcon>(icon).color ?? IconTheme.of(tester.element(icon)).color;
         expect(ink?.toARGB32(), theme.colorScheme.onPrimary.toARGB32());
@@ -255,6 +292,10 @@ void main() {
     ) async {
       await tester.binding.setSurfaceSize(const Size(320, 640));
       addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 640);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
       const title = 'Le dernier train de nuit vers la mer Méditerranée';
       const artist = 'Le grand orchestre symphonique de la côte Atlantique';
       await pumpPlayer(
@@ -270,8 +311,8 @@ void main() {
       );
 
       expect(tester.takeException(), isNull);
-      expect(find.text(title), findsOneWidget);
-      expect(find.text(artist), findsOneWidget);
+      expect(sheetText(title), findsOneWidget);
+      expect(sheetText(artist), findsOneWidget);
       expect(button('Lire').hitTestable(), findsOneWidget);
       expect(button('Ajouter aux favoris').hitTestable(), findsOneWidget);
     });

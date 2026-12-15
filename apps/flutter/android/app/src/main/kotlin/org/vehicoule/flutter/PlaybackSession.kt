@@ -121,7 +121,7 @@ internal class PlaybackSession(
                     val current = snapshot.currentItem
                     val (item, choices) = withContext(Dispatchers.IO) {
                         val host = app.host
-                        val item = (current?.id ?: ids.firstOrNull())?.let(host::getMediaItem)
+                        val item = resolveItem(current, ids.firstOrNull(), host::getMediaItem)
                         val choices = if (library == sentLibrary) null
                             else ids.mapNotNull { host.getMediaItem(it)?.track() }
                         item to choices
@@ -131,7 +131,17 @@ internal class PlaybackSession(
                     selected = current != null
                     if (selected) connect() else if (wasSelected) connection?.cancel()
                     val load = snapshot.loadId?.toLong()
-                    emit(Player(choices, item?.track(), load, snapshot.toggleWillPause, selected, snapshot.lastError?.problem()))
+                    emit(
+                        Player(
+                            choices = choices,
+                            track = item?.track(),
+                            loadId = load,
+                            playing = snapshot.toggleWillPause,
+                            selected = selected,
+                            problem = snapshot.lastError?.problem(),
+                            seekable = playerSeekable(snapshot.state, load, selected),
+                        ),
+                    )
                     current?.let {
                         Sampling(it.id, load, snapshot.state == FfiPlaybackState.PLAYING, item?.durationMs)
                     }
@@ -171,7 +181,7 @@ internal class PlaybackSession(
         return try {
             val host = app.host
             val snapshot = host.playerSnapshot()
-            if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.toggleWillPause)) {
+            if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.state, snapshot.toggleWillPause)) {
                 return PlaybackProblem.UNAVAILABLE
             }
             val id = command.mediaId
@@ -184,6 +194,12 @@ internal class PlaybackSession(
                 }
                 PlaybackAction.TOGGLE -> {
                     if (!host.playbackTogglePlayPauseForSelection(id, snapshot.loadId, command.playing)) {
+                        return PlaybackProblem.UNAVAILABLE
+                    }
+                }
+                PlaybackAction.SEEK -> {
+                    val positionMs = command.positionMs?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
+                    if (!host.playbackSeekForSelection(id, snapshot.loadId, positionMs.toULong())) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                 }
@@ -200,10 +216,39 @@ internal class PlaybackSession(
     }
 }
 
+internal fun resolveItem(
+    current: FfiMediaItem?,
+    fallbackId: String?,
+    lookup: (String) -> FfiMediaItem?,
+): FfiMediaItem? = (current?.id ?: fallbackId)?.let(lookup) ?: current
+
+internal fun seekAllowed(state: FfiPlaybackState, load: Long?): Boolean = when (state) {
+    FfiPlaybackState.LOADING, FfiPlaybackState.IDLE -> false
+    FfiPlaybackState.PLAYING, FfiPlaybackState.BUFFERING -> load != null && load > 0L
+    FfiPlaybackState.PAUSED -> load == null || load > 0L
+    FfiPlaybackState.ERROR -> load == null
+}
+
+internal fun playerSeekable(state: FfiPlaybackState, load: Long?, selected: Boolean): Boolean =
+    selected && seekAllowed(state, load)
+
 // Revalidate after queuing on the service executor, including a reload of the same item.
-internal fun PlaybackCommand.matches(currentId: String?, load: Long?, willPause: Boolean): Boolean =
-    selectedId == currentId && loadId == load &&
-        (action != PlaybackAction.TOGGLE || (mediaId == currentId && playing == willPause))
+internal fun PlaybackCommand.matches(
+    currentId: String?,
+    load: Long?,
+    state: FfiPlaybackState,
+    willPause: Boolean,
+): Boolean =
+    selectedId == currentId && loadId == load && when (action) {
+        PlaybackAction.TOGGLE -> mediaId == currentId && playing == willPause
+        PlaybackAction.SEEK ->
+            currentId != null &&
+                mediaId == currentId &&
+                seekAllowed(state, load) &&
+                positionMs != null &&
+                positionMs >= 0L
+        PlaybackAction.START, PlaybackAction.FAVORITE -> true
+    }
 
 internal fun FfiPlayheadSnapshot.position(load: Long?, fallback: ULong?): Position? {
     if (loadId.toLong().takeUnless { it == 0L } != load) return null

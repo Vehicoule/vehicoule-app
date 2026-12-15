@@ -15,7 +15,7 @@ ThemeData playerTheme(Brightness brightness) {
     surface: surface,
     onSurface: ink,
     onSurfaceVariant: secondary,
-    surfaceContainer: graphite ? Colors.black : Colors.white,
+    surfaceContainer: graphite ? tonal : surface,
     surfaceContainerLow: graphite ? const Color(0xff303238) : const Color(0xffd9dde5),
     surfaceContainerHigh: graphite ? tonal : const Color(0xffdfe3ea),
     outline: graphite ? const Color(0xff8a919c) : const Color(0xff707783),
@@ -65,3 +65,10 @@ ThemeData playerTheme(Brightness brightness) {
     ),
   );
 }
+
+// Keep the player distinct from both the page and the quieter media rows.
+BorderSide playerEdge(ColorScheme colors, [double visibility = 1]) => BorderSide(
+  color: colors.primary.withValues(
+    alpha: (colors.brightness == Brightness.dark ? .24 : .18) * visibility,
+  ),
+);

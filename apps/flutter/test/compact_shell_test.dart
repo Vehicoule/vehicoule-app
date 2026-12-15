@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -45,6 +47,15 @@ void main() {
     );
     if (!playing) await tester.pumpAndSettle();
   }
+
+  testWidgets('keyboard activation keeps focus on the new destination', (t) async {
+    await mount(t);
+    Focus.of(t.element(find.byIcon(Icons.explore_outlined))).requestFocus();
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(Focus.of(t.element(find.byIcon(Icons.explore_rounded))).hasPrimaryFocus, isTrue);
+  });
 
   testWidgets('only the playing artwork animates, without shifting the row or card', (
     tester,
@@ -424,6 +435,88 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Video'), findsOneWidget);
     expect(actions, isEmpty);
+  });
+
+  testWidgets('inner row corners adapt as its lower neighbour exits the feed', (tester) async {
+    await mount(tester);
+    final scroll = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    final viewport = tester.getRect(find.byType(SingleChildScrollView));
+    const rowRadius = 9.0;
+    const outerRadius = 24.0;
+
+    Rect rowRect(String title) =>
+        tester.getRect(find.ancestor(of: find.text(title), matching: find.byType(Material)).first);
+
+    bool sameRect(Rect a, Rect b) =>
+        (a.left - b.left).abs() < .01 &&
+        (a.top - b.top).abs() < .01 &&
+        (a.right - b.right).abs() < .01 &&
+        (a.bottom - b.bottom).abs() < .01;
+
+    ClipRSuperellipseLayer? adaptiveClip(Rect row) {
+      for (final layer in tester.layers.whereType<ClipRSuperellipseLayer>()) {
+        final shape = layer.clipRSuperellipse;
+        if (shape != null && sameRect(shape.outerRect, row)) return layer;
+      }
+      return null;
+    }
+
+    Future<void> scrollNeighbourTopTo(double top) async {
+      scroll.jumpTo(scroll.offset + rowRect('Track 8').top - top);
+      await tester.pump();
+    }
+
+    // Rest: the inner row and both neighbours sit fully inside the viewport.
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    final inner = rowRect('Track 7');
+    final lower = rowRect('Track 8');
+    expect(lower.top, greaterThan(viewport.top));
+    expect(lower.bottom, lessThan(viewport.bottom));
+    expect(adaptiveClip(inner), isNull);
+    expect(
+      tester.layers.whereType<ClipPathLayer>().where(
+        (layer) => sameRect(layer.clipPath?.getBounds() ?? Rect.zero, inner),
+      ),
+      isNotEmpty,
+    );
+
+    // Partial exit: the neighbour is cut by the bottom edge but still painted.
+    await scrollNeighbourTopTo(viewport.bottom - inner.height * .85);
+    final partialInner = rowRect('Track 7');
+    final partialLower = rowRect('Track 8');
+    expect(partialLower.top, lessThan(viewport.bottom));
+    expect(partialLower.bottom, greaterThan(viewport.bottom));
+    expect(partialInner.bottom, lessThan(viewport.bottom));
+    final partial = adaptiveClip(partialInner);
+    expect(partial, isNotNull);
+    final partialShape = partial!.clipRSuperellipse!;
+    expect(sameRect(partialShape.outerRect, partialInner), isTrue);
+    expect(partialShape.tlRadiusX, closeTo(rowRadius, .01));
+    expect(partialShape.trRadiusX, closeTo(rowRadius, .01));
+    expect(partialShape.blRadiusX, greaterThan(rowRadius));
+    expect(partialShape.blRadiusX, lessThan(outerRadius));
+    expect(partialShape.brRadius, partialShape.blRadius);
+    expect(partialShape.blRadiusY, closeTo(partialShape.blRadiusX, .01));
+
+    // Full exit: the neighbour reaches the bottom edge and the inner row
+    // adopts the group's outer bottom corners.
+    await scrollNeighbourTopTo(viewport.bottom);
+    final fullInner = rowRect('Track 7');
+    expect(rowRect('Track 8').top, closeTo(viewport.bottom, .01));
+    expect(fullInner.bottom, lessThan(viewport.bottom));
+    final full = adaptiveClip(fullInner);
+    expect(full, isNotNull);
+    final fullShape = full!.clipRSuperellipse!;
+    expect(sameRect(fullShape.outerRect, fullInner), isTrue);
+    expect(fullShape.tlRadiusX, closeTo(rowRadius, .01));
+    expect(fullShape.trRadiusX, closeTo(rowRadius, .01));
+    expect(fullShape.blRadiusX, closeTo(outerRadius, .01));
+    expect(fullShape.blRadiusY, closeTo(outerRadius, .01));
+    expect(fullShape.brRadiusX, closeTo(outerRadius, .01));
+    expect(fullShape.brRadiusY, closeTo(outerRadius, .01));
   });
 
   for (final dark in [false, true]) {

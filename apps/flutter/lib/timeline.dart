@@ -1,0 +1,265 @@
+import 'dart:math' as math;
+
+import 'package:flutter/scheduler.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'playback.g.dart';
+import 'playback_clock.dart';
+import 'strings.dart';
+
+class PlaybackTimeline extends StatefulWidget {
+  const PlaybackTimeline({
+    super.key,
+    required this.clock,
+    required this.sample,
+    required this.onSeek,
+    required this.transfer,
+    required this.labels,
+    required this.origin,
+  });
+
+  final PlaybackClock clock;
+  final Position? sample;
+  final ValueChanged<int>? onSeek;
+  final double transfer;
+  final double labels;
+  final double origin;
+
+  @override
+  State<PlaybackTimeline> createState() => _PlaybackTimelineState();
+}
+
+class _PlaybackTimelineState extends State<PlaybackTimeline> {
+  double? _preview;
+  int? _pointer;
+
+  int get duration => widget.sample?.durationMs ?? 0;
+  bool get dragging => _preview != null;
+
+  @override
+  void didUpdateWidget(PlaybackTimeline old) {
+    super.didUpdateWidget(old);
+    if ((widget.onSeek == null || duration <= 0) && _preview != null) {
+      _preview = null;
+      _pointer = null;
+    }
+  }
+
+  void _start(double fraction) {
+    setState(() => _preview = fraction);
+  }
+
+  void _clear() {
+    setState(() => _preview = null);
+  }
+
+  void _finish(double fraction) {
+    if (!mounted || !dragging) return;
+    // Material also ends an interaction when an ancestor wins the drag.
+    final target = (fraction * duration).round();
+    final samePosition =
+        target == widget.sample?.positionMs && target == widget.clock.positionMs.round();
+    setState(() => _preview = null);
+    if (_pointer != null || samePosition) return;
+    widget.clock.seek(target);
+    widget.onSeek?.call(target);
+  }
+
+  String stamp(int ms) => '${ms ~/ 60000}:${((ms ~/ 1000) % 60).toString().padLeft(2, "0")}';
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final c = theme.colorScheme;
+    final inactive = c.outline;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final available = duration > 0 && widget.onSeek != null;
+    final style = theme.textTheme.bodyMedium!.copyWith(
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+    final wave = !reduced && available && widget.sample!.advancing && !dragging;
+    return Column(
+      children: [
+        Opacity(
+          opacity: widget.transfer,
+          child: Transform.translate(
+            offset: Offset(widget.origin * (1 - widget.transfer), 0),
+            child: Transform.scale(
+              scaleX: widget.transfer.clamp(.001, 1.0),
+              child: Listener(
+                onPointerDown: (event) => _pointer ??= event.pointer,
+                onPointerUp: (event) {
+                  if (_pointer == event.pointer) _pointer = null;
+                },
+                onPointerCancel: (event) {
+                  if (_pointer != event.pointer) return;
+                  _pointer = null;
+                  if (dragging) {
+                    _clear();
+                  }
+                },
+                child: TweenAnimationBuilder<double>(
+                  duration: reduced ? Duration.zero : const Duration(milliseconds: 220),
+                  tween: Tween(end: wave ? 1 : 0),
+                  curve: Curves.easeInOut,
+                  builder: (context, level, child) => TweenAnimationBuilder<double>(
+                    duration: reduced
+                        ? Duration.zero
+                        : Duration(milliseconds: dragging ? 140 : 300),
+                    curve: dragging ? Curves.easeOutCubic : Curves.easeOutBack,
+                    tween: Tween(end: dragging ? 1 : 0),
+                    builder: (context, amount, child) => SliderTheme(
+                      data: SliderTheme.of(context).copyWith(
+                        year2023: false,
+                        trackShape: level == 0
+                            ? const GappedSliderTrackShape()
+                            : _ElapsedWave(level * widget.transfer),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        trackHeight: 4 + 6 * widget.transfer + amount * 10,
+                        trackGap: 5,
+                        thumbSize: WidgetStatePropertyAll(
+                          Size(4 + 2 * amount, 10 + 20 * widget.transfer + 8 * amount),
+                        ),
+                        activeTrackColor: c.primary,
+                        inactiveTrackColor: inactive,
+                        disabledActiveTrackColor: c.primary,
+                        disabledInactiveTrackColor: inactive,
+                        disabledThumbColor: c.primary,
+                        thumbColor: c.primary,
+                        showValueIndicator: ShowValueIndicator.never,
+                      ),
+                      child: child!,
+                    ),
+                    child: child,
+                  ),
+                  child: SizedBox(
+                    height: 48,
+                    child: Semantics(
+                      label: Strings.of(context).progress,
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: widget.clock,
+                        builder: (_, value, _) => Slider(
+                          value: (_preview ?? value).clamp(0.0, 1.0),
+                          semanticFormatterCallback: (v) => stamp((duration * v).round()),
+                          onChangeStart: _start,
+                          onChanged: available ? (v) => setState(() => _preview = v) : null,
+                          onChangeEnd: _finish,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        Opacity(
+          opacity: widget.labels,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                AnimatedScale(
+                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
+                  duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
+                  scale: dragging && MediaQuery.textScalerOf(context).scale(13) < 19 ? 1.28 : 1,
+                  child: _preview != null
+                      ? Text(
+                          stamp((_preview! * duration).round()),
+                          style: style.copyWith(fontWeight: FontWeight.w700, color: c.primary),
+                        )
+                      : ValueListenableBuilder<double>(
+                          valueListenable: widget.clock,
+                          builder: (_, _, _) =>
+                              Text(stamp(widget.clock.positionMs.round()), style: style),
+                        ),
+                ),
+                Text(stamp(duration), style: style.copyWith(color: c.onSurfaceVariant)),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// Material retains the thumb, inactive track, stop marker and hit testing.
+class _ElapsedWave extends GappedSliderTrackShape {
+  const _ElapsedWave(this.level);
+  final double level;
+
+  @override
+  void paint(
+    PaintingContext context,
+    Offset offset, {
+    required RenderBox parentBox,
+    required SliderThemeData sliderTheme,
+    required Animation<double> enableAnimation,
+    required TextDirection textDirection,
+    required Offset thumbCenter,
+    Offset? secondaryOffset,
+    bool isDiscrete = false,
+    bool isEnabled = false,
+    double additionalActiveTrackHeight = 2,
+  }) {
+    final rect = getPreferredRect(
+      parentBox: parentBox,
+      offset: offset,
+      sliderTheme: sliderTheme,
+      isEnabled: isEnabled,
+      isDiscrete: isDiscrete,
+    );
+    final rtl = textDirection == TextDirection.rtl;
+    final start = rtl ? rect.right : rect.left;
+    final width = rect.height * (1 - .34 * level);
+    context.canvas
+      ..save()
+      ..clipRect(
+        Rect.fromLTRB(
+          rtl ? rect.left : thumbCenter.dx,
+          rect.top,
+          rtl ? thumbCenter.dx : rect.right,
+          rect.bottom,
+        ),
+      );
+    super.paint(
+      context,
+      offset,
+      parentBox: parentBox,
+      sliderTheme: sliderTheme.copyWith(trackHeight: width),
+      enableAnimation: enableAnimation,
+      textDirection: textDirection,
+      thumbCenter: thumbCenter,
+      secondaryOffset: secondaryOffset,
+      isDiscrete: isDiscrete,
+      isEnabled: isEnabled,
+    );
+    context.canvas.restore();
+    final span = (thumbCenter.dx - start).abs() - sliderTheme.trackGap! - width;
+    if (span <= 0) return;
+    final phase = SchedulerBinding.instance.currentSystemFrameTimeStamp.inMicroseconds / 1550000;
+    final path = Path();
+    final count = (span / 2).ceil();
+    for (var i = 0; i <= count; i++) {
+      final x = span * i / count;
+      final edge = math.min(1.0, math.min(x, span - x) / 12);
+      final y = 3.6 * level * edge * math.sin(2 * math.pi * (x / 36 - phase));
+      final dx = start + (rtl ? -1 : 1) * (x + width / 2);
+      if (i == 0) {
+        path.moveTo(dx, rect.center.dy);
+      } else {
+        path.lineTo(dx, rect.center.dy + y);
+      }
+    }
+    context.canvas.drawPath(
+      path,
+      Paint()
+        ..color = sliderTheme.activeTrackColor!
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = width
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+}

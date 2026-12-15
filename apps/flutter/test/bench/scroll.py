@@ -60,15 +60,16 @@ def stage(root):
 
 def summarize(data):
     budget = data["budget_us"]
-    print(f"Flutter timings at {data['refresh_rate_hz']:.1f} Hz (budget {budget / 1000:.2f} ms)")
-    print("phase   stage   frames    p50    p95    p99  over budget")
     phases = {name: phase["frames"] for name, phase in data["phases"].items()}
     phases["warm"] = phases["warm1"] + phases["warm2"]
+    width = max(7, *(len(name) for name in phases))
+    print(f"Flutter timings at {data['refresh_rate_hz']:.1f} Hz (budget {budget / 1000:.2f} ms)")
+    print(f"{'phase':{width}} {'stage':6} {'frames':>7} {'p50':>6} {'p95':>6} {'p99':>6}  over budget")
     for phase, frames in phases.items():
         for index, name in ((1, "UI"), (2, "raster"), (3, "span")):
             times = sorted(frame[index] for frame in frames)
             values = [times[math.ceil(q * len(times)) - 1] / 1000 for q in (.5, .95, .99)]
-            print(f"{phase:7} {name:6} {len(times):7}", *(f"{v:6.2f}" for v in values),
+            print(f"{phase:{width}} {name:6} {len(times):7}", *(f"{v:6.2f}" for v in values),
                   f"{sum(t > budget for t in times):6}")
 
 

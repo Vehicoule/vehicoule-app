@@ -34,4 +34,35 @@ final class Strings {
   String get failed => _fr ? 'Échec de la lecture' : 'Playback failed';
   String get empty => _fr ? 'Aucune piste sélectionnée' : 'No track selected';
   String get progress => _fr ? 'Progression de la lecture' : 'Playback progress';
+
+  String get collapse => _fr ? 'Réduire' : 'Collapse';
+  String get next => _fr ? 'Suivant' : 'Next';
+  String get previous => _fr ? 'Précédent' : 'Previous';
+  String get coming => _fr ? 'À suivre' : 'Up next';
+  String get addToPlaylist => _fr ? 'Ajouter à une playlist' : 'Add to playlist';
+  String get download => _fr ? 'Télécharger' : 'Download';
+  String get shuffle => _fr ? 'Aléatoire' : 'Shuffle';
+  String get repeatMode => _fr ? 'Répéter' : 'Repeat';
+  String get lyrics => _fr ? 'Paroles' : 'Lyrics';
+  List<String> get previewLyrics => _fr
+      ? const [
+          'Quand la nuit descend',
+          'Les lumières du port',
+          'Dessinent sur la mer',
+          'Une ville à l’envers',
+          'On remonte le quai',
+          'Sans regarder l’heure',
+          'Au bout de la jetée',
+          'Il reste un peu de jour',
+        ]
+      : const [
+          'When the evening falls',
+          'All the harbour lights',
+          'Draw across the water',
+          'An upside-down town',
+          'We walk up the quay',
+          'Losing track of time',
+          'At the end of the pier',
+          'A little daylight stays',
+        ];
 }
