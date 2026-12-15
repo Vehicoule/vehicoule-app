@@ -5,6 +5,7 @@ import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart' as app;
 import 'package:vehicoule/mini_player.dart';
+import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/shell.dart';
 
 void main() {
@@ -52,7 +53,7 @@ void main() {
             mini.evaluate().isNotEmpty &&
             player().title == track.title &&
             player().playing &&
-            player().progress.value > 0 &&
+            player().progress.value.fraction > 0 &&
             player().onToggle != null,
       );
       await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -88,7 +89,7 @@ void main() {
           await waitFor(() => !player().playing);
         }
         await Future<void>.delayed(const Duration(milliseconds: 1100));
-        final initial = player().progress.value;
+        final initial = player().progress.value.fraction;
         frames.clear();
         final windows = <(int, int)>[];
 
@@ -125,7 +126,7 @@ void main() {
         }
 
         await Future<void>.delayed(const Duration(milliseconds: 1100));
-        final endProgress = player().progress.value;
+        final endProgress = player().progress.value.fraction;
         expect(player().title, track.title);
         expect(player().playing, !paused);
         if (paused) {

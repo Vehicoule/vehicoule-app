@@ -164,11 +164,11 @@ class PlaybackTest {
     @Test
     fun samplesMustBelongToTheActiveLoadOrSuspendedSelection() {
         val sample = FfiPlayheadSnapshot(2uL, 500uL, 0uL, 0uL, true, 0)
-        assertEquals(Position(2L, 0.5), sample.position(2L, 1000uL))
+        assertEquals(Position(2L, 500L, 1000L, true), sample.position(2L, 1000uL))
         assertNull(sample.position(1L, 1000uL))
         assertNull(sample.position(null, 1000uL))
         val suspended = sample.copy(loadId = 0uL, isPlaying = false)
-        assertEquals(Position(null, 0.5), suspended.position(null, 1000uL))
+        assertEquals(Position(null, 500L, 1000L, false), suspended.position(null, 1000uL))
         assertNull(suspended.position(2L, 1000uL))
     }
 }

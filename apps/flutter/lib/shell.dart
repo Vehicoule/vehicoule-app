@@ -157,8 +157,8 @@ class _CompactShellState extends State<CompactShell> {
                 alignment: Alignment.topCenter,
                 child: widget.miniPlayer ?? const SizedBox(width: double.infinity),
               ),
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 14),
+              FractionallySizedBox(
+                widthFactor: .80,
                 child: NavigationBar(
                   animationDuration: media.disableAnimations ? Duration.zero : Durations.medium2,
                   selectedIndex: _tab,

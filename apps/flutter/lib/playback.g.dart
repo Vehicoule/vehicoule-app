@@ -275,14 +275,23 @@ class Player extends PlaybackEvent {
 }
 
 class Position extends PlaybackEvent {
-  Position({this.loadId, required this.fraction});
+  Position({
+    this.loadId,
+    required this.positionMs,
+    required this.durationMs,
+    required this.advancing,
+  });
 
   int? loadId;
 
-  double fraction;
+  int positionMs;
+
+  int durationMs;
+
+  bool advancing;
 
   List<Object?> _toList() {
-    return <Object?>[loadId, fraction];
+    return <Object?>[loadId, positionMs, durationMs, advancing];
   }
 
   Object encode() {
@@ -291,7 +300,12 @@ class Position extends PlaybackEvent {
 
   static Position decode(Object result) {
     result as List<Object?>;
-    return Position(loadId: result[0] as int?, fraction: result[1]! as double);
+    return Position(
+      loadId: result[0] as int?,
+      positionMs: result[1]! as int,
+      durationMs: result[2]! as int,
+      advancing: result[3]! as bool,
+    );
   }
 
   @override
@@ -303,7 +317,10 @@ class Position extends PlaybackEvent {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(loadId, other.loadId) && _deepEquals(fraction, other.fraction);
+    return _deepEquals(loadId, other.loadId) &&
+        _deepEquals(positionMs, other.positionMs) &&
+        _deepEquals(durationMs, other.durationMs) &&
+        _deepEquals(advancing, other.advancing);
   }
 
   @override
@@ -312,7 +329,7 @@ class Position extends PlaybackEvent {
 
   @override
   String toString() {
-    return 'Position(loadId: $loadId, fraction: $fraction)';
+    return 'Position(loadId: $loadId, positionMs: $positionMs, durationMs: $durationMs, advancing: $advancing)';
   }
 }
 

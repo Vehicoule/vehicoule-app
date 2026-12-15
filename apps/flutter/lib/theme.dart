@@ -48,7 +48,7 @@ ThemeData playerTheme(Brightness brightness) {
       indicatorShape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(14)),
       iconTheme: WidgetStateProperty.resolveWith(
         (states) =>
-            IconThemeData(size: 26, color: states.contains(WidgetState.selected) ? ink : secondary),
+            IconThemeData(size: 28, color: states.contains(WidgetState.selected) ? ink : secondary),
       ),
     ),
     iconButtonTheme: const IconButtonThemeData(variant: StyleVariant.material3Expressive),

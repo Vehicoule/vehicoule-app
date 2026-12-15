@@ -38,9 +38,11 @@ class Player extends PlaybackEvent {
 }
 
 class Position extends PlaybackEvent {
-  Position(this.loadId, this.fraction);
+  Position(this.loadId, this.positionMs, this.durationMs, this.advancing);
   int? loadId;
-  double fraction;
+  int positionMs;
+  int durationMs;
+  bool advancing;
 }
 
 class PlaybackCommand {

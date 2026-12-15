@@ -2,10 +2,13 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/mini_player.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/playback.g.dart';
+
+Position sample(int ms) => Position(positionMs: ms, durationMs: 45000, advancing: true);
 
 Future<void> pumpPlayer(
   WidgetTester tester, {
-  required ValueNotifier<double> progress,
+  required ValueNotifier<Position?> progress,
   String title = 'Night Train',
   String artist = 'The Quartet',
   Locale locale = const Locale('en'),
@@ -52,10 +55,10 @@ Finder button(String tooltip) => find.byWidgetPredicate(
 );
 
 void main() {
-  late ValueNotifier<double> progress;
+  late ValueNotifier<Position?> progress;
 
   setUp(() {
-    progress = ValueNotifier(0.25);
+    progress = ValueNotifier(sample(11250));
     addTearDown(progress.dispose);
   });
 
@@ -120,65 +123,78 @@ void main() {
       (w) => w is Semantics && w.properties.label == 'Playback progress',
     );
     expect(tester.widget<Semantics>(semantics).properties.value, '25%');
-    progress.value = 0.75;
+    progress.value = sample(33750);
     await tester.pump();
     expect(tester.widget<Semantics>(semantics).properties.value, '75%');
   });
 
-  testWidgets('the painted ring advances between samples and stops at the last report', (
+  testWidgets(
+    'the painted ring advances between samples through duplicate reports and stops on timeout',
+    (tester) async {
+      await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
+      double paintedLength([double size = 68]) {
+        final canvas = TestRecordingCanvas();
+        final ring = find.descendant(
+          of: find.bySemanticsLabel('Playback progress'),
+          matching: find.byType(CustomPaint),
+        );
+        tester.widget<CustomPaint>(ring).painter!.paint(canvas, Size.square(size));
+        final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
+        return path.computeMetrics().first.length;
+      }
+
+      var previous = paintedLength();
+      expect(paintedLength(88), greaterThan(previous));
+      expect(paintedLength(), closeTo(previous, .001));
+      progress.value = sample(11500);
+      await tester.pump();
+      previous = paintedLength();
+      // Two 250 ms clocks go out of phase. A repeated report does not
+      // notify the listener, then the next report covers two intervals.
+      for (final ms in [11500, 11500, 12000, 12250]) {
+        progress.value = sample(ms);
+        for (var frame = 0; frame < 31; frame++) {
+          await tester.pump(const Duration(microseconds: 8333));
+          final current = paintedLength();
+          expect(current - previous, inInclusiveRange(.025, .055));
+          previous = current;
+        }
+      }
+      await tester.pump(const Duration(seconds: 1));
+      expect(tester.binding.transientCallbackCount, 0);
+      final stopped = paintedLength();
+      await tester.pump(const Duration(seconds: 1));
+      expect(paintedLength(), stopped);
+      progress.value = sample(2000);
+      await tester.pump();
+      expect(paintedLength(), lessThan(previous / 2));
+      progress.value = sample(36000);
+      await tester.pump();
+      expect(paintedLength(), greaterThan(previous * 2));
+      progress.value = null;
+      await tester.pump();
+      expect(tester.binding.transientCallbackCount, 0);
+    },
+  );
+
+  testWidgets('buffering and missing duration stop the clock even while pause is shown', (
     tester,
   ) async {
     await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
-    double paintedLength([double size = 68]) {
-      final canvas = TestRecordingCanvas();
-      final ring = find.descendant(
-        of: find.bySemanticsLabel('Playback progress'),
-        matching: find.byType(CustomPaint),
-      );
-      tester.widget<CustomPaint>(ring).painter!.paint(canvas, Size.square(size));
-      final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
-      return path.computeMetrics().first.length;
+    for (final stopped in [sample(12000)..advancing = false, sample(12000)..durationMs = 0]) {
+      progress.value = sample(11750);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(tester.binding.transientCallbackCount, greaterThan(0));
+      progress.value = stopped;
+      await tester.pump();
+      expect(tester.binding.transientCallbackCount, 0);
     }
-
-    var previous = paintedLength();
-    expect(paintedLength(88), greaterThan(previous));
-    expect(paintedLength(), closeTo(previous, .001));
-    progress.value = .26;
-    await tester.pump();
-    expect(paintedLength(), closeTo(previous, .001));
-    for (var i = 0; i < 5; i++) {
-      await tester.pump(const Duration(milliseconds: 50));
-      final current = paintedLength();
-      expect(current, greaterThan(previous));
-      previous = current;
-    }
-    for (final sample in [.27, .28]) {
-      progress.value = sample;
-      for (var frame = 0; frame < 15; frame++) {
-        await tester.pump(const Duration(microseconds: 16667));
-        final current = paintedLength();
-        expect(current, greaterThan(previous));
-        previous = current;
-      }
-    }
-    await tester.pump(const Duration(seconds: 1));
-    expect(paintedLength(), previous);
-    progress.value = .29;
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 80));
-    progress.value = .05;
-    await tester.pump();
-    expect(paintedLength(), lessThan(previous / 2));
-    expect(tester.binding.transientCallbackCount, 0);
-    progress.value = .8;
-    await tester.pump();
-    expect(paintedLength(), greaterThan(previous * 2));
-    expect(tester.binding.transientCallbackCount, 0);
   });
 
   testWidgets('pause and reduced motion leave no ticker between position reports', (tester) async {
     await pumpPlayer(tester, progress: progress, onToggle: () {});
-    progress.value = .26;
+    progress.value = sample(11700);
     await tester.pump();
     expect(tester.binding.transientCallbackCount, 0);
     addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
@@ -186,7 +202,7 @@ void main() {
       disableAnimations: true,
     );
     await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
-    progress.value = .27;
+    progress.value = sample(12150);
     await tester.pump();
     expect(tester.binding.transientCallbackCount, 0);
   });

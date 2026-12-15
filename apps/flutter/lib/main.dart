@@ -45,7 +45,7 @@ class PlaybackShell extends StatefulWidget {
 }
 
 class _PlaybackShellState extends State<PlaybackShell> {
-  final _progress = ValueNotifier(0.0);
+  final _progress = ValueNotifier<Position?>(null);
   late final StreamSubscription<PlaybackEvent> _subscription;
   bool _ready = false;
   Object? _start;
@@ -68,7 +68,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     switch (event) {
       case Position():
         if (_player?.selected == true && event.loadId == _player?.loadId) {
-          _progress.value = event.fraction.clamp(0, 1);
+          _progress.value = event;
         }
       case Connection():
         setState(() {
@@ -85,7 +85,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
         if (!event.selected ||
             _player?.loadId != event.loadId ||
             _player?.track?.id != event.track?.id) {
-          _progress.value = 0;
+          _progress.value = null;
         }
         setState(() {
           if (event.selected || event.problem != null || _player?.track?.id != event.track?.id) {

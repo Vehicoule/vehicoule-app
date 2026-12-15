@@ -208,7 +208,7 @@ internal fun PlaybackCommand.matches(currentId: String?, load: Long?, willPause:
 internal fun FfiPlayheadSnapshot.position(load: Long?, fallback: ULong?): Position? {
     if (loadId.toLong().takeUnless { it == 0L } != load) return null
     val duration = durationMs?.takeIf { it > 0uL } ?: fallback ?: 0uL
-    return Position(load, if (duration == 0uL) 0.0 else positionMs.toDouble() / duration.toDouble())
+    return Position(load, positionMs.toLong(), duration.toLong(), isPlaying)
 }
 
 private fun FfiException.problem() = when (this) {

@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import 'play_button.dart';
+import 'playback.g.dart';
 import 'strings.dart';
 
 class MiniPlayer extends StatelessWidget {
@@ -22,7 +23,7 @@ class MiniPlayer extends StatelessWidget {
   final String? artwork;
   final bool playing;
   final bool liked;
-  final ValueListenable<double> progress;
+  final ValueListenable<Position?> progress;
   final VoidCallback? onToggle;
   final VoidCallback? onLike;
 

@@ -5,7 +5,16 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:material_ui/material_ui.dart';
 
+import 'playback.g.dart';
 import 'strings.dart';
+
+extension PlaybackFraction on Position? {
+  double get fraction {
+    final sample = this;
+    if (sample == null || sample.durationMs <= 0) return 0;
+    return (sample.positionMs / sample.durationMs).clamp(0, 1);
+  }
+}
 
 class PlayButton extends StatefulWidget {
   const PlayButton({
@@ -15,7 +24,7 @@ class PlayButton extends StatefulWidget {
     required this.onPressed,
   });
   final bool playing;
-  final ValueListenable<double> progress;
+  final ValueListenable<Position?> progress;
   final VoidCallback? onPressed;
 
   @override
@@ -23,43 +32,54 @@ class PlayButton extends StatefulWidget {
 }
 
 class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateMixin {
-  late final _ring = ValueNotifier(widget.progress.value);
+  // Two 250 ms sample periods plus dispatch jitter.
+  static const _horizonMs = 550.0;
+  late final _ring = ValueNotifier(widget.progress.value.fraction);
   late final Ticker _ticker;
   Duration _lastFrame = Duration.zero;
   Duration _start = Duration.zero;
-  double _from = 0;
+  double _fromMs = 0;
   bool _reduced = false;
 
   void _snap() {
     _ticker.stop();
-    _ring.value = widget.progress.value;
+    _ring.value = widget.progress.value.fraction;
   }
 
   void _sample() {
-    final delta = widget.progress.value - _ring.value;
-    if (_reduced || !widget.playing || widget.onPressed == null || delta <= 0 || delta > .025) {
+    final sample = widget.progress.value;
+    if (_reduced ||
+        !widget.playing ||
+        widget.onPressed == null ||
+        sample == null ||
+        !sample.advancing ||
+        sample.durationMs <= 0) {
       _snap();
       return;
     }
-    // Preserve the frame clock across samples. Restarting an animation at
-    // every report would spend its first frame repeating the previous value.
-    _from = _ring.value;
-    _start = _ticker.isActive ? _lastFrame : Duration.zero;
-    if (!_ticker.isActive) _ticker.start();
+    // A seek or a restored session starts a new visual clock.
+    _fromMs = _ring.value * sample.durationMs;
+    if (!_ticker.isActive || (sample.positionMs - _fromMs).abs() > _horizonMs) {
+      _ring.value = sample.fraction;
+      _fromMs = sample.positionMs.toDouble();
+    }
+    if (!_ticker.isActive) {
+      _lastFrame = Duration.zero;
+      _ticker.start();
+    }
+    _start = _lastFrame;
   }
 
   void _tick(Duration elapsed) {
     _lastFrame = elapsed;
-    const interval = Duration(milliseconds: 250);
-    final age = elapsed - _start;
-    if (age >= interval) {
-      // Allow the next sample to arrive on the following vsync.
-      if (_ring.value == widget.progress.value) _ticker.stop();
-      _ring.value = widget.progress.value;
-      return;
-    }
-    _ring.value =
-        _from + (widget.progress.value - _from) * (age.inMicroseconds / interval.inMicroseconds);
+    final sample = widget.progress.value!;
+    // Media3 and the UI poll independently at 4 Hz. Coast through one
+    // duplicate sample, easing small timing errors without reversing.
+    final ageMs = (elapsed - _start).inMicroseconds / 1000;
+    final correction = ((sample.positionMs - _fromMs) / _horizonMs).clamp(-.1, .1);
+    final ms = _fromMs + ageMs.clamp(0, _horizonMs) * (1 + correction);
+    _ring.value = (ms / sample.durationMs).clamp(0, 1);
+    if (ageMs >= _horizonMs || _ring.value == 1) _ticker.stop();
   }
 
   @override
@@ -143,7 +163,7 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
             alignment: Alignment.center,
             children: [
               Positioned.fill(
-                child: ValueListenableBuilder<double>(
+                child: ValueListenableBuilder<Position?>(
                   valueListenable: widget.progress,
                   child: RepaintBoundary(
                     child: CustomPaint(
@@ -152,7 +172,7 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
                   ),
                   builder: (_, value, ring) => Semantics(
                     label: strings.progress,
-                    value: '${(value * 100).round()}%',
+                    value: '${(value.fraction * 100).round()}%',
                     child: ring,
                   ),
                 ),

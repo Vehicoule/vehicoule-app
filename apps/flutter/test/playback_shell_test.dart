@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/mini_player.dart';
+import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 
 const _mediaId = 'local/daybreak';
@@ -86,33 +87,33 @@ void main() {
     events.add(_player());
     await tester.pump();
     final progress = player(tester).progress;
-    events.add(Position(loadId: 1, fraction: .7));
-    expect(progress.value, .7);
+    events.add(Position(loadId: 1, positionMs: 700, durationMs: 1000, advancing: false));
+    expect(progress.value.fraction, .7);
 
     events.add(_player(loadId: 2));
-    expect(progress.value, 0);
-    events.add(Position(loadId: 1, fraction: .9));
-    expect(progress.value, 0);
-    events.add(Position(loadId: 2, fraction: .2));
-    events.add(Position(loadId: 1, fraction: 1));
+    expect(progress.value.fraction, 0);
+    events.add(Position(loadId: 1, positionMs: 900, durationMs: 1000, advancing: false));
+    expect(progress.value.fraction, 0);
+    events.add(Position(loadId: 2, positionMs: 200, durationMs: 1000, advancing: false));
+    events.add(Position(loadId: 1, positionMs: 1000, durationMs: 1000, advancing: false));
     await tester.pump();
-    expect(player(tester).progress.value, .2);
+    expect(player(tester).progress.value.fraction, .2);
   });
 
   testWidgets('clearing the track resets progress and rejects samples', (tester) async {
     await mount(tester);
     events.add(_player());
-    events.add(Position(loadId: 1, fraction: .6));
+    events.add(Position(loadId: 1, positionMs: 600, durationMs: 1000, advancing: false));
     await tester.pump();
     final progress = player(tester).progress;
-    expect(progress.value, .6);
+    expect(progress.value.fraction, .6);
 
     events.add(Player(selected: false, playing: false));
-    expect(progress.value, 0);
-    events.add(Position(loadId: 1, fraction: .8));
-    expect(progress.value, 0);
-    events.add(Position(fraction: .4));
-    expect(progress.value, 0);
+    expect(progress.value.fraction, 0);
+    events.add(Position(loadId: 1, positionMs: 800, durationMs: 1000, advancing: false));
+    expect(progress.value.fraction, 0);
+    events.add(Position(positionMs: 400, durationMs: 1000, advancing: false));
+    expect(progress.value.fraction, 0);
     await tester.pump();
     expect(find.byType(MiniPlayer), findsNothing);
     expect(find.byType(ListTile), findsNothing);
@@ -123,18 +124,18 @@ void main() {
     await mount(tester);
     events.add(Connection(ready: true));
     events.add(_player());
-    events.add(Position(loadId: 1, fraction: .3));
+    events.add(Position(loadId: 1, positionMs: 300, durationMs: 1000, advancing: false));
     await tester.pump();
     player(tester).onLike!();
     await tester.pump();
     expect(commands, [(PlaybackAction.favorite, _mediaId)]);
     expect(player(tester).liked, isFalse);
-    expect(player(tester).progress.value, .3);
+    expect(player(tester).progress.value.fraction, .3);
 
     events.add(_player(liked: true));
     await tester.pump();
     expect(player(tester).liked, isTrue);
-    expect(player(tester).progress.value, .3);
+    expect(player(tester).progress.value.fraction, .3);
   });
 
   testWidgets('preview taps before rebuild cannot start a replacement or selected track', (
@@ -157,7 +158,7 @@ void main() {
     await mount(tester);
     events.add(Connection(ready: true));
     events.add(_player());
-    await tester.pump();
+    await tester.pumpAndSettle();
     final mini = find.byType(MiniPlayer);
     final toggle = find.descendant(of: mini, matching: find.byType(AnimatedIcon));
     final favorite = find.descendant(

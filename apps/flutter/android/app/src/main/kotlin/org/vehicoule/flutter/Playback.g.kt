@@ -383,20 +383,26 @@ data class Player (
 /** Generated class from Pigeon that represents data sent in messages. */
 data class Position (
   val loadId: Long? = null,
-  val fraction: Double
+  val positionMs: Long,
+  val durationMs: Long,
+  val advancing: Boolean
 ) : PlaybackEvent()
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): Position {
       val loadId = pigeonVar_list[0] as Long?
-      val fraction = pigeonVar_list[1] as Double
-      return Position(loadId, fraction)
+      val positionMs = pigeonVar_list[1] as Long
+      val durationMs = pigeonVar_list[2] as Long
+      val advancing = pigeonVar_list[3] as Boolean
+      return Position(loadId, positionMs, durationMs, advancing)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       loadId,
-      fraction,
+      positionMs,
+      durationMs,
+      advancing,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -407,17 +413,19 @@ data class Position (
       return true
     }
     val other = other as Position
-    return PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.fraction, other.fraction)
+    return PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs) && PlaybackPigeonUtils.deepEquals(this.durationMs, other.durationMs) && PlaybackPigeonUtils.deepEquals(this.advancing, other.advancing)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.loadId)
-    result = 31 * result + PlaybackPigeonUtils.deepHash(this.fraction)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.positionMs)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.durationMs)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.advancing)
     return result
   }
   override fun toString(): String {
-    return "Position(loadId=$loadId, fraction=$fraction)"
+    return "Position(loadId=$loadId, positionMs=$positionMs, durationMs=$durationMs, advancing=$advancing)"
   }
 }
 
