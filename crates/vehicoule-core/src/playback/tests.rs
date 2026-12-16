@@ -1668,6 +1668,56 @@ async fn seek_checkpoint_bridges_dispatch_until_the_next_report() {
 }
 
 #[tokio::test]
+async fn seek_checkpoint_survives_automatic_retry_and_manual_resume() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    let mut playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    for (from, target, manual) in [(1_000, 30_000, false), (31_000, 5_000, true)] {
+        backend.emit_playhead(from);
+        let load = playing.load_id;
+        assert!(
+            coord
+                .seek_for_selection(item.id.clone(), load, target)
+                .await
+                .unwrap()
+        );
+        backend.emit_error("stream expired before seek report");
+        // Only the first error retries automatically.
+        if manual {
+            let error = wait_watch(&mut player, |s| s.state == PlaybackState::Error).await;
+            assert_eq!(error.resume_position_ms, Some(target));
+            coord.play().await.unwrap();
+        }
+        playing = wait_watch(&mut player, |s| {
+            s.state == PlaybackState::Playing && s.load_id != load
+        })
+        .await;
+        assert_eq!(
+            backend.loaded_start_positions_ms.lock().unwrap().last(),
+            Some(&target)
+        );
+    }
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn toggle_pauses_a_confirmed_buffering_track_without_reloading() {
     let store = LibraryStore::open_in_memory().unwrap();
     let item = make_track(&store, "A", Some("a"));

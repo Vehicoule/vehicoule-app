@@ -134,8 +134,8 @@ struct LoadedTrack {
 
 impl LoadedTrack {
     // Bridge dispatch can return before the device reports its new position.
-    // Only persistence uses the target, and only until the next backend report.
-    fn persistence_sample(&self, backend: &dyn PlaybackBackend) -> PlayheadSnapshot {
+    // Persistence and recovery use the target until the next backend report.
+    fn checkpoint_sample(&self, backend: &dyn PlaybackBackend) -> PlayheadSnapshot {
         let Some((reports, target)) = &self.seek_checkpoint else {
             return *backend.playhead_watch().borrow();
         };
@@ -148,6 +148,16 @@ impl LoadedTrack {
                 .map_or(*target, |d| d.min(*target));
         }
         sample
+    }
+
+    fn error_resume_position_ms(&self, sample: PlayheadSnapshot) -> u64 {
+        if sample.load_id == self.load_id
+            && (self.confirmed || sample.confirmed || sample.position_ms > 0)
+        {
+            sample.position_ms
+        } else {
+            self.start_position_ms
+        }
     }
 }
 
@@ -707,7 +717,7 @@ impl CoordinatorActor {
 
     fn session_position_ms(&self) -> u64 {
         if let Some(track) = &self.loaded_track {
-            let sample = track.persistence_sample(self.backend.as_ref());
+            let sample = track.checkpoint_sample(self.backend.as_ref());
             if sample.load_id == track.load_id && (sample.confirmed || track.confirmed) {
                 if sample.ended { 0 } else { sample.position_ms }
             } else {
@@ -1386,7 +1396,7 @@ impl CoordinatorActor {
         let Some(track) = self.loaded_track.as_mut() else {
             return;
         };
-        let playhead = *self.backend.playhead_watch().borrow();
+        let playhead = track.checkpoint_sample(self.backend.as_ref());
         track.confirmed |= playhead.load_id == track.load_id && playhead.confirmed;
         track.confirmed |= matches!(event, BackendEvent::Loaded(_));
         if track.confirmed
@@ -1437,13 +1447,7 @@ impl CoordinatorActor {
                 }
             }
             BackendEvent::Error(_, err) => {
-                let resume_pos = if playhead.load_id == track.load_id
-                    && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
-                {
-                    playhead.position_ms
-                } else {
-                    track.start_position_ms
-                };
+                let resume_pos = track.error_resume_position_ms(playhead);
                 // Single automatic refresh retry if a cached stream URL expired or failed
                 // transiently (e.g. HTTP 403/410), preserving the reached playback position.
                 // Never retry non-retryable security/policy errors (`Revoked`, `PolicyDenied`).
@@ -1571,7 +1575,7 @@ impl CoordinatorActor {
         let Some(loaded) = self.loaded_track.as_ref() else {
             return;
         };
-        let ph = loaded.persistence_sample(self.backend.as_ref());
+        let ph = loaded.checkpoint_sample(self.backend.as_ref());
         if ph.load_id != loaded.load_id
             || !(loaded.confirmed || ph.confirmed)
             || ph.position_ms == 0
@@ -1600,7 +1604,7 @@ impl CoordinatorActor {
         let Some(loaded) = self.loaded_track.as_mut() else {
             return;
         };
-        let ph = loaded.persistence_sample(self.backend.as_ref());
+        let ph = loaded.checkpoint_sample(self.backend.as_ref());
         if ph.load_id != loaded.load_id || !(loaded.confirmed || ph.confirmed) {
             return;
         }
@@ -1633,23 +1637,12 @@ impl CoordinatorActor {
         }
     }
 
-    fn current_error_resume_position_ms(&self) -> Option<u64> {
-        let track = self.loaded_track.as_ref()?;
-        let playhead = *self.backend.playhead_watch().borrow();
-        let pos = if playhead.load_id == track.load_id
-            && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
-        {
-            playhead.position_ms
-        } else {
-            track.start_position_ms
-        };
-        (pos > 0).then_some(pos)
-    }
-
     async fn fail_loaded_with_error(&mut self, err: CoreError) {
         self.flush_current_progress(false, false).await;
-        if let Some(pos) = self.current_error_resume_position_ms() {
-            self.resume_position_ms = Some(pos);
+        if let Some(track) = &self.loaded_track {
+            let sample = track.checkpoint_sample(self.backend.as_ref());
+            let pos = track.error_resume_position_ms(sample);
+            self.resume_position_ms = (pos > 0).then_some(pos);
         }
         self.loaded_track = None;
         self.active_remote = None;
