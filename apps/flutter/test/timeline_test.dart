@@ -25,15 +25,19 @@ void main() {
 
   Future<void> mount(
     WidgetTester t, {
-    int load = 1,
+    int? load = 1,
     int ms = 15000,
     int duration = 60000,
+    bool hasSample = true,
     bool enabled = true,
     bool reduced = false,
     bool moving = false,
     bool vertical = false,
+    bool keyed = true,
   }) async {
-    final sample = Position(loadId: load, positionMs: ms, durationMs: duration, advancing: moving);
+    final sample = hasSample
+        ? Position(loadId: load, positionMs: ms, durationMs: duration, advancing: moving)
+        : null;
     progress.value = sample;
     clock.update(active: moving && enabled, reduced: reduced);
     await t.pumpWidget(
@@ -48,7 +52,7 @@ void main() {
                 child: SizedBox(
                   width: 360,
                   child: PlaybackTimeline(
-                    key: ValueKey((load, enabled, duration)),
+                    key: keyed ? const ValueKey('track') : null,
                     sample: sample,
                     clock: clock,
                     onSeek: enabled ? seeks.add : null,
@@ -179,6 +183,93 @@ void main() {
     await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await t.pump();
     expect(seeks.single, greaterThan(15000));
+    await t.pump(const Duration(seconds: 1));
+  });
+  testWidgets('Duration refinement on the same load preserves an active drag', (t) async {
+    await mount(t);
+    final g = await start(t);
+    expect(height(t), 20);
+    final beforeRefine = value(t);
+    expect(beforeRefine, greaterThan(.5));
+
+    await mount(t, ms: 15500, duration: 90000);
+    expect(find.byKey(const ValueKey('track')), findsOneWidget);
+    expect(height(t), 20);
+    expect(value(t), beforeRefine);
+    expect(find.text('1:30'), findsOneWidget);
+    expect(seeks, isEmpty);
+
+    await g.moveBy(const Offset(24, 0));
+    await t.pump();
+    final afterMove = value(t);
+    expect(afterMove, greaterThan(beforeRefine));
+
+    await g.up();
+    await t.pump();
+    expect(seeks, [(afterMove * 90000).round()]);
+    expect(clock.positionMs, closeTo(seeks.single, 0.5));
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+  });
+  testWidgets('LoadId-less duration change invalidates an active drag', (t) async {
+    await mount(t, load: null, ms: 2000, duration: 10000);
+    final g = await start(t);
+    await mount(t, load: null, ms: 0);
+    await g.moveBy(const Offset(20, 0));
+    await g.up();
+    await t.pumpAndSettle();
+    expect(seeks, isEmpty);
+    expect(height(t), 10);
+
+    await t.tap(slider);
+    await t.pump();
+    expect(seeks, [30000]);
+    await t.pump(const Duration(seconds: 1));
+  });
+  testWidgets('Unkeyed timeline tears down active gestures when unavailable or load changes', (
+    t,
+  ) async {
+    await mount(t, keyed: false);
+
+    // Load change tears down active drag without committing a seek on release.
+    final g1 = await start(t);
+    await mount(t, keyed: false, load: 2, ms: 5000);
+    await g1.moveBy(const Offset(20, 0));
+    await g1.up();
+    await t.pumpAndSettle();
+    expect(seeks, isEmpty);
+    expect(height(t), 10);
+
+    // Disconnect then reconnect while finger stays down must not resurrect the stale drag.
+    final g2 = await start(t);
+    await mount(t, keyed: false, load: 2, ms: 5000, enabled: false);
+    await g2.moveBy(const Offset(20, 0));
+    await mount(t, keyed: false, load: 2, ms: 5000);
+    await g2.moveBy(const Offset(20, 0));
+    await g2.up();
+    await t.pumpAndSettle();
+    expect(seeks, isEmpty);
+    expect(height(t), 10);
+
+    // Becoming unavailable via zero duration or null sample tears down safely.
+    final g3 = await start(t);
+    await mount(t, keyed: false, load: 2, ms: 5000, duration: 0);
+    await g3.up();
+    await t.pumpAndSettle();
+    expect(seeks, isEmpty);
+
+    await mount(t, keyed: false, load: 2, ms: 5000);
+    final g4 = await start(t);
+    await mount(t, keyed: false, hasSample: false);
+    await g4.up();
+    await t.pumpAndSettle();
+    expect(seeks, isEmpty);
+
+    // A new tap after recovery still seeks normally.
+    await mount(t, keyed: false, load: 2, ms: 5000);
+    await t.tap(slider);
+    await t.pump();
+    expect(seeks, [30000]);
     await t.pump(const Duration(seconds: 1));
   });
 }

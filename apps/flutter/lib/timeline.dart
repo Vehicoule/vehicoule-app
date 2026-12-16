@@ -18,6 +18,14 @@ class PlaybackTimeline extends StatefulWidget {
     required this.origin,
   });
 
+  // Refining the duration of a known load must not interrupt scrubbing.
+  Object get _interaction => (
+    clock,
+    sample?.loadId,
+    sample?.loadId == null ? sample?.durationMs : null,
+    onSeek != null && (sample?.durationMs ?? 0) > 0,
+  );
+
   final PlaybackClock clock;
   final Position? sample;
   final ValueChanged<int>? onSeek;
@@ -38,20 +46,21 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
   bool get _available => duration > 0 && widget.onSeek != null;
 
   @override
-  void didUpdateWidget(PlaybackTimeline old) {
-    super.didUpdateWidget(old);
-    if (!_available && _preview != null) {
+  void didUpdateWidget(PlaybackTimeline oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget._interaction != widget._interaction) {
       _preview = null;
       _pointer = null;
     }
   }
 
   void _setPreview(double? fraction) {
+    if (!mounted || (fraction != null && !_available)) return;
     setState(() => _preview = fraction);
   }
 
   void _finish(double fraction) {
-    if (!mounted || !dragging) return;
+    if (!mounted || !dragging || !_available) return;
     // Material also ends an interaction when an ancestor wins the drag.
     final target = (fraction * duration).round();
     final samePosition =
@@ -83,7 +92,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
             child: Transform.scale(
               scaleX: widget.transfer.clamp(.001, 1.0),
               child: Listener(
-                onPointerDown: (event) => _pointer ??= event.pointer,
+                key: ValueKey(widget._interaction),
+                onPointerDown: (event) {
+                  if (_available) _pointer ??= event.pointer;
+                },
                 onPointerUp: (event) {
                   if (_pointer == event.pointer) _pointer = null;
                 },
@@ -135,9 +147,9 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                         builder: (_, value, _) => Slider(
                           value: (_preview ?? value).clamp(0.0, 1.0),
                           semanticFormatterCallback: (v) => stamp((duration * v).round()),
-                          onChangeStart: _setPreview,
+                          onChangeStart: _available ? _setPreview : null,
                           onChanged: _available ? _setPreview : null,
-                          onChangeEnd: _finish,
+                          onChangeEnd: _available ? _finish : null,
                         ),
                       ),
                     ),

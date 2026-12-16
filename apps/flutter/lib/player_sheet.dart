@@ -51,6 +51,8 @@ class PlayerSheet extends StatefulWidget {
   State<PlayerSheet> createState() => _PlayerSheetState();
 }
 
+enum _DragSurface { sheet, favorite, transport, play, queue }
+
 class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin {
   late final motion = AnimationController(vsync: this, upperBound: _maxDetent.toDouble());
   late final entrance = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
@@ -72,10 +74,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   double _range = 180;
 
   int target = 0;
-  int? bodyPointer;
-  VelocityTracker? velocityTracker;
-  bool pulling = false;
-  bool dragging = false;
+  final _bodyPointers = <int, VelocityTracker>{};
+  PointerMoveEvent? _bodyMove;
+  int? _pullPointer;
+  int? _holdPointer;
+  int? _sheetPointer;
+  _DragSurface? _sheetDragOwner;
+  bool get dragging => _pullPointer != null || _sheetDragOwner != null;
 
   bool lyrics = false;
   bool repeat = false;
@@ -86,6 +91,17 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   bool get _clockActive => widget.current != null && widget.playing && widget.onToggle != null;
 
   int get _currentIndex => widget.tracks.indexWhere((track) => track.id == widget.current?.id);
+
+  bool get _playerOpen => widget.current != null && (motion.value > 0 || target > 0 || dragging);
+
+  void _clearPointers() {
+    _bodyPointers.clear();
+    _bodyMove = null;
+    _pullPointer = null;
+    _holdPointer = null;
+    _sheetPointer = null;
+    _sheetDragOwner = null;
+  }
 
   @override
   void initState() {
@@ -135,6 +151,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     super.didChangeDependencies();
     _prepareNextCover();
     _syncClock();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      if (entrance.isAnimating || entrance.value != 1) entrance.value = 1;
+      if (!dragging && _holdPointer == null && (motion.isAnimating || motion.value != target)) {
+        motion.value = target.toDouble();
+        if (target < 2 && queue.hasClients) queue.jumpTo(0);
+      }
+    }
   }
 
   @override
@@ -146,9 +169,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     }
     if (widget.current == null) {
       target = 0;
-      dragging = pulling = false;
-      bodyPointer = null;
-      velocityTracker = null;
+      _clearPointers();
       motion.reset();
       _restoreFocus();
     }
@@ -186,12 +207,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   void _settle(int open, [double velocity = 0]) {
     if (open > 0 && target == 0) _focusSheet();
     if (open == 0) _restoreFocus();
-    setState(() {
-      dragging = false;
-      target = open;
-    });
+    _clearPointers();
+    setState(() => target = open);
     final end = open.toDouble();
-    pulling = false;
     void finish() {
       if (mounted && target == open && open < 2 && queue.hasClients) queue.jumpTo(0);
     }
@@ -222,6 +240,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   void _dragRelease(double velocity) {
     final pos = motion.value;
     final fling = velocity.abs() > 460;
+    // A stationary catch resumes its spring. A short flick still has velocity.
+    if (_holdPointer != null && !fling) return _settle(target);
     // A short flick from rest crosses the nearest detent. A long drag
     // arriving just shy of a detent should not skip it.
     final from = (pos - target).abs() < .065 ? target.toDouble() : pos;
@@ -230,17 +250,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   }
 
   void _onBodyPointerMove(PointerMoveEvent event) {
-    if (bodyPointer != event.pointer) return;
-    velocityTracker?.addPosition(event.timeStamp, event.position);
-    if (pulling) _dragUpdate(event.delta.dy);
+    final tracker = _bodyPointers[event.pointer];
+    if (tracker == null) return;
+    tracker.addPosition(event.timeStamp, event.position);
+    _bodyMove = event;
+    if (_pullPointer == event.pointer) _dragUpdate(event.delta.dy);
   }
 
   void _endBodyPull(PointerEvent event) {
-    if (event.pointer != bodyPointer) return;
-    bodyPointer = null;
-    final velocity = velocityTracker?.getVelocity().pixelsPerSecond.dy ?? 0;
-    velocityTracker = null;
-    if (!pulling) return;
+    final tracker = _bodyPointers.remove(event.pointer);
+    if (_bodyMove?.pointer == event.pointer) _bodyMove = null;
+    if (_pullPointer != event.pointer) return;
+    _pullPointer = null;
+    final velocity = tracker?.getVelocity().pixelsPerSecond.dy ?? 0;
     if (event is PointerCancelEvent) {
       _settle(target);
     } else {
@@ -252,18 +274,21 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   // its leading edge. Keep tracking above the lists as they disappear.
   Widget _wrapDetailBody({required bool active, required Widget child}) => Listener(
     onPointerDown: (event) {
-      if (!active || bodyPointer != null) return;
-      bodyPointer = event.pointer;
-      velocityTracker = VelocityTracker.withKind(event.kind)
+      if (!active || dragging) return;
+      _bodyPointers[event.pointer] = VelocityTracker.withKind(event.kind)
         ..addPosition(event.timeStamp, event.position);
     },
     child: NotificationListener<OverscrollNotification>(
       onNotification: (notification) {
-        if (notification.dragDetails != null &&
+        final details = notification.dragDetails;
+        final move = _bodyMove;
+        if (details != null &&
             notification.overscroll < 0 &&
-            bodyPointer != null &&
+            move != null &&
+            move.position == details.globalPosition &&
             !dragging) {
-          pulling = dragging = true;
+          _holdPointer = null;
+          setState(() => _pullPointer = move.pointer);
           motion.stop();
           _dragUpdate(-notification.overscroll);
         }
@@ -273,37 +298,56 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     ),
   );
 
-  Widget _wrapSheetGesture({bool tapToOpen = false, Widget? child}) => Listener(
-    onPointerDown: (_) {
-      if (motion.isAnimating && bodyPointer == null) motion.stop();
-    },
-    onPointerCancel: (_) {
-      if (bodyPointer == null) _settle(target);
-    },
-    onPointerUp: (_) {
-      if (bodyPointer == null && !dragging && motion.value != target) _settle(target);
-    },
-    child: GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: tapToOpen ? () => _settle(1) : null,
-      onVerticalDragStart: (_) {
-        if (target == 0) _focusSheet();
-        setState(() => dragging = true);
-        motion.stop();
-        if (motion.value <= 1 && target != 2) lyrics = false;
-      },
-      onVerticalDragUpdate: (details) {
-        if (dragging) _dragUpdate(details.delta.dy);
-      },
-      onVerticalDragCancel: () {
-        if (dragging) _settle(target);
-      },
-      onVerticalDragEnd: (details) {
-        if (dragging) _dragRelease(details.velocity.pixelsPerSecond.dy);
-      },
-      child: child,
-    ),
-  );
+  Widget _wrapSheetGesture({required _DragSurface owner, bool tapToOpen = false, Widget? child}) =>
+      Listener(
+        onPointerDown: (event) {
+          if (!dragging) _sheetPointer = event.pointer;
+          if (motion.isAnimating && _bodyPointers.isEmpty && _holdPointer == null && !dragging) {
+            _holdPointer = event.pointer;
+            motion.stop();
+          }
+        },
+        onPointerMove: (event) {
+          if (!dragging) _sheetPointer = event.pointer;
+        },
+        onPointerCancel: (event) {
+          if ((_sheetDragOwner == owner && _sheetPointer == event.pointer) ||
+              _holdPointer == event.pointer) {
+            _settle(target);
+          }
+        },
+        onPointerUp: (event) {
+          if (!dragging && _holdPointer == event.pointer) {
+            _holdPointer = null;
+            if (motion.value != target) _settle(target);
+          }
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: tapToOpen ? () => _settle(1) : null,
+          onVerticalDragStart: (_) {
+            if (_bodyPointers.isNotEmpty || dragging) return;
+            if (_holdPointer != _sheetPointer) _holdPointer = null;
+            if (target == 0) _focusSheet();
+            setState(() => _sheetDragOwner = owner);
+            motion.stop();
+            if (motion.value <= 1 && target != 2) lyrics = false;
+          },
+          onVerticalDragUpdate: (details) {
+            if (_sheetDragOwner == owner) {
+              _holdPointer = null;
+              _dragUpdate(details.delta.dy);
+            }
+          },
+          onVerticalDragCancel: () {
+            if (_sheetDragOwner == owner) _settle(target);
+          },
+          onVerticalDragEnd: (details) {
+            if (_sheetDragOwner == owner) _dragRelease(details.velocity.pixelsPerSecond.dy);
+          },
+          child: child,
+        ),
+      );
 
   Widget _buildHomeLayer(Widget home, double height, double fullHeight, double p) => Positioned(
     left: 0,
@@ -346,7 +390,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     active: active,
     child: ListView(
       primary: false,
-      physics: pulling ? const NeverScrollableScrollPhysics() : _detailScrollPhysics,
+      physics: !active || dragging ? const NeverScrollableScrollPhysics() : _detailScrollPhysics,
       padding: EdgeInsets.zero,
       children: [
         for (final (i, line) in lines.indexed)
@@ -455,13 +499,17 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final bar = math.max(68.0, 12 + 29 * 1.16 * large + 2);
     final host = CompactShell(
       key: homeKey,
-      playerOpen: () => motion.value > 0,
+      onPlayerBack: () {
+        if (!_playerOpen) return false;
+        _handleBack();
+        return true;
+      },
       tracks: widget.tracks,
       current: track,
       playing: widget.playing,
       play: widget.play,
       favorite: widget.favorite,
-      message: widget.message,
+      message: track == null ? widget.message : null,
       miniPlayer: track == null ? null : SizedBox(height: bar + 9),
     );
     if (track == null) return host;
@@ -755,8 +803,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             height: 184,
             child: Row(
               children: [
-                if (artEdge > 0) metadataSide(true, artEdge),
-                if (artEdge < 1) metadataSide(false, 1 - artEdge),
+                if (artEdge > 0)
+                  ExcludeSemantics(excluding: artEdge < .5, child: metadataSide(true, artEdge)),
+                if (artEdge < 1)
+                  ExcludeSemantics(
+                    excluding: artEdge >= .5,
+                    child: metadataSide(false, 1 - artEdge),
+                  ),
               ],
             ),
           ),
@@ -767,12 +820,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             right: 0,
             top: top,
             height: p == 0 ? bar : h - top,
-            child: _wrapSheetGesture(tapToOpen: p == 0),
+            child: _wrapSheetGesture(owner: .sheet, tapToOpen: p == 0),
           ),
           Positioned(
             left: favoriteX - 24,
             top: titleY - 24,
             child: _wrapSheetGesture(
+              owner: .favorite,
               child: IconButton.filled(
                 style: IconButton.styleFrom(
                   animationDuration: Duration.zero,
@@ -876,13 +930,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           // 5. Transport, play button, and timeline.
           Positioned(
             left: controlLeft,
-            top: controlY - 31,
-            width: 149,
-            height: 62,
+            top: controlY - TransportGroup.height / 2,
+            width: TransportGroup.width,
+            height: TransportGroup.height,
             child: _sheetGate(
               opacity: controls,
               interactive: enabled,
               child: _wrapSheetGesture(
+                owner: .transport,
                 child: TransportGroup(
                   previous: remaining == 0 ? null : widget.play(relativeTrack(-1)),
                   next: remaining == 0 ? null : widget.play(relativeTrack(1)),
@@ -901,6 +956,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               skipTraversal: true,
               includeSemantics: false,
               child: _wrapSheetGesture(
+                owner: .play,
                 child: PlayButton(
                   clock: clock,
                   diameter: playSize,
@@ -922,12 +978,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 child: ValueListenableBuilder<Position?>(
                   valueListenable: widget.progress,
                   builder: (_, sample, _) => PlaybackTimeline(
-                    key: ValueKey((
-                      track.id,
-                      sample?.loadId,
-                      widget.onSeek != null,
-                      sample?.durationMs ?? 0,
-                    )),
+                    key: ValueKey(track.id),
                     sample: sample,
                     clock: clock,
                     onSeek: widget.onSeek,
@@ -950,6 +1001,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 opacity: headingVisibility * (1 - words / .35),
                 interactive: enabled && words <= 0 && headingVisibility > 0,
                 child: _wrapSheetGesture(
+                  owner: .queue,
                   child: Stack(
                     children: [
                       Positioned(
@@ -1085,23 +1137,26 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 ),
               ),
             ),
-          if (p > 0 && widget.message != null)
+          if (widget.message != null)
             Positioned(
-              top: math.max(top, safe) + 60,
+              top: mix(restingTop - 9, math.max(inset * (1 - q), safe) + 60),
               left: start + 16,
               right: trailing + 16,
-              child: IgnorePointer(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Material(
-                    color: colors.errorContainer,
-                    borderRadius: BorderRadius.circular(16),
-                    child: Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text(
-                        widget.message!,
-                        textAlign: TextAlign.center,
-                        style: text.bodyMedium!.copyWith(color: colors.onErrorContainer),
+              child: FractionalTranslation(
+                translation: Offset(0, p - 1),
+                child: AbsorbPointer(
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Material(
+                      color: colors.errorContainer,
+                      borderRadius: BorderRadius.circular(16),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(
+                          widget.message!,
+                          textAlign: TextAlign.center,
+                          style: text.bodyMedium!.copyWith(color: colors.onErrorContainer),
+                        ),
                       ),
                     ),
                   ),
@@ -1110,11 +1165,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ),
         ];
 
+        // The shell handles a denied pop exactly once, with the player taking priority.
         return PopScope(
-          canPop: p == 0 && target == 0,
-          onPopInvokedWithResult: (done, _) {
-            if (!done && (motion.value > 0 || target > 0)) _handleBack();
-          },
+          canPop: !_playerOpen,
           child: Material(
             color: canvas,
             child: AbsorbPointer(

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 class Cover extends StatelessWidget {
@@ -7,7 +9,7 @@ class Cover extends StatelessWidget {
 
   static ImageProvider thumbnail(BuildContext context, String asset, double size) =>
       ResizeImage.resizeIfNeeded(
-        (size * MediaQuery.devicePixelRatioOf(context)).ceil(),
+        math.max(1, (size * MediaQuery.devicePixelRatioOf(context)).ceil()),
         null,
         AssetImage(asset, bundle: DefaultAssetBundle.of(context)),
       );

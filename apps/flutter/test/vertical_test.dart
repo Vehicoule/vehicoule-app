@@ -13,10 +13,40 @@ void main() {
 
   late ValueNotifier<Position?> progress;
 
-  Future<void> mount(WidgetTester t) async {
+  Future<void> mount(
+    WidgetTester t, {
+    ValueNotifier<bool>? disableAnimations,
+    ValueNotifier<Track?>? current,
+    bool pushed = false,
+  }) async {
     progress = ValueNotifier(Position(positionMs: 17400, durationMs: 45000, advancing: true));
+    final reduced = disableAnimations ?? ValueNotifier(false);
+    final activeTrack = current ?? ValueNotifier<Track?>(tracks[2]);
     addTearDown(progress.dispose);
+    addTearDown(reduced.dispose);
+    addTearDown(activeTrack.dispose);
     await t.binding.setSurfaceSize(size);
+    Widget buildSheet() => ListenableBuilder(
+      listenable: Listenable.merge([reduced, activeTrack]),
+      builder: (_, _) => MediaQuery(
+        data: MediaQueryData(
+          size: size,
+          padding: const EdgeInsets.only(top: 44, bottom: 24),
+          devicePixelRatio: 3,
+          disableAnimations: reduced.value,
+        ),
+        child: PlayerSheet(
+          tracks: tracks,
+          current: activeTrack.value,
+          playing: false,
+          play: (_) => () {},
+          favorite: (_) => () {},
+          progress: progress,
+          onToggle: () {},
+          onLike: () {},
+        ),
+      ),
+    );
     await t.pumpWidget(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -24,25 +54,13 @@ void main() {
         locale: const Locale('en'),
         supportedLocales: const [Locale('en'), Locale('fr')],
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
-        home: MediaQuery(
-          data: const MediaQueryData(
-            size: size,
-            padding: EdgeInsets.only(top: 44, bottom: 24),
-            devicePixelRatio: 3,
-          ),
-          child: PlayerSheet(
-            tracks: tracks,
-            current: tracks[2],
-            playing: false,
-            play: (_) => () {},
-            favorite: (_) => () {},
-            progress: progress,
-            onToggle: () {},
-            onLike: () {},
-          ),
-        ),
+        home: pushed ? const Scaffold(body: Text('Root')) : buildSheet(),
       ),
     );
+    if (pushed) {
+      Navigator.of(t.element(find.text('Root')))
+          .push(MaterialPageRoute<void>(builder: (_) => buildSheet()));
+    }
     await settleSheet(t);
   }
 
@@ -432,4 +450,320 @@ void main() {
     await settleSheet(t);
     expect(top(t), closed);
   });
+
+  int selectedTab(WidgetTester t) =>
+      t.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex;
+
+  Future<void> showDetail(WidgetTester t, bool words) => words ? lyrics(t) : queue(t);
+
+  Future<void> dragDown(WidgetTester t, TestGesture g, int steps) async {
+    for (var i = 1; i <= steps; i++) {
+      await g.moveBy(const Offset(0, 23), timeStamp: slow * i);
+      await t.pump(slow);
+    }
+  }
+
+  for (final words in [true, false]) {
+    testWidgets(
+      'Multi-pointer overscroll on detail list does not freeze or trigger wrong drag (lyrics=$words)',
+      (t) async {
+        await mount(t);
+        await open(t);
+        final panel = top(t);
+        await showDetail(t, words);
+        final detail = top(t);
+        final listCenter = t.getCenter(find.byType(ListView).last);
+
+        // Case A: First finger rests on the list, second finger drags down past top.
+        // The second finger must own the pull and settle cleanly on release without freezing.
+        final p1 = await t.startGesture(listCenter - const Offset(40, 0), pointer: 10);
+        await t.pump();
+        final p2 = await t.startGesture(listCenter + const Offset(40, 0), pointer: 11);
+        await t.pump();
+        await dragDown(t, p2, 10);
+        final pulled = top(t);
+        expect(pulled, greaterThan(detail + 30));
+        // Moving and lifting the resting first finger must not drag or prematurely end p2's pull.
+        await p1.moveBy(const Offset(0, -80), timeStamp: slow * 11);
+        await t.pump(slow);
+        expect(top(t), closeTo(pulled, .01));
+        await p1.up(timeStamp: slow * 12);
+        await t.pump(slow);
+        expect(top(t), closeTo(pulled, .01));
+        await p2.up(timeStamp: slow * 13);
+        await settleSheet(t);
+        expect(top(t), closeTo(panel, .01));
+
+        // Case B: Second finger touches the sheet surface before first finger starts
+        // pulling on the detail list; moving/lifting the second finger must not
+        // trigger a competing sheet drag or release the first finger's pull.
+        await showDetail(t, words);
+        final a1 = await t.startGesture(listCenter, pointer: 20);
+        await t.pump();
+        final a2 = await t.startGesture(detailPoint, pointer: 21);
+        await t.pump();
+        await dragDown(t, a1, 6);
+        final midPull = top(t);
+        expect(midPull, greaterThan(detail + 30));
+        await a2.moveBy(const Offset(0, -100), timeStamp: slow * 7);
+        await t.pump(slow);
+        await a2.up(timeStamp: slow * 8);
+        await t.pump(slow);
+        expect(top(t), closeTo(midPull, .01));
+        await a1.cancel(timeStamp: slow * 9);
+        await settleSheet(t);
+        expect(top(t), closeTo(detail, .01));
+      },
+    );
+
+    testWidgets('Back during detail pull resets pointer and velocity (lyrics=$words)', (t) async {
+      await mount(t);
+      await open(t);
+      final panel = top(t);
+      await showDetail(t, words);
+      final detail = top(t);
+      final g = await t.startGesture(t.getCenter(find.byType(ListView).last), pointer: 30);
+      await dragDown(t, g, 5);
+      expect(top(t), greaterThan(detail + 20));
+
+      // Press Back while finger is still down mid-pull.
+      await t.binding.handlePopRoute();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 40));
+
+      // Because Back reset the pull pointer/velocity, a new touch can interrupt
+      // the closing animation even while the old finger is still held, and the
+      // old finger moving/releasing cannot drag or fling the sheet.
+      final midway = top(t);
+      expect(midway, inExclusiveRange(detail, panel));
+      final hold = await t.startGesture(detailPoint, pointer: 31);
+      await t.pump(const Duration(milliseconds: 90));
+      expect(top(t), closeTo(midway, .01));
+      for (var i = 1; i <= 4; i++) {
+        await g.moveBy(const Offset(0, 80), timeStamp: slow * 5 + fast * i);
+        await t.pump(fast);
+      }
+      await g.up(timeStamp: slow * 5 + fast * 5);
+      await t.pump(const Duration(milliseconds: 40));
+      expect(top(t), closeTo(midway, .01));
+      await hold.up(timeStamp: slow * 6);
+      await settleSheet(t);
+      expect(top(t), closeTo(panel, .01));
+
+      // Fresh detail pull still works cleanly afterward.
+      await showDetail(t, words);
+      final g2 = await t.startGesture(t.getCenter(find.byType(ListView).last), pointer: 32);
+      await dragDown(t, g2, 10);
+      expect(top(t), greaterThan(detail + 30));
+      await g2.up(timeStamp: slow * 11);
+      await settleSheet(t);
+      expect(top(t), closeTo(panel, .01));
+    });
+  }
+
+  testWidgets('Cancelling a second finger on the same surface keeps the first drag', (t) async {
+    await mount(t);
+    final closed = top(t);
+    final hand = await t.startGesture(closedPoint);
+    await hand.moveBy(const Offset(0, -32));
+    await hand.moveBy(const Offset(0, -100));
+    final other = await t.startGesture(closedPoint + const Offset(36, 0));
+    await t.pump();
+    expect(top(t), closeTo(closed - 100, .01));
+    await other.moveBy(const Offset(1, 0));
+    await other.cancel();
+    await hand.moveBy(const Offset(0, -60));
+    await t.pump();
+    expect(top(t), closeTo(closed - 160, .01));
+    await hand.cancel();
+    await settleSheet(t);
+    expect(top(t), closed);
+  });
+
+  testWidgets('A flick ending on the drag threshold redirects an opening spring', (t) async {
+    await mount(t);
+    final closed = top(t);
+    await t.tapAt(closedPoint);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 110));
+    expect(top(t), lessThan((closed + 144) / 2));
+    final hand = await t.startGesture(t.getCenter(find.byType(PlayButton)));
+    for (final (ms, dy) in [(6, 6.0), (12, 6.0), (18, 12.0)]) {
+      await hand.moveBy(Offset(0, dy), timeStamp: Duration(milliseconds: ms));
+    }
+    await hand.up(timeStamp: const Duration(milliseconds: 22));
+    await settleSheet(t);
+    expect(top(t), closeTo(closed, .01));
+  });
+
+  testWidgets('Lifting a spring hold does not settle another control’s drag', (t) async {
+    await mount(t);
+    await t.tapAt(closedPoint);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 110));
+    final hold = await t.startGesture(t.getCenter(find.byType(PlayButton)));
+    final drag = await t.startGesture(t.getCenter(find.byTooltip('Add to favorites').last));
+    await drag.moveBy(const Offset(0, 30));
+    await t.pump();
+    final caught = top(t);
+    await hold.up();
+    await drag.moveBy(const Offset(0, 50));
+    await t.pump();
+    expect(top(t), closeTo(caught + 50, .01));
+    await drag.cancel();
+    await settleSheet(t);
+    expect(top(t), closeTo(144, 1));
+  });
+
+  testWidgets('Back during collapsed overdrag cancels drag instead of popping', (t) async {
+    await mount(t, pushed: true);
+    final closed = top(t);
+
+    final g = await t.startGesture(closedPoint, pointer: 40);
+    await g.moveBy(const Offset(0, 24), timeStamp: slow);
+    await t.pump();
+    await g.moveBy(const Offset(0, 80), timeStamp: slow * 2);
+    await t.pump();
+    expect(top(t), closeTo(closed, .01));
+
+    await t.binding.handlePopRoute();
+    await t.pump();
+    expect(find.byType(PlayerSheet), findsOneWidget);
+
+    // Drag was cancelled, so reversing upward with the same finger must not open the sheet.
+    await g.moveBy(const Offset(0, -240), timeStamp: slow * 3);
+    await t.pump();
+    await g.up(timeStamp: slow * 4);
+    await settleSheet(t);
+    expect(find.byType(PlayerSheet), findsOneWidget);
+    expect(top(t), closeTo(closed, .01));
+
+    // At rest, Back pops the pushed route normally.
+    await t.binding.handlePopRoute();
+    await settleSheet(t);
+    expect(find.byType(PlayerSheet), findsNothing);
+    expect(find.text('Root'), findsOneWidget);
+  });
+
+  testWidgets('Mid-motion reduced animations settles promptly', (t) async {
+    final reduced = ValueNotifier(false);
+    final current = ValueNotifier<Track?>(tracks[2]);
+    await mount(t, disableAnimations: reduced, current: current);
+    final closed = top(t);
+
+    await open(t);
+    final openTop = top(t);
+    await t.binding.handlePopRoute();
+    await settleSheet(t);
+
+    // Mid-opening (0 -> 1): enabling reduced motion settles immediately.
+    await t.tapAt(closedPoint);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 60));
+    expect(top(t), inExclusiveRange(openTop, closed));
+    reduced.value = true;
+    await t.pump();
+    expect(top(t), closeTo(openTop, .01));
+    expect(t.binding.transientCallbackCount, 0);
+
+    // Mid-closing scrolled queue (2 -> 1): settles immediately and resets scroll offset.
+    reduced.value = false;
+    await t.pump();
+    await queue(t);
+    final detail = top(t);
+    final controller = t.widget<ListView>(find.byType(ListView).last).controller!;
+    controller.jumpTo(120);
+    await t.pumpAndSettle();
+    expect(controller.offset, greaterThan(0));
+    await t.binding.handlePopRoute();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 60));
+    expect(top(t), inExclusiveRange(detail, openTop));
+    reduced.value = true;
+    await t.pump();
+    expect(top(t), closeTo(openTop, .01));
+    expect(controller.offset, 0);
+    expect(t.binding.transientCallbackCount, 0);
+
+    // Mid-entrance (null -> track): enabling reduced motion settles entrance immediately.
+    reduced.value = false;
+    current.value = null;
+    await settleSheet(t);
+    current.value = tracks[2];
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 40));
+    expect(top(t), greaterThan(closed));
+    reduced.value = true;
+    await t.pump();
+    expect(top(t), closeTo(closed, .01));
+    await t.pump(const Duration(milliseconds: 16));
+    expect(top(t), closeTo(closed, .01));
+  });
+
+  for (final (label, icon, tabIndex) in [
+    ('Explore', Icons.explore_outlined, 1),
+    ('Library', Icons.library_books_outlined, 2),
+  ]) {
+    for (final startEmpty in [false, true]) {
+      testWidgets(
+        'Back on first opening tick and reduced motion from $label keeps destination (startEmpty=$startEmpty)',
+        (t) async {
+          final reduced = ValueNotifier(false);
+          final current = ValueNotifier<Track?>(startEmpty ? null : tracks[2]);
+          await mount(t, disableAnimations: reduced, current: current);
+
+          await t.tap(find.byIcon(icon));
+          await settleSheet(t);
+          expect(selectedTab(t), tabIndex);
+
+          if (startEmpty) {
+            current.value = tracks[2];
+            await settleSheet(t);
+          }
+          final closed = top(t);
+
+          // 1. Back on the very first opening tick must close the player without resetting destination.
+          await t.tapAt(closedPoint);
+          await t.pump();
+          await t.binding.handlePopRoute();
+          await settleSheet(t);
+          expect(top(t), closeTo(closed, .01));
+          expect(selectedTab(t), tabIndex);
+
+          // 2. Back during collapsed overdrag must cancel drag without resetting destination.
+          final g = await t.startGesture(closedPoint, pointer: 50);
+          await g.moveBy(const Offset(0, 24), timeStamp: slow);
+          await t.pump();
+          await g.moveBy(const Offset(0, 60), timeStamp: slow * 2);
+          await t.pump();
+          await t.binding.handlePopRoute();
+          await g.up(timeStamp: slow * 3);
+          await settleSheet(t);
+          expect(top(t), closeTo(closed, .01));
+          expect(selectedTab(t), tabIndex);
+
+          // 3. Back under reduced motion (detail -> full -> mini) must keep destination until mini is at rest.
+          reduced.value = true;
+          await t.pump();
+          await openLyrics(t);
+          expect(find.text('When the evening falls'), findsOneWidget);
+          await t.binding.handlePopRoute();
+          await settleSheet(t);
+          expect(find.text('When the evening falls'), findsNothing);
+          expect(top(t), lessThan(closed - 400));
+          expect(selectedTab(t), tabIndex);
+
+          await t.binding.handlePopRoute();
+          await settleSheet(t);
+          expect(top(t), closeTo(closed, .01));
+          expect(selectedTab(t), tabIndex);
+
+          // 4. Subsequent Back at rest returns from Explore/Library to Home.
+          await t.binding.handlePopRoute();
+          await settleSheet(t);
+          expect(selectedTab(t), 0);
+        },
+      );
+    }
+  }
 }

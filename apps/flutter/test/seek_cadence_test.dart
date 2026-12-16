@@ -45,7 +45,7 @@ void main() {
                 ValueListenableBuilder<Position?>(
                   valueListenable: progress,
                   builder: (_, current, _) => PlaybackTimeline(
-                    key: ValueKey(('track', current?.loadId, true, current?.durationMs ?? 0)),
+                    key: ValueKey('track'),
                     sample: current,
                     clock: clock,
                     onSeek: onSeek,

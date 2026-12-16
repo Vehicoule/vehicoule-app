@@ -24,7 +24,7 @@ The exact curves, Explore and Library layouts, and music resumption after video 
 | --- | --- | --- |
 | Canvas | #ECEEF2 | #0D0E11 |
 | Surface | #FFFFFF | #23252B |
-| Mini-player | #FFFFFF | #000000 |
+| Mini-player | #FFFFFF | #3E414A |
 | Strong / primary ink | #101114 | #F6F7FA |
 | On strong | #FFFFFF | #0D0E11 |
 | Secondary ink | #464A54 | #C7CBD4 |

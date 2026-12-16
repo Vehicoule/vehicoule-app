@@ -1,137 +1,162 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
-/// Tracks the active pointer so press feedback starts immediately on pointer
-/// down instead of waiting for Material's tap deadline.
-class ButtonPress {
-  final WidgetStatesController states = WidgetStatesController();
-  int? _pointer;
-  Offset? _origin;
+/// Drives an M3E press spring across one or more Material buttons, starting on
+/// pointer down instead of waiting for Material's tap deadline.
+class PressSpring extends StatefulWidget {
+  const PressSpring({super.key, required this.weights, required this.builder, this.childBuilder});
 
-  bool get pressed => states.value.contains(WidgetState.pressed);
-
-  void down(PointerDownEvent event) {
-    if (_pointer != null || event.buttons != kPrimaryButton) return;
-    _pointer = event.pointer;
-    _origin = event.position;
-    states.update(WidgetState.pressed, true);
-  }
-
-  void move(PointerMoveEvent event, double touchSlop) {
-    if (_pointer != event.pointer) return;
-    if (event.buttons != kPrimaryButton || (event.position - _origin!).distance > touchSlop) {
-      release();
-    }
-  }
-
-  void up(PointerEvent event) {
-    if (_pointer == event.pointer) release();
-  }
-
-  void release() {
-    _pointer = null;
-    _origin = null;
-    states.update(WidgetState.pressed, false);
-  }
-
-  void dispose() => states.dispose();
-}
-
-/// Shared spring, reduced-motion, lifecycle and pointer wiring for [ButtonPress]
-/// controls backed by Material buttons.
-mixin ButtonPressSpring<T extends StatefulWidget> on State<T>, TickerProvider {
-  late final AnimationController _pressController = AnimationController.unbounded(vsync: this);
-  bool _reducedMotion = false;
-  double _pressTarget = 0;
-  double _touchSlop = kTouchSlop;
-
-  Iterable<ButtonPress> get buttonPresses;
-  double get pressTarget;
-
-  Listenable get pressAnimation => _pressController;
-  double get pressValue => _reducedMotion ? 0.0 : _pressController.value;
-  bool get reducedMotion => _reducedMotion;
+  /// Non-zero weight enables a slot and contributes to the spring target while
+  /// pressed; zero disables the slot and releases any active press.
+  final List<double> weights;
+  final Widget Function(BuildContext context, double value, PressSpringState scope, Widget? child)
+  builder;
+  final Widget Function(BuildContext context, PressSpringState scope)? childBuilder;
 
   @override
-  void initState() {
-    super.initState();
-    for (final press in buttonPresses) {
-      press.states.addListener(_syncPressSpring);
-    }
+  State<PressSpring> createState() => PressSpringState();
+}
+
+class PressSpringState extends State<PressSpring> with SingleTickerProviderStateMixin {
+  late final _controller = AnimationController.unbounded(vsync: this);
+  late final _states = List.generate(
+    widget.weights.length,
+    (_) => WidgetStatesController()..addListener(_sync),
+  );
+  late final _active = List<(int, Offset)?>.filled(widget.weights.length, null);
+  bool _reduced = false;
+  bool _snapped = false;
+  double _target = 0;
+  double _slop = kTouchSlop;
+
+  double get _value => _snapped ? 0.0 : _controller.value;
+
+  void _release(int i) {
+    _active[i] = null;
+    _states[i].update(WidgetState.pressed, false);
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _touchSlop = MediaQuery.maybeGestureSettingsOf(context)?.touchSlop ?? kTouchSlop;
+    _slop = MediaQuery.maybeGestureSettingsOf(context)?.touchSlop ?? kTouchSlop;
     final reduced = MediaQuery.disableAnimationsOf(context);
-    if (reduced == _reducedMotion) return;
-    _reducedMotion = reduced;
-    if (_reducedMotion) {
-      _pressController.stop();
-      _pressTarget = 0;
-      if (_pressController.value != 0) {
-        if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
-          SchedulerBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _reducedMotion) _pressController.value = 0;
-          });
-        } else {
-          _pressController.value = 0;
-        }
-      }
+    if (reduced == _reduced) return;
+    _reduced = reduced;
+    if (reduced) {
+      _controller.stop();
+      _target = 0;
+      _snapped = true;
     } else {
-      _syncPressSpring();
+      _sync();
     }
   }
 
-  void _syncPressSpring() {
-    if (_reducedMotion) {
-      _pressTarget = 0;
+  @override
+  void didUpdateWidget(PressSpring oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    for (var i = 0; i < _states.length; i++) {
+      if (widget.weights[i] == 0) _release(i);
+    }
+    _sync();
+  }
+
+  void _sync() {
+    if (_reduced) {
+      _target = 0;
       return;
     }
-    final target = pressTarget;
-    if (target == _pressTarget) return;
-    _pressTarget = target;
-    if (_pressController.value == target && _pressController.velocity == 0) {
-      // A release can precede the first tick of the press spring.
-      _pressController.stop();
-      return;
+    var target = 0.0;
+    for (var i = 0; i < _states.length; i++) {
+      if (_states[i].value.contains(WidgetState.pressed)) target += widget.weights[i];
     }
-    _pressController.animateWith(
+    if (target == _target) return;
+    _target = target;
+    final from = _value;
+    final velocity = _snapped ? 0.0 : _controller.velocity;
+    if (from == target && velocity == 0) return _controller.stop();
+    _snapped = false;
+    _controller.animateWith(
       SpringSimulation(
         target == 0 ? Springs.expressiveFastSpatial : Springs.standardFastSpatial,
-        _pressController.value,
+        from,
         target,
-        _pressController.velocity,
+        velocity,
         snapToEnd: true,
       ),
     );
   }
 
-  Widget buildPressListener({
-    required ButtonPress press,
-    required bool enabled,
-    required Widget child,
+  Widget button(
+    int i, {
+    required String tooltip,
+    required VoidCallback? onPressed,
+    required Size size,
+    required BorderRadiusGeometry radius,
+    required Widget icon,
+    double? iconSize,
+    Color? background,
+    Color? foreground,
   }) {
+    void up(PointerEvent e) {
+      if (_active[i]?.$1 == e.pointer) _release(i);
+    }
+
     return Listener(
       behavior: HitTestBehavior.translucent,
-      onPointerDown: enabled ? press.down : null,
-      onPointerMove: (event) => press.move(event, _touchSlop),
-      onPointerUp: press.up,
-      onPointerCancel: press.up,
+      onPointerDown: onPressed == null
+          ? null
+          : (e) {
+              if (_active[i] != null || e.buttons != kPrimaryButton) return;
+              _active[i] = (e.pointer, e.position);
+              _states[i].update(WidgetState.pressed, true);
+            },
+      onPointerMove: (e) {
+        if (_active[i] case (final id, final origin) when id == e.pointer) {
+          if (e.buttons != kPrimaryButton || (e.position - origin).distance > _slop) _release(i);
+        }
+      },
+      onPointerUp: up,
+      onPointerCancel: up,
+      child: IconButton.filled(
+        statesController: _states[i],
+        tooltip: tooltip,
+        onPressed: onPressed,
+        style: IconButton.styleFrom(
+          minimumSize: Size.zero,
+          fixedSize: size,
+          padding: EdgeInsets.zero,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          iconSize: iconSize,
+          backgroundColor: background,
+          foregroundColor: foreground,
+          shape: RoundedRectangleBorder(borderRadius: radius),
+          animationDuration: Duration.zero,
+        ),
+        icon: icon,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final child = widget.childBuilder?.call(context, this);
+    return AnimatedBuilder(
+      animation: _controller,
       child: child,
+      builder: (context, child) => widget.builder(context, _value, this, child),
     );
   }
 
   @override
   void dispose() {
-    for (final press in buttonPresses) {
-      press.states.removeListener(_syncPressSpring);
-      press.dispose();
+    for (final states in _states) {
+      states
+        ..removeListener(_sync)
+        ..dispose();
     }
-    _pressController.dispose();
+    _controller.dispose();
     super.dispose();
   }
 }

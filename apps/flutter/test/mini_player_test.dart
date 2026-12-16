@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/player_sheet.dart';
@@ -50,7 +52,85 @@ Future<void> pumpPlayer(
   if (settle) await tester.pumpAndSettle();
 }
 
+Future<void> pumpButton(
+  WidgetTester tester, {
+  required ValueNotifier<Position?> progress,
+  required ValueNotifier<double> clock,
+  bool playing = false,
+  double transfer = 0,
+  double diameter = 68,
+}) => tester.pumpWidget(
+  MaterialApp(
+    debugShowCheckedModeBanner: false,
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    supportedLocales: const [Locale('en')],
+    theme: playerTheme(Brightness.light),
+    home: Scaffold(
+      body: Center(
+        child: PlayButton(
+          playing: playing,
+          clock: clock,
+          diameter: diameter,
+          transfer: transfer,
+          progress: progress,
+          onPressed: () {},
+        ),
+      ),
+    ),
+  ),
+);
+
+({Path path, double stroke, Size size}) paintedOutline(WidgetTester tester, Finder track) {
+  final size = tester.getSize(track);
+  final canvas = TestRecordingCanvas();
+  tester.widget<CustomPaint>(track).painter!.paint(canvas, size);
+  final draw = canvas.invocations.single;
+  expect(draw.invocation.memberName, #drawPath);
+  return (
+    path: draw.invocation.positionalArguments[0] as Path,
+    stroke: (draw.invocation.positionalArguments[1] as Paint).strokeWidth,
+    size: size,
+  );
+}
+
+({ValueNotifier<Position?> progress, ValueNotifier<double> clock}) _buttonNotifiers() {
+  final progress = ValueNotifier<Position?>(sample(0));
+  final clock = ValueNotifier<double>(0);
+  addTearDown(progress.dispose);
+  addTearDown(clock.dispose);
+  return (progress: progress, clock: clock);
+}
+
+Rect _centerlineRect(Size size, double stroke) =>
+    Rect.fromLTWH(stroke / 2, stroke / 2, size.width - stroke, size.height - stroke);
+
+double _expectedOutlineLength(Size size, double stroke, double radius) =>
+    (Path()..addRRect(
+          RRect.fromRectAndRadius(_centerlineRect(size, stroke), Radius.circular(radius)),
+        ))
+        .computeMetrics()
+        .first
+        .length;
+
+double _roundedRectDistance(Offset point, Rect rect, double radius) {
+  final qx = (point.dx - rect.center.dx).abs() - (rect.width / 2 - radius);
+  final qy = (point.dy - rect.center.dy).abs() - (rect.height / 2 - radius);
+  final dx = math.max(qx, 0.0);
+  final dy = math.max(qy, 0.0);
+  final outside = math.sqrt(dx * dx + dy * dy);
+  final inside = math.min(math.max(qx, qy), 0.0);
+  return outside + inside - radius;
+}
+
 bool _outsideHome(Element element) => element.findAncestorWidgetOfExactType<CompactShell>() == null;
+
+Finder _trackCanvasFinder() => find.descendant(
+  of: find.descendant(of: find.byType(PlayButton), matching: find.byType(Opacity)),
+  matching: find.byType(CustomPaint),
+);
+
+Finder _iconButtonFinder() =>
+    find.descendant(of: find.byType(PlayButton), matching: find.byType(IconButton));
 
 Finder button(String tooltip) => find.byElementPredicate(
   (element) =>
@@ -203,6 +283,92 @@ void main() {
       expect(tester.binding.transientCallbackCount, 0);
     },
   );
+
+  testWidgets('intermediate transfer keeps the ring on the live button centerline', (tester) async {
+    final (:progress, :clock) = _buttonNotifiers();
+
+    for (final (playing, transfer, diameter) in [
+      (false, .25, 68.0),
+      (false, .5, 68.0),
+      (false, .5, 98.0),
+      (false, .75, 68.0),
+      (true, .5, 68.0),
+    ]) {
+      await pumpButton(
+        tester,
+        progress: progress,
+        clock: clock,
+        playing: playing,
+        transfer: transfer,
+        diameter: diameter,
+      );
+      await tester.pumpAndSettle();
+
+      final track = _trackCanvasFinder();
+      final button = _iconButtonFinder();
+      final outline = paintedOutline(tester, track);
+      final buttonRect = tester.getRect(button).shift(-tester.getRect(track).topLeft);
+      final shape =
+          tester.widget<IconButton>(button).style!.shape!.resolve({})! as RoundedRectangleBorder;
+      final buttonRadius = (shape.borderRadius as BorderRadius).topLeft.x;
+      final gutter = (outline.size.width - buttonRect.width) / 2;
+      final centerline = buttonRadius + gutter - outline.stroke / 2;
+      final centerlineRect = _centerlineRect(outline.size, outline.stroke);
+      final metric = outline.path.computeMetrics().first;
+      final reason = 'playing=$playing transfer=$transfer diameter=$diameter';
+
+      final origin = metric.getTangentForOffset(0)!.position;
+      expect(
+        (origin - centerlineRect.topCenter).distance,
+        lessThan(.01),
+        reason: 'metric origin $reason',
+      );
+
+      expect(
+        metric.length,
+        closeTo(_expectedOutlineLength(outline.size, outline.stroke, centerline), .05),
+        reason: 'outline length $reason',
+      );
+
+      var maxDeviation = 0.0;
+      for (var i = 0; i < 64; i++) {
+        final point = metric.getTangentForOffset(metric.length * i / 64)!.position;
+        maxDeviation = math.max(
+          maxDeviation,
+          _roundedRectDistance(point, centerlineRect, centerline).abs(),
+        );
+      }
+      expect(maxDeviation, lessThan(.05), reason: 'centerline deviation $reason');
+    }
+  });
+
+  testWidgets('transfer changes invalidate the cached track outline', (tester) async {
+    final (:progress, :clock) = _buttonNotifiers();
+    final track = _trackCanvasFinder();
+
+    await pumpButton(tester, progress: progress, clock: clock, diameter: 68, transfer: 0);
+    await tester.pumpAndSettle();
+    final atRest = tester.widget<CustomPaint>(track).painter!;
+
+    // Same button size and radius, different gutter across the transfer.
+    await pumpButton(tester, progress: progress, clock: clock, diameter: 67, transfer: .5);
+    await tester.pumpAndSettle();
+    final transferred = tester.widget<CustomPaint>(track).painter!;
+    expect(transferred.shouldRepaint(atRest), isTrue);
+
+    final outline = paintedOutline(tester, track);
+    final metric = outline.path.computeMetrics().first;
+    final center = outline.size.center(Offset.zero);
+    final expectedRadius = 67 / 2 - outline.stroke / 2;
+    expect(
+      metric.length,
+      closeTo(_expectedOutlineLength(outline.size, outline.stroke, expectedRadius), .05),
+    );
+    for (var i = 0; i < 32; i++) {
+      final point = metric.getTangentForOffset(metric.length * i / 32)!.position;
+      expect((point - center).distance, closeTo(expectedRadius, .05));
+    }
+  });
 
   testWidgets('buffering and missing duration stop the clock even while pause is shown', (
     tester,

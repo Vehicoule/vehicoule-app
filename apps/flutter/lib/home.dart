@@ -18,18 +18,19 @@ Size measureText(
   double maxWidth = double.infinity,
   int maxLines = 1,
 }) {
+  final m = MediaQuery.of(context);
   final painter = TextPainter(
     text: TextSpan(
       text: value,
       style: style.copyWith(
-        fontWeight: MediaQuery.boldTextOf(context) ? FontWeight.bold : null,
-        height: MediaQuery.maybeLineHeightScaleFactorOverrideOf(context),
-        letterSpacing: MediaQuery.maybeLetterSpacingOverrideOf(context),
-        wordSpacing: MediaQuery.maybeWordSpacingOverrideOf(context),
+        fontWeight: m.boldText ? FontWeight.bold : null,
+        height: m.lineHeightScaleFactorOverride,
+        letterSpacing: m.letterSpacingOverride,
+        wordSpacing: m.wordSpacingOverride,
       ),
     ),
     textDirection: Directionality.of(context),
-    textScaler: MediaQuery.textScalerOf(context),
+    textScaler: m.textScaler,
     locale: Localizations.maybeLocaleOf(context),
     maxLines: maxLines,
     ellipsis: maxWidth.isFinite ? '…' : null,
@@ -38,6 +39,24 @@ Size measureText(
   painter.dispose();
   return size;
 }
+
+const _cardShade = LinearGradient(
+  begin: Alignment.topCenter,
+  end: Alignment.bottomCenter,
+  colors: [Colors.transparent, Color(0x22000000), Colors.black87],
+);
+const _bannerShade = LinearGradient(
+  begin: Alignment.topCenter,
+  end: Alignment.bottomCenter,
+  stops: [0, .43, 1],
+  colors: [Color(0x9e000000), Colors.transparent, Color(0xb0000000)],
+);
+const _bannerGlow = LinearGradient(
+  begin: Alignment.bottomLeft,
+  end: Alignment.topRight,
+  colors: [Color(0xc0000000), Colors.transparent],
+  stops: [.05, .64],
+);
 
 class MusicHome extends StatelessWidget {
   const MusicHome({
@@ -51,60 +70,61 @@ class MusicHome extends StatelessWidget {
     required this.play,
     required this.favorite,
   });
+
   final ScrollController scroll;
   final double header, bannerHeight;
-  static double bannerOpacity(double remaining) => ((remaining - 24) / 96).clamp(0.0, 1.0);
-
-  static TextStyle _bannerLabelStyle(TextTheme text) =>
-      text.labelSmall!.copyWith(color: Colors.white);
-  static TextStyle _bannerTitleStyle(TextTheme text) =>
-      text.displayMedium!.copyWith(color: Colors.white);
-  static TextStyle _bannerArtistStyle(TextTheme text) =>
-      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500);
-  static double _bannerBottom(TextScaler scaler) => 56 + math.max(0.0, scaler.scale(16) - 16);
-
-  /// Reserve the measured banner text height, keeping the existing floor for
-  /// shorter titles. The bottom inset leaves the floating action overlapping
-  /// the text column by the same 6 dp as before.
-  static double bannerHeightFor(
-    BuildContext context, {
-    required double header,
-    required double width,
-    required Track lead,
-  }) {
-    final s = Strings.of(context);
-    final text = Theme.of(context).textTheme;
-    final scaler = MediaQuery.textScalerOf(context);
-    final measureWidth = width - 2 * compactGutter(width) - 14;
-    double measure(String value, TextStyle style, int lines) =>
-        measureText(context, value, style, maxWidth: measureWidth, maxLines: lines).height;
-
-    final label = measure(s.discovery.toUpperCase(), _bannerLabelStyle(text), 1);
-    final title = measure(lead.title, _bannerTitleStyle(text), 2);
-    final artist = measure(lead.artist, _bannerArtistStyle(text), 1);
-    final bottom = _bannerBottom(scaler);
-    final required = header + bottom + label + 3 + title + artist;
-    final baseline = math.max(320.0, header + 64 + 8 * scaler.scale(16));
-    return math.max(baseline, required.ceilToDouble());
-  }
-
-  bool get featured => tracks.length >= 5;
   final List<Track> tracks;
   final Track? current;
   final bool playing;
   final VoidCallback? Function(Track) play;
   final VoidCallback? Function(Track) favorite;
 
+  bool get featured => tracks.length >= 5;
+
+  static double bannerOpacity(double remaining) => ((remaining - 24) / 96).clamp(0.0, 1.0);
+  static double _bannerBottom(TextScaler scaler) => 56 + math.max(0.0, scaler.scale(16) - 16);
+
+  static List<(String, TextStyle, int)> _bannerLines(Strings s, TextTheme text, Track lead) => [
+    (s.discovery.toUpperCase(), text.labelSmall!.copyWith(color: Colors.white), 1),
+    (lead.title, text.displayMedium!.copyWith(color: Colors.white), 2),
+    (
+      lead.artist,
+      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500),
+      1,
+    ),
+  ];
+
+  /// Reserve the measured banner text height while keeping the floor for shorter titles.
+  static double bannerHeightFor(
+    BuildContext context, {
+    required double header,
+    required double width,
+    required Track lead,
+  }) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final maxW = width - 2 * compactGutter(width) - 14;
+    var needed = header + _bannerBottom(scaler) + 3;
+    final lines = _bannerLines(Strings.of(context), Theme.of(context).textTheme, lead);
+    for (final (value, style, maxLines) in lines) {
+      needed += measureText(context, value, style, maxWidth: maxW, maxLines: maxLines).height;
+    }
+    return math.max(math.max(320.0, header + 64 + 8 * scaler.scale(16)), needed.ceilToDouble());
+  }
+
+  static Widget _line(String value, TextStyle? style, {int maxLines = 1}) =>
+      Text(value, maxLines: maxLines, overflow: TextOverflow.ellipsis, style: style);
+
+  Widget _window(_FeedPart part, Widget child) =>
+      _FeedWindow(header: header, part: part, child: child);
+
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final text = Theme.of(context).textTheme;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-
-    Widget heading(String name) => _FeedWindow(
-      header: header,
-      part: _FeedPart.label,
-      child: Padding(
+    Widget heading(String name) => _window(
+      _FeedPart.label,
+      Padding(
         padding: const EdgeInsets.fromLTRB(6, 0, 6, 11),
         child: Text(name, style: text.headlineSmall),
       ),
@@ -114,33 +134,12 @@ class MusicHome extends StatelessWidget {
         final compact = bounds.maxWidth < 360 || scale > 1.3;
         final gutter = compactGutter(bounds.maxWidth);
         final height = math.max(bounds.maxWidth.clamp(360.0, 460.0) * .4, 150 * scale);
-        return SingleChildScrollView(
+        final feed = SingleChildScrollView(
           controller: scroll,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (featured)
-                ListenableBuilder(
-                  listenable: scroll,
-                  child: _banner(context, bannerHeight, gutter),
-                  builder: (_, child) {
-                    final remaining = bannerHeight - header - scroll.offset;
-                    final alpha = bannerOpacity(remaining);
-                    final hidden = remaining < 80;
-                    return ExcludeFocus(
-                      excluding: hidden,
-                      child: ExcludeSemantics(
-                        excluding: hidden,
-                        child: IgnorePointer(
-                          ignoring: hidden,
-                          child: Opacity(opacity: alpha, child: child),
-                        ),
-                      ),
-                    );
-                  },
-                )
-              else
-                SizedBox(height: header),
+              if (featured) _banner(context, gutter) else SizedBox(height: header),
               Padding(
                 padding: EdgeInsets.symmetric(horizontal: gutter),
                 child: Column(
@@ -180,171 +179,151 @@ class MusicHome extends StatelessWidget {
             ],
           ),
         );
+        return ScrollNotificationObserver(child: feed);
       },
     );
   }
 
-  Widget _banner(BuildContext context, double height, double gutter) {
+  Widget _banner(BuildContext context, double gutter) {
     final lead = tracks.first;
     final active = current?.id == lead.id && playing;
     final theme = Theme.of(context);
-    final text = theme.textTheme;
     final s = Strings.of(context);
-    return SizedBox(
-      height: height,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            bottom: 28,
-            child: ClipRSuperellipse(
-              borderRadius: const BorderRadius.vertical(bottom: Radius.circular(32)),
-              child: _Photo(lead, banner: true),
-            ),
-          ),
-          Positioned(
-            top: header,
-            left: gutter + 8,
-            right: gutter + 6,
-            bottom: _bannerBottom(MediaQuery.textScalerOf(context)),
-            child: ListenableBuilder(
-              listenable: scroll,
-              builder: (_, child) =>
-                  Opacity(opacity: (1 - scroll.offset / 76).clamp(0, 1), child: child),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [
-                  Text(
-                    s.discovery.toUpperCase(),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: _bannerLabelStyle(text),
-                  ),
-                  const SizedBox(height: 3),
-                  Flexible(
-                    child: Text(
-                      lead.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: _bannerTitleStyle(text),
-                    ),
-                  ),
-                  Text(
-                    lead.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: _bannerArtistStyle(text),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Positioned(
-            right: 10,
-            bottom: 0,
-            child: ListenableBuilder(
-              listenable: scroll,
-              builder: (_, child) {
-                final opacity = ((height - header - scroll.offset - 64) / 42).clamp(0.0, 1.0);
-                return Opacity(opacity: opacity, child: child);
-              },
-              child: DecoratedBox(
-                decoration: ShapeDecoration(
-                  shape: const StadiumBorder(),
-                  color: theme.scaffoldBackgroundColor,
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.all(4),
-                  child: FilledButton.icon(
-                    onPressed: play(lead),
-                    icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
-                    label: Text(active ? s.pause : s.listen),
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(128, 54),
-                      padding: const EdgeInsets.symmetric(horizontal: 17),
-                      textStyle: text.titleMedium,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ],
+    final lines = _bannerLines(s, theme.textTheme, lead);
+    final bottom = _bannerBottom(MediaQuery.textScalerOf(context));
+    final photo = Positioned.fill(
+      bottom: 28,
+      child: ClipRSuperellipse(
+        borderRadius: const BorderRadius.vertical(bottom: Radius.circular(32)),
+        child: _photo(lead, banner: true),
       ),
+    );
+    final copy = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisAlignment: MainAxisAlignment.end,
+      children: [
+        _line(lines[0].$1, lines[0].$2),
+        const SizedBox(height: 3),
+        Flexible(child: _line(lines[1].$1, lines[1].$2, maxLines: 2)),
+        _line(lines[2].$1, lines[2].$2),
+      ],
+    );
+    final action = Container(
+      padding: const EdgeInsets.all(4),
+      decoration: ShapeDecoration(
+        shape: const StadiumBorder(),
+        color: theme.scaffoldBackgroundColor,
+      ),
+      child: FilledButton.icon(
+        onPressed: play(lead),
+        icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
+        label: Text(active ? s.pause : s.listen),
+        style: FilledButton.styleFrom(
+          minimumSize: const Size(128, 54),
+          padding: const EdgeInsets.symmetric(horizontal: 17),
+          textStyle: theme.textTheme.titleMedium,
+        ),
+      ),
+    );
+    return ListenableBuilder(
+      listenable: scroll,
+      builder: (_, _) {
+        final offset = scroll.hasClients ? scroll.offset : 0.0;
+        final remaining = bannerHeight - header - offset;
+        final copyAlpha = (1 - offset / 76).clamp(0.0, 1.0);
+        final actionAlpha = ((remaining - 64) / 42).clamp(0.0, 1.0);
+        final hidden = actionAlpha == 0;
+        final surface = SizedBox(
+          height: bannerHeight,
+          child: Stack(
+            children: [
+              photo,
+              Positioned(
+                top: header,
+                left: gutter + 8,
+                right: gutter + 6,
+                bottom: bottom,
+                child: ExcludeSemantics(
+                  excluding: copyAlpha == 0,
+                  child: Opacity(opacity: copyAlpha, child: copy),
+                ),
+              ),
+              Positioned(
+                right: 10,
+                bottom: 0,
+                child: Opacity(opacity: actionAlpha, child: action),
+              ),
+            ],
+          ),
+        );
+        return ExcludeFocus(
+          excluding: hidden,
+          child: ExcludeSemantics(
+            excluding: hidden,
+            child: IgnorePointer(
+              ignoring: hidden,
+              child: Opacity(opacity: bannerOpacity(remaining), child: surface),
+            ),
+          ),
+        );
+      },
     );
   }
 
   Widget _rows(BuildContext context, List<Track> group) {
     final theme = Theme.of(context);
     final s = Strings.of(context);
-    final track = current;
-    final activeId = playing && track != null && play(track) != null ? track.id : null;
-    return _FeedWindow(
-      header: header,
-      part: _FeedPart.group,
-      child: Column(
-        spacing: 2,
-        children: [
-          for (final t in group)
-            _FeedWindow(
-              header: header,
-              part: _FeedPart.row,
-              child: Material(
-                color: theme.colorScheme.surface,
-                shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
-                clipBehavior: Clip.antiAlias,
-                child: ListTile(
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 9),
-                  selected: t.id == current?.id,
-                  minTileHeight: 68,
-                  horizontalTitleGap: 13,
-                  leading: _FeedWindow(
-                    header: header,
-                    part: _FeedPart.artwork,
-                    child: SizedBox.square(
-                      dimension: 50,
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          if (t.artworkAsset != null || activeId != t.id)
-                            Cover(asset: t.artworkAsset, size: 50)
-                          else
-                            ColoredBox(color: theme.colorScheme.surfaceContainerHigh),
-                          if (activeId == t.id) const _Equalizer(),
-                        ],
-                      ),
-                    ),
-                  ),
-                  title: Semantics(
-                    value: activeId == t.id ? s.playing : null,
-                    child: Text(
-                      t.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.titleMedium,
-                    ),
-                  ),
-                  subtitle: Text(
-                    t.artist,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium,
-                  ),
-                  enabled: play(t) != null,
-                  onTap: play(t),
-                  trailing: IconButton(
-                    tooltip: t.liked ? s.removeFavorite : s.addFavorite,
-                    isSelected: t.liked,
-                    onPressed: favorite(t),
-                    selectedIcon: const Icon(Icons.favorite_rounded),
-                    icon: const Icon(Icons.favorite_border_rounded),
-                  ),
-                ),
+    final activeId = playing && current != null && play(current!) != null ? current!.id : null;
+    Widget tile(Track t) {
+      final active = activeId == t.id;
+      final action = play(t);
+      final cover = active
+          ? SizedBox.square(
+              dimension: 50,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (t.artworkAsset != null)
+                    Cover(asset: t.artworkAsset, size: 50)
+                  else
+                    ColoredBox(color: theme.colorScheme.surfaceContainerHigh),
+                  const _Equalizer(),
+                ],
               ),
+            )
+          : Cover(asset: t.artworkAsset, size: 50);
+      return _window(
+        _FeedPart.row,
+        Material(
+          color: theme.colorScheme.surface,
+          shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
+          clipBehavior: Clip.antiAlias,
+          child: ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 9),
+            selected: t.id == current?.id,
+            minTileHeight: 68,
+            horizontalTitleGap: 13,
+            leading: _window(_FeedPart.artwork, cover),
+            title: Semantics(
+              value: active ? s.playing : null,
+              child: _line(t.title, theme.textTheme.titleMedium),
             ),
-        ],
-      ),
-    );
+            subtitle: _line(t.artist, theme.textTheme.bodyMedium),
+            enabled: action != null,
+            onTap: action,
+            trailing: IconButton(
+              tooltip: t.liked ? s.removeFavorite : s.addFavorite,
+              isSelected: t.liked,
+              onPressed: favorite(t),
+              selectedIcon: const Icon(Icons.favorite_rounded),
+              icon: const Icon(Icons.favorite_border_rounded),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return _window(_FeedPart.group, Column(spacing: 2, children: [for (final t in group) tile(t)]));
   }
 
   Widget _card(BuildContext context, Track track, double height) {
@@ -353,6 +332,24 @@ class MusicHome extends StatelessWidget {
     final selected = track.id == current?.id;
     final active = selected && playing && action != null;
     final s = Strings.of(context);
+    final label = Container(
+      padding: const EdgeInsets.all(14),
+      alignment: Alignment.bottomLeft,
+      child: _window(
+        _FeedPart.label,
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _line(
+              track.title,
+              text.titleLarge!.copyWith(color: Colors.white, fontWeight: FontWeight.w600),
+            ),
+            _line(track.artist, text.bodyMedium!.copyWith(color: Colors.white)),
+          ],
+        ),
+      ),
+    );
     return Semantics(
       button: true,
       enabled: action != null,
@@ -364,44 +361,14 @@ class MusicHome extends StatelessWidget {
       excludeSemantics: true,
       child: SizedBox(
         height: height,
-        child: _FeedWindow(
-          header: header,
-          child: Stack(
+        child: _window(
+          _FeedPart.card,
+          Stack(
             fit: StackFit.expand,
             children: [
-              _Photo(track),
+              _photo(track),
               if (active) const _Equalizer(card: true),
-              Padding(
-                padding: const EdgeInsets.all(14),
-                child: Align(
-                  alignment: Alignment.bottomLeft,
-                  child: _FeedWindow(
-                    header: header,
-                    part: _FeedPart.label,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          track.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: text.titleLarge!.copyWith(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        Text(
-                          track.artist,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: text.bodyMedium!.copyWith(color: Colors.white),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
+              label,
               if (action == null) const ColoredBox(color: Colors.black38),
               Material(
                 type: MaterialType.transparency,
@@ -413,6 +380,23 @@ class MusicHome extends StatelessWidget {
       ),
     );
   }
+
+  static Widget _photo(Track track, {bool banner = false}) => LayoutBuilder(
+    builder: (context, size) => Stack(
+      fit: StackFit.expand,
+      children: [
+        track.artworkAsset == null
+            ? const ColoredBox(color: Colors.black87)
+            : Image(
+                image: Cover.thumbnail(context, track.artworkAsset!, size.maxWidth),
+                fit: BoxFit.cover,
+                excludeFromSemantics: true,
+              ),
+        DecoratedBox(decoration: BoxDecoration(gradient: banner ? _bannerShade : _cardShade)),
+        if (banner) const DecoratedBox(decoration: BoxDecoration(gradient: _bannerGlow)),
+      ],
+    ),
+  );
 }
 
 class _Equalizer extends StatefulWidget {
@@ -425,25 +409,31 @@ class _Equalizer extends StatefulWidget {
 
 class _EqualizerState extends State<_Equalizer> with SingleTickerProviderStateMixin {
   late final _beat = AnimationController(vsync: this, duration: const Duration(milliseconds: 2400));
-
-  ScrollPosition? _scroll;
+  ScrollNotificationObserverState? _scroll;
   bool _reduced = false;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _reduced = MediaQuery.of(context).disableAnimations;
+    _reduced = MediaQuery.disableAnimationsOf(context);
     _scroll?.removeListener(_sync);
-    _scroll = Scrollable.of(context).position..addListener(_sync);
+    _scroll = ScrollNotificationObserver.of(context)..addListener(_sync);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _sync();
     });
   }
 
-  void _sync() {
-    // The compact feed keeps off-screen covers mounted. Use the same clip as painting.
-    final window = context.findAncestorRenderObjectOfType<_FeedBox>();
-    if (_reduced || window == null || !window.hasSize || !window._isVisible) {
+  // A row can fade out before its artwork reaches the viewport edge.
+  bool get _visible {
+    for (RenderObject? node = context.findRenderObject(); node != null; node = node.parent) {
+      if (node is _FeedBox && (!node.hasSize || !node._isVisible)) return false;
+      if (node is RenderAbstractViewport) break;
+    }
+    return true;
+  }
+
+  void _sync([ScrollNotification? notification]) {
+    if (_reduced || !_visible) {
       _beat.stop();
     } else if (!_beat.isAnimating) {
       _beat.repeat();
@@ -458,16 +448,14 @@ class _EqualizerState extends State<_Equalizer> with SingleTickerProviderStateMi
   }
 
   @override
-  Widget build(BuildContext context) => ColoredBox(
+  Widget build(BuildContext context) => Container(
     color: widget.card ? Colors.black26 : Colors.black45,
-    child: Align(
-      alignment: widget.card ? const Alignment(0, -.32) : Alignment.center,
-      child: RepaintBoundary(
-        child: CustomPaint(
-          key: const ValueKey('playing-bars'),
-          size: const Size.square(22),
-          painter: _Bars(_beat),
-        ),
+    alignment: widget.card ? const Alignment(0, -.32) : Alignment.center,
+    child: RepaintBoundary(
+      child: CustomPaint(
+        key: const ValueKey('playing-bars'),
+        size: const Size.square(22),
+        painter: _Bars(_beat),
       ),
     ),
   );
@@ -486,8 +474,8 @@ class _Bars extends CustomPainter {
     final angle = beat.value * 2 * math.pi;
     var x = 2.0;
     for (final (cycles, phase) in const [(3, -1.0), (5, 1.5), (4, .1), (6, -2.4)]) {
-      final amplitude = 5 + 4 * math.sin(angle * cycles + phase);
-      canvas.drawLine(Offset(x, 11 - amplitude), Offset(x, 11 + amplitude), pen);
+      final amp = 5 + 4 * math.sin(angle * cycles + phase);
+      canvas.drawLine(Offset(x, 11 - amp), Offset(x, 11 + amp), pen);
       x += 6;
     }
   }
@@ -496,85 +484,31 @@ class _Bars extends CustomPainter {
   bool shouldRepaint(_Bars old) => old.beat != beat;
 }
 
-class _Photo extends StatelessWidget {
-  const _Photo(this.track, {this.banner = false});
-  final Track track;
-  final bool banner;
-
-  @override
-  Widget build(BuildContext context) {
-    final asset = track.artworkAsset;
-    return LayoutBuilder(
-      builder: (context, size) => Stack(
-        fit: StackFit.expand,
-        children: [
-          if (asset == null)
-            const ColoredBox(color: Colors.black87)
-          else
-            Image.asset(
-              asset,
-              fit: BoxFit.cover,
-              excludeFromSemantics: true,
-              cacheWidth: math.max(
-                1,
-                (size.maxWidth * MediaQuery.devicePixelRatioOf(context)).ceil(),
-              ),
-            ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                stops: banner ? const [0, .43, 1] : null,
-                colors: banner
-                    ? const [Color(0x9e000000), Colors.transparent, Color(0xb0000000)]
-                    : const [Colors.transparent, Color(0x22000000), Colors.black87],
-              ),
-            ),
-          ),
-          if (banner)
-            const DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.bottomLeft,
-                  end: Alignment.topRight,
-                  colors: [Color(0xc0000000), Colors.transparent],
-                  stops: [.05, .64],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
 enum _FeedPart { label, row, artwork, group, card }
 
-// Scroll moves the row relative to the viewport without laying it out again.
-// Round group surfaces and fade their contents before the viewport cuts through them.
 class _FeedWindow extends SingleChildRenderObjectWidget {
-  const _FeedWindow({required this.header, this.part = _FeedPart.card, required super.child});
+  const _FeedWindow({required this.header, required this.part, required super.child});
   final double header;
   final _FeedPart part;
+
   @override
   RenderObject createRenderObject(BuildContext context) => _FeedBox(header, part);
+
   @override
   void updateRenderObject(BuildContext context, covariant _FeedBox box) {
-    if (box.header != header || box.part != part) {
-      box.header = header;
-      box.part = part;
-      box.markNeedsPaint();
-    }
+    if (box.header == header && box.part == part) return;
+    box
+      ..header = header
+      ..part = part
+      ..markNeedsPaint();
   }
 }
 
 class _FeedBox extends RenderProxyBox {
   _FeedBox(this.header, this.part);
-  _FeedPart part;
   double header;
+  _FeedPart part;
 
-  // Fading a child pushes an opacity layer. Ancestor clips must contain that layer.
   @override
   bool get alwaysNeedsCompositing => true;
 
@@ -590,18 +524,17 @@ class _FeedBox extends RenderProxyBox {
     );
   }
 
-  // Keep the text, artwork and controls of a row together as they reach an edge.
   double get _cutoff => switch (part) {
     _FeedPart.label || _FeedPart.row => size.height * .68,
     _FeedPart.artwork => 15,
     _ => 40,
   };
-  Rect get _visibleRect => _window.intersect(paintBounds);
-  bool get _isVisible => _visibleRect.height > _cutoff;
+
+  bool get _isVisible => _window.intersect(paintBounds).height > _cutoff;
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final rect = _visibleRect;
+    final rect = _window.intersect(paintBounds);
     return rect.height > _cutoff &&
         rect.contains(position) &&
         super.hitTest(result, position: position);
@@ -612,42 +545,37 @@ class _FeedBox extends RenderProxyBox {
     final window = _window;
     final rect = window.intersect(paintBounds);
     if (rect.height <= _cutoff) return;
-    void clip(PaintingContext context, Offset offset) {
-      if (part == _FeedPart.label) return super.paint(context, offset);
-      final row = part == _FeedPart.row;
-      final bounds = row ? paintBounds : rect;
-      final RSuperellipse shape;
-      if (row) {
-        // A row inherits the outside corners as its neighbour fades out.
-        Radius corner(double gap) {
-          final fade = ((size.height + 2 - gap) / (size.height - _cutoff)).clamp(0, 1);
-          return Radius.circular(9.0 + 15 * fade);
-        }
-
-        final top = corner(-window.top);
-        final bottom = corner(window.bottom - size.height);
-        if (top.x <= 9 && bottom.x <= 9) return super.paint(context, offset);
-        shape = RSuperellipse.fromRectAndCorners(
-          bounds,
+    RSuperellipse? clip;
+    if (part == _FeedPart.row) {
+      Radius corner(double gap) =>
+          Radius.circular(9 + 15 * ((size.height + 2 - gap) / (size.height - _cutoff)).clamp(0, 1));
+      final top = corner(-window.top);
+      final bottom = corner(window.bottom - size.height);
+      if (top.x > 9 || bottom.x > 9) {
+        clip = RSuperellipse.fromRectAndCorners(
+          paintBounds,
           topLeft: top,
           topRight: top,
           bottomLeft: bottom,
           bottomRight: bottom,
         );
-      } else {
-        shape = RSuperellipse.fromRectAndRadius(
-          bounds,
-          Radius.circular(part == _FeedPart.artwork ? 15 : 24),
-        );
       }
-      context.pushClipRSuperellipse(needsCompositing, offset, bounds, shape, super.paint);
+    } else if (part != _FeedPart.label) {
+      clip = RSuperellipse.fromRectAndRadius(
+        rect,
+        Radius.circular(part == _FeedPart.artwork ? 15 : 24),
+      );
     }
+    void draw(PaintingContext ctx, Offset off) => clip == null
+        ? super.paint(ctx, off)
+        : ctx.pushClipRSuperellipse(needsCompositing, off, clip.outerRect, clip, super.paint);
 
-    // Artwork and groups only clip. Rows, labels and cards fade as they exit.
-    if (part == _FeedPart.artwork || part == _FeedPart.group) return clip(context, offset);
-    final full = part == _FeedPart.card ? math.min(size.height, 68.0) : size.height;
-    if (rect.height >= full) return clip(context, offset);
-    final opacity = (rect.height - _cutoff) / (full - _cutoff);
-    context.pushOpacity(offset, (opacity * 255).round(), clip);
+    final full = switch (part) {
+      _FeedPart.artwork || _FeedPart.group => 0.0,
+      _FeedPart.card => math.min(size.height, 68.0),
+      _ => size.height,
+    };
+    if (rect.height >= full) return draw(context, offset);
+    context.pushOpacity(offset, (((rect.height - _cutoff) / (full - _cutoff)) * 255).round(), draw);
   }
 }

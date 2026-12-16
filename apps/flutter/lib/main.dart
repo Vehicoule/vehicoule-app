@@ -16,14 +16,14 @@ void main() {
       'Google Sans Flex',
     ], await rootBundle.loadString('fonts/OFL.txt'));
   });
-  final android = defaultTargetPlatform == TargetPlatform.android;
-  if (android) SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  final android = defaultTargetPlatform == .android;
+  if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
   runApp(
     MaterialApp(
       title: 'Vehicoule',
       debugShowCheckedModeBanner: false,
-      theme: playerTheme(Brightness.light),
-      darkTheme: playerTheme(Brightness.dark),
+      theme: playerTheme(.light),
+      darkTheme: playerTheme(.dark),
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('en'), Locale('fr')],
       home: android
@@ -49,67 +49,63 @@ enum _Link { idle, ready, lost }
 class _PlaybackShellState extends State<PlaybackShell> {
   final _progress = ValueNotifier<Position?>(null);
   late final StreamSubscription<PlaybackEvent> _subscription;
-  _Link _link = _Link.idle;
-  Object? _start;
-  int _startMaxConnections = 0;
-  int _connections = 0;
+  _Link _link = .idle;
+  int _session = 0;
   int _snapshots = 0;
+  ({Object token, bool awaitingConnection})? _start;
   Player? _player;
   List<Track> _choices = const [];
   ({PlaybackAction action, PlaybackProblem problem})? _failure;
+
+  bool _canCommand(Player player) {
+    if (_link == .lost) return false;
+    if (player.selected) return _link == .ready && player.track != null;
+    return player.track != null || _choices.isNotEmpty;
+  }
 
   @override
   void initState() {
     super.initState();
     _subscription = widget.events.listen(
       _receive,
-      onError: (Object _) => _loseStream(),
-      onDone: _loseStream,
+      onError: (Object _) => _setLink(.lost),
+      onDone: () => _setLink(.lost),
     );
   }
 
-  void _loseStream() {
-    setState(() {
-      _link = _Link.lost;
-      _connections++;
-      _start = null;
+  void _setLink(_Link next) => setState(() {
+    if (next == .idle) {
+      // A new activity starts disconnected, even if the old one never connected.
+      if (_link != .ready) _start = null;
+    } else {
+      _session++;
       _failure = null;
-    });
-  }
+      // A preview start survives its own first connection, never a reconnect.
+      final start = _start;
+      _start = next == .ready && start != null && start.awaitingConnection
+          ? (token: start.token, awaitingConnection: false)
+          : null;
+    }
+    _link = next;
+  });
 
   void _receive(PlaybackEvent event) {
     switch (event) {
-      case Position():
-        if (_link != _Link.lost &&
-            _player?.selected == true &&
-            _player?.track != null &&
-            event.loadId == _player?.loadId) {
+      case Position(:final loadId):
+        if (_player case final p?
+            when _link != .lost && p.selected && p.track != null && loadId == p.loadId) {
           _progress.value = event;
         }
-      case Connection():
-        setState(() {
-          if (event.ready) {
-            _connections++;
-            if (_start != null && _connections > _startMaxConnections) {
-              _start = null;
-            }
-            _failure = null;
-          } else if (_link != _Link.ready) {
-            // A new activity starts disconnected, even if the old one never connected.
-            _start = null;
-          }
-          _link = event.ready ? _Link.ready : _Link.idle;
-        });
+      case Connection(:final ready):
+        _setLink(ready ? .ready : .idle);
       case Player():
-        final previous = _player;
-        final trackChanged = previous?.track?.id != event.track?.id;
-        if (!event.selected || previous?.loadId != event.loadId || trackChanged) {
-          _progress.value = null;
-        }
+        final prev = _player;
+        final trackChanged = prev?.track?.id != event.track?.id;
+        if (!event.selected || prev?.loadId != event.loadId || trackChanged) _progress.value = null;
         setState(() {
           if (event.selected ||
               trackChanged ||
-              (event.problem != null && event.problem != previous?.problem)) {
+              (event.problem != null && event.problem != prev?.problem)) {
             _start = null;
           }
           _snapshots++;
@@ -128,7 +124,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
   }
 
   Future<void> _send(
-    int connections,
+    int session,
     PlaybackAction action,
     Player displayed, {
     Track? target,
@@ -136,52 +132,35 @@ class _PlaybackShellState extends State<PlaybackShell> {
   }) async {
     // Events can replace the selection before Flutter rebuilds the controls.
     final player = _player;
-    final selectedId = displayed.selected ? displayed.track?.id : null;
     final item = target ?? displayed.track;
-    if (!mounted ||
-        connections != _connections ||
-        _link == _Link.lost ||
-        player == null ||
-        item == null ||
-        player.track?.id != displayed.track?.id ||
-        player.loadId != displayed.loadId ||
-        player.selected != displayed.selected ||
-        (displayed.selected && (_link != _Link.ready || selectedId == null))) {
-      return;
-    }
-    if (target != null && !_choices.contains(target)) return;
-    if (action == PlaybackAction.toggle && player.playing != displayed.playing) {
-      return;
-    }
-    if (action == PlaybackAction.favorite &&
-        item.id == player.track?.id &&
-        item.liked != player.track?.liked) {
-      return;
-    }
-    if (action == PlaybackAction.seek &&
-        (!displayed.selected ||
-            !displayed.seekable ||
-            !player.seekable ||
-            positionMs == null ||
-            positionMs < 0)) {
-      return;
-    }
+    final previewStart = action == .start && !displayed.selected;
+    final allowed =
+        mounted &&
+        player != null &&
+        _canCommand(player) &&
+        session == _session &&
+        item != null &&
+        (player.track?.id, player.loadId, player.selected) ==
+            (displayed.track?.id, displayed.loadId, displayed.selected) &&
+        (target == null || _choices.contains(target)) &&
+        switch (action) {
+          .start => !previewStart || _start == null,
+          .toggle => player.playing == displayed.playing,
+          .favorite => item.id != player.track?.id || item.liked == player.track?.liked,
+          .seek =>
+            displayed.selected && displayed.seekable && player.seekable && (positionMs ?? -1) >= 0,
+        };
+    if (!allowed) return;
     final snapshot = _snapshots;
-    final start = action == PlaybackAction.start && !displayed.selected ? Object() : null;
-    if (start != null) {
-      if (_start != null) return;
-      setState(() {
-        _start = start;
-        _startMaxConnections = _link == _Link.ready ? connections : connections + 1;
-      });
-    }
+    final token = previewStart ? Object() : null;
+    if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
     PlaybackProblem? problem;
     try {
       problem = await widget.send(
         PlaybackCommand(
           action: action,
           mediaId: item.id,
-          selectedId: selectedId,
+          selectedId: displayed.selected ? displayed.track?.id : null,
           loadId: displayed.loadId,
           playing: displayed.playing,
           liked: item.liked,
@@ -189,18 +168,16 @@ class _PlaybackShellState extends State<PlaybackShell> {
         ),
       );
     } on PlatformException {
-      problem = PlaybackProblem.disconnected;
+      problem = .disconnected;
     }
     // A reply acknowledges admission. Only a snapshot changes transport.
-    if (!mounted || problem == null) return;
-    if (start != null) {
-      if (_start != start) return;
-    } else if (snapshot != _snapshots || connections != _connections) {
-      return;
-    }
+    final fresh = token != null
+        ? _start?.token == token
+        : snapshot == _snapshots && session == _session;
+    if (!mounted || problem == null || !fresh) return;
     final failure = (action: action, problem: problem);
     setState(() {
-      if (start != null) _start = null;
+      if (token != null) _start = null;
       _failure = failure;
     });
   }
@@ -211,55 +188,35 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final player = _player;
     final track = player?.track;
     final choices = _choices;
-    final playing = player?.playing == true;
     final selected = player?.selected == true;
-    final connections = _connections;
-    final ready = _link == _Link.ready;
-    final canCommand =
-        player != null && _link != _Link.lost && (!selected || (ready && track != null));
-    final toggle = !canCommand
-        ? null
-        : selected
-        ? () => _send(connections, PlaybackAction.toggle, player)
-        : (_start != null ? null : () => _send(connections, PlaybackAction.start, player));
-    final problem = _link == _Link.lost
+    final session = _session;
+    final canCommand = player != null && _canCommand(player);
+    VoidCallback? bind(PlaybackAction action, {Track? target}) =>
+        canCommand ? () => _send(session, action, player, target: target) : null;
+    final toggle = selected ? bind(.toggle) : (_start == null ? bind(.start) : null);
+    final message = switch (_link == .lost
         ? PlaybackProblem.disconnected
-        : _failure?.problem ?? player?.problem;
-    final message = switch (problem) {
+        : _failure?.problem ?? player?.problem) {
       null => player != null && track == null ? strings.empty : null,
-      PlaybackProblem.disconnected => strings.disconnected,
-      PlaybackProblem.storage =>
-        _failure?.action == PlaybackAction.favorite ? strings.favoriteFailed : strings.storage,
-      PlaybackProblem.offline => strings.offline,
-      PlaybackProblem.unavailable => strings.unavailable,
-      PlaybackProblem.failed => strings.failed,
+      .disconnected => strings.disconnected,
+      .storage => _failure?.action == .favorite ? strings.favoriteFailed : strings.storage,
+      .offline => strings.offline,
+      .unavailable => strings.unavailable,
+      .failed => strings.failed,
     };
     return PlayerSheet(
       tracks: choices.isNotEmpty ? choices : [?track],
       current: selected ? track : null,
-      playing: playing,
+      playing: player?.playing == true,
       message: message,
-      play: (item) {
-        if (player == null || toggle == null) return null;
-        if (item.id == track?.id) return toggle;
-        return () => _send(connections, PlaybackAction.start, player, target: item);
-      },
-      favorite: (item) {
-        if (!canCommand) return null;
-        return () => _send(
-          connections,
-          PlaybackAction.favorite,
-          player,
-          target: choices.isEmpty ? null : item,
-        );
-      },
+      play: (item) =>
+          toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
+      favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
       progress: _progress,
       onToggle: toggle,
-      onLike: canCommand && selected
-          ? () => _send(connections, PlaybackAction.favorite, player)
-          : null,
+      onLike: selected ? bind(.favorite) : null,
       onSeek: canCommand && selected && player.seekable
-          ? (ms) => _send(connections, PlaybackAction.seek, player, positionMs: ms)
+          ? (ms) => _send(session, .seek, player, positionMs: ms)
           : null,
     );
   }

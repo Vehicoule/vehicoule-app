@@ -416,6 +416,31 @@ void main() {
     expect(find.text('No content yet'), findsOneWidget);
   });
 
+  testWidgets('a small interrupted drag keeps the committed universe in both directions', (
+    tester,
+  ) async {
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    for (final (from, to) in [(music, books), (books, music)]) {
+      await mount(tester);
+      if (from == books) {
+        await tester.tap(books);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(to);
+      await tester.pump(const Duration(milliseconds: 120));
+      final gesture = await tester.startGesture(tester.getCenter(to));
+      await gesture.moveBy(const Offset(7, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(_selected(tester, to), isTrue);
+      expect(_selected(tester, video), isFalse);
+      expect(find.text(to == music ? 'Listen' : 'No content yet'), findsOneWidget);
+    }
+  });
+
   testWidgets('a resize during universe switching keeps all universes reachable', (tester) async {
     await mount(tester);
     await tester.tap(find.byIcon(Icons.smart_display_rounded));

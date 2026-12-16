@@ -3,6 +3,8 @@ package org.vehicoule.flutter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -246,6 +248,57 @@ class PlaybackTest {
         val suspended = sample.copy(loadId = 0uL, isPlaying = false)
         assertEquals(Position(null, 500L, 1000L, false), suspended.position(null, 1000uL))
         assertNull(suspended.position(2L, 1000uL))
+    }
+
+    @Test
+    fun failedObservationDisconnectsAndClearsChoices() = runBlocking {
+        val events = mutableListOf<PlaybackEvent>()
+        lateinit var stale: (PlaybackEvent) -> Unit
+        observePlayback(events::add) { forward ->
+            stale = forward
+            forward(Connection(true))
+            error("Observer failed")
+        }
+        stale(Connection(true))
+        assertEquals(
+            listOf<PlaybackEvent>(
+                Connection(true),
+                Connection(false),
+                Player(
+                    choices = emptyList(),
+                    playing = false,
+                    selected = false,
+                    problem = PlaybackProblem.STORAGE,
+                    seekable = false,
+                ),
+            ),
+            events,
+        )
+    }
+
+    @Test
+    fun cancelledObservationCannotEmitOverNewListener() = runBlocking {
+        withTimeout(5000) {
+            val events = mutableListOf<PlaybackEvent>()
+            val callbacks = Channel<(PlaybackEvent) -> Unit>()
+            val first = launch {
+                observePlayback(events::add) { forward ->
+                    callbacks.send(forward)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        forward(Connection(false))
+                    }
+                }
+            }
+            val stale = callbacks.receive()
+            first.cancelAndJoin()
+            observePlayback(events::add) { forward ->
+                forward(Connection(true))
+                stale(Connection(false))
+            }
+            assertEquals(listOf<PlaybackEvent>(Connection(true)), events)
+        }
     }
 
     private fun mediaItem(id: String) = FfiMediaItem(

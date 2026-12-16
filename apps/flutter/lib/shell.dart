@@ -18,7 +18,7 @@ class CompactShell extends StatefulWidget {
     required this.play,
     required this.favorite,
     this.miniPlayer,
-    this.playerOpen,
+    this.onPlayerBack,
     this.message,
   });
 
@@ -28,7 +28,7 @@ class CompactShell extends StatefulWidget {
   final VoidCallback? Function(Track) play;
   final VoidCallback? Function(Track) favorite;
   final Widget? miniPlayer;
-  final bool Function()? playerOpen;
+  final bool Function()? onPlayerBack;
   final String? message;
 
   @override
@@ -114,7 +114,7 @@ class _CompactShellState extends State<CompactShell> {
     return PopScope(
       canPop: _tab == 0,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && widget.playerOpen?.call() != true) _navigate(0);
+        if (!popped && widget.onPlayerBack?.call() != true) _navigate(0);
       },
       child: Scaffold(
         body: SafeArea(
@@ -292,35 +292,42 @@ class _Universes extends StatefulWidget {
 }
 
 class _UniversesState extends State<_Universes> {
+  static const _icons = [
+    Icons.music_note_rounded,
+    Icons.smart_display_rounded,
+    Icons.auto_stories_rounded,
+  ];
+  static final _pillStyle = ButtonStyle(
+    shape: WidgetStatePropertyAll(
+      RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(23)),
+    ),
+    padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+    animationDuration: Duration.zero,
+    minimumSize: const WidgetStatePropertyAll(Size.square(48)),
+    splashFactory: NoSplash.splashFactory,
+    overlayColor: const WidgetStateProperty.fromMap({WidgetState.pressed: Colors.transparent}),
+  );
+
   int? _pointer;
   double? _drag;
   bool _sliding = false;
-
-  void _finish(DragEndDetails _) {
-    final drag = _drag;
-    if (drag == null) return;
-    setState(() => _drag = null);
-    widget.onSelected(drag.round());
-  }
 
   @override
   Widget build(BuildContext context) {
     final held = _pointer != null;
     final reduced = MediaQuery.disableAnimationsOf(context);
     final position = _drag ?? widget.selected.toDouble();
-    // Subsequent fingers must not take over a drag or commit a cancelled preview.
     return AbsorbPointer(
       absorbing: held,
       child: Listener(
-        onPointerDown: (event) {
-          if (_pointer == null) setState(() => _pointer = event.pointer);
+        onPointerDown: (e) {
+          if (_pointer == null) setState(() => _pointer = e.pointer);
         },
-        onPointerUp: (event) {
-          if (event.pointer == _pointer) setState(() => _pointer = null);
+        onPointerUp: (e) {
+          if (e.pointer == _pointer) setState(() => _pointer = null);
         },
-        // A pointer cancel after the drag wins the arena also reports dragEnd.
-        onPointerCancel: (event) {
-          if (event.pointer != _pointer) return;
+        onPointerCancel: (e) {
+          if (e.pointer != _pointer) return;
           setState(() {
             _pointer = null;
             _drag = null;
@@ -328,19 +335,13 @@ class _UniversesState extends State<_Universes> {
         },
         child: TweenAnimationBuilder<double>(
           tween: Tween(end: held && !reduced ? 1.0 : 0.0),
-          duration: reduced
-              ? Duration.zero
-              : held
-              ? Durations.short4
-              : Durations.medium3,
+          duration: reduced ? Duration.zero : (held ? Durations.short4 : Durations.medium3),
           curve: held ? Curves.easeOutCubic : Curves.easeOutBack,
-          // Animate the outer labels' shares so Music–Books skips the Video label.
           builder: (_, lift, _) => TweenAnimationBuilder<Offset>(
             tween: Tween(end: Offset(math.max(0, 1 - position), math.max(0, position - 1))),
             duration: _drag != null || reduced ? Duration.zero : Durations.medium2,
             curve: Easing.standard,
             builder: (_, shares, _) => Transform.scale(
-              // Grow around the moving pill so a long press doesn't push it sideways.
               origin: Offset(48 * (shares.dy - shares.dx), 0),
               scale: 1 + .035 * lift,
               transformHitTests: false,
@@ -354,78 +355,61 @@ class _UniversesState extends State<_Universes> {
 
   Widget _buttons(Offset shares, double lift) {
     final colors = Theme.of(context).colorScheme;
-    final names = widget.names;
-    const icons = [
-      Icons.music_note_rounded,
-      Icons.smart_display_rounded,
-      Icons.auto_stories_rounded,
-    ];
-    final extra = widget.extra;
     final progress = 1 - shares.dx + shares.dy;
     final nearest = progress.round();
     final delta = _sliding ? progress - nearest : 0.0;
     Widget button(int i, double share) {
-      // Carry the entire selected button under the finger. Adjacent icons
-      // make room before its edge reaches them.
+      // Carry the selected pill under the finger and fade adjacent icons before contact.
       final carried = _sliding && nearest == i;
       if (_sliding) share = carried ? 1 : 0;
       // Skip mid-grey fills where the icon loses contrast over artwork.
       final fill = share < .5 ? 0.0 : .55 + .45 * const Interval(.5, .82).transform(share);
       final overlap = (i - nearest).abs() == 1 ? (i - nearest) * delta : 0.0;
-      return Transform.translate(
-        offset: Offset(carried ? 48 * delta : 0, 0),
-        child: Transform.scale(
-          scaleX: 1 + .035 * lift * share,
-          scaleY: 1 + .075 * lift * share,
-          child: Semantics(
-            selected: widget.selected == i,
-            child: TextButton(
-              style:
-                  TextButton.styleFrom(
-                    foregroundColor: fill > 0 ? colors.primary : colors.onPrimary,
-                    backgroundColor: colors.onPrimary.withValues(alpha: fill),
-                    shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(23)),
-                    padding: EdgeInsets.zero,
-                    fixedSize: Size(48 + extra * share, 48),
-                    animationDuration: Duration.zero,
-                    minimumSize: const Size.square(48),
-                    splashFactory: NoSplash.splashFactory,
-                  ).copyWith(
-                    overlayColor: WidgetStateProperty.resolveWith(
-                      (states) => states.contains(WidgetState.pressed) ? Colors.transparent : null,
+      final fade = carried
+          ? const Interval(.12, 1, curve: Curves.easeIn).transform(2 * delta.abs())
+          : const Interval(.12, .32).transform(overlap.clamp(0, 1));
+      final label = widget.extra > 0
+          ? ExcludeSemantics(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: widget.extra * share * share),
+                child: Opacity(
+                  opacity: const Interval(.66, 1).transform(share),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: Text(widget.names[i], maxLines: 1),
                     ),
                   ),
-              onPressed: () {
-                if (_drag != null) return;
-                _sliding = false;
-                widget.onSelected(i);
-              },
-              child: Opacity(
-                opacity: carried
-                    ? 1 - const Interval(.12, 1, curve: Curves.easeIn).transform(2 * delta.abs())
-                    : 1 - const Interval(.12, .32).transform(overlap.clamp(0, 1)),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(icons[i], size: 22, semanticLabel: names[i]),
-                    if (extra > 0)
-                      ExcludeSemantics(
-                        child: ConstrainedBox(
-                          constraints: BoxConstraints(maxWidth: extra * share * share),
-                          child: Opacity(
-                            opacity: const Interval(.66, 1).transform(share),
-                            child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              child: Padding(
-                                padding: const EdgeInsets.only(left: 4),
-                                child: Text(names[i], maxLines: 1),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                  ],
                 ),
+              ),
+            )
+          : null;
+      return Transform(
+        alignment: Alignment.center,
+        transform: Matrix4.diagonal3Values(1 + .035 * lift * share, 1 + .075 * lift * share, 1)
+          ..setTranslationRaw(carried ? 48 * delta : 0, 0, 0),
+        child: Semantics(
+          selected: widget.selected == i,
+          child: TextButton(
+            style: _pillStyle.copyWith(
+              foregroundColor: WidgetStatePropertyAll(fill > 0 ? colors.primary : colors.onPrimary),
+              backgroundColor: WidgetStatePropertyAll(colors.onPrimary.withValues(alpha: fill)),
+              fixedSize: WidgetStatePropertyAll(Size(48 + widget.extra * share, 48)),
+            ),
+            onPressed: () {
+              if (_drag != null) return;
+              _sliding = false;
+              widget.onSelected(i);
+            },
+            child: Opacity(
+              opacity: 1 - fade,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Icon(_icons[i], size: 22, semanticLabel: widget.names[i]),
+                  ?label,
+                ],
               ),
             ),
           ),
@@ -433,7 +417,6 @@ class _UniversesState extends State<_Universes> {
       );
     }
 
-    // A standard drag threshold can skip most of the first 24 dp to the midpoint.
     return MediaQuery(
       data: MediaQuery.of(context)
           .copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 5)),
@@ -442,13 +425,18 @@ class _UniversesState extends State<_Universes> {
         dragStartBehavior: DragStartBehavior.down,
         onHorizontalDragStart: (_) => setState(() {
           _sliding = true;
-          _drag = progress;
+          // Start from the destination, even halfway through a Music ↔ Books tap.
+          _drag = widget.selected.toDouble();
         }),
-        onHorizontalDragUpdate: (event) {
-          final drag = _drag;
-          if (drag != null) setState(() => _drag = (drag + event.delta.dx / 48).clamp(0.0, 2.0));
+        onHorizontalDragUpdate: (e) {
+          if (_drag != null) setState(() => _drag = (_drag! + e.delta.dx / 48).clamp(0.0, 2.0));
         },
-        onHorizontalDragEnd: _finish,
+        onHorizontalDragEnd: (_) {
+          final drag = _drag;
+          if (drag == null) return;
+          setState(() => _drag = null);
+          widget.onSelected(drag.round());
+        },
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [

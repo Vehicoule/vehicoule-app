@@ -13,11 +13,32 @@ Future<void> _mount(
   required bool fr,
   String? firstTitle,
   bool spacing = false,
+  bool playing = false,
+  int currentIndex = 5,
+  bool reduceMotion = true,
+  ValueNotifier<String?>? message,
+  ValueNotifier<Widget?>? miniPlayer,
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await loadPlayerFonts(tester);
   final tracks = playerTracks(firstTitle: firstTitle);
+  Widget shell() => CompactShell(
+    tracks: tracks,
+    current: tracks[currentIndex],
+    playing: playing,
+    play: (_) => () {},
+    favorite: (_) => () {},
+    message: message?.value,
+    miniPlayer: miniPlayer?.value,
+  );
+  final changes = <Listenable>[?message, ?miniPlayer];
+  final content = changes.isEmpty
+      ? shell()
+      : ListenableBuilder(
+          listenable: Listenable.merge(changes),
+          builder: (context, child) => shell(),
+        );
   await tester.pumpWidget(
     MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -27,7 +48,7 @@ Future<void> _mount(
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       home: MediaQuery(
         data: MediaQueryData(
-          disableAnimations: true,
+          disableAnimations: reduceMotion,
           lineHeightScaleFactorOverride: spacing ? 1.65 : null,
           letterSpacingOverride: spacing ? 2 : null,
           boldText: spacing,
@@ -36,20 +57,55 @@ Future<void> _mount(
           padding: const EdgeInsets.only(top: 44, bottom: 24),
           devicePixelRatio: 3,
         ),
-        child: DefaultAssetBundle(
-          bundle: ArtworkBundle(),
-          child: CompactShell(
-            tracks: tracks,
-            current: tracks[5],
-            playing: false,
-            play: (_) => () {},
-            favorite: (_) => () {},
-          ),
-        ),
+        child: DefaultAssetBundle(bundle: ArtworkBundle(), child: content),
       ),
     ),
   );
   await tester.pump(const Duration(milliseconds: 450));
+}
+
+ScrollController _scrollOf(WidgetTester tester) =>
+    tester.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
+
+double _viewportHeight(WidgetTester tester) =>
+    tester.getSize(find.byType(SingleChildScrollView)).height;
+
+double _header() => 44 + 6 + 65;
+
+/// Mounts the playing shell with its last row 50 dp above the bottom edge and
+/// returns the scroll controller, viewport height and resulting offset.
+Future<(ScrollController, double, double)> _mountLastRowVisible(
+  WidgetTester tester, {
+  ValueNotifier<String?>? message,
+  ValueNotifier<Widget?>? miniPlayer,
+}) async {
+  await _mount(
+    tester,
+    size: const Size(400, 890),
+    scale: 1.0,
+    fr: true,
+    playing: true,
+    currentIndex: 8,
+    reduceMotion: false,
+    message: message,
+    miniPlayer: miniPlayer,
+  );
+  final scroll = _scrollOf(tester);
+  final viewport = _viewportHeight(tester);
+  final row = find.ancestor(of: find.text('Low Light'), matching: find.byType(ListTile));
+  final offset = tester.getTopLeft(row).dy - (viewport - 50);
+  expect(offset, inInclusiveRange(0, scroll.position.maxScrollExtent));
+  scroll.jumpTo(offset);
+  await tester.pump();
+  expect(tester.binding.transientCallbackCount, greaterThan(0));
+  return (scroll, viewport, offset);
+}
+
+Future<void> _scrollToTop(WidgetTester tester, ScrollController scroll) async {
+  scroll.jumpTo(0);
+  await tester.pump();
+  await tester.pump();
+  expect(tester.binding.transientCallbackCount, 0);
 }
 
 Rect _leftGroup(WidgetTester tester) {
@@ -198,5 +254,123 @@ void main() {
     expect(rendered.width, closeTo(natural.width, .01));
     expect(tester.getRect(find.widgetWithIcon(TextButton, Icons.music_note_rounded)).width, 112);
     expect(_headerGap(tester, false), closeTo(56, .01));
+  });
+
+  for (final (edge, index, title) in [('top', 1, 'Outside In'), ('bottom', 8, 'Low Light')]) {
+    testWidgets('equalizer stops when its row fades out at the $edge edge', (tester) async {
+      await _mount(
+        tester,
+        size: const Size(400, 890),
+        scale: 1.0,
+        fr: true,
+        playing: true,
+        currentIndex: index,
+        reduceMotion: false,
+      );
+      final scroll = _scrollOf(tester);
+      final viewport = _viewportHeight(tester);
+      final row = find.ancestor(of: find.text(title), matching: find.byType(ListTile));
+      expect(row, findsOneWidget);
+      final rowTop = tester.getTopLeft(row).dy;
+      final rowHeight = tester.getSize(row).height;
+      // The row stops painting at 68% of its height; the inset artwork lets it
+      // stay visible a little longer while the row itself is already gone.
+      final cut = rowHeight * .68;
+      final visible = cut - 6;
+      final target = edge == 'top' ? _header() + visible - rowHeight : viewport - visible;
+      final offset = rowTop - target;
+      expect(offset, inInclusiveRange(0, scroll.position.maxScrollExtent));
+      expect(tester.binding.transientCallbackCount, edge == 'top' ? greaterThan(0) : 0);
+      scroll.jumpTo(offset);
+      await tester.pump();
+      await tester.pump();
+      expect(tester.getTopLeft(row).dy, closeTo(target, .01));
+      expect(tester.binding.transientCallbackCount, 0);
+    });
+  }
+
+  testWidgets('equalizer follows viewport height changes without scrolling', (tester) async {
+    final message = ValueNotifier<String?>(null);
+    addTearDown(message.dispose);
+    final (scroll, viewport, offset) = await _mountLastRowVisible(tester, message: message);
+
+    message.value = 'Track unavailable';
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Track unavailable'), findsOneWidget);
+    expect(_viewportHeight(tester), lessThan(viewport - 4));
+    expect(scroll.offset, offset);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    message.value = null;
+    await tester.pump();
+    await tester.pump();
+    expect(_viewportHeight(tester), closeTo(viewport, .01));
+    expect(scroll.offset, offset);
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+    await _scrollToTop(tester, scroll);
+  });
+
+  testWidgets('equalizer follows mini player viewport changes without scrolling', (tester) async {
+    final miniPlayer = ValueNotifier<Widget?>(null);
+    addTearDown(miniPlayer.dispose);
+    final (scroll, viewport, offset) = await _mountLastRowVisible(tester, miniPlayer: miniPlayer);
+
+    miniPlayer.value = const SizedBox(height: 78);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(_viewportHeight(tester), lessThan(viewport - 70));
+    expect(scroll.offset, offset);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    miniPlayer.value = null;
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+    expect(_viewportHeight(tester), closeTo(viewport, .01));
+    expect(scroll.offset, offset);
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+    await _scrollToTop(tester, scroll);
+  });
+
+  testWidgets('equalizer visibility follows a resize without scrolling', (tester) async {
+    final (scroll, _, _) = await _mountLastRowVisible(tester);
+
+    await tester.binding.setSurfaceSize(const Size(400, 850));
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+
+    await tester.binding.setSurfaceSize(const Size(400, 890));
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+    await _scrollToTop(tester, scroll);
+  });
+
+  testWidgets('banner semantics follow its fades at zero opacity', (tester) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      await _mount(tester, size: const Size(400, 890), scale: 1.0, fr: true);
+      final scroll = _scrollOf(tester);
+      expect(find.semantics.byLabel('Sillage'), findsOneWidget);
+      expect(find.semantics.byLabel('Écouter'), findsOneWidget);
+
+      // The title fades out at 76 px; the action is still visible and stays in semantics.
+      scroll.jumpTo(130);
+      await tester.pump();
+      expect(find.semantics.byLabel('Sillage'), findsNothing);
+      expect(find.semantics.byLabel('Écouter'), findsOneWidget);
+
+      // Past the banner's zero-opacity point, nothing from the banner remains.
+      scroll.jumpTo(200);
+      await tester.pump();
+      expect(find.semantics.byLabel('Sillage'), findsNothing);
+      expect(find.semantics.byLabel('Écouter'), findsNothing);
+    } finally {
+      semantics.dispose();
+    }
   });
 }

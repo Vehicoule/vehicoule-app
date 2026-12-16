@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
 
 const _mediaId = 'local/daybreak';
@@ -312,6 +313,44 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('Track unavailable'), findsNothing);
     expect(find.text('Offline'), findsOneWidget);
+  });
+
+  testWidgets('sink failure after ready disables commands and preserves storage error', (t) async {
+    await mount(t);
+    events.add(Connection(ready: true));
+    final other = _track(id: 'lake', title: 'Lake', artist: 'Ocean');
+    events.add(_player()..choices = [other]);
+    await t.pumpAndSettle();
+    var sheet = t.widget<PlayerSheet>(find.byType(PlayerSheet));
+    expect(sheet.onToggle, isNotNull);
+    expect(sheet.onLike, isNotNull);
+    final play = sheet.play(other)!;
+    final favorite = sheet.favorite(other)!;
+
+    events.add(Connection(ready: false));
+    events.add(
+      Player(
+        selected: false,
+        playing: false,
+        problem: PlaybackProblem.storage,
+        choices: const [],
+        seekable: false,
+      ),
+    );
+    // The old Home row is still on screen until the next frame.
+    play();
+    favorite();
+    expect(commands, isEmpty);
+    await t.pump();
+
+    sheet = t.widget<PlayerSheet>(find.byType(PlayerSheet));
+    expect(find.text('Cannot access library'), findsOneWidget);
+    expect(sheet.onToggle, isNull);
+    expect(sheet.onLike, isNull);
+    expect(sheet.onSeek, isNull);
+    expect(sheet.play(_track()), isNull);
+    expect(sheet.favorite(_track()), isNull);
+    expect(t.takeException(), isNull);
   });
 
   testWidgets('late toggle failure is ignored after reconnect and subsequent disconnect', (

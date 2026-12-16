@@ -46,12 +46,7 @@ void main() {
                   ValueListenableBuilder<Position?>(
                     valueListenable: progress,
                     builder: (_, current, _) => PlaybackTimeline(
-                      key: ValueKey((
-                        'track',
-                        current?.loadId,
-                        onSeek != null,
-                        current?.durationMs,
-                      )),
+                      key: ValueKey('track'),
                       sample: current,
                       clock: clock,
                       onSeek: onSeek,
@@ -398,4 +393,56 @@ void main() {
     expect(clock.value, 0.0);
     expect(clock.positionMs, 0.0);
   });
+
+  testWidgets(
+    'same-load duration refinement updates stalled clock and preserves active slider drag',
+    (t) async {
+      final progress = RawPositionNotifier(pos(15000));
+      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      final seeks = <int>[];
+      addTearDown(() {
+        clock.dispose();
+        progress.dispose();
+      });
+
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, onSeek: seeks.add, playing: true),
+      );
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      expect(clock.positionMs, closeTo(15700, 1.0));
+      expect(t.widget<Slider>(slider).value, closeTo(15700 / 60000, 1e-4));
+
+      // Stalled duplicate refines duration on ring clock and slider without restarting ticker.
+      progress.emit(pos(15000, duration: 90000));
+      await t.pump();
+      expect(t.binding.transientCallbackCount, 0);
+      expect(clock.positionMs, closeTo(15700, 1.0));
+      expect(clock.value, closeTo(15700 / 90000, 1e-4));
+      expect(t.widget<Slider>(slider).value, closeTo(15700 / 90000, 1e-4));
+
+      // Active drag survives further duration refinement on the same load and commits once.
+      final g = await t.startGesture(t.getCenter(slider));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 180));
+      await g.moveBy(const Offset(50, 0));
+      await t.pump();
+      final preview = t.widget<Slider>(slider).value;
+
+      progress.emit(pos(15000, duration: 120000));
+      await t.pump();
+      expect(t.widget<Slider>(slider).value, preview);
+      expect(find.text('2:00'), findsOneWidget);
+
+      await g.up();
+      await t.pump();
+      expect(seeks, [(preview * 120000).round()]);
+      expect(clock.hasPendingSeek, isTrue);
+      expect(clock.positionMs, closeTo(seeks.single, 0.5));
+
+      clock.update(active: false);
+      await t.pumpAndSettle();
+    },
+  );
 }

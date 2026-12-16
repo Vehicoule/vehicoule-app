@@ -202,6 +202,132 @@ void main() {
       },
     );
 
+    testWidgets('stalled duplicate refines duration without restarting ticker', (t) async {
+      final progress = RawPositionNotifier(pos(10000, durationMs: 60000));
+      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      addTearDown(() {
+        clock.dispose();
+        progress.dispose();
+      });
+
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
+      );
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      expect(clock.positionMs, closeTo(10700, 1.0));
+      expect(clock.value, closeTo(10700 / 60000, 1e-4));
+
+      // Refining duration on a stalled duplicate updates fraction while staying stopped.
+      progress.emit(pos(10000, durationMs: 90000));
+      await t.pump();
+      expect(t.binding.transientCallbackCount, 0);
+      expect(clock.positionMs, closeTo(10700, 1.0));
+      expect(clock.value, closeTo(10700 / 90000, 1e-4));
+
+      // Shrinking duration below the stalled playhead clamps playhead and fraction to 1.0.
+      progress.emit(pos(10000, durationMs: 10400));
+      await t.pump();
+      expect(t.binding.transientCallbackCount, 0);
+      expect(clock.positionMs, closeTo(10400, 0.01));
+      expect(clock.value, closeTo(1.0, 1e-6));
+    });
+
+    testWidgets('stall then hold then stale resume keeps playhead while genuine seeks still snap', (
+      t,
+    ) async {
+      final progress = RawPositionNotifier(pos(10000));
+      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      addTearDown(() {
+        clock.dispose();
+        progress.dispose();
+      });
+
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
+      );
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      final stalledMs = clock.positionMs;
+      expect(stalledMs, closeTo(10700, 1.0));
+
+      // Hold via active -> false, then resume with the same stale sample: no 700 ms snapback.
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: false, onPressed: () {}),
+      );
+      await t.pumpAndSettle();
+      expect(clock.positionMs, closeTo(stalledMs, 0.01));
+
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
+      );
+      await t.pumpAndSettle();
+      expect(clock.positionMs, closeTo(stalledMs, 0.01));
+      expect(t.binding.transientCallbackCount, 0);
+
+      // Hold via non-advancing stale sample, then resume stale: still no 700 ms snapback.
+      progress.emit(pos(10000, advancing: false));
+      await t.pump();
+      expect(clock.positionMs, closeTo(stalledMs, 0.01));
+
+      progress.emit(pos(10000));
+      await t.pump();
+      expect(clock.positionMs, closeTo(stalledMs, 0.01));
+      expect(t.binding.transientCallbackCount, 0);
+
+      // Fresh advancing sample clears stall and resumes smoothly without reversing.
+      progress.emit(pos(10300));
+      await t.pump();
+      expect(clock.positionMs, closeTo(stalledMs, 0.01));
+      await t.pump(const Duration(milliseconds: 32));
+      expect(clock.positionMs, greaterThan(stalledMs));
+
+      // Stall again, hold, resume stale, then verify genuine backward seek still snaps.
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      final secondStallMs = clock.positionMs;
+      progress.emit(pos(10300, advancing: false));
+      await t.pump();
+      progress.emit(pos(10300));
+      await t.pump();
+      expect(clock.positionMs, closeTo(secondStallMs, 0.01));
+
+      progress.emit(pos(9000));
+      expect(clock.positionMs, closeTo(9000, 0.01));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 32));
+      expect(clock.positionMs, closeTo(9032, 1.0));
+
+      // Stall again, hold, resume stale, then verify genuine forward seek still snaps.
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      final thirdStallMs = clock.positionMs;
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: false, onPressed: () {}),
+      );
+      await t.pumpAndSettle();
+      await t.pumpWidget(
+        harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
+      );
+      await t.pump();
+      expect(clock.positionMs, closeTo(thirdStallMs, 0.01));
+
+      progress.emit(pos(25000));
+      expect(clock.positionMs, closeTo(25000, 0.01));
+
+      // User-initiated seek while stalled still snaps and settles.
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 750));
+      expect(t.binding.transientCallbackCount, 0);
+      clock.seek(25000);
+      expect(clock.positionMs, closeTo(25000, 0.01));
+
+      progress.emit(pos(25000, advancing: false));
+      await t.pumpAndSettle();
+    });
+
     testWidgets(
       'standalone PlayButton (internal ring) paints monotonically across duplicates and stops at 100%',
       (t) async {

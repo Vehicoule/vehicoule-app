@@ -6,7 +6,12 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.vehicoule.PlaybackApplication
 
@@ -14,6 +19,28 @@ class FlutterPlaybackApplication : PlaybackApplication() {
     // One observer for the process. No UI, controller or sampling job is retained here.
     internal val changes by lazy { PlaybackChanges().also { host.attachSnapshotObserver(it) } }
     internal val preview by lazy { installPreview() }
+}
+
+// The observer and its connection callbacks share one lifetime, including on relisten.
+internal suspend fun observePlayback(
+    emit: (PlaybackEvent) -> Unit,
+    observe: suspend CoroutineScope.((PlaybackEvent) -> Unit) -> Unit,
+) {
+    try {
+        coroutineScope { observe { event -> if (isActive) emit(event) } }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        currentCoroutineContext().ensureActive()
+        emit(Connection(ready = false))
+        emit(Player(
+            choices = emptyList(),
+            playing = false,
+            selected = false,
+            seekable = false,
+            problem = PlaybackProblem.STORAGE,
+        ))
+    }
 }
 
 class MainActivity : FlutterActivity(), PlaybackApi {
@@ -31,16 +58,14 @@ class MainActivity : FlutterActivity(), PlaybackApi {
                 subscription?.cancel()
                 subscription = lifecycleScope.launch {
                     repeatOnLifecycle(Lifecycle.State.STARTED) {
-                        val session = PlaybackSession(app, this, sink::success)
-                        active = session
-                        try {
-                            session.observe()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            sink.success(Player(playing = false, selected = false, seekable = false, problem = PlaybackProblem.STORAGE))
-                        } finally {
-                            if (active === session) active = null
+                        observePlayback(sink::success) { forward ->
+                            val session = PlaybackSession(app, this, forward)
+                            active = session
+                            try {
+                                session.observe()
+                            } finally {
+                                if (active === session) active = null
+                            }
                         }
                     }
                 }
