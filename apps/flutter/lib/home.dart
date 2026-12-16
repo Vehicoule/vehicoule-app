@@ -10,13 +10,34 @@ import 'strings.dart';
 /// Horizontal inset that keeps the two header groups apart on narrow screens.
 double compactGutter(double width) => math.min(14.0, math.max(0.0, (width - 264.0) / 2));
 
-// Match the accessibility overrides applied by Text.build to the rendered span.
-TextStyle measuredStyle(BuildContext context, TextStyle style) => style.copyWith(
-  fontWeight: MediaQuery.boldTextOf(context) ? FontWeight.bold : null,
-  height: MediaQuery.maybeLineHeightScaleFactorOverrideOf(context),
-  letterSpacing: MediaQuery.maybeLetterSpacingOverrideOf(context),
-  wordSpacing: MediaQuery.maybeWordSpacingOverrideOf(context),
-);
+// Measure the same styled span that Text builds with accessibility overrides.
+Size measureText(
+  BuildContext context,
+  String value,
+  TextStyle style, {
+  double maxWidth = double.infinity,
+  int maxLines = 1,
+}) {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: value,
+      style: style.copyWith(
+        fontWeight: MediaQuery.boldTextOf(context) ? FontWeight.bold : null,
+        height: MediaQuery.maybeLineHeightScaleFactorOverrideOf(context),
+        letterSpacing: MediaQuery.maybeLetterSpacingOverrideOf(context),
+        wordSpacing: MediaQuery.maybeWordSpacingOverrideOf(context),
+      ),
+    ),
+    textDirection: Directionality.of(context),
+    textScaler: MediaQuery.textScalerOf(context),
+    locale: Localizations.maybeLocaleOf(context),
+    maxLines: maxLines,
+    ellipsis: maxWidth.isFinite ? '…' : null,
+  )..layout(maxWidth: maxWidth);
+  final size = painter.size;
+  painter.dispose();
+  return size;
+}
 
 class MusicHome extends StatelessWidget {
   const MusicHome({
@@ -34,6 +55,14 @@ class MusicHome extends StatelessWidget {
   final double header, bannerHeight;
   static double bannerOpacity(double remaining) => ((remaining - 24) / 96).clamp(0.0, 1.0);
 
+  static TextStyle _bannerLabelStyle(TextTheme text) =>
+      text.labelSmall!.copyWith(color: Colors.white);
+  static TextStyle _bannerTitleStyle(TextTheme text) =>
+      text.displayMedium!.copyWith(color: Colors.white);
+  static TextStyle _bannerArtistStyle(TextTheme text) =>
+      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500);
+  static double _bannerBottom(TextScaler scaler) => 56 + math.max(0.0, scaler.scale(16) - 16);
+
   /// Reserve the measured banner text height, keeping the existing floor for
   /// shorter titles. The bottom inset leaves the floating action overlapping
   /// the text column by the same 6 dp as before.
@@ -46,36 +75,14 @@ class MusicHome extends StatelessWidget {
     final s = Strings.of(context);
     final text = Theme.of(context).textTheme;
     final scaler = MediaQuery.textScalerOf(context);
-    final direction = Directionality.of(context);
-    final locale = Localizations.maybeLocaleOf(context);
-    final gutter = compactGutter(width);
-    final measureWidth = width - 2 * gutter - 14;
-    double measure(String value, TextStyle style, int maxLines) {
-      final painter = TextPainter(
-        text: TextSpan(text: value, style: measuredStyle(context, style)),
-        textDirection: direction,
-        textScaler: scaler,
-        locale: locale,
-        maxLines: maxLines,
-        ellipsis: '…',
-      )..layout(maxWidth: measureWidth);
-      final height = painter.height;
-      painter.dispose();
-      return height;
-    }
+    final measureWidth = width - 2 * compactGutter(width) - 14;
+    double measure(String value, TextStyle style, int lines) =>
+        measureText(context, value, style, maxWidth: measureWidth, maxLines: lines).height;
 
-    final label = measure(
-      s.discovery.toUpperCase(),
-      text.labelSmall!.copyWith(color: Colors.white),
-      1,
-    );
-    final title = measure(lead.title, text.displayMedium!.copyWith(color: Colors.white), 2);
-    final artist = measure(
-      lead.artist,
-      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500),
-      1,
-    );
-    final bottom = 56 + math.max(0.0, scaler.scale(16) - 16);
+    final label = measure(s.discovery.toUpperCase(), _bannerLabelStyle(text), 1);
+    final title = measure(lead.title, _bannerTitleStyle(text), 2);
+    final artist = measure(lead.artist, _bannerArtistStyle(text), 1);
+    final bottom = _bannerBottom(scaler);
     final required = header + bottom + label + 3 + title + artist;
     final baseline = math.max(320.0, header + 64 + 8 * scaler.scale(16));
     return math.max(baseline, required.ceilToDouble());
@@ -198,7 +205,7 @@ class MusicHome extends StatelessWidget {
             top: header,
             left: gutter + 8,
             right: gutter + 6,
-            bottom: 56 + math.max(0, MediaQuery.textScalerOf(context).scale(16) - 16),
+            bottom: _bannerBottom(MediaQuery.textScalerOf(context)),
             child: ListenableBuilder(
               listenable: scroll,
               builder: (_, child) =>
@@ -211,7 +218,7 @@ class MusicHome extends StatelessWidget {
                     s.discovery.toUpperCase(),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: text.labelSmall!.copyWith(color: Colors.white),
+                    style: _bannerLabelStyle(text),
                   ),
                   const SizedBox(height: 3),
                   Flexible(
@@ -219,18 +226,14 @@ class MusicHome extends StatelessWidget {
                       lead.title,
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: text.displayMedium!.copyWith(color: Colors.white),
+                      style: _bannerTitleStyle(text),
                     ),
                   ),
                   Text(
                     lead.artist,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: text.titleMedium!.copyWith(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w500,
-                    ),
+                    style: _bannerArtistStyle(text),
                   ),
                 ],
               ),
@@ -593,11 +596,12 @@ class _FeedBox extends RenderProxyBox {
     _FeedPart.artwork => 15,
     _ => 40,
   };
-  bool get _isVisible => _window.intersect(Offset.zero & size).height > _cutoff;
+  Rect get _visibleRect => _window.intersect(paintBounds);
+  bool get _isVisible => _visibleRect.height > _cutoff;
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final rect = _window.intersect(Offset.zero & size);
+    final rect = _visibleRect;
     return rect.height > _cutoff &&
         rect.contains(position) &&
         super.hitTest(result, position: position);
@@ -606,12 +610,12 @@ class _FeedBox extends RenderProxyBox {
   @override
   void paint(PaintingContext context, Offset offset) {
     final window = _window;
-    final rect = window.intersect(Offset.zero & size);
+    final rect = window.intersect(paintBounds);
     if (rect.height <= _cutoff) return;
     void clip(PaintingContext context, Offset offset) {
       if (part == _FeedPart.label) return super.paint(context, offset);
       final row = part == _FeedPart.row;
-      final bounds = row ? Offset.zero & size : rect;
+      final bounds = row ? paintBounds : rect;
       final RSuperellipse shape;
       if (row) {
         // A row inherits the outside corners as its neighbour fades out.
@@ -639,7 +643,7 @@ class _FeedBox extends RenderProxyBox {
       context.pushClipRSuperellipse(needsCompositing, offset, bounds, shape, super.paint);
     }
 
-    // Only the row fades. Its group and inset cover provide the concentric clips.
+    // Artwork and groups only clip. Rows, labels and cards fade as they exit.
     if (part == _FeedPart.artwork || part == _FeedPart.group) return clip(context, offset);
     final full = part == _FeedPart.card ? math.min(size.height, 68.0) : size.height;
     if (rect.height >= full) return clip(context, offset);

@@ -80,34 +80,27 @@ class _CompactShellState extends State<CompactShell> {
             width: bodyWidth,
             lead: widget.tracks.first,
           )
-        : math.max(320.0, header + 64 + 8 * media.textScaler.scale(16));
+        : 0.0;
     final home = _world == 0 && _tab == 0;
     final dark = theme.brightness == Brightness.dark;
-    final style = measuredStyle(context, theme.textTheme.labelLarge!);
-    final scaler = MediaQuery.textScalerOf(context);
-    final direction = Directionality.of(context);
-    Size measureLabel(String name) {
-      final painter = TextPainter(
-        text: TextSpan(text: name, style: style),
-        textDirection: direction,
-        textScaler: scaler,
-        maxLines: 1,
-      )..layout();
-      final size = painter.size;
-      painter.dispose();
-      return size;
+    final motion = media.disableAnimations ? Duration.zero : Durations.medium2;
+    var labelWidth = 0.0;
+    var labelHeight = 0.0;
+    for (final name in s.universes) {
+      final size = measureText(context, name, theme.textTheme.labelLarge!);
+      labelWidth = math.max(labelWidth, size.width);
+      labelHeight = math.max(labelHeight, size.height);
     }
-
-    final labels = s.universes.map(measureLabel).toList();
-    final labelWidth = labels.map((size) => size.width).reduce(math.max);
-    final labelHeight = labels.map((size) => size.height).reduce(math.max);
     // Keep the 64 dp standard pill, grow it when the scaled label needs
     // more room, and only show it when the two groups stay 16 dp apart.
-    final extra = math.max(64.0, (labelWidth + 4).ceilToDouble());
-    final label = labelHeight <= 48 && bodyWidth - 2 * gutter >= 252 + extra + 16;
+    final pillWidth = math.max(64.0, (labelWidth + 4).ceilToDouble());
+    final extra = labelHeight <= 48 && bodyWidth - 2 * gutter >= 252 + pillWidth + 16
+        ? pillWidth
+        : 0.0;
+    final colors = theme.colorScheme;
     // Measure once per layout, outside the scroll listener.
-    final glassHeader = _header(context, 0, label ? extra : 0);
-    final solidHeader = _header(context, 1, label ? extra : 0);
+    final glassHeader = _header(s, colors, 0, extra);
+    final solidHeader = _header(s, colors, 1, extra);
     final feed = MusicHome(
       scroll: _scroll,
       header: header,
@@ -129,7 +122,7 @@ class _CompactShellState extends State<CompactShell> {
           bottom: false,
           child: TweenAnimationBuilder<double>(
             tween: Tween(end: home ? 1 : 0),
-            duration: media.disableAnimations ? Duration.zero : Durations.medium2,
+            duration: motion,
             curve: Easing.standard,
             child: feed,
             builder: (context, amount, feed) => ListenableBuilder(
@@ -177,7 +170,7 @@ class _CompactShellState extends State<CompactShell> {
                         child: switch (solid) {
                           0 => glassHeader,
                           1 => solidHeader,
-                          _ => _header(context, solid, label ? extra : 0),
+                          _ => _header(s, colors, solid, extra),
                         },
                       ),
                     ],
@@ -198,9 +191,7 @@ class _CompactShellState extends State<CompactShell> {
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),
                 ),
               AnimatedSize(
-                duration: MediaQuery.disableAnimationsOf(context)
-                    ? Duration.zero
-                    : Durations.medium2,
+                duration: motion,
                 curve: Curves.easeOutCubic,
                 alignment: Alignment.topCenter,
                 child: widget.miniPlayer ?? const SizedBox(width: double.infinity),
@@ -208,28 +199,21 @@ class _CompactShellState extends State<CompactShell> {
               FractionallySizedBox(
                 widthFactor: .80,
                 child: NavigationBar(
-                  animationDuration: media.disableAnimations ? Duration.zero : Durations.medium2,
+                  animationDuration: motion,
                   selectedIndex: _tab,
                   onDestinationSelected: _navigate,
                   destinations: [
-                    NavigationDestination(
-                      key: _destinationKeys[0],
-                      icon: const Icon(Icons.home_outlined),
-                      selectedIcon: const Icon(Icons.home_rounded),
-                      label: s.home,
-                    ),
-                    NavigationDestination(
-                      key: _destinationKeys[1],
-                      icon: const Icon(Icons.explore_outlined),
-                      selectedIcon: const Icon(Icons.explore_rounded),
-                      label: s.explore,
-                    ),
-                    NavigationDestination(
-                      key: _destinationKeys[2],
-                      icon: const Icon(Icons.library_books_outlined),
-                      selectedIcon: const Icon(Icons.library_books_rounded),
-                      label: s.library,
-                    ),
+                    for (final (index, (label, icon, selected)) in [
+                      (s.home, Icons.home_outlined, Icons.home_rounded),
+                      (s.explore, Icons.explore_outlined, Icons.explore_rounded),
+                      (s.library, Icons.library_books_outlined, Icons.library_books_rounded),
+                    ].indexed)
+                      NavigationDestination(
+                        key: _destinationKeys[index],
+                        icon: Icon(icon),
+                        selectedIcon: Icon(selected),
+                        label: label,
+                      ),
                   ],
                 ),
               ),
@@ -240,9 +224,7 @@ class _CompactShellState extends State<CompactShell> {
     );
   }
 
-  Widget _header(BuildContext context, double solid, double extra) {
-    final s = Strings.of(context);
-    final colors = Theme.of(context).colorScheme;
+  Widget _header(Strings s, ColorScheme colors, double solid, double extra) {
     Widget group(Widget child) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(26),
       child: BackdropFilter.grouped(
@@ -372,7 +354,6 @@ class _UniversesState extends State<_Universes> {
 
   Widget _buttons(Offset shares, double lift) {
     final colors = Theme.of(context).colorScheme;
-    final label = widget.extra > 0;
     final names = widget.names;
     const icons = [
       Icons.music_note_rounded,
@@ -427,7 +408,7 @@ class _UniversesState extends State<_Universes> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     Icon(icons[i], size: 22, semanticLabel: names[i]),
-                    if (label)
+                    if (extra > 0)
                       ExcludeSemantics(
                         child: ConstrainedBox(
                           constraints: BoxConstraints(maxWidth: extra * share * share),

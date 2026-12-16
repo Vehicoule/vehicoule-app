@@ -62,10 +62,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.initState();
     _subscription = widget.events.listen(
       _receive,
-      onError: (Object error) => setState(() {
-        _commandProblem = PlaybackProblem.disconnected;
-        _favoriteFailed = false;
-      }),
+      onError: (Object error) => setState(() => _commandProblem = PlaybackProblem.disconnected),
     );
   }
 
@@ -93,15 +90,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _ready = event.ready;
         });
       case Player():
-        if (!event.selected ||
-            _player?.loadId != event.loadId ||
-            _player?.track?.id != event.track?.id) {
+        final previous = _player;
+        final trackChanged = previous?.track?.id != event.track?.id;
+        if (!event.selected || previous?.loadId != event.loadId || trackChanged) {
           _progress.value = null;
         }
         setState(() {
           if (event.selected ||
-              (event.problem != null && event.problem != _player?.problem) ||
-              _player?.track?.id != event.track?.id) {
+              trackChanged ||
+              (event.problem != null && event.problem != previous?.problem)) {
             _start = null;
           }
           _snapshots++;

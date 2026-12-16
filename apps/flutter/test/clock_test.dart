@@ -7,19 +7,7 @@ import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
-class _RawPositionNotifier extends ChangeNotifier implements ValueListenable<Position?> {
-  _RawPositionNotifier(this._value);
-
-  Position? _value;
-
-  @override
-  Position? get value => _value;
-
-  void emit(Position? next) {
-    _value = next;
-    notifyListeners();
-  }
-}
+import 'playback_clock_test_support.dart';
 
 void main() {
   const durationMs = 60000;
@@ -84,10 +72,12 @@ void main() {
   double sliderMs(WidgetTester t) => t.widget<Slider>(slider).value * durationMs;
 
   testWidgets('a stationary seek report wins even before the pause event', (t) async {
-    final progress = _RawPositionNotifier(pos(15000));
+    final progress = RawPositionNotifier(pos(15000));
     final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
-    addTearDown(progress.dispose);
-    addTearDown(clock.dispose);
+    addTearDown(() {
+      clock.dispose();
+      progress.dispose();
+    });
     clock.seek(30000);
     await t.pump();
     await t.pump(const Duration(milliseconds: 16));
@@ -101,7 +91,7 @@ void main() {
   testWidgets('paused seek inside coasted interval confirms accurately on ring and slider', (
     t,
   ) async {
-    final progress = _RawPositionNotifier(pos(15000));
+    final progress = RawPositionNotifier(pos(15000));
     final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
     final seeks = <int>[];
     addTearDown(() {
@@ -179,13 +169,8 @@ void main() {
   testWidgets('cancelling a second press during phase correction never drops displayed position', (
     t,
   ) async {
-    final progress = ValueNotifier<Position?>(pos(15000));
-    final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+    final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
     final seeks = <int>[];
-    addTearDown(() {
-      clock.dispose();
-      progress.dispose();
-    });
 
     await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add, playing: true));
     await t.pump();
@@ -236,13 +221,8 @@ void main() {
   testWidgets('cancelling a second press while a seek is still pending preserves pending seek', (
     t,
   ) async {
-    final progress = ValueNotifier<Position?>(pos(15000));
-    final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+    final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
     final seeks = <int>[];
-    addTearDown(() {
-      clock.dispose();
-      progress.dispose();
-    });
 
     await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add, playing: true));
     await t.pump();
@@ -317,13 +297,8 @@ void main() {
   });
 
   testWidgets('unconfirmed seek times out cleanly in both paused and advancing states', (t) async {
-    final progress = ValueNotifier<Position?>(pos(15000, advancing: false));
-    final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: false);
+    final (:progress, :clock) = createPlaybackClock(pos(15000, advancing: false));
     final seeks = <int>[];
-    addTearDown(() {
-      clock.dispose();
-      progress.dispose();
-    });
 
     await t.pumpWidget(
       harness(progress: progress, clock: clock, onSeek: seeks.add, playing: false),
@@ -371,13 +346,11 @@ void main() {
   });
 
   testWidgets('wavy track, reduced motion, and load reset behave consistently', (t) async {
-    final progress = ValueNotifier<Position?>(pos(15000, advancing: true, loadId: 1));
-    final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+    final (:progress, :clock) = createPlaybackClock(
+      pos(15000, advancing: true, loadId: 1),
+      active: true,
+    );
     final seeks = <int>[];
-    addTearDown(() {
-      clock.dispose();
-      progress.dispose();
-    });
 
     // Advancing with motion enabled activates the custom wavy track shape.
     await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add, playing: true));

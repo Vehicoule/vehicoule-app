@@ -35,22 +35,19 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
 
   int get duration => widget.sample?.durationMs ?? 0;
   bool get dragging => _preview != null;
+  bool get _available => duration > 0 && widget.onSeek != null;
 
   @override
   void didUpdateWidget(PlaybackTimeline old) {
     super.didUpdateWidget(old);
-    if ((widget.onSeek == null || duration <= 0) && _preview != null) {
+    if (!_available && _preview != null) {
       _preview = null;
       _pointer = null;
     }
   }
 
-  void _start(double fraction) {
+  void _setPreview(double? fraction) {
     setState(() => _preview = fraction);
-  }
-
-  void _clear() {
-    setState(() => _preview = null);
   }
 
   void _finish(double fraction) {
@@ -59,7 +56,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
     final target = (fraction * duration).round();
     final samePosition =
         target == widget.sample?.positionMs && target == widget.clock.positionMs.round();
-    setState(() => _preview = null);
+    _setPreview(null);
     if (_pointer != null || samePosition) return;
     widget.clock.seek(target);
     widget.onSeek?.call(target);
@@ -73,11 +70,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
     final c = theme.colorScheme;
     final inactive = c.outline;
     final reduced = MediaQuery.disableAnimationsOf(context);
-    final available = duration > 0 && widget.onSeek != null;
     final style = theme.textTheme.bodyMedium!.copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    final wave = !reduced && available && widget.sample!.advancing && !dragging;
+    final wave = !reduced && _available && widget.sample!.advancing && !dragging;
     return Column(
       children: [
         Opacity(
@@ -94,9 +90,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                 onPointerCancel: (event) {
                   if (_pointer != event.pointer) return;
                   _pointer = null;
-                  if (dragging) {
-                    _clear();
-                  }
+                  if (dragging) _setPreview(null);
                 },
                 child: TweenAnimationBuilder<double>(
                   duration: reduced ? Duration.zero : const Duration(milliseconds: 220),
@@ -141,8 +135,8 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                         builder: (_, value, _) => Slider(
                           value: (_preview ?? value).clamp(0.0, 1.0),
                           semanticFormatterCallback: (v) => stamp((duration * v).round()),
-                          onChangeStart: _start,
-                          onChanged: available ? (v) => setState(() => _preview = v) : null,
+                          onChangeStart: _setPreview,
+                          onChanged: _available ? _setPreview : null,
                           onChangeEnd: _finish,
                         ),
                       ),

@@ -1,46 +1,10 @@
-import 'dart:io';
-
 import 'package:flutter/rendering.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 
-class Assets extends CachingAssetBundle {
-  @override
-  Future<ByteData> load(String key) async => key.endsWith('.jpg')
-      ? ByteData.sublistView(
-          File('android/app/src/debug/assets/flutter_assets/$key').readAsBytesSync(),
-        )
-      : rootBundle.load(key);
-}
-
-List<Track> _tracks(String? firstTitle) {
-  const data = [
-    ('sillage', 'Sillage', 'Lina Mora'),
-    ('outside', 'Outside In', 'Milo Jane'),
-    ('mauve', 'Mauve', 'Romy Vale'),
-    ('altitude', 'Altitude', 'Orée & Milo Jane'),
-    ('vallee', 'Vallée', 'Avril'),
-    ('rivages', 'Rivages', 'Lina Mora'),
-    ('mirage', 'Mirage', 'Lune'),
-    ('braise', 'Braise', 'Nora Vale'),
-    ('lowlights', 'Low Light', 'Nils Bay'),
-    ('daybreak', 'Daybreak', 'Vehicoule'),
-  ];
-  return [
-    for (final (i, a) in data.indexed)
-      Track(
-        id: a.$1,
-        artist: a.$3,
-        title: i == 0 && firstTitle != null ? firstTitle : a.$2,
-        liked: a.$1 == 'outside',
-        artworkAsset: '${a.$1}.jpg',
-      ),
-  ];
-}
+import 'player_test_support.dart';
 
 Future<void> _mount(
   WidgetTester tester, {
@@ -52,16 +16,8 @@ Future<void> _mount(
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
-  await tester.runAsync(() async {
-    for (final (name, path) in [
-      ('Google Sans Flex', 'fonts/GoogleSansFlex.ttf'),
-      ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
-    ]) {
-      final loader = FontLoader(name)..addFont(rootBundle.load(path));
-      await loader.load();
-    }
-  });
-  final tracks = _tracks(firstTitle);
+  await loadPlayerFonts(tester);
+  final tracks = playerTracks(firstTitle: firstTitle);
   await tester.pumpWidget(
     MaterialApp(
       debugShowCheckedModeBanner: false,
@@ -81,7 +37,7 @@ Future<void> _mount(
           devicePixelRatio: 3,
         ),
         child: DefaultAssetBundle(
-          bundle: Assets(),
+          bundle: ArtworkBundle(),
           child: CompactShell(
             tracks: tracks,
             current: tracks[5],

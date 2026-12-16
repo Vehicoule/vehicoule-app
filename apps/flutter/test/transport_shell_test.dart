@@ -8,6 +8,8 @@ import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/transport.dart';
 
+import 'player_test_support.dart';
+
 class _Fake {
   _Fake(this.current);
   Track current;
@@ -24,34 +26,11 @@ class _Fake {
 
 void main() {
   const size = Size(400, 890);
-  final tracks = [
-    for (final (id, title) in [
-      ('sillage', 'Sillage'),
-      ('outside', 'Outside In'),
-      ('mauve', 'Mauve'),
-      ('altitude', 'Altitude'),
-      ('vallee', 'Vallée'),
-    ])
-      Track(id: id, title: title, artist: 'Artist', liked: false),
-  ];
-
-  Future<void> settle(WidgetTester t) async {
-    await t.pump();
-    await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
-  }
+  final tracks = sheetTracks(count: 5);
 
   Future<void> mount(WidgetTester t, _Fake fake) async {
     await t.binding.setSurfaceSize(size);
-    await t.runAsync(() async {
-      for (final (name, path) in [
-        ('Google Sans Flex', 'fonts/GoogleSansFlex.ttf'),
-        ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
-      ]) {
-        final f = FontLoader(name)..addFont(rootBundle.load(path));
-        await f.load();
-      }
-    });
+    await loadPlayerFonts(t);
     await t.pumpWidget(
       MaterialApp(
         debugShowCheckedModeBanner: false,
@@ -97,7 +76,7 @@ void main() {
 
   Future<void> open(WidgetTester t) async {
     await t.tapAt(Offset(89, size.height - 114));
-    await settle(t);
+    await settleSheet(t);
     expect(find.byTooltip('Collapse'), findsOneWidget);
     expect(find.byTooltip('Previous'), findsOneWidget);
     expect(find.byTooltip('Next'), findsOneWidget);
@@ -128,7 +107,7 @@ void main() {
     final slot = t.getCenter(lyrics);
     expect(slot.dy, lessThan(180));
     await t.tapAt(slot);
-    await settle(t);
+    await settleSheet(t);
     expect(find.text('When the evening falls'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
@@ -154,7 +133,7 @@ void main() {
         );
         expect(chip.overlaps(t.getRect(find.byType(TransportGroup))), isFalse);
       }
-      await settle(t);
+      await settleSheet(t);
       expect(find.byIcon(Icons.download_rounded), opening ? findsNothing : findsOneWidget);
     }
     expect(fake.plays, 0);
@@ -197,11 +176,11 @@ void main() {
         );
       }
     }
-    await settle(t);
+    await settleSheet(t);
     expect(lyrics, findsNothing);
     expect(t.getCenter(heading).dy, closeTo(t.getCenter(find.byIcon(Icons.shuffle_rounded)).dy, 1));
     await t.tap(heading);
-    await settle(t);
+    await settleSheet(t);
     expect(t.getCenter(heading), start);
     expect(lyrics, findsOneWidget);
     expect(fake.plays, 0);
@@ -230,7 +209,7 @@ void main() {
     expect(ring.value, held);
     expect(t.widget<Slider>(find.byType(Slider)).value, held);
     await t.tap(find.byTooltip('Collapse'));
-    await settle(t);
+    await settleSheet(t);
     expect(ring.value, held);
     await open(t);
     expect(t.widget<Slider>(find.byType(Slider)).value, held);
@@ -264,13 +243,13 @@ void main() {
         expect(t.getTopLeft(title), origin);
       }
       await g.up();
-      await settle(t);
+      await settleSheet(t);
       expect(fake.plays, 0);
       expect(fake.current, tracks[2]);
       expect(t.getTopLeft(title), origin);
     }
     await t.tap(find.byTooltip('Collapse'));
-    await settle(t);
+    await settleSheet(t);
     expect(find.byType(Slider), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
@@ -289,7 +268,7 @@ void main() {
       ('Previous', tracks[2]),
     ]) {
       await t.tap(find.byTooltip(label));
-      await settle(t);
+      await settleSheet(t);
       expect(fake.current, expected);
     }
     expect(fake.plays, 6);
@@ -398,7 +377,7 @@ void main() {
     await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
 
     await t.binding.handlePopRoute();
-    await settle(t);
+    await settleSheet(t);
     expect(FocusManager.instance.primaryFocus, same(anchor));
     await t.pumpWidget(const SizedBox());
   });
@@ -451,7 +430,7 @@ void main() {
         await t.pump(const Duration(milliseconds: 16));
       }
       await g.up(timeStamp: const Duration(milliseconds: 140));
-      await settle(t);
+      await settleSheet(t);
     }
 
     await drag(t.getCenter(find.byType(PlayButton)), -400);
@@ -460,7 +439,7 @@ void main() {
     expect(fake.plays, 0);
 
     await t.binding.handlePopRoute();
-    await settle(t);
+    await settleSheet(t);
     expect(top(), closeTo(closed, .01));
 
     await open(t);
@@ -478,7 +457,7 @@ void main() {
 
     await open(t);
     await t.tap(find.byTooltip('Add to favorites').hitTestable().first);
-    await settle(t);
+    await settleSheet(t);
     expect(fake.likes, 1);
     expect(top(), lessThan(closed - 400));
     await t.pumpWidget(const SizedBox());
@@ -505,7 +484,7 @@ void main() {
     expect(fake.plays, 0);
     expect(fake.current, tracks[2]);
     await g.up();
-    await settle(t);
+    await settleSheet(t);
     expect(fake.toggles, 0);
     expect(fake.plays, 0);
     await t.pumpWidget(const SizedBox());
@@ -526,7 +505,7 @@ void main() {
         await t.pump();
       }
       await g.up();
-      await settle(t);
+      await settleSheet(t);
       expect(t.getTopLeft(find.byTooltip('Collapse')).dy, closeTo(panel, .01));
       expect(fake.current, tracks[2]);
       expect(fake.plays, 0);
@@ -542,18 +521,18 @@ void main() {
       final g = await t.startGesture(t.getCenter(target));
       await t.pump();
       await g.cancel();
-      await settle(t);
+      await settleSheet(t);
     }
     expect(fake.plays, 0);
     expect(fake.toggles, 0);
     expect(fake.current, tracks[2]);
 
     await t.tap(find.byTooltip('Next'));
-    await settle(t);
+    await settleSheet(t);
     expect(fake.current, tracks[3]);
     expect(fake.plays, 1);
     await t.tap(find.byTooltip('Play'));
-    await settle(t);
+    await settleSheet(t);
     expect(fake.toggles, 1);
     expect(fake.playing, isTrue);
     await t.pumpWidget(const SizedBox());

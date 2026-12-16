@@ -6,21 +6,7 @@ import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
-/// A [ValueListenable] that notifies even when assigned an equal [Position],
-/// exercising duplicate-sample dispatch without [ValueNotifier] deduplication.
-class _RawPositionNotifier extends ChangeNotifier implements ValueListenable<Position?> {
-  _RawPositionNotifier(this._value);
-
-  Position? _value;
-
-  @override
-  Position? get value => _value;
-
-  void emit(Position? next) {
-    _value = next;
-    notifyListeners();
-  }
-}
+import 'playback_clock_test_support.dart';
 
 void main() {
   Position pos(int positionMs, {int durationMs = 60000, bool advancing = true, int? loadId = 1}) =>
@@ -93,9 +79,7 @@ void main() {
 
   group('PlayButton interpolation across duplicate and jittery 250 ms samples', () {
     testWidgets('Mounting during playback advances before the next host report', (t) async {
-      final progress = ValueNotifier<Position?>(pos(15000));
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-      addTearDown(clock.dispose);
+      final (:progress, :clock) = createPlaybackClock(pos(15000));
       await t.pumpWidget(harness(progress: progress, clock: clock, onPressed: () {}));
       await t.pump();
       await t.pump(const Duration(milliseconds: 100));
@@ -106,14 +90,9 @@ void main() {
       'coasts smoothly through duplicate and jittery samples without reversing or surging',
       (t) async {
         const durationMs = 60000;
-        final progress = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(10000, durationMs: durationMs, advancing: false),
         );
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-        addTearDown(() {
-          progress.dispose();
-          clock.dispose();
-        });
 
         await t.pumpWidget(
           harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
@@ -166,7 +145,7 @@ void main() {
       'non-deduplicating duplicate advancing reports do not brake or defeat stall timeout',
       (t) async {
         const durationMs = 60000;
-        final progress = _RawPositionNotifier(pos(10000, durationMs: durationMs, advancing: false));
+        final progress = RawPositionNotifier(pos(10000, durationMs: durationMs, advancing: false));
         final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
         addTearDown(() {
           progress.dispose();
@@ -227,13 +206,9 @@ void main() {
       'standalone PlayButton (internal ring) paints monotonically across duplicates and stops at 100%',
       (t) async {
         const durationMs = 20000;
-        final progress = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(19400, durationMs: durationMs, advancing: false),
         );
-        addTearDown(progress.dispose);
-
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-        addTearDown(clock.dispose);
         await t.pumpWidget(
           harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
         );
@@ -263,14 +238,9 @@ void main() {
       'pausing mid-interval holds visual playhead without snapping backwards, and resumes smoothly',
       (t) async {
         const durationMs = 60000;
-        final progress = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(10000, durationMs: durationMs, advancing: false),
         );
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-        addTearDown(() {
-          progress.dispose();
-          clock.dispose();
-        });
 
         await t.pumpWidget(
           harness(
@@ -350,14 +320,9 @@ void main() {
       t,
     ) async {
       const durationMs = 60000;
-      final progress = ValueNotifier<Position?>(
+      final (:progress, :clock) = createPlaybackClock(
         pos(10000, durationMs: durationMs, advancing: false),
       );
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-      addTearDown(() {
-        progress.dispose();
-        clock.dispose();
-      });
 
       await t.pumpWidget(
         harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
@@ -383,14 +348,9 @@ void main() {
       'buffering and disconnect stop the ticker without jumping backwards and recover smoothly',
       (t) async {
         const durationMs = 60000;
-        final progress = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(10000, durationMs: durationMs, advancing: false),
         );
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-        addTearDown(() {
-          progress.dispose();
-          clock.dispose();
-        });
 
         await t.pumpWidget(
           harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
@@ -446,14 +406,9 @@ void main() {
       t,
     ) async {
       const durationMs = 60000;
-      final progress = ValueNotifier<Position?>(
+      final (:progress, :clock) = createPlaybackClock(
         pos(10000, durationMs: durationMs, advancing: false),
       );
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-      addTearDown(() {
-        progress.dispose();
-        clock.dispose();
-      });
 
       await t.pumpWidget(
         harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
@@ -511,14 +466,9 @@ void main() {
     testWidgets(
       'resets accurately on null, invalid duration, loadId change, and loadId-less track switch',
       (t) async {
-        final progress = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(300, durationMs: 45000, loadId: 1, advancing: false),
         );
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progress);
-        addTearDown(() {
-          progress.dispose();
-          clock.dispose();
-        });
 
         await t.pumpWidget(
           harness(progress: progress, clock: clock, playing: true, onPressed: () {}),
@@ -578,22 +528,17 @@ void main() {
       'reduced motion and progress notifier swap snap shared clock safely without build-phase errors',
       (t) async {
         const durationMs = 60000;
-        final progressA = ValueNotifier<Position?>(
+        final (:progress, :clock) = createPlaybackClock(
           pos(10000, durationMs: durationMs, advancing: false),
         );
         final progressB = ValueNotifier<Position?>(
           pos(30000, durationMs: durationMs, loadId: 2, advancing: false),
         );
-        final clock = PlaybackClock(vsync: const TestVSync(), progress: progressA);
-        addTearDown(() {
-          progressA.dispose();
-          progressB.dispose();
-          clock.dispose();
-        });
+        addTearDown(progressB.dispose);
 
         await t.pumpWidget(
           harness(
-            progress: progressA,
+            progress: progress,
             clock: clock,
             playing: true,
             onPressed: () {},
@@ -601,7 +546,7 @@ void main() {
           ),
         );
 
-        progressA.value = pos(10000, durationMs: durationMs);
+        progress.value = pos(10000, durationMs: durationMs);
         await t.pump();
         await t.pump(const Duration(milliseconds: 200));
         expect(clock.value * durationMs, closeTo(10200, 1.0));
@@ -610,7 +555,7 @@ void main() {
         // must not throw during build and snaps clock to exact sample fraction.
         await t.pumpWidget(
           harness(
-            progress: progressA,
+            progress: progress,
             clock: clock,
             playing: true,
             onPressed: () {},
@@ -624,7 +569,7 @@ void main() {
         expect(t.binding.transientCallbackCount, 0);
         expect(clock.value * durationMs, closeTo(10000, 0.01));
         // Advancing reports snap directly with no ticker scheduled.
-        progressA.value = pos(10250, durationMs: durationMs);
+        progress.value = pos(10250, durationMs: durationMs);
         await t.pump();
         expect(t.binding.transientCallbackCount, 0);
         expect(clock.value * durationMs, closeTo(10250, 0.01));
@@ -632,7 +577,7 @@ void main() {
         // Disabling reduced motion resumes smooth interpolation.
         await t.pumpWidget(
           harness(
-            progress: progressA,
+            progress: progress,
             clock: clock,
             playing: true,
             onPressed: () {},

@@ -1,6 +1,3 @@
-import 'package:flutter/gestures.dart';
-import 'package:flutter/physics.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'button_press.dart';
@@ -35,7 +32,8 @@ class TransportGroup extends StatefulWidget {
   State<TransportGroup> createState() => _TransportGroupState();
 }
 
-class _TransportGroupState extends State<TransportGroup> with SingleTickerProviderStateMixin {
+class _TransportGroupState extends State<TransportGroup>
+    with SingleTickerProviderStateMixin, ButtonPressSpring {
   static const double _halo = 4;
   static const double _gap = 4;
   static const double _buttonHeight = TransportGroup.height - 2 * _halo;
@@ -49,83 +47,21 @@ class _TransportGroupState extends State<TransportGroup> with SingleTickerProvid
   static const double _maxInnerRadius = 12;
   static const double _iconSize = 28;
 
-  late final AnimationController _bias = AnimationController.unbounded(vsync: this);
   final ButtonPress _previous = ButtonPress();
   final ButtonPress _next = ButtonPress();
-  bool _reduced = false;
-  double _target = 0;
-  double _touchSlop = kTouchSlop;
 
   @override
-  void initState() {
-    super.initState();
-    _previous.states.addListener(_syncTarget);
-    _next.states.addListener(_syncTarget);
-  }
+  Iterable<ButtonPress> get buttonPresses => [_previous, _next];
 
   @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _touchSlop = MediaQuery.maybeGestureSettingsOf(context)?.touchSlop ?? kTouchSlop;
-    final reduced = MediaQuery.disableAnimationsOf(context);
-    if (reduced == _reduced) return;
-    _reduced = reduced;
-    if (_reduced) {
-      _bias.stop();
-      _target = 0;
-      if (_bias.value != 0) {
-        if (SchedulerBinding.instance.schedulerPhase == SchedulerPhase.persistentCallbacks) {
-          SchedulerBinding.instance.addPostFrameCallback((_) {
-            if (mounted && _reduced) _bias.value = 0;
-          });
-        } else {
-          _bias.value = 0;
-        }
-      }
-    } else {
-      _syncTarget();
-    }
-  }
+  double get pressTarget =>
+      _previous.pressed == _next.pressed ? 0.0 : (_previous.pressed ? 1.0 : -1.0);
 
   @override
   void didUpdateWidget(TransportGroup oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.previous == null) _previous.release();
     if (widget.next == null) _next.release();
-  }
-
-  void _syncTarget() {
-    if (_reduced) {
-      _target = 0;
-      return;
-    }
-    final target = _previous.pressed == _next.pressed ? 0.0 : (_previous.pressed ? 1.0 : -1.0);
-    if (target == _target) return;
-    _target = target;
-    if (_bias.value == target && _bias.velocity == 0) {
-      // A release can precede the first tick of the press spring.
-      _bias.stop();
-      return;
-    }
-    _bias.animateWith(
-      SpringSimulation(
-        target == 0 ? Springs.expressiveFastSpatial : Springs.standardFastSpatial,
-        _bias.value,
-        target,
-        _bias.velocity,
-        snapToEnd: true,
-      ),
-    );
-  }
-
-  @override
-  void dispose() {
-    _previous.states.removeListener(_syncTarget);
-    _next.states.removeListener(_syncTarget);
-    _previous.dispose();
-    _next.dispose();
-    _bias.dispose();
-    super.dispose();
   }
 
   Widget _buildButton({
@@ -138,12 +74,9 @@ class _TransportGroupState extends State<TransportGroup> with SingleTickerProvid
     required Color backgroundColor,
     required Color foregroundColor,
   }) {
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: onPressed == null ? null : press.down,
-      onPointerMove: (event) => press.move(event, _touchSlop),
-      onPointerUp: press.up,
-      onPointerCancel: press.up,
+    return buildPressListener(
+      press: press,
+      enabled: onPressed != null,
       child: IconButton.filled(
         statesController: press.states,
         tooltip: tooltip,
@@ -176,9 +109,9 @@ class _TransportGroupState extends State<TransportGroup> with SingleTickerProvid
       width: TransportGroup.width,
       height: TransportGroup.height,
       child: AnimatedBuilder(
-        animation: _bias,
+        animation: pressAnimation,
         builder: (context, _) {
-          final bias = _reduced ? 0.0 : _bias.value;
+          final bias = pressValue;
           final delta = (bias * _expandPx).clamp(-_maxShift, _maxShift);
           final previousWidth = _restButtonWidth + delta;
           final nextWidth = _restButtonWidth - delta;

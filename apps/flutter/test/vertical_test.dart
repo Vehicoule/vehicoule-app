@@ -5,31 +5,13 @@ import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
+import 'player_test_support.dart';
+
 void main() {
   const size = Size(400, 890);
-  final tracks = [
-    for (final (id, title) in [
-      ('sillage', 'Sillage'),
-      ('outside', 'Outside In'),
-      ('mauve', 'Mauve'),
-      ('altitude', 'Altitude'),
-      ('vallee', 'Vallée'),
-      ('rivages', 'Rivages'),
-      ('mirage', 'Mirage'),
-      ('braise', 'Braise'),
-      ('lowlights', 'Low Light'),
-      ('daybreak', 'Daybreak'),
-    ])
-      Track(id: id, title: title, artist: 'Artist', liked: false),
-  ];
+  final tracks = sheetTracks();
 
   late ValueNotifier<Position?> progress;
-
-  Future<void> rest(WidgetTester t) async {
-    await t.pump();
-    await t.pump(const Duration(seconds: 2));
-    await t.pumpAndSettle();
-  }
 
   Future<void> mount(WidgetTester t) async {
     progress = ValueNotifier(Position(positionMs: 17400, durationMs: 45000, advancing: true));
@@ -61,7 +43,7 @@ void main() {
         ),
       ),
     );
-    await rest(t);
+    await settleSheet(t);
   }
 
   final collapse = find.byTooltip('Collapse');
@@ -76,17 +58,17 @@ void main() {
 
   Future<void> open(WidgetTester t) async {
     await t.tapAt(closedPoint);
-    await rest(t);
+    await settleSheet(t);
   }
 
   Future<void> lyrics(WidgetTester t) async {
     await t.tap(find.text('Lyrics'));
-    await rest(t);
+    await settleSheet(t);
   }
 
   Future<void> queue(WidgetTester t) async {
     await t.tap(find.text('Up next'));
-    await rest(t);
+    await settleSheet(t);
   }
 
   Future<void> openLyrics(WidgetTester t) async {
@@ -111,7 +93,7 @@ void main() {
     await t.pump();
     expect(top(t), closeTo(closed - 180, .01));
     await g.cancel(timeStamp: fast * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(closed, .01));
 
     await open(t);
@@ -126,7 +108,7 @@ void main() {
     await t.pump();
     expect(top(t), closeTo(openTop + 174, .01));
     await g.cancel(timeStamp: fast * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
 
     // Drag down from lyrics, then cancel: detail state and lyrics stay.
@@ -140,13 +122,13 @@ void main() {
     await t.pump();
     expect(top(t), greaterThan(detail + 20));
     await g.cancel(timeStamp: fast * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(detail, .01));
     expect(find.text('When the evening falls'), findsOneWidget);
 
     // Drag down from queue, then cancel: queue detail stays.
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     await queue(t);
     final queueDetail = top(t);
     g = await t.startGesture(detailPoint);
@@ -156,7 +138,7 @@ void main() {
     await t.pump();
     expect(top(t), greaterThan(queueDetail + 20));
     await g.cancel(timeStamp: fast * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(queueDetail, .01));
   });
 
@@ -172,7 +154,7 @@ void main() {
     await t.pump();
     expect(top(t), closeTo(closed - 20, .01));
     await g.up(timeStamp: slow * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(closed, .01));
 
     await open(t);
@@ -186,7 +168,7 @@ void main() {
     await t.pump();
     expect(top(t), closeTo(openTop + 84, .01));
     await g.up(timeStamp: slow * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
 
     // Short upward drag from open into queue: snaps back open.
@@ -197,7 +179,7 @@ void main() {
     await t.pump();
     expect(top(t), lessThan(openTop - 10));
     await g.up(timeStamp: slow * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
 
     // Short downward drag from lyrics: snaps back to lyrics.
@@ -210,13 +192,13 @@ void main() {
     await t.pump();
     expect(top(t), greaterThan(detail + 10));
     await g.up(timeStamp: slow * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(detail, .01));
     expect(find.text('When the evening falls'), findsOneWidget);
 
     // Short downward drag from queue: snaps back to queue.
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     await queue(t);
     final queueDetail = top(t);
     g = await t.startGesture(detailPoint);
@@ -226,7 +208,7 @@ void main() {
     await t.pump();
     expect(top(t), greaterThan(queueDetail + 10));
     await g.up(timeStamp: slow * 3);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(queueDetail, .01));
   });
 
@@ -254,7 +236,7 @@ void main() {
     await t.pump();
     expect(top(t), closeTo(closed - 40, .01));
     await g.cancel(timeStamp: fast * 6);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(closed, .01));
 
     // Reversal across open -> queue follows the controls and settles open
@@ -272,7 +254,7 @@ void main() {
     await t.pump();
     expect(playY(t), closeTo(basePlayY - 64, .01));
     await g.up(timeStamp: slow * 4);
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
   });
 
@@ -282,7 +264,7 @@ void main() {
     await t.tapAt(closedPoint);
     await t.pump();
     await Navigator.of(t.element(find.byType(PlayerSheet))).maybePop();
-    await rest(t);
+    await settleSheet(t);
     expect(find.byType(PlayerSheet), findsOneWidget);
     expect(top(t), closeTo(closed, .01));
   });
@@ -293,17 +275,17 @@ void main() {
     await open(t);
     final openTop = top(t);
     await t.tap(find.text('Lyrics'));
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), lessThan(openTop - 50));
     expect(find.text('When the evening falls'), findsOneWidget);
 
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
     expect(find.text('When the evening falls'), findsNothing);
 
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(closed, .01));
   });
 
@@ -313,18 +295,18 @@ void main() {
     await open(t);
     final openTop = top(t);
     await t.tap(find.text('Up next'));
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), lessThan(openTop - 50));
     final queueList = t.widget<ListView>(find.byType(ListView).last);
     expect(queueList.controller, isNotNull);
 
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
     expect(t.widget<ListView>(find.byType(ListView).last).controller!.offset, 0);
 
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(closed, .01));
   });
 
@@ -336,12 +318,12 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 60));
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closeTo(openTop, .01));
     expect(find.text('When the evening falls'), findsNothing);
 
     await t.tap(find.text('Up next'));
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), lessThan(openTop - 50));
   });
 
@@ -355,7 +337,7 @@ void main() {
         await t.pump(const Duration(milliseconds: 6));
       }
       await g.up(timeStamp: const Duration(milliseconds: 32));
-      await rest(t);
+      await settleSheet(t);
     }
 
     await flick(closedPoint, -1);
@@ -391,7 +373,7 @@ void main() {
         } else {
           await g.up();
         }
-        await rest(t);
+        await settleSheet(t);
         expect(top(t), closeTo(cancel ? detail : panel, .01));
       }
     });
@@ -410,7 +392,7 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 80));
     expect(controller.offset, offset);
-    await rest(t);
+    await settleSheet(t);
     expect(controller.offset, 0);
   });
 
@@ -435,7 +417,7 @@ void main() {
     expect(controller.offset, 0);
     expect(top(t), greaterThan(detail));
     await g.cancel();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), detail);
   });
 
@@ -447,7 +429,7 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 80));
     await t.binding.handlePopRoute();
-    await rest(t);
+    await settleSheet(t);
     expect(top(t), closed);
   });
 }

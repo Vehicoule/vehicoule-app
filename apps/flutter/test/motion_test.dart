@@ -1,21 +1,10 @@
-import 'package:vehicoule/player_sheet.dart';
-
-import 'dart:io';
-
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
 
-class Assets extends CachingAssetBundle {
-  @override
-  Future<ByteData> load(String key) async => key.endsWith('.jpg')
-      ? ByteData.sublistView(
-          File('android/app/src/debug/assets/flutter_assets/$key').readAsBytesSync(),
-        )
-      : rootBundle.load(key);
-}
+import 'player_test_support.dart';
 
 void main() {
   for (final (size, scale, fr, reduced) in [
@@ -26,38 +15,10 @@ void main() {
   ]) {
     testWidgets('Reverse, interrupt, cancel, queue and back $size', (t) async {
       await t.binding.setSurfaceSize(size);
-      await t.runAsync(() async {
-        for (final (name, path) in [
-          ('Google Sans Flex', 'fonts/GoogleSansFlex.ttf'),
-          ('MaterialIcons', 'fonts/MaterialIcons-Regular.otf'),
-        ]) {
-          final f = FontLoader(name)..addFont(rootBundle.load(path));
-          await f.load();
-        }
-      });
-      final tracks = [
-        for (final a in [
-          ('sillage', 'Sillage', 'Lina Mora'),
-          ('outside', 'Outside In', 'Milo Jane'),
-          ('mauve', 'Mauve', 'Romy Vale'),
-          ('altitude', 'Altitude', 'Orée & Milo Jane'),
-          ('vallee', 'Vallée', 'Avril'),
-          ('rivages', 'Rivages', 'Lina Mora'),
-          ('mirage', 'Mirage', 'Lune'),
-          ('braise', 'Braise', 'Nora Vale'),
-          ('lowlights', 'Low Light', 'Nils Bay'),
-          ('daybreak', 'Daybreak', 'Vehicoule'),
-        ])
-          Track(
-            id: a.$1,
-            artist: a.$3,
-            title: a.$2,
-            liked: a.$1 == 'outside',
-            artworkAsset: '${a.$1}.jpg',
-          ),
-      ];
+      await loadPlayerFonts(t);
+      final tracks = playerTracks();
       final k = GlobalKey();
-      final bundle = Assets();
+      final bundle = ArtworkBundle();
       for (final b in [Brightness.light, Brightness.dark]) {
         var track = tracks[5];
         var playing = false;
@@ -113,25 +74,20 @@ void main() {
         double top() => t.getTopLeft(collapse).dy;
         final closed = top();
         final start = Offset(89, size.height - 114);
-        Future<void> rest() async {
-          await t.pump();
-          await t.pump(const Duration(seconds: 2));
-          await t.pumpAndSettle();
-        }
 
         if (size.width > 600) {
           await t.tapAt(start);
-          await rest();
+          await settleSheet(t);
           expect(t.getTopLeft(collapse).dx, greaterThanOrEqualTo(34));
           final heading = find.text('À suivre');
           expect(t.getBottomLeft(heading).dy, lessThan(size.height - 24));
           await t.tap(find.byIcon(Icons.lyrics_outlined));
-          await rest();
+          await settleSheet(t);
           expect(find.text('Quand la nuit descend'), findsOneWidget);
           await t.tap(find.byIcon(Icons.lyrics_outlined));
-          await rest();
+          await settleSheet(t);
           await t.tap(heading);
-          await rest();
+          await settleSheet(t);
           final first = find.descendant(
             of: find.byType(ListView).last,
             matching: find.text('Mirage'),
@@ -159,7 +115,7 @@ void main() {
           }
         }
         await peek.cancel();
-        await rest();
+        await settleSheet(t);
         final hand = await t.startGesture(start);
         await hand.moveBy(const Offset(0, -32));
         await t.pump();
@@ -170,7 +126,7 @@ void main() {
         await t.pump();
         expect(top(), closeTo(closed - 125, .01));
         await hand.cancel();
-        await rest();
+        await settleSheet(t);
         expect(top(), closed);
         await t.tapAt(start);
         await t.pump();
@@ -190,7 +146,7 @@ void main() {
           expect(top(), closeTo(midway + 75, .01));
           await g.cancel();
         }
-        await rest();
+        await settleSheet(t);
         final panel = top();
         expect(panel, greaterThan(50));
         if (scale > 1) {
@@ -205,11 +161,11 @@ void main() {
           expect(t.getCenter(find.byIcon(icon)).dy - 24 - stamps, greaterThanOrEqualTo(7.9));
         }
         await t.tap(find.byTooltip(fr ? 'Lire' : 'Play'));
-        await rest();
+        await settleSheet(t);
         expect(toggles, 1);
 
         await t.tap(find.byIcon(Icons.lyrics_outlined));
-        await rest();
+        await settleSheet(t);
         expect(top(), closeTo(50, .01));
         expect(find.text(fr ? 'Quand la nuit descend' : 'When the evening falls'), findsOneWidget);
         final pull = await t.startGesture(const Offset(90, 75));
@@ -218,20 +174,20 @@ void main() {
         await pull.moveBy(const Offset(0, 52));
         await t.pump();
         await pull.cancel();
-        await rest();
+        await settleSheet(t);
         expect(top(), closeTo(50, .01));
         expect(find.text(fr ? 'Quand la nuit descend' : 'When the evening falls'), findsOneWidget);
         expect(find.byIcon(Icons.download_rounded), findsNothing);
         expect(t.getCenter(find.byIcon(Icons.lyrics_outlined)).dy, lessThan(105));
         await t.tap(find.byIcon(Icons.lyrics_outlined));
-        await rest();
+        await settleSheet(t);
         expect(top(), panel);
         expect(find.byIcon(Icons.download_rounded), findsOneWidget);
         await t.tap(find.byIcon(Icons.lyrics_outlined));
         await t.pump();
         await t.pump(const Duration(milliseconds: 100));
         await t.binding.handlePopRoute();
-        await rest();
+        await settleSheet(t);
         expect(top(), panel);
         if (scale == 1) {
           final lift = await t.startGesture(t.getCenter(find.text('À suivre')));
@@ -240,24 +196,24 @@ void main() {
           await lift.moveBy(const Offset(0, -390));
           await t.pump();
           await lift.up();
-          await rest();
+          await settleSheet(t);
         } else {
           await t.tap(find.text(fr ? 'À suivre' : 'Up next'));
-          await rest();
+          await settleSheet(t);
         }
         expect(top(), closeTo(50, .01));
         await t.tap(find.text('Mirage').last);
-        await rest();
+        await settleSheet(t);
         expect(chosen, tracks[6]);
         await t.drag(find.byType(ListView), const Offset(0, -200));
-        await rest();
+        await settleSheet(t);
         expect(top(), closeTo(50, .01));
         expect(t.widget<ListView>(find.byType(ListView)).controller!.offset, greaterThan(0));
         await t.binding.handlePopRoute();
-        await rest();
+        await settleSheet(t);
         expect(top(), panel);
         await t.binding.handlePopRoute();
-        await rest();
+        await settleSheet(t);
         expect(top(), closed);
         await t.pumpWidget(const SizedBox());
       }

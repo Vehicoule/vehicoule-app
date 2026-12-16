@@ -6,6 +6,8 @@ import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
+import 'playback_clock_test_support.dart';
+
 void main() {
   const durationMs = 45000;
   final slider = find.byType(Slider);
@@ -65,13 +67,8 @@ void main() {
   testWidgets(
     'Stale 4 Hz post-seek sample handoff stays near real-time cadence instead of crawling via unbounded _offset decay',
     (t) async {
-      final progress = ValueNotifier<Position?>(sample(15000));
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      final (:progress, :clock) = createPlaybackClock(sample(15000), active: true);
       final seeks = <int>[];
-      addTearDown(() {
-        clock.dispose();
-        progress.dispose();
-      });
 
       await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add));
       await t.pump();
@@ -126,13 +123,8 @@ void main() {
   testWidgets(
     'Small forward seek (< 550 ms) confirmation does not snap slider backwards when PlayButton does not snap',
     (t) async {
-      final progress = ValueNotifier<Position?>(sample(15000));
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      final (:progress, :clock) = createPlaybackClock(sample(15000), active: true);
       final seeks = <int>[];
-      addTearDown(() {
-        clock.dispose();
-        progress.dispose();
-      });
 
       await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add));
       await t.pump();
@@ -175,13 +167,8 @@ void main() {
     'Seek release from track end (stopped PlayButton ticker) still advances across the 217 ms host poll gap',
     (t) async {
       // Near track end, PlayButton coasts to durationMs and stops _ticker.
-      final progress = ValueNotifier<Position?>(sample(durationMs - 100));
-      final clock = PlaybackClock(vsync: const TestVSync(), progress: progress, active: true);
+      final (:progress, :clock) = createPlaybackClock(sample(durationMs - 100), active: true);
       final seeks = <int>[];
-      addTearDown(() {
-        clock.dispose();
-        progress.dispose();
-      });
 
       await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add));
       await t.pump();
