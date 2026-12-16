@@ -43,7 +43,7 @@ class Player extends PlaybackEvent {
   bool playing;
   bool selected;
   PlaybackProblem? problem;
-  bool? seekable;
+  bool seekable;
 }
 
 class Position extends PlaybackEvent {

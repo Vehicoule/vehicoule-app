@@ -213,7 +213,7 @@ class Player extends PlaybackEvent {
     required this.playing,
     required this.selected,
     this.problem,
-    this.seekable,
+    required this.seekable,
   });
 
   List<Track>? choices;
@@ -228,7 +228,7 @@ class Player extends PlaybackEvent {
 
   PlaybackProblem? problem;
 
-  bool? seekable;
+  bool seekable;
 
   List<Object?> _toList() {
     return <Object?>[choices, track, loadId, playing, selected, problem, seekable];
@@ -247,7 +247,7 @@ class Player extends PlaybackEvent {
       playing: result[3]! as bool,
       selected: result[4]! as bool,
       problem: result[5] as PlaybackProblem?,
-      seekable: result[6] as bool?,
+      seekable: result[6]! as bool,
     );
   }
 

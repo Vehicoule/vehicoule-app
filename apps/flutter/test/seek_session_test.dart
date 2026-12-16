@@ -34,7 +34,7 @@ void main() {
   void select(
     StreamController<PlaybackEvent> events, {
     int? load,
-    bool? seekable,
+    bool seekable = true,
     bool playing = false,
   }) {
     events.add(
@@ -101,7 +101,7 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('Missing seekable field falls back to positive load gating', (t) async {
+  testWidgets('Host can disable seeking independently of load identity', (t) async {
     final (events, calls) = await mount(t);
     events.add(Connection(ready: true));
     select(events, load: 11);
@@ -114,15 +114,11 @@ void main() {
     expect(calls.single.action, PlaybackAction.seek);
     expect(calls.single.loadId, 11);
 
-    select(events, load: null);
-    await t.pumpAndSettle();
-    expect(t.widget<Slider>(slider).onChanged, isNull);
-    select(events, load: 0);
-    await t.pumpAndSettle();
-    expect(t.widget<Slider>(slider).onChanged, isNull);
-    select(events, load: -1);
-    await t.pumpAndSettle();
-    expect(t.widget<Slider>(slider).onChanged, isNull);
+    for (final load in [11, null, 0, -1]) {
+      select(events, load: load, seekable: false);
+      await t.pumpAndSettle();
+      expect(t.widget<Slider>(slider).onChanged, isNull);
+    }
     expect(calls, hasLength(1));
     await t.pumpWidget(const SizedBox());
   });

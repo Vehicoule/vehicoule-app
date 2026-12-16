@@ -15,6 +15,7 @@ Player _player({String id = _mediaId, int? loadId = 1, bool liked = false, bool 
       track: Track(id: id, title: 'Daybreak', artist: 'Vehicoule', liked: liked),
       loadId: loadId,
       selected: loadId != null,
+      seekable: loadId != null,
       playing: playing,
     );
 
@@ -25,7 +26,9 @@ void main() {
 
   setUp(() {
     events = StreamController<PlaybackEvent>.broadcast(sync: true);
-    addTearDown(events.close);
+    addTearDown(() async {
+      if (!events.isClosed) await events.close();
+    });
     commands = [];
     pending = null;
   });
@@ -65,6 +68,7 @@ void main() {
       Player(
         track: Track(id: 'next', title: 'Rivages', artist: 'Lina Mora', liked: false),
         selected: true,
+        seekable: true,
         playing: true,
         loadId: 2,
       ),
@@ -115,7 +119,7 @@ void main() {
     final progress = player(tester).progress;
     expect(progress.value.fraction, .6);
 
-    events.add(Player(selected: false, playing: false));
+    events.add(Player(selected: false, playing: false, seekable: false));
     expect(progress.value.fraction, 0);
     events.add(Position(loadId: 1, positionMs: 800, durationMs: 1000, advancing: false));
     expect(progress.value.fraction, 0);
@@ -156,7 +160,7 @@ void main() {
     await tester.tap(tile);
     events.add(_player(loadId: null)..selected = true);
     await tester.tap(tile);
-    events.add(Player(selected: false, playing: false));
+    events.add(Player(selected: false, playing: false, seekable: false));
     await tester.tap(tile);
     expect(commands, isEmpty);
   });
@@ -320,5 +324,53 @@ void main() {
     await tester.pump();
     expect(find.text('Player disconnected'), findsNothing);
     expect(player(tester).onToggle, isNotNull);
+  });
+
+  testWidgets('stream errors fence callbacks, late replies and premature snapshots', (t) async {
+    await mount(t);
+    events.add(Connection(ready: true));
+    events.add(_player());
+    await t.pumpAndSettle();
+    final stale = player(t);
+    final old = pending = Completer<PlaybackProblem?>();
+    stale.onToggle!();
+    events.addError(StateError('channel lost'));
+    stale.onToggle!();
+    stale.onLike!();
+    stale.onSeek!(3000);
+    events.add(_player());
+    old.complete(PlaybackProblem.storage);
+    await t.pump();
+    expect(commands, hasLength(1));
+    expect(player(t).message, 'Player disconnected');
+    expect(player(t).onToggle, isNull);
+    expect(player(t).onLike, isNull);
+    expect(player(t).onSeek, isNull);
+    events.add(Connection(ready: true));
+    stale.onToggle!();
+    expect(commands, hasLength(1));
+    await t.pump();
+    pending = null;
+    player(t).onToggle!();
+    expect(commands, hasLength(2));
+    expect(player(t).message, isNull);
+  });
+
+  testWidgets('closed event stream blocks even unselected preview commands', (t) async {
+    await mount(t);
+    events.add(_player(loadId: null));
+    await t.pump();
+    final stale = player(t);
+    final item = stale.tracks.single;
+    final start = stale.play(item)!;
+    final favorite = stale.favorite(item)!;
+    await events.close();
+    start();
+    favorite();
+    await t.pump();
+    expect(commands, isEmpty);
+    expect(player(t).message, 'Player disconnected');
+    expect(player(t).play(item), isNull);
+    expect(player(t).favorite(item), isNull);
   });
 }

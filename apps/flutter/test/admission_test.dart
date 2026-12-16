@@ -25,6 +25,7 @@ Player _player({
   track: _track(id: id, liked: liked),
   loadId: loadId,
   selected: loadId != null,
+  seekable: loadId != null,
   playing: playing,
   problem: problem,
 );
@@ -64,7 +65,16 @@ void main() {
     await mount(t);
     final choice = _track(id: 'lake', title: 'Lake', artist: 'Ocean');
     events.add(Connection(ready: true));
-    events.add(Player(selected: true, playing: false, track: null, loadId: 11, choices: [choice]));
+    events.add(
+      Player(
+        selected: true,
+        seekable: false,
+        playing: false,
+        track: null,
+        loadId: 11,
+        choices: [choice],
+      ),
+    );
     await t.pumpAndSettle();
 
     await t.tap(find.text('Lake'));
@@ -74,7 +84,14 @@ void main() {
     expect(t.takeException(), isNull);
 
     events.add(
-      Player(selected: true, playing: false, track: choice, loadId: 11, choices: [choice]),
+      Player(
+        selected: true,
+        seekable: false,
+        playing: false,
+        track: choice,
+        loadId: 11,
+        choices: [choice],
+      ),
     );
     await t.pumpAndSettle();
 

@@ -60,8 +60,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   //   lastSampleMs are zeroed, _phase is anchored, no seek is pending, and the
   //   ticker is stopped.
   // - 0 <= _playheadMs <= _durationMs and _fraction tracks _playheadMs/_durationMs.
-  // - _lastSampleMs never changes while _pendingTargetMs != null.
-  // - _phase == stalled and _pendingTargetMs != null are mutually exclusive,
+  // - _lastSampleMs never changes while _pending != null.
+  // - _phase == stalled and _pending != null are mutually exclusive,
   //   and _ticker is never active when _reduced, !_active, or _phase == stalled.
   double _playheadMs = 0;
   double _fraction = 0;
@@ -70,8 +70,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   int _lastSampleMs = 0;
   _Phase _phase = _Phase.anchored;
 
-  int? _pendingTargetMs;
-  Timer? _pendingTimer;
+  ({int targetMs, Timer timeout})? _pending;
 
   bool _notifyScheduled = false;
   bool _disposed = false;
@@ -80,7 +79,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   double get value => _fraction;
 
   double get positionMs => _playheadMs;
-  bool get hasPendingSeek => _pendingTargetMs != null;
+  bool get hasPendingSeek => _pending != null;
 
   bool get _canAdvance => !_reduced && _active;
 
@@ -113,9 +112,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }
 
   void _clearPending() {
-    _pendingTimer?.cancel();
-    _pendingTimer = null;
-    _pendingTargetMs = null;
+    _pending?.timeout.cancel();
+    _pending = null;
   }
 
   void _clearStall() {
@@ -173,9 +171,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     final target = targetMs.clamp(0, _durationMs);
     final advancing = _canAdvance && (_validSample?.advancing ?? false);
 
-    _pendingTimer?.cancel();
-    _pendingTargetMs = target;
-    _pendingTimer = Timer(_seekTimeout, _resetToSample);
+    _pending?.timeout.cancel();
+    _pending = (targetMs: target, timeout: Timer(_seekTimeout, _resetToSample));
 
     _phase = _Phase.coasted;
     _setPlayhead(target.toDouble());
@@ -197,12 +194,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }) {
     if (_disposed) return;
     final nextProgress = progress ?? _progress;
-    final nextActive = active ?? _active;
-    final nextReduced = reduced ?? _reduced;
-
     final progressChanged = nextProgress != _progress;
     final trackChanged = trackId != _trackId;
-    final reducedChanged = nextReduced != _reduced;
+    final enteringReduced = reduced == true && !_reduced;
     final wasPlayable = _canAdvance;
 
     if (progressChanged) {
@@ -210,8 +204,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
       _progress = nextProgress;
       _progress.addListener(_onSample);
     }
-    _active = nextActive;
-    _reduced = nextReduced;
+    _active = active ?? _active;
+    _reduced = reduced ?? _reduced;
     _trackId = trackId;
 
     if (progressChanged || trackChanged) {
@@ -219,57 +213,42 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
       return;
     }
 
-    if (reducedChanged && _reduced) {
-      if (_pendingTargetMs != null) {
+    if (enteringReduced) {
+      if (_pending case final pending?) {
         _ticker.stop();
-        _setPlayhead(_pendingTargetMs!.toDouble());
+        _setPlayhead(pending.targetMs.toDouble());
       } else {
         _resetToSample();
       }
       return;
     }
 
+    if (wasPlayable == _canAdvance) return;
     if (!_canAdvance) {
-      if (wasPlayable || _ticker.isActive) _hold();
-    } else if (!wasPlayable) {
-      _resume();
+      _hold();
+    } else if (_pending == null) {
+      _onSample();
+    } else if (_validSample?.advancing ?? false) {
+      _startCoast();
     }
-  }
-
-  void _resume() {
-    if (_pendingTargetMs != null) {
-      if (_validSample?.advancing ?? false) {
-        _startCoast();
-      }
-      return;
-    }
-    _onSample();
   }
 
   void _onSample() {
     if (_disposed) return;
     final sample = _validSample;
-    if (sample == null) {
-      _resetToSample();
-      return;
-    }
-
-    if (!_isSameLoad(sample)) {
+    if (sample == null || !_isSameLoad(sample)) {
       _clearPending();
-      if (_canAdvance && sample.advancing) {
-        _anchorTo(sample);
-        _startCoast();
-      } else {
-        _ticker.stop();
-        _anchorTo(sample);
-      }
+      final advancing = _canAdvance && sample != null && sample.advancing;
+      if (!advancing) _ticker.stop();
+      _anchorTo(sample);
+      if (advancing) _startCoast();
       return;
     }
 
     final pos = sample.positionMs.clamp(0, sample.durationMs);
-    final confirming = _pendingTargetMs != null;
+    final target = _pending?.targetMs;
+    final confirming = target != null;
     if (confirming) {
-      final target = _pendingTargetMs!;
       final duplicate = pos == _lastSampleMs && pos != target;
       final distance = math.min((pos - _playheadMs).abs(), (pos - target).abs().toDouble());
       if (duplicate || distance >= _seekConfirmWindowMs) {
@@ -329,7 +308,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     }
     // Media3 and the UI poll independently at 4 Hz. Coast through a duplicate
     // sample plus jitter, easing timing error without reversing or overshooting.
-    final horizonMs = _pendingTargetMs != null ? _seekTimeout.inMilliseconds.toDouble() : _coastMs;
+    final horizonMs = hasPendingSeek ? _seekTimeout.inMilliseconds.toDouble() : _coastMs;
     final rawAgeMs = (elapsed - _start).inMicroseconds / 1000;
     final ageMs = rawAgeMs.clamp(0.0, horizonMs);
     final error = _targetMs - _fromMs;
@@ -340,7 +319,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (ms > _playheadMs) _phase = _Phase.coasted;
     _setPlayhead(ms);
     if (rawAgeMs >= horizonMs || ms >= _durationMs) {
-      if (_pendingTargetMs == null && rawAgeMs >= horizonMs && ms < _durationMs) {
+      if (!hasPendingSeek && rawAgeMs >= horizonMs && ms < _durationMs) {
         _phase = _Phase.stalled;
       }
       _ticker.stop();

@@ -38,7 +38,7 @@ class MainActivity : FlutterActivity(), PlaybackApi {
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (_: Exception) {
-                            sink.success(Player(playing = false, selected = false, problem = PlaybackProblem.STORAGE))
+                            sink.success(Player(playing = false, selected = false, seekable = false, problem = PlaybackProblem.STORAGE))
                         } finally {
                             if (active === session) active = null
                         }

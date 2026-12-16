@@ -332,7 +332,7 @@ data class Player (
   val playing: Boolean,
   val selected: Boolean,
   val problem: PlaybackProblem? = null,
-  val seekable: Boolean? = null
+  val seekable: Boolean
 ) : PlaybackEvent()
  {
   companion object {
@@ -343,7 +343,7 @@ data class Player (
       val playing = pigeonVar_list[3] as Boolean
       val selected = pigeonVar_list[4] as Boolean
       val problem = pigeonVar_list[5] as PlaybackProblem?
-      val seekable = pigeonVar_list[6] as Boolean?
+      val seekable = pigeonVar_list[6] as Boolean
       return Player(choices, track, loadId, playing, selected, problem, seekable)
     }
   }
