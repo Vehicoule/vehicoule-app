@@ -49,7 +49,7 @@ Flutter is the target UI for Android and desktop. The [Android compact shell](..
 - SQLite (WAL and FTS5) stores all three universes in one schema. JSON backup import is limited to 32 MiB. Downloads bind the media item, provider item and destination. Partial-file resume requires the recorded strong ETag. Media deletion records pending file cleanup in the same transaction.
 - The queue exposes effective playback order and stable entry IDs. Shuffle is reversible. Preload the next item after a short debounce, cancel on rapid skips, and reuse resolved streams only within their expiry. Retry a recoverable mid-track failure once from the reached position. Revocation and policy denial stop recovery.
 - Load IDs scope transport events, backend confirmation and playhead samples. SQLite progress writes run off the playback actor. Catalog requests fan out across active providers and return in deterministic order.
-- Artwork requests share in-flight work per activation and use a bounded disk cache. The existing Rust palette extractor is available to the engine. UI controls follow the fixed [Zinc and Graphite tokens](DESIGN.md#color-tokens).
+- Artwork requests share in-flight work per activation and use a bounded disk cache. The existing Rust palette extractor is available to the engine. UI controls follow the fixed [Zinc and Graphite tokens](DESIGN.md#flutter-color-tokens).
 - Home, Library, Player and Queue have separate snapshots. `SnapshotObserver` reports the changed kind and version so the UI can read only the affected scope. The playhead has a separate 4 Hz update path.
 
 ## 6. Milestones
