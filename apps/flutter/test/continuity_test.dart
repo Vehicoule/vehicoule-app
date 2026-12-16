@@ -525,6 +525,31 @@ void main() {
         await t.pumpAndSettle();
       },
     );
+
+    testWidgets(
+      'long frame gap with incoming 250 ms samples resumes near latest sample without overshoot',
+      (t) async {
+        final (:progress, :clock) = createPlaybackClock(pos(10000));
+        await t.pumpWidget(harness(progress: progress, clock: clock, onPressed: () {}));
+        await t.pump();
+        await t.pump(const Duration(milliseconds: 16));
+        expect(clock.positionMs, closeTo(10016, 1.0));
+
+        // Simulate 5 s of 250 ms host reports arriving while frames are muted.
+        for (var ms = 10250; ms <= 15000; ms += 250) {
+          progress.value = pos(ms);
+        }
+
+        // First resumed frame anchors at the latest sample without overshoot and keeps ticking.
+        await t.pump(const Duration(milliseconds: 5000));
+        expect(clock.positionMs, closeTo(15000, 1.0));
+        expect(t.binding.transientCallbackCount, greaterThan(0));
+
+        // Next frame ticks forward at normal 1.0x rate.
+        await t.pump(const Duration(milliseconds: 16));
+        expect(clock.positionMs, closeTo(15016, 1.0));
+      },
+    );
   });
 
   group('PlayButton seek and load reset accuracy', () {

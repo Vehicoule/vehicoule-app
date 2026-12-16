@@ -43,6 +43,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
   late final Ticker _ticker;
   Duration _lastFrame = Duration.zero;
+  bool _freshSample = false;
   Duration _start = Duration.zero;
   double _fromMs = 0;
   double _targetMs = 0;
@@ -110,6 +111,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _fromMs = _playheadMs;
     _targetMs = targetMs ?? _playheadMs;
     if (_playheadMs >= _durationMs) return _ticker.stop();
+    _freshSample = _ticker.isActive && !hasPendingSeek;
     if (!_ticker.isActive) {
       _lastFrame = Duration.zero;
       _ticker.start();
@@ -215,7 +217,15 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }
 
   void _tick(Duration elapsed) {
+    final gap = elapsed - _lastFrame;
     _lastFrame = elapsed;
+    // Samples can arrive while frames are muted. Do not count the gap again
+    // on top of the latest host position.
+    if (_freshSample && gap.inMilliseconds >= _coastMs) {
+      _commit(math.max(_playheadMs, _lastSampleMs.toDouble()));
+      _coast();
+    }
+    _freshSample = false;
     if (_durationMs <= 0) return _ticker.stop();
     final horizonMs = hasPendingSeek ? _seekTimeout.inMilliseconds.toDouble() : _coastMs;
     final rawAgeMs = (elapsed - _start).inMicroseconds / 1000;

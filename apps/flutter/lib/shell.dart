@@ -98,9 +98,8 @@ class _CompactShellState extends State<CompactShell> {
         ? pillWidth
         : 0.0;
     final colors = theme.colorScheme;
-    // Measure once per layout, outside the scroll listener.
-    final glassHeader = _header(s, colors, 0, extra);
-    final solidHeader = _header(s, colors, 1, extra);
+    // Build the header once per layout; only its tint follows the scroll.
+    final headerBar = _header(s, colors, extra);
     final feed = MusicHome(
       scroll: _scroll,
       header: header,
@@ -167,11 +166,7 @@ class _CompactShellState extends State<CompactShell> {
                         top: top,
                         left: gutter,
                         right: gutter,
-                        child: switch (solid) {
-                          0 => glassHeader,
-                          1 => solidHeader,
-                          _ => _header(s, colors, solid, extra),
-                        },
+                        child: _HeaderTint(solid, child: headerBar),
                       ),
                     ],
                   ),
@@ -224,17 +219,22 @@ class _CompactShellState extends State<CompactShell> {
     );
   }
 
-  Widget _header(Strings s, ColorScheme colors, double solid, double extra) {
+  Widget _header(Strings s, ColorScheme colors, double extra) {
     Widget group(Widget child) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(26),
-      child: BackdropFilter.grouped(
-        enabled: solid < 1,
-        filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
-        child: Material(
-          animationDuration: Duration.zero,
-          color: colors.primary.withValues(alpha: .70 + .30 * solid),
-          child: Padding(padding: const EdgeInsets.all(3), child: child),
-        ),
+      child: Builder(
+        builder: (context) {
+          final solid = context.dependOnInheritedWidgetOfExactType<_HeaderTint>()!.solid;
+          return BackdropFilter.grouped(
+            enabled: solid < 1,
+            filter: ImageFilter.blur(sigmaX: 5, sigmaY: 5),
+            child: Material(
+              animationDuration: Duration.zero,
+              color: colors.primary.withValues(alpha: .70 + .30 * solid),
+              child: Padding(padding: const EdgeInsets.all(3), child: child),
+            ),
+          );
+        },
       ),
     );
     return BackdropGroup(
@@ -271,6 +271,15 @@ class _CompactShellState extends State<CompactShell> {
       ),
     );
   }
+}
+
+class _HeaderTint extends InheritedWidget {
+  const _HeaderTint(this.solid, {required super.child});
+
+  final double solid;
+
+  @override
+  bool updateShouldNotify(_HeaderTint oldWidget) => solid != oldWidget.solid;
 }
 
 class _Universes extends StatefulWidget {

@@ -393,4 +393,28 @@ void main() {
 
     expect(find.text('Track unavailable'), findsNothing);
   });
+
+  testWidgets('equal snapshots fence replies and only rebuild to clear an error', (t) async {
+    await mount(t);
+    events.add(_player());
+    events.add(Connection(ready: true));
+    await t.pumpAndSettle();
+    final sheet = t.widget<PlayerSheet>(find.byType(PlayerSheet));
+
+    final result = pending = Completer<PlaybackProblem?>();
+    await t.tap(find.byType(ListTile));
+    await t.pump();
+    events.add(_player());
+    result.complete(PlaybackProblem.unavailable);
+    await t.pumpAndSettle();
+    expect(t.widget<PlayerSheet>(find.byType(PlayerSheet)), same(sheet));
+    expect(find.text('Track unavailable'), findsNothing);
+
+    await t.tap(find.byType(ListTile));
+    await t.pump();
+    expect(find.text('Track unavailable'), findsOneWidget);
+    events.add(_player());
+    await t.pump();
+    expect(find.text('Track unavailable'), findsNothing);
+  });
 }

@@ -544,6 +544,33 @@ void main() {
     expect(fullShape.brRadiusY, closeTo(outerRadius, .01));
   });
 
+  testWidgets('scrolling within the header fade updates tint without rebuilding actions', (
+    tester,
+  ) async {
+    await mount(tester);
+    final scroll = tester
+        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+        .controller!;
+    final search = find.widgetWithIcon(IconButton, Icons.search_rounded);
+    final button = tester.widget<IconButton>(search);
+    List<double> alphas() => [
+      for (final filter in tester.widgetList<BackdropFilter>(find.byType(BackdropFilter)))
+        (filter.child! as Material).color!.a,
+    ];
+
+    expect(alphas(), [closeTo(.70, .001), closeTo(.70, .001)]);
+    var previous = .70;
+    for (final offset in [186.0, 210.0]) {
+      scroll.jumpTo(offset);
+      await tester.pump();
+      final current = alphas();
+      expect(current, hasLength(2));
+      expect(current, everyElement(allOf(greaterThan(previous), lessThan(1))));
+      expect(tester.widget<IconButton>(search), same(button));
+      previous = current.first;
+    }
+  });
+
   for (final dark in [false, true]) {
     testWidgets('floating groups turn solid together beyond the banner, dark=$dark', (
       tester,

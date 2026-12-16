@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -80,6 +81,18 @@ void main() {
     await t.pump();
     return g;
   }
+
+  testWidgets('Playback repaints the slider independently of its surroundings', (t) async {
+    await mount(t, moving: true);
+    final boundary = t.element(slider).findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+    boundary.debugResetMetrics();
+    final initial = value(t);
+    await t.pump(const Duration(milliseconds: 16));
+    clock.update(active: false);
+    expect(value(t), greaterThan(initial));
+    expect(boundary.debugAsymmetricPaintCount, greaterThan(0));
+    expect(boundary.debugSymmetricPaintCount, 0);
+  });
 
   testWidgets('Drag previews locally, grows without reflow and commits once', (t) async {
     await mount(t);

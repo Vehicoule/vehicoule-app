@@ -80,7 +80,7 @@ void main() {
     expect(find.byTooltip('Collapse'), findsOneWidget);
     expect(find.byTooltip('Previous'), findsOneWidget);
     expect(find.byTooltip('Next'), findsOneWidget);
-    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 513, 149, 62));
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 477, 149, 62));
   }
 
   testWidgets('expanded player exposes one visible live status', (t) async {
@@ -152,8 +152,14 @@ void main() {
     final peek = find.byType(ListView).last;
     final row = find.descendant(of: peek, matching: find.byType(InkWell)).first;
     expect(t.getBottomLeft(row).dy, lessThanOrEqualTo(size.height - 24));
-    expect(t.widget<ListView>(peek).childrenDelegate.estimatedChildCount, 1);
-    expect(t.getBottomLeft(peek).dy, size.height - 24 - 12);
+    final second = find.descendant(of: peek, matching: find.text(tracks[4].title));
+    final edge = t.getBottomLeft(peek).dy;
+    expect(edge, size.height - 24);
+    expect(t.getBottomLeft(second).dy, lessThan(edge));
+    expect(
+      t.getBottomLeft(find.ancestor(of: second, matching: find.byType(InkWell)).first).dy,
+      greaterThan(edge),
+    );
     final headingNode = t.getSemantics(heading);
     expect(headingNode.rect.height, 48);
     expect(headingNode.getSemanticsData().flagsCollection.isButton, isTrue);
@@ -184,6 +190,29 @@ void main() {
     expect(t.getCenter(heading), start);
     expect(lyrics, findsOneWidget);
     expect(fake.plays, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Tapping or dragging the partial row reveals the queue without playing', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final list = find.byType(ListView).last;
+    final second = find.descendant(of: list, matching: find.text(tracks[4].title));
+    for (final tap in [true, false]) {
+      if (tap) {
+        await t.tap(second);
+      } else {
+        await t.drag(second, const Offset(0, -240));
+      }
+      await settleSheet(t);
+      expect(t.widget<ListView>(list).childrenDelegate.estimatedChildCount, tracks.length - 1);
+      expect(t.getBottomLeft(list).dy, size.height);
+      expect(fake.plays, 0);
+      await t.tap(find.text('Up next'));
+      await settleSheet(t);
+    }
     await t.pumpWidget(const SizedBox());
   });
 
@@ -535,6 +564,35 @@ void main() {
     await settleSheet(t);
     expect(fake.toggles, 1);
     expect(fake.playing, isTrue);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Sheet opening reuses TransportGroup across animation frames', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    final transport = find.byType(TransportGroup);
+    final closedY = t.getTopLeft(transport).dy;
+    await t.tapAt(Offset(89, size.height - 114));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 50));
+    final first = t.widget<TransportGroup>(transport);
+    final firstY = t.getTopLeft(transport).dy;
+    await t.pump(const Duration(milliseconds: 50));
+    final secondY = t.getTopLeft(transport).dy;
+    expect(firstY, lessThan(closedY));
+    expect(secondY, lessThan(firstY));
+    expect(t.widget<TransportGroup>(transport), same(first));
+    await settleSheet(t);
+    expect(t.getTopLeft(transport).dy, lessThan(secondY));
+    expect(t.widget<TransportGroup>(transport), same(first));
+    await t.tap(find.byTooltip('Next'));
+    await settleSheet(t);
+    expect(fake.current, tracks[3]);
+    expect(fake.plays, 1);
+    await t.tap(find.byTooltip('Collapse'));
+    await settleSheet(t);
+    expect(find.byType(Slider), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 }

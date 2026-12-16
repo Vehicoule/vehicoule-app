@@ -100,6 +100,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
         _setLink(ready ? .ready : .idle);
       case Player():
         final prev = _player;
+        // Even a duplicate snapshot supersedes pending command replies.
+        _snapshots++;
+        if (_failure == null && _start == null && prev == event) return;
         final trackChanged = prev?.track?.id != event.track?.id;
         if (!event.selected || prev?.loadId != event.loadId || trackChanged) _progress.value = null;
         setState(() {
@@ -108,7 +111,6 @@ class _PlaybackShellState extends State<PlaybackShell> {
               (event.problem != null && event.problem != prev?.problem)) {
             _start = null;
           }
-          _snapshots++;
           _player = event;
           _choices = event.choices ?? _choices;
           _failure = null;

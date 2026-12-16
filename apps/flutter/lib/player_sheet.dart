@@ -92,6 +92,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   int get _currentIndex => widget.tracks.indexWhere((track) => track.id == widget.current?.id);
 
+  bool get _lyricsDocked => lyrics && motion.value - 1 >= .36;
   bool get _playerOpen => widget.current != null && (motion.value > 0 || target > 0 || dragging);
 
   void _clearPointers() {
@@ -548,16 +549,17 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       short ? 117.0 : 128.0,
       sliderOffset + 48 + stampHeight.ceil() + 8,
     );
-    // Reserve a complete next row above the system inset, or only its
-    // heading when height or text scaling makes the preview impractical.
+    // Let the next title peek through the bottom fade when there is room.
     final headingOffset = split ? 50.0 : (short ? 58.0 : 56.0);
     const rowOffset = 54.0;
-    const previewHeight = 72.0;
+    final peek = kDebugMode && !short && remaining > 1;
+    final previewHeight = peek ? 72.0 + 8 + 40 : 72.0;
+    final previewBottom = peek ? end : end - 12;
     final rest = !kDebugMode
         ? (split ? (safe + end - actionOffset) / 2 : end - actionOffset - 10)
         : split
         ? math.max(safe + 40, (safe + end - actionOffset - headingOffset - 10) / 2)
-        : end - actionOffset - headingOffset - (short ? 48 : rowOffset + previewHeight) - 12;
+        : previewBottom - actionOffset - headingOffset - (short ? 48 : rowOffset + previewHeight);
     final factor = math.min(large, 1.22);
     _distance = math.max(1.0, restingTop - inset);
     _range = math.max(180.0, rest - safe - 202);
@@ -607,6 +609,103 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         icon: Icon(icon),
       );
     }
+
+    final coverChild = trackChange(SizedBox.expand(child: cover));
+    final headerCollapse = action(
+      strings.collapse,
+      Icons.keyboard_arrow_down_rounded,
+      _handleBack,
+      header: true,
+    );
+    final headerTrackToggles = kDebugMode
+        ? DecoratedBox(
+            decoration: BoxDecoration(color: headerBg, borderRadius: BorderRadius.circular(26)),
+            child: Row(
+              children: [
+                trackToggle(
+                  strings.addToPlaylist,
+                  listed,
+                  Icons.playlist_add_check_rounded,
+                  Icons.playlist_add_rounded,
+                ),
+                trackToggle(
+                  strings.download,
+                  saved,
+                  Icons.download_done_rounded,
+                  Icons.download_rounded,
+                ),
+              ],
+            ),
+          )
+        : null;
+    final transportChild = _wrapSheetGesture(
+      owner: .transport,
+      child: TransportGroup(
+        previous: remaining == 0 ? null : widget.play(relativeTrack(-1)),
+        next: remaining == 0 ? null : widget.play(relativeTrack(1)),
+        previousLabel: strings.previous,
+        nextLabel: strings.next,
+      ),
+    );
+    Widget queueRow(int i) => _buildQueueRow(relativeTrack(i + 1), i, remaining, theme, strings);
+    final firstQueueRow = kDebugMode && remaining > 0 ? queueRow(0) : null;
+    final nextPreview = peek
+        ? ExcludeSemantics(
+            child: ExcludeFocus(
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => _openDetail(false),
+                child: IgnorePointer(child: queueRow(1)),
+              ),
+            ),
+          )
+        : null;
+    final modeActionsChild = kDebugMode
+        ? Row(
+            children: [
+              const Spacer(),
+              action(
+                strings.shuffle,
+                Icons.shuffle_rounded,
+                () => setState(() => shuffle = !shuffle),
+                active: shuffle,
+              ),
+              const SizedBox(width: 6),
+              action(
+                strings.repeatMode,
+                Icons.repeat_rounded,
+                () => setState(() => repeat = !repeat),
+                active: repeat,
+                corner: 15,
+              ),
+            ],
+          )
+        : null;
+    final lyricsChipChild = kDebugMode
+        ? FilledButton(
+            onPressed: () => _lyricsDocked ? _settle(1) : _openDetail(true),
+            style: _pressShapeStyle(
+              FilledButton.styleFrom(
+                minimumSize: Size.zero,
+                fixedSize: Size(short ? 48 : 120, 48),
+                backgroundColor: colors.primary,
+                foregroundColor: colors.onPrimary,
+                padding: EdgeInsets.zero,
+              ),
+              reduced: reduced,
+              duration: const Duration(milliseconds: 140),
+              restingRadius: 24,
+              pressedRadius: 12,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.lyrics_outlined, semanticLabel: short ? strings.lyrics : null),
+                if (!short) ...[const SizedBox(width: 8), Text(strings.lyrics)],
+              ],
+            ),
+          )
+        : null;
 
     return AnimatedBuilder(
       animation: animation,
@@ -669,7 +768,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         final actionTop = controlY + actionOffset;
         // Exchange the two action slots through a fade. Keep the controls
         // and metadata clear, even during a slow reversal.
-        final docked = words >= .36;
+        final docked = _lyricsDocked;
         final emphasis = Curves.easeOut.transform(
           (docked ? (words - .36) / .64 : 1 - words / .36).clamp(0, 1),
         );
@@ -771,7 +870,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  trackChange(SizedBox.expand(child: cover)),
+                  coverChild,
                   DecoratedBox(
                     decoration: BoxDecoration(
                       gradient: LinearGradient(
@@ -859,39 +958,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               interactive: enabled,
               child: Row(
                 children: [
-                  action(
-                    strings.collapse,
-                    Icons.keyboard_arrow_down_rounded,
-                    _handleBack,
-                    header: true,
-                  ),
+                  headerCollapse,
                   const Spacer(),
                   if (kDebugMode && !docked)
                     _sheetGate(
                       opacity: emphasis,
                       interactive: words <= 0,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: headerBg,
-                          borderRadius: BorderRadius.circular(26),
-                        ),
-                        child: Row(
-                          children: [
-                            trackToggle(
-                              strings.addToPlaylist,
-                              listed,
-                              Icons.playlist_add_check_rounded,
-                              Icons.playlist_add_rounded,
-                            ),
-                            trackToggle(
-                              strings.download,
-                              saved,
-                              Icons.download_done_rounded,
-                              Icons.download_rounded,
-                            ),
-                          ],
-                        ),
-                      ),
+                      child: headerTrackToggles!,
                     ),
                 ],
               ),
@@ -933,19 +1006,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             top: controlY - TransportGroup.height / 2,
             width: TransportGroup.width,
             height: TransportGroup.height,
-            child: _sheetGate(
-              opacity: controls,
-              interactive: enabled,
-              child: _wrapSheetGesture(
-                owner: .transport,
-                child: TransportGroup(
-                  previous: remaining == 0 ? null : widget.play(relativeTrack(-1)),
-                  next: remaining == 0 ? null : widget.play(relativeTrack(1)),
-                  previousLabel: strings.previous,
-                  nextLabel: strings.next,
-                ),
-              ),
-            ),
+            child: _sheetGate(opacity: controls, interactive: enabled, child: transportChild),
           ),
           Positioned(
             key: const ValueKey('playback-control'),
@@ -1013,7 +1074,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                       ),
                       Positioned(
                         top: queueTop - headingTop,
-                        height: math.max(0, mix(end - 12, h, q) - queueTop),
+                        height: math.max(0, mix(previewBottom, h, q) - queueTop),
                         left: 0,
                         right: 0,
                         child: _wrapDetailBody(
@@ -1025,12 +1086,40 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                                 ? const NeverScrollableScrollPhysics()
                                 : _detailScrollPhysics,
                             padding: EdgeInsets.only(bottom: bottomPadding + 24),
-                            itemCount: q > 0 ? remaining : math.min(remaining, short ? 0 : 1),
-                            itemBuilder: (_, i) =>
-                                _buildQueueRow(relativeTrack(i + 1), i, remaining, theme, strings),
+                            itemCount: q > 0 ? remaining : math.min(remaining, short ? 0 : 2),
+                            itemBuilder: (_, i) {
+                              if (i == 0 && firstQueueRow != null) return firstQueueRow;
+                              if (q == 0 && nextPreview != null) return nextPreview;
+                              return queueRow(i);
+                            },
                           ),
                         ),
                       ),
+                      if (peek || q > 0)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: peek ? bottomPadding * (1 - q) : 0,
+                          height: peek ? mix(22, bottomPadding + 12, q) : bottomPadding + 12,
+                          child: IgnorePointer(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    canvas.withValues(alpha: 0),
+                                    peek
+                                        ? canvas
+                                        : canvas.withValues(
+                                            alpha: Curves.easeOut.transform((q * 5).clamp(0, 1)),
+                                          ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
@@ -1044,49 +1133,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               child: _sheetGate(
                 opacity: controls * (1 - math.max(words, queueLift) / .45).clamp(0, 1),
                 interactive: enabled && words <= 0 && queueLift <= 0,
-                child: Row(
-                  children: [
-                    const Spacer(),
-                    action(
-                      strings.shuffle,
-                      Icons.shuffle_rounded,
-                      () => setState(() => shuffle = !shuffle),
-                      active: shuffle,
-                    ),
-                    const SizedBox(width: 6),
-                    action(
-                      strings.repeatMode,
-                      Icons.repeat_rounded,
-                      () => setState(() => repeat = !repeat),
-                      active: repeat,
-                      corner: 15,
-                    ),
-                  ],
-                ),
+                child: modeActionsChild!,
               ),
             ),
-          if (kDebugMode && q > 0 && !lyrics)
-            Positioned(
-              left: split ? divide : 0,
-              right: 0,
-              bottom: 0,
-              height: bottomPadding + 12,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.bottomCenter,
-                      colors: [
-                        canvas.withValues(alpha: 0),
-                        canvas.withValues(alpha: Curves.easeOut.transform((q * 5).clamp(0, 1))),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-
           // 7. System bars, debug lyrics chip, and live status message.
           if (p > .9)
             IgnorePointer(
@@ -1111,29 +1160,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 child: Transform.scale(
                   alignment: docked ? Alignment.centerRight : Alignment.centerLeft,
                   scale: .80 + .20 * emphasis,
-                  child: FilledButton(
-                    onPressed: () => docked ? _settle(1) : _openDetail(true),
-                    style: _pressShapeStyle(
-                      FilledButton.styleFrom(
-                        minimumSize: Size.zero,
-                        fixedSize: Size(short ? 48 : 120, 48),
-                        backgroundColor: colors.primary,
-                        foregroundColor: colors.onPrimary,
-                        padding: EdgeInsets.zero,
-                      ),
-                      reduced: reduced,
-                      duration: const Duration(milliseconds: 140),
-                      restingRadius: 24,
-                      pressedRadius: 12,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.lyrics_outlined, semanticLabel: short ? strings.lyrics : null),
-                        if (!short) ...[const SizedBox(width: 8), Text(strings.lyrics)],
-                      ],
-                    ),
-                  ),
+                  child: lyricsChipChild!,
                 ),
               ),
             ),

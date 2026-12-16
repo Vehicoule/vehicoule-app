@@ -142,14 +142,16 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                     height: 48,
                     child: Semantics(
                       label: Strings.of(context).progress,
-                      child: ValueListenableBuilder<double>(
-                        valueListenable: widget.clock,
-                        builder: (_, value, _) => Slider(
-                          value: (_preview ?? value).clamp(0.0, 1.0),
-                          semanticFormatterCallback: (v) => stamp((duration * v).round()),
-                          onChangeStart: _available ? _setPreview : null,
-                          onChanged: _available ? _setPreview : null,
-                          onChangeEnd: _available ? _finish : null,
+                      child: RepaintBoundary(
+                        child: ValueListenableBuilder<double>(
+                          valueListenable: widget.clock,
+                          builder: (_, value, _) => Slider(
+                            value: (_preview ?? value).clamp(0.0, 1.0),
+                            semanticFormatterCallback: (v) => stamp((duration * v).round()),
+                            onChangeStart: _available ? _setPreview : null,
+                            onChanged: _available ? _setPreview : null,
+                            onChangeEnd: _available ? _finish : null,
+                          ),
                         ),
                       ),
                     ),
