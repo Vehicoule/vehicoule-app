@@ -122,15 +122,17 @@ fn desktop_host_reopens_its_library_and_plays_local_audio_with_libmpv() {
     let saved_position_ms = host.tokio.block_on(async {
         tokio::time::timeout(
             Duration::from_secs(3),
-            playhead.wait_for(|sample| {
-                sample.load_id == load_id && sample.position_ms.abs_diff(3_000) <= 150
-            }),
+            playhead.wait_for(|sample| sample.load_id == load_id && sample.seek_id > 0),
         )
         .await
         .unwrap()
         .unwrap()
         .position_ms
     });
+    assert!(
+        saved_position_ms.abs_diff(3_000) <= 300,
+        "expected confirmed seek near 3000 ms, got {saved_position_ms} ms"
+    );
     let entry_id = host.queue_snapshot().current_entry_id;
     drop(host);
 

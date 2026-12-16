@@ -721,7 +721,7 @@ internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod3 : com.sun.
     fun callback(`uniffiHandle`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod4 : com.sun.jna.Callback {
-    fun callback(`uniffiHandle`: Long,`positionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
+    fun callback(`uniffiHandle`: Long,`loadId`: Long,`seekId`: Long,`positionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
 }
 internal interface UniffiCallbackInterfacePlatformPlayerBridgeMethod5 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`volume`: Float,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,)
@@ -1176,7 +1176,7 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playback_state(`ptr`: Long,`loadId`: Long,`state`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playhead(`ptr`: Long,`playhead`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playhead(`ptr`: Long,`playhead`: RustBuffer.ByValue,`seekId`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_save_search_hit(`ptr`: Long,`hit`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1541,7 +1541,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playback_state() and 0xFFFF) != 21676) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playhead() and 0xFFFF) != 30556) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_report_playhead() and 0xFFFF) != 51737) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_save_search_hit() and 0xFFFF) != 25421) {
@@ -1589,7 +1589,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_stop() and 0xFFFF) != 36867) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_seek() and 0xFFFF) != 25664) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_seek() and 0xFFFF) != 50221) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_set_volume() and 0xFFFF) != 54414) {
@@ -2669,7 +2669,7 @@ public interface VehicouleHostInterface {
     
     fun `reportPlaybackState`(`loadId`: kotlin.ULong, `state`: FfiPlaybackState)
     
-    fun `reportPlayhead`(`playhead`: FfiPlayheadSnapshot)
+    fun `reportPlayhead`(`playhead`: FfiPlayheadSnapshot, `seekId`: kotlin.ULong)
     
     fun `saveSearchHit`(`hit`: FfiRemoteSearchHit): FfiMediaItem
     
@@ -3893,14 +3893,15 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
     
 
-    override fun `reportPlayhead`(`playhead`: FfiPlayheadSnapshot)
+    override fun `reportPlayhead`(`playhead`: FfiPlayheadSnapshot, `seekId`: kotlin.ULong)
         = 
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_report_playhead(
         it,
         
-        FfiConverterTypeFfiPlayheadSnapshot.lower(`playhead`),_status)
+        FfiConverterTypeFfiPlayheadSnapshot.lower(`playhead`),
+        FfiConverterULong.lower(`seekId`),_status)
 }
     }
     
@@ -6909,7 +6910,7 @@ public interface PlatformPlayerBridge {
     
     fun `onStop`()
     
-    fun `onSeek`(`positionMs`: kotlin.ULong)
+    fun `onSeek`(`loadId`: kotlin.ULong, `seekId`: kotlin.ULong, `positionMs`: kotlin.ULong)
     
     fun `onSetVolume`(`volume`: kotlin.Float)
     
@@ -6969,10 +6970,12 @@ internal object uniffiCallbackInterfacePlatformPlayerBridge {
         }
     }
     internal object `onSeek`: UniffiCallbackInterfacePlatformPlayerBridgeMethod4 {
-        override fun callback(`uniffiHandle`: Long,`positionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
+        override fun callback(`uniffiHandle`: Long,`loadId`: Long,`seekId`: Long,`positionMs`: Long,`uniffiOutReturn`: Pointer,uniffiCallStatus: UniffiRustCallStatus,) {
             val uniffiObj = FfiConverterTypePlatformPlayerBridge.handleMap.get(uniffiHandle)
             val makeCall = { ->
                 uniffiObj.`onSeek`(
+                    FfiConverterULong.lift(`loadId`),
+                    FfiConverterULong.lift(`seekId`),
                     FfiConverterULong.lift(`positionMs`),
                 )
             }

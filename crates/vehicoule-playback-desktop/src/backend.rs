@@ -22,10 +22,10 @@ use vehicoule_core::{
 
 use crate::ffi::{
     MPV_END_FILE_REASON_EOF, MPV_END_FILE_REASON_ERROR, MPV_ERROR_OPTION_NOT_FOUND,
-    MPV_ERROR_SUCCESS, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED, MPV_EVENT_NONE,
-    MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE,
-    MPV_FORMAT_FLAG, MPV_FORMAT_INT64, MPV_FORMAT_STRING, MpvApi, MpvEventEndFile,
-    MpvEventProperty, MpvEventStartFile, MpvHandle,
+    MPV_ERROR_SUCCESS, MPV_EVENT_COMMAND_REPLY, MPV_EVENT_END_FILE, MPV_EVENT_FILE_LOADED,
+    MPV_EVENT_NONE, MPV_EVENT_PLAYBACK_RESTART, MPV_EVENT_PROPERTY_CHANGE, MPV_EVENT_SEEK,
+    MPV_EVENT_SHUTDOWN, MPV_EVENT_START_FILE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_FORMAT_INT64,
+    MPV_FORMAT_STRING, MpvApi, MpvEventEndFile, MpvEventProperty, MpvEventStartFile, MpvHandle,
 };
 use crate::stream_cb::{StreamOutcome, StreamRegistry, mpv_open_ro_cb};
 
@@ -42,6 +42,71 @@ struct PendingLoad {
     load_id: u64,
     start_position_ms: u64,
     outcome: Arc<StreamOutcome>,
+    seeks: SeekQueue,
+}
+
+// mpv tags command replies, but not SEEK or PLAYBACK_RESTART. Only one
+// command may own those events. While busy, keep just the latest request.
+#[derive(Clone, Default)]
+struct SeekQueue {
+    active: Option<(u64, SeekPhase)>,
+    queued: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SeekPhase {
+    AwaitingReply,
+    AwaitingSeek,
+    Seeking,
+}
+
+impl SeekQueue {
+    fn request(
+        &mut self,
+        api: &MpvApi,
+        handle: SendMpvHandle,
+        id: u64,
+        ms: u64,
+    ) -> Result<(), CoreError> {
+        if self.active.is_some() {
+            self.queued = Some((id, ms));
+        } else {
+            let secs = format!("{:.3}", ms as f64 / 1_000.0);
+            run_command_async(api, handle, id, &["seek", &secs, "absolute"])?;
+            self.active = Some((id, SeekPhase::AwaitingReply));
+        }
+        Ok(())
+    }
+
+    fn reply(&mut self, id: u64, error: c_int) -> Result<(), CoreError> {
+        if self.active == Some((id, SeekPhase::AwaitingReply)) {
+            if error < MPV_ERROR_SUCCESS {
+                *self = Self::default();
+                return Err(CoreError::Playback(format!(
+                    "mpv seek failed with code {error}"
+                )));
+            }
+            self.active = Some((id, SeekPhase::AwaitingSeek));
+        }
+        Ok(())
+    }
+
+    fn started(&mut self) {
+        if let Some((id, SeekPhase::AwaitingSeek)) = self.active {
+            self.active = Some((id, SeekPhase::Seeking));
+        }
+    }
+
+    fn finish(&mut self, still_seeking: bool) -> Option<u64> {
+        let (id, SeekPhase::Seeking) = self.active? else {
+            return None;
+        };
+        if still_seeking {
+            return None;
+        }
+        self.active = None;
+        Some(id)
+    }
 }
 
 /// Runtime options for [`MpvPlaybackBackend`].
@@ -368,6 +433,7 @@ impl MpvPlaybackBackend {
             load_id,
             start_position_ms,
             outcome,
+            seeks: SeekQueue::default(),
         });
         Ok(())
     }
@@ -420,13 +486,13 @@ impl PlaybackBackend for MpvPlaybackBackend {
         run_command(&self.guard.api, self.guard.handle, &["stop"])
     }
 
-    fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
-        let secs = format!("{:.3}", position_ms as f64 / 1_000.0);
-        run_command(
-            &self.guard.api,
-            self.guard.handle,
-            &["seek", &secs, "absolute"],
-        )
+    fn seek(&self, load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError> {
+        let mut current = self.playlist_load.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(load) = current.as_mut().filter(|load| load.load_id == load_id) else {
+            return Ok(());
+        };
+        load.seeks
+            .request(&self.guard.api, self.guard.handle, seek_id, position_ms)
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
@@ -558,7 +624,7 @@ fn run_event_loop(
                 }
                 if let Some(secs) = read_double_property(&api, handle, c"duration")
                     && secs.is_finite()
-                    && secs >= 0.0
+                    && secs > 0.0
                 {
                     playhead.duration_ms = Some((secs * 1_000.0) as u64);
                 }
@@ -566,6 +632,54 @@ fn run_event_loop(
                 playhead_tx.send_replace(playhead);
                 let _ = events_tx.send(BackendEvent::Loaded(playhead.load_id));
                 emit_transport_state(paused, buffering, &mut playhead, &playhead_tx, &events_tx);
+            }
+            MPV_EVENT_COMMAND_REPLY | MPV_EVENT_SEEK | MPV_EVENT_PLAYBACK_RESTART
+                if file_loaded =>
+            {
+                let mut current = playlist_load.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(load) = current
+                    .as_mut()
+                    .filter(|load| load.load_id == playhead.load_id)
+                else {
+                    continue;
+                };
+                let seeks = &mut load.seeks;
+                match evt.event_id {
+                    MPV_EVENT_COMMAND_REPLY => {
+                        if let Err(err) = seeks.reply(evt.reply_userdata, evt.error) {
+                            let _ = events_tx.send(BackendEvent::Error(load.load_id, err));
+                        }
+                    }
+                    MPV_EVENT_SEEK => seeks.started(),
+                    _ => {
+                        if seeks.active.is_none() || load.outcome.terminal_error().is_some() {
+                            continue;
+                        }
+                        let Some(id) = seeks
+                            .finish(read_flag_property(&api, handle, c"seeking").unwrap_or(false))
+                        else {
+                            continue;
+                        };
+                        if let Some((next, ms)) = seeks.queued.take() {
+                            if let Err(err) = seeks.request(&api, handle, next, ms) {
+                                let _ = events_tx.send(BackendEvent::Error(load.load_id, err));
+                            }
+                        } else if let Some(secs) = read_double_property(&api, handle, c"time-pos")
+                            && secs.is_finite()
+                            && secs >= 0.0
+                        {
+                            playhead.position_ms = (secs * 1_000.0) as u64;
+                            playhead.seek_id = id;
+                            playhead.updated_at_ms = now_epoch_ms();
+                            playhead_tx.send_replace(playhead);
+                        } else {
+                            let _ = events_tx.send(BackendEvent::Error(
+                                load.load_id,
+                                CoreError::Playback("missing position after seek".into()),
+                            ));
+                        }
+                    }
+                }
             }
             MPV_EVENT_END_FILE => {
                 if !evt.data.is_null() {
@@ -669,7 +783,7 @@ fn run_event_loop(
                     PROP_DURATION if prop.format == MPV_FORMAT_DOUBLE && file_loaded => {
                         // SAFETY: `MPV_FORMAT_DOUBLE` stores an `f64`.
                         let secs = unsafe { *(prop.data as *const f64) };
-                        if secs.is_finite() && secs >= 0.0 {
+                        if secs.is_finite() && secs > 0.0 {
                             playhead.duration_ms = Some((secs * 1_000.0) as u64);
                             playhead.updated_at_ms = now_epoch_ms();
                             playhead_tx.send_replace(playhead);
@@ -791,6 +905,28 @@ pub(crate) fn run_command(
     if rc < MPV_ERROR_SUCCESS {
         return Err(CoreError::Playback(format!(
             "mpv_command({args:?}) failed with code {rc}"
+        )));
+    }
+    Ok(())
+}
+
+fn run_command_async(
+    api: &MpvApi,
+    handle: SendMpvHandle,
+    reply_userdata: u64,
+    args: &[&str],
+) -> Result<(), CoreError> {
+    let c_args: Vec<CString> = args
+        .iter()
+        .map(|s| CString::new(*s).map_err(|_| CoreError::InvalidInput((*s).into())))
+        .collect::<Result<_, _>>()?;
+    let mut ptrs: Vec<*const std::ffi::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+    ptrs.push(ptr::null());
+    // SAFETY: `ptrs` is a NULL-terminated array of valid NUL-terminated C strings copied by mpv before returning.
+    let rc = unsafe { (api.command_async)(handle.0, reply_userdata, ptrs.as_mut_ptr()) };
+    if rc < MPV_ERROR_SUCCESS {
+        return Err(CoreError::Playback(format!(
+            "mpv_command_async({args:?}) failed with code {rc}"
         )));
     }
     Ok(())
@@ -1442,5 +1578,247 @@ pub(crate) mod tests {
         assert_eq!(snap.load_id, 2);
         assert!(!snap.confirmed);
         assert_eq!(snap.position_ms, 34_500);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_confirms_seek_id_for_paused_repeated_and_zero_seeks() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let mut playhead = backend.playhead_watch();
+
+        // 4-second 8 kHz mono PCM WAV.
+        let samples: Vec<i16> = (0..32_000)
+            .map(|i| if (i / 10) % 2 == 0 { 1200 } else { -1200 })
+            .collect();
+        let wav = encode_pcm16_wav(&samples, 8_000, 1);
+        let url = spawn_wav_server(wav.clone()).await;
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url,
+                    egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                0,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::StateChanged(1, PlaybackState::Paused)) => break,
+                    Ok(BackendEvent::Error(1, e)) => panic!("unexpected mpv error: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for paused load");
+        assert_eq!(playhead.borrow().seek_id, 0);
+
+        // Stale load_id seek must be ignored.
+        backend.seek(99, 10, 2_500).unwrap();
+
+        // Repeated seeks: seek 1 -> 1_000 ms, seek 2 -> 2_500 ms.
+        backend.seek(1, 1, 1_000).unwrap();
+        backend.play().unwrap();
+        backend.seek(1, 2, 2_500).unwrap();
+        backend.pause().unwrap();
+        let confirmed = *tokio::time::timeout(
+            Duration::from_secs(5),
+            playhead.wait_for(|sample| sample.load_id == 1 && sample.seek_id == 2),
+        )
+        .await
+        .expect("timed out waiting for seek 2 confirmation")
+        .expect("playhead watch closed");
+        assert!(
+            confirmed.position_ms >= 2_000 && confirmed.position_ms <= 3_000,
+            "expected position near 2500 ms after seek 2, got {} ms",
+            confirmed.position_ms
+        );
+
+        // Seek back to 0 must also confirm causally.
+        backend.seek(1, 3, 0).unwrap();
+        let restarted = *tokio::time::timeout(
+            Duration::from_secs(5),
+            playhead.wait_for(|sample| sample.load_id == 1 && sample.seek_id == 3),
+        )
+        .await
+        .expect("timed out waiting for seek 3 (zero) confirmation")
+        .expect("playhead watch closed");
+        assert!(
+            restarted.position_ms < 500,
+            "expected position near 0 ms after restart seek, got {} ms",
+            restarted.position_ms
+        );
+
+        // Same-position seek to 0 ms while already at 0 ms must still confirm causally.
+        backend.seek(1, 4, 0).unwrap();
+        let same_pos = *tokio::time::timeout(
+            Duration::from_secs(5),
+            playhead.wait_for(|sample| sample.load_id == 1 && sample.seek_id == 4),
+        )
+        .await
+        .expect("timed out waiting for seek 4 (same-position zero) confirmation")
+        .expect("playhead watch closed");
+        assert!(same_pos.position_ms < 500);
+    }
+
+    #[test]
+    fn only_a_completed_seek_owns_the_restart() {
+        let mut seeks = SeekQueue {
+            active: Some((7, SeekPhase::AwaitingReply)),
+            queued: Some((9, 3000)),
+        };
+        seeks.reply(6, MPV_ERROR_SUCCESS).unwrap();
+        seeks.started();
+        assert_eq!(seeks.finish(false), None);
+        seeks.reply(7, MPV_ERROR_SUCCESS).unwrap();
+        assert_eq!(seeks.finish(false), None);
+        seeks.started();
+        assert_eq!(seeks.finish(true), None);
+        assert_eq!(seeks.finish(false), Some(7));
+        assert_eq!(seeks.finish(false), None);
+        assert_eq!(seeks.queued, Some((9, 3000)));
+        seeks.active = Some((9, SeekPhase::AwaitingReply));
+        assert!(seeks.reply(9, -1).is_err());
+        assert!(seeks.active.is_none());
+        assert!(seeks.queued.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_failed_seek_leaves_seek_id_unconfirmed_across_state_only_error_reports() {
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let playhead = backend.playhead_watch();
+
+        // 20-second 8 kHz mono PCM WAV (320 KB) so seeking near the end requires a fresh HTTP range.
+        let samples: Vec<i16> = (0..160_000)
+            .map(|i| if (i / 10) % 2 == 0 { 1000 } else { -1000 })
+            .collect();
+        let wav = encode_pcm16_wav(&samples, 8_000, 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = wav.clone();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let start: usize = req
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("range: bytes=")
+                            .map(str::to_string)
+                    })
+                    .and_then(|v| v.split('-').next()?.parse::<usize>().ok())
+                    .unwrap_or(0);
+                if start >= 32 * 1024 {
+                    let end_excl = (start + 4 * 1024).min(payload.len());
+                    let slice = &payload[start..end_excl];
+                    let end_incl = end_excl.saturating_sub(1);
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{}\r\nETag: \"wav-changed\"\r\nContent-Length: {}\r\n\r\n",
+                        payload.len(),
+                        slice.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(slice).await;
+                    let _ = sock.shutdown().await;
+                    continue;
+                }
+                // Serve a short 4 KiB (~250 ms) chunk so a far seek forces a range reopen
+                // and resuming playback reaches end-of-stream promptly.
+                let end_excl = (start + 4 * 1024).min(payload.len());
+                let slice = &payload[start..end_excl];
+                let end_incl = end_excl.saturating_sub(1);
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end_incl}/{}\r\nETag: \"wav-expire\"\r\nContent-Length: {}\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(slice).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let url = format!("http://{addr}/expiring.wav");
+        let egress =
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap());
+
+        backend
+            .load(
+                1,
+                PlaybackSource::RemoteStream {
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    url,
+                    egress,
+                    grant: GrantToken::new(),
+                    mime: "audio/wav".into(),
+                    content_length: Some(wav.len() as u64),
+                },
+                true,
+                0,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::StateChanged(1, PlaybackState::Paused)) => break,
+                    Ok(BackendEvent::Error(1, e)) => panic!("unexpected initial mpv error: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial paused load");
+
+        // Seek far into the stream (> 32 KiB offset) where the server returns a mismatched ETag,
+        // then resume playback so mpv emits state-only playhead updates before terminal Error.
+        backend.seek(1, 1, 15_000).unwrap();
+        backend.play().unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await {
+                    Ok(BackendEvent::Error(1, err)) => return err,
+                    Ok(_) => {}
+                    Err(e) => panic!("event channel closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for mpv error on failed seek range");
+        assert!(
+            matches!(
+                err,
+                CoreError::Egress(vehicoule_egress::EgressError::IdentityMismatch)
+            ),
+            "expected IdentityMismatch from failed range seek, got {err:?}"
+        );
+
+        let snap = *playhead.borrow();
+        assert_eq!(snap.load_id, 1);
+        assert_eq!(
+            snap.seek_id, 0,
+            "failed seek before playback restart must not confirm seek_id despite state-only updates"
+        );
     }
 }

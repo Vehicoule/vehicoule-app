@@ -68,6 +68,7 @@ pub struct PlayheadSnapshot {
     pub load_id: u64,
     pub confirmed: bool,
     pub ended: bool,
+    pub seek_id: u64,
     pub position_ms: u64,
     pub buffered_ms: u64,
     pub duration_ms: Option<u64>,
@@ -119,7 +120,7 @@ pub trait PlaybackBackend: Send + Sync {
     fn play(&self) -> Result<(), CoreError>;
     fn pause(&self) -> Result<(), CoreError>;
     fn stop(&self) -> Result<(), CoreError>;
-    fn seek(&self, position_ms: u64) -> Result<(), CoreError>;
+    fn seek(&self, load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError>;
     fn set_volume(&self, volume: f32) -> Result<(), CoreError>;
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent>;
     fn playhead_watch(&self) -> watch::Receiver<PlayheadSnapshot>;

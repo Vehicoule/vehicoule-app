@@ -38,12 +38,16 @@ internal class Media3PlayerBridge(
         var confirmed = false
         var finished = false
         var state: FfiPlaybackState? = null
+        var requestedSeekId = 0uL
+        var confirmedSeekId = 0uL
     }
 
     private val tick = object : Runnable {
         override fun run() {
+            if (closed) return
+            val load = matchingLoad()?.takeUnless { it.finished } ?: return
             reportPlayhead()
-            if (player.isPlaying) handler.postDelayed(this, PLAYHEAD_INTERVAL_MS)
+            if (player.isPlaying && !load.finished) handler.postDelayed(this, PLAYHEAD_INTERVAL_MS)
         }
     }
 
@@ -59,6 +63,7 @@ internal class Media3PlayerBridge(
     ) = dispatch {
         val snapshot = host.playerSnapshot()
         if (snapshot.loadId != loadId) return@dispatch
+        handler.removeCallbacks(tick)
         currentLoad = null
         player.playWhenReady = false
         val track = snapshot.currentItem
@@ -93,17 +98,27 @@ internal class Media3PlayerBridge(
         player.playWhenReady = !startPaused
     }
 
-    override fun onPlay() = dispatch { player.play() }
+    override fun onPlay() = dispatch {
+        matchingLoad()?.takeUnless { it.finished } ?: return@dispatch
+        player.play()
+    }
 
-    override fun onPause() = dispatch { player.pause() }
+    override fun onPause() = dispatch {
+        matchingLoad()?.takeUnless { it.finished } ?: return@dispatch
+        player.pause()
+    }
 
     override fun onStop() = dispatch {
+        handler.removeCallbacks(tick)
         currentLoad = null
         player.stop()
         player.clearMediaItems()
     }
 
-    override fun onSeek(positionMs: ULong) = dispatch {
+    override fun onSeek(loadId: ULong, seekId: ULong, positionMs: ULong) = dispatch {
+        val load = matchingLoad()?.takeUnless { it.finished } ?: return@dispatch
+        if (load.id != loadId || seekId <= load.requestedSeekId) return@dispatch
+        load.requestedSeekId = seekId
         player.seekTo(positionMs.coerceAtMost(Long.MAX_VALUE.toULong()).toLong())
     }
 
@@ -113,6 +128,7 @@ internal class Media3PlayerBridge(
         val load = matchingLoad() ?: return
         if (load.finished) return
         player.playerError?.let { error ->
+            handler.removeCallbacks(tick)
             reportPlayhead()
             load.finished = true
             val streamError = generateSequence<Throwable>(error) { it.cause }
@@ -128,9 +144,13 @@ internal class Media3PlayerBridge(
                     load.confirmed = true
                     host.reportPlaybackLoaded(load.id)
                 }
+                if (load.requestedSeekId > load.confirmedSeekId) {
+                    load.confirmedSeekId = load.requestedSeekId
+                }
                 if (player.isPlaying) FfiPlaybackState.PLAYING else FfiPlaybackState.PAUSED
             }
             Player.STATE_ENDED -> {
+                handler.removeCallbacks(tick)
                 reportPlayhead()
                 load.finished = true
                 host.reportPlaybackEnded(load.id)
@@ -169,10 +189,11 @@ internal class Media3PlayerBridge(
                 loadId = load.id,
                 positionMs = player.currentPosition.coerceAtLeast(0).toULong(),
                 bufferedMs = player.bufferedPosition.coerceAtLeast(0).toULong(),
-                durationMs = player.duration.takeUnless { it == C.TIME_UNSET || it < 0 }?.toULong(),
+                durationMs = player.duration.takeUnless { it == C.TIME_UNSET || it <= 0L }?.toULong(),
                 isPlaying = player.isPlaying,
                 updatedAtMs = System.currentTimeMillis(),
             ),
+            load.confirmedSeekId,
         )
     }
 

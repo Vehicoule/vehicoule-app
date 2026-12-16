@@ -32,6 +32,7 @@ class Media3PlayerBridgeTest {
 
     private class HostRecorder(var snapshot: FfiPlayerSnapshot) {
         val playheads = mutableListOf<FfiPlayheadSnapshot>()
+        val playheadSeekIds = mutableListOf<ULong>()
         val loadedIds = mutableListOf<Long>()
         val states = mutableListOf<FfiPlaybackState>()
         val errors = mutableListOf<FfiException>()
@@ -43,8 +44,9 @@ class Media3PlayerBridgeTest {
                 val name = inv.method.name
                 when {
                     name == "playerSnapshot" -> snapshot
-                    name == "reportPlayhead" -> {
+                    name.startsWith("reportPlayhead") -> {
                         playheads += inv.arguments[0] as FfiPlayheadSnapshot
+                        playheadSeekIds += (inv.arguments[1] as Number).toLong().toULong()
                         null
                     }
                     name.startsWith("reportPlaybackLoaded") -> {
@@ -69,7 +71,7 @@ class Media3PlayerBridgeTest {
         )
     }
 
-    private fun immediateHandler(): Handler = mock(
+    private fun immediateHandler(delayed: MutableList<Runnable>? = null): Handler = mock(
         Handler::class.java,
         Answer { inv ->
             when (inv.method.name) {
@@ -77,7 +79,14 @@ class Media3PlayerBridgeTest {
                     (inv.arguments[0] as Runnable).run()
                     true
                 }
-                "postDelayed" -> true
+                "postDelayed" -> {
+                    delayed?.add(inv.arguments[0] as Runnable)
+                    true
+                }
+                "removeCallbacks" -> {
+                    delayed?.remove(inv.arguments[0] as Runnable)
+                    null
+                }
                 else -> null
             }
         },
@@ -214,6 +223,7 @@ class Media3PlayerBridgeTest {
         assertEquals(1, host.playheads.size)
         assertEquals(45_000uL, host.playheads[0].positionMs)
         assertEquals(180_000uL, host.playheads[0].durationMs)
+        assertEquals(listOf(0uL), host.playheadSeekIds)
 
         // Once confirmed, an error at 62_500 ms reports the reached playhead before reporting error.
         `when`(player.currentPosition).thenReturn(62_500L)
@@ -226,6 +236,157 @@ class Media3PlayerBridgeTest {
         bridge.onEvents(player, events)
         assertEquals(2, host.playheads.size)
         assertEquals(62_500uL, host.playheads[1].positionMs)
+        assertEquals(listOf(0uL, 0uL), host.playheadSeekIds)
         assertEquals(1, host.errors.size)
+    }
+
+    @Test
+    fun seekIdConfirmedOnlyOnReadySurvivesPreSeekTickBufferingErrorAndZeroDuration() {
+        val loadId = 21uL
+        val host = HostRecorder(snapshotFor(loadId))
+        val player = mock(ExoPlayer::class.java)
+        val mediaSource = mock(MediaSource::class.java)
+        val events = mock(Player.Events::class.java)
+        val mediaItem = MediaItem.Builder().setMediaId(loadId.toString()).build()
+        val delayed = mutableListOf<Runnable>()
+
+        `when`(player.currentMediaItem).thenReturn(mediaItem)
+        `when`(player.currentPosition).thenReturn(10_000L)
+        `when`(player.bufferedPosition).thenReturn(20_000L)
+        `when`(player.duration).thenReturn(0L)
+        `when`(player.isPlaying).thenReturn(true)
+        `when`(player.playbackState).thenReturn(Player.STATE_READY)
+        `when`(player.playerError).thenReturn(null)
+
+        val bridge = Media3PlayerBridge(
+            host = host.proxy,
+            player = player,
+            handler = immediateHandler(delayed),
+            mediaSourceBuilder = { _, _ -> mediaSource },
+        )
+
+        bridge.onLoad(loadId, FfiPlaybackSource.LocalFile(path = "/tmp/sample.wav"), false, 0uL)
+        bridge.onEvents(player, events)
+        assertEquals(null, host.playheads.last().durationMs)
+        assertEquals(listOf(0uL), host.playheadSeekIds)
+        assertEquals(1, delayed.size)
+
+        // Pre-seek periodic tick reports seekId = 0.
+        `when`(player.currentPosition).thenReturn(10_250L)
+        delayed.removeAt(0).run()
+        assertEquals(10_250uL, host.playheads.last().positionMs)
+        assertEquals(0uL, host.playheadSeekIds.last())
+
+        // Seek 1 enters buffering before STATE_READY: buffering report must keep seekId = 0.
+        bridge.onSeek(loadId, 1uL, 50_000uL)
+        verify(player).seekTo(50_000L)
+        `when`(player.playbackState).thenReturn(Player.STATE_BUFFERING)
+        `when`(player.isPlaying).thenReturn(false)
+        `when`(player.currentPosition).thenReturn(10_250L)
+        bridge.onEvents(player, events)
+        assertEquals(0uL, host.playheadSeekIds.last())
+
+        // STATE_READY confirms seek 1 with seekId = 1.
+        `when`(player.playbackState).thenReturn(Player.STATE_READY)
+        `when`(player.duration).thenReturn(180_000L)
+        `when`(player.currentPosition).thenReturn(50_000L)
+        bridge.onEvents(player, events)
+        assertEquals(50_000uL, host.playheads.last().positionMs)
+        assertEquals(180_000uL, host.playheads.last().durationMs)
+        assertEquals(1uL, host.playheadSeekIds.last())
+
+        // Duplicate or older seekId must be ignored.
+        bridge.onSeek(loadId, 1uL, 12_000uL)
+        verify(player, never()).seekTo(12_000L)
+
+        // Seek 2 fails with playerError before STATE_READY: must keep confirmedSeekId = 1.
+        bridge.onSeek(loadId, 2uL, 90_000uL)
+        verify(player).seekTo(90_000L)
+        `when`(player.playerError).thenReturn(
+            ExoPlaybackException.createForSource(
+                IOException("410 gone"),
+                PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            ),
+        )
+        bridge.onEvents(player, events)
+        assertEquals(1uL, host.playheadSeekIds.last())
+        assertEquals(1, host.errors.size)
+        assertTrue(delayed.isEmpty())
+
+        // Commands dispatched after playerError must be ignored.
+        bridge.onSeek(loadId, 3uL, 95_000uL)
+        bridge.onPlay()
+        bridge.onPause()
+        verify(player, never()).seekTo(95_000L)
+        verify(player, never()).play()
+        verify(player, never()).pause()
+    }
+
+    @Test
+    fun dispatchGuardsCommandsAfterEndedLoadSwitchAndStop() {
+        val load1 = 31uL
+        val load2 = 32uL
+        val host = HostRecorder(snapshotFor(load1))
+        val player = mock(ExoPlayer::class.java)
+        val mediaSource = mock(MediaSource::class.java)
+        val events = mock(Player.Events::class.java)
+        val mediaItem1 = MediaItem.Builder().setMediaId(load1.toString()).build()
+        val mediaItem2 = MediaItem.Builder().setMediaId(load2.toString()).build()
+        val delayed = mutableListOf<Runnable>()
+
+        `when`(player.currentMediaItem).thenReturn(mediaItem1)
+        `when`(player.currentPosition).thenReturn(10_000L)
+        `when`(player.bufferedPosition).thenReturn(10_000L)
+        `when`(player.duration).thenReturn(10_000L)
+        `when`(player.isPlaying).thenReturn(true)
+        `when`(player.playbackState).thenReturn(Player.STATE_READY)
+        `when`(player.playerError).thenReturn(null)
+
+        val bridge = Media3PlayerBridge(
+            host = host.proxy,
+            player = player,
+            handler = immediateHandler(delayed),
+            mediaSourceBuilder = { _, _ -> mediaSource },
+        )
+
+        bridge.onLoad(load1, FfiPlaybackSource.LocalFile(path = "/tmp/1.wav"), false, 0uL)
+        bridge.onEvents(player, events)
+        assertEquals(1, delayed.size)
+
+        // Transition to STATE_ENDED clears ticks and blocks later play/pause/seek on load1.
+        `when`(player.playbackState).thenReturn(Player.STATE_ENDED)
+        `when`(player.isPlaying).thenReturn(false)
+        bridge.onEvents(player, events)
+        assertEquals(listOf(load1.toLong()), host.endedIds)
+        assertTrue(delayed.isEmpty())
+
+        bridge.onSeek(load1, 1uL, 4_000uL)
+        bridge.onPlay()
+        bridge.onPause()
+        verify(player, never()).seekTo(4_000L)
+        verify(player, never()).play()
+        verify(player, never()).pause()
+
+        // Switch to load2: stale seek for load1 is ignored; seek for load2 succeeds.
+        host.snapshot = snapshotFor(load2)
+        `when`(player.currentMediaItem).thenReturn(mediaItem2)
+        `when`(player.playbackState).thenReturn(Player.STATE_READY)
+        bridge.onLoad(load2, FfiPlaybackSource.LocalFile(path = "/tmp/2.wav"), true, 0uL)
+        bridge.onEvents(player, events)
+
+        bridge.onSeek(load1, 1uL, 5_000uL)
+        verify(player, never()).seekTo(5_000L)
+
+        bridge.onSeek(load2, 1uL, 6_000uL)
+        verify(player).seekTo(6_000L)
+
+        // Stop clears currentLoad and blocks later commands.
+        bridge.onStop()
+        bridge.onSeek(load2, 2uL, 7_000uL)
+        bridge.onPlay()
+        bridge.onPause()
+        verify(player, never()).seekTo(7_000L)
+        verify(player, never()).play()
+        verify(player, never()).pause()
     }
 }
