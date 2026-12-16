@@ -390,10 +390,59 @@ jobs:
           dart format --output=none --set-exit-if-changed lib test pigeons
           flutter analyze --no-pub
           flutter test --no-pub
+          python3 test/android_session_test.py
+          python3 test/bench/scroll_bench_test.py
 
-      - name: Build Flutter debug APK for Android arm64
+      - name: Verify Flutter Pigeon bindings
         working-directory: vehicoule-app/apps/flutter
-        run: flutter build apk --debug --target-platform android-arm64 --no-pub
+        run: |
+          set -euo pipefail
+          flutter pub run pigeon --input pigeons/playback.dart
+          dart format lib/playback.g.dart
+          sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
+
+      - name: Build Flutter debug and release APKs for Android arm64
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          set -euo pipefail
+          flutter build apk --debug --target-platform android-arm64 --no-pub
+          flutter build apk --release --target-platform android-arm64 --no-pub
+
+      - name: Verify Flutter Android APK native library and fixture separation
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          set -euo pipefail
+          debug_apk=build/app/outputs/flutter-apk/app-debug.apk
+          release_apk=build/app/outputs/flutter-apk/app-release.apk
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          for apk in "$debug_apk" "$release_apk"; do
+            unzip -p "$apk" lib/arm64-v8a/libvehicoule_ffi.so > "$tmp/libvehicoule_ffi.so"
+            test -s "$tmp/libvehicoule_ffi.so"
+          done
+          unzip -Z1 "$debug_apk" > "$tmp/debug.list"
+          unzip -Z1 "$release_apk" > "$tmp/release.list"
+          fixtures=()
+          while IFS= read -r rel; do
+            fixtures+=("assets/$rel")
+          done < <(cd android/app/src/debug/assets && find . -type f | sed 's|^\./||' | sort)
+          test "${#fixtures[@]}" -gt 0
+          for asset in "${fixtures[@]}"; do
+            if ! grep -Fxq "$asset" "$tmp/debug.list"; then
+              echo "Missing debug fixture in $debug_apk: $asset" >&2
+              exit 1
+            fi
+            if grep -Fxq "$asset" "$tmp/release.list"; then
+              echo "Unexpected debug fixture in $release_apk: $asset" >&2
+              exit 1
+            fi
+          done
+          if grep -Eq '^assets/.*\.mp3$' "$tmp/release.list"; then
+            echo "Unexpected audio fixture in $release_apk" >&2
+            exit 1
+          fi
 
       - name: Test Flutter Android playback adapter
         working-directory: vehicoule-app/apps/flutter/android

@@ -22,7 +22,7 @@ dart format lib/playback.g.dart
 sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
 ```
 
-For an end-to-end check, set `ANDROID_SERIAL` to a disposable Android 14 emulator in English or French with a fresh install or a paused, unliked selection near the start. Run `python3 test/android_session.py`. It operates the accessible controls, checks Media3 while the UI is away, force-stops the app and verifies the restored favorite and playhead. It leaves the app stopped.
+For an end-to-end check, set `ANDROID_SERIAL` to a dedicated, unlocked ARM64 Android test device or emulator in English or French. Install the debug APK with a fresh library or a paused selection near the start. Run `python3 test/android_session.py`. It plays fixture audio, pauses through the system media session, seeks in the full player, waits for the Rust checkpoint and force-stops the app. It checks the restored position before resuming, restores the initial favorite on success and leaves the app stopped. Run the [profile benchmark](test/bench/README.md) separately.
 
 macOS currently checks startup only. Use Xcode's developer tools outside Nix's compiler environment while keeping the shell's Flutter executable.
 
