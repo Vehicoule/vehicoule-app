@@ -216,6 +216,33 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('The preview cannot start playback during a queue transition', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    final second = find.descendant(
+      of: find.byType(ListView).last,
+      matching: find.text(tracks[4].title),
+    );
+    await t.tap(second);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 16));
+    await t.tap(second);
+    await settleSheet(t);
+    expect(fake.plays, 0);
+    await t.tap(find.text('Up next'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 180));
+    await t.tap(second);
+    await settleSheet(t);
+    expect(fake.plays, 0);
+    await t.tap(second);
+    await settleSheet(t);
+    expect(fake.plays, 1);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Pause and unrelated updates preserve the shared slider and ring position', (
     t,
   ) async {
@@ -346,6 +373,27 @@ void main() {
     final backward = await walk(reverse: true);
     expect(backward.intersection(hidden), isEmpty);
     expect(backward, containsAll(['Play', 'Add to favorites']));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Keyboard users can expand the mini-player without starting playback', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    final openPlayer = find.bySemanticsLabel('Open player');
+    expect(t.getSemantics(openPlayer).getSemanticsData().flagsCollection.isButton, isTrue);
+    bool hasFocus() =>
+        !onBackground(focused()) && focused()?.findAncestorWidgetOfExactType<TextButton>() != null;
+    for (var i = 0; i < 40 && !hasFocus(); i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+    }
+    expect(hasFocus(), isTrue);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await settleSheet(t);
+    expect(find.byTooltip('Collapse'), findsOneWidget);
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
     await t.pumpWidget(const SizedBox());
   });
 

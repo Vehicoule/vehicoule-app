@@ -325,6 +325,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
+          excludeFromSemantics: tapToOpen,
           onTap: tapToOpen ? () => _settle(1) : null,
           onVerticalDragStart: (_) {
             if (_bodyPointers.isNotEmpty || dragging) return;
@@ -919,7 +920,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             right: 0,
             top: top,
             height: p == 0 ? bar : h - top,
-            child: _wrapSheetGesture(owner: .sheet, tapToOpen: p == 0),
+            child: _wrapSheetGesture(
+              owner: .sheet,
+              tapToOpen: p == 0,
+              child: p == 0
+                  ? Padding(
+                      padding: EdgeInsets.only(left: start + 14, right: w - favoriteX + 24),
+                      child: TextButton(
+                        onPressed: () => _settle(1),
+                        child: Semantics(label: strings.openPlayer),
+                      ),
+                    )
+                  : null,
+            ),
           ),
           Positioned(
             left: favoriteX - 24,
@@ -1089,7 +1102,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                             itemCount: q > 0 ? remaining : math.min(remaining, short ? 0 : 2),
                             itemBuilder: (_, i) {
                               if (i == 0 && firstQueueRow != null) return firstQueueRow;
-                              if (q == 0 && nextPreview != null) return nextPreview;
+                              if (i == 1 && q < 1 && nextPreview != null) return nextPreview;
                               return queueRow(i);
                             },
                           ),

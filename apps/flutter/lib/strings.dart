@@ -35,6 +35,7 @@ final class Strings {
   String get empty => _fr ? 'Aucune piste sélectionnée' : 'No track selected';
   String get progress => _fr ? 'Progression de la lecture' : 'Playback progress';
 
+  String get openPlayer => _fr ? 'Ouvrir le lecteur' : 'Open player';
   String get collapse => _fr ? 'Réduire' : 'Collapse';
   String get next => _fr ? 'Suivant' : 'Next';
   String get previous => _fr ? 'Précédent' : 'Previous';
