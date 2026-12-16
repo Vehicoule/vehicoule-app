@@ -1,0 +1,1155 @@
+package org.vehicoule.flutter
+
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodCall
+import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.vehicoule.ffi.FfiAccentSeed
+import org.vehicoule.ffi.FfiException
+import org.vehicoule.ffi.FfiMediaItem
+import org.vehicoule.ffi.FfiMediaKind
+import org.vehicoule.ffi.FfiPlaybackState
+import org.vehicoule.ffi.FfiPlayerError
+import org.vehicoule.ffi.FfiPlayerSnapshot
+import org.vehicoule.ffi.FfiPlayheadSnapshot
+import org.vehicoule.ffi.FfiRepeatMode
+import org.vehicoule.ffi.FfiSnapshotKind
+import org.vehicoule.ffi.FfiUniverse
+import org.vehicoule.ffi.VehicouleHostInterface
+import kotlin.coroutines.ContinuationInterceptor
+import kotlin.coroutines.CoroutineContext
+
+class PlaybackSessionTest {
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private inline fun withMainDispatcher(dispatcher: CoroutineDispatcher, block: () -> Unit) {
+        Dispatchers.setMain(dispatcher)
+        try {
+            block()
+        } finally {
+            Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun observeEmitsChoicesSelectionLoadSeekablePlayheadAndDisconnectsWhenCleared() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val tickWaiting = Channel<Unit>(Channel.UNLIMITED)
+            val tickGate = Channel<Unit>(Channel.RENDEZVOUS)
+            val session = PlaybackSession(
+                runtime,
+                this,
+                events::trySend,
+                tick = {
+                    tickWaiting.trySend(Unit)
+                    tickGate.receive()
+                },
+            )
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                val initial = events.receive() as Player
+                assertEquals(listOf("a", "b"), initial.choices?.map { it.id })
+                assertEquals("a", initial.track?.id)
+                assertNull(initial.loadId)
+                assertFalse(initial.selected)
+                assertFalse(initial.playing)
+                assertFalse(initial.seekable)
+                assertNull(initial.problem)
+                assertTrue(runtime.connections.tryReceive().isFailure)
+
+                // Selecting a playing track emits Player(choices = null), connects, and starts sampling.
+                runtime.playhead = FfiPlayheadSnapshot(6uL, 999uL, 60_000uL, 0uL, true, 0)
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("b"),
+                    loadId = 7uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+
+                val selected = events.receive() as Player
+                assertNull(selected.choices)
+                assertEquals("b", selected.track?.id)
+                assertEquals(7L, selected.loadId)
+                assertTrue(selected.selected)
+                assertTrue(selected.playing)
+                assertTrue(selected.seekable)
+
+                val conn = runtime.connections.receive()
+                val token = Any()
+                runtime.playbackGeneration = token
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Stale playhead load 6uL was filtered out; next tick emits matching load 7uL with fallback duration.
+                tickWaiting.receive()
+                runtime.playhead = FfiPlayheadSnapshot(7uL, 12_000uL, 0uL, 0uL, true, 0)
+                tickGate.send(Unit)
+                assertEquals(Position(7L, 12_000L, 60_000L, true), events.receive())
+                tickWaiting.receive()
+
+                // Library notification updates track metadata and choices without cancelling the active tick.
+                runtime.items["b"] = runtime.items.getValue("b").copy(liked = true)
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                val updatedLibrary = events.receive() as Player
+                assertEquals(listOf(false, true), updatedLibrary.choices?.map { it.liked })
+                assertEquals(true, updatedLibrary.track?.liked)
+                assertTrue(events.tryReceive().isFailure)
+
+                // Load, seekable, error, and paused playhead transitions.
+                runtime.playhead = FfiPlayheadSnapshot(8uL, 20_000uL, 60_000uL, 0uL, false, 0)
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("b"),
+                    loadId = 8uL,
+                    state = FfiPlaybackState.PAUSED,
+                    toggleWillPause = false,
+                    seekable = false,
+                    lastError = FfiPlayerError.Offline,
+                )
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
+
+                val paused = events.receive() as Player
+                assertEquals(8L, paused.loadId)
+                assertFalse(paused.playing)
+                assertFalse(paused.seekable)
+                assertEquals(PlaybackProblem.OFFLINE, paused.problem)
+                assertEquals(Position(8L, 20_000L, 60_000L, false), events.receive())
+
+                runtime.playhead = FfiPlayheadSnapshot(8uL, 25_000uL, 60_000uL, 0uL, false, 0)
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PAUSED_PLAYHEAD, 1uL)
+                assertEquals(Position(8L, 25_000L, 60_000L, false), events.receive())
+
+                // Clearing selection disconnects Media3 and falls back to the first preview track.
+                runtime.snapshot = snapshotOf()
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 3uL)
+                assertEquals(Connection(false), events.receive())
+                val cleared = events.receive() as Player
+                assertEquals("a", cleared.track?.id)
+                assertFalse(cleared.selected)
+                assertNull(cleared.loadId)
+                assertFalse(cleared.seekable)
+                conn.cancelled.await()
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun firstStartConnectsLazilyValidatesPreviewAndCancelsOnFailureOrTimeout() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(
+                runtime,
+                this,
+                events::trySend,
+                tick = { awaitCancellation() },
+                connectTimeoutMs = 50,
+            )
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+
+                // Unlisted track connects, fails preview validation without hitting host, and tears down connection.
+                val unknownStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "unknown", null, null, false, false))
+                }
+                val conn1 = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn1.connect()
+                assertEquals(Connection(true), events.receive())
+                assertEquals(PlaybackProblem.UNAVAILABLE, unknownStart.await())
+                assertEquals(Connection(false), events.receive())
+                conn1.cancelled.await()
+                assertTrue(runtime.setQueueCalls.isEmpty())
+
+                // Connecting with null generation emits Connection(false); timeout cancels the hung connection.
+                val timedOutStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false))
+                }
+                val conn2 = runtime.connections.receive()
+                runtime.playbackGeneration = null
+                conn2.connect()
+                assertEquals(Connection(false), events.receive())
+                assertEquals(PlaybackProblem.DISCONNECTED, timedOutStart.await())
+                conn2.cancelled.await()
+                assertTrue(runtime.setQueueCalls.isEmpty())
+
+                // Valid first START awaits non-null generation and sets the queue on the host.
+                val okStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "b", null, null, false, false))
+                }
+                val conn3 = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn3.connect()
+                assertEquals(Connection(true), events.receive())
+                assertNull(okStart.await())
+                assertEquals(listOf(SetQueueCall(listOf("b"), 0uL, null, null)), runtime.setQueueCalls)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun commandsEnforceSelectionLoadToggleAndSeekableAgainstHostSnapshot() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 7uL,
+                state = FfiPlaybackState.PLAYING,
+                toggleWillPause = true,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(7uL, 1_000uL, 60_000uL, 0uL, true, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+                assertTrue(events.receive() is Position)
+                val conn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // START checks selection + load and forwards expected values to host.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.START, "b", "a", 7L, true, false)))
+                assertEquals(listOf(SetQueueCall(listOf("b"), 0uL, "a", 7uL)), runtime.setQueueCalls)
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.START, "b", "a", 8L, true, false)),
+                )
+                assertEquals(1, runtime.setQueueCalls.size)
+
+                // TOGGLE checks selection, load, and toggleWillPause, and propagates host false as UNAVAILABLE.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 7L, true, false)))
+                assertEquals(listOf(ToggleCall("a", 7uL, true)), runtime.toggleCalls)
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 7L, false, false)),
+                )
+                assertEquals(1, runtime.toggleCalls.size)
+                runtime.toggleHandler = { _, _, _ -> false }
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 7L, true, false)),
+                )
+                assertEquals(2, runtime.toggleCalls.size)
+
+                // SEEK succeeds when seekable=true, rejects negative positions, and rechecks host seekable=false.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 7L, true, false, 15_000L)))
+                assertEquals(listOf(SeekCall("a", 7uL, 15_000uL)), runtime.seekCalls)
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 7L, true, false, -1L)),
+                )
+                runtime.snapshot = runtime.snapshot.copy(seekable = false)
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 7L, true, false, 15_000L)),
+                )
+                assertEquals(1, runtime.seekCalls.size)
+
+                // Restored suspended selection (loadId == null) still allows seek when seekable == true.
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("a"),
+                    loadId = null,
+                    state = FfiPlaybackState.PAUSED,
+                    toggleWillPause = false,
+                    seekable = true,
+                )
+                assertNull(session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", null, false, false, 5_000L)))
+                assertEquals(SeekCall("a", null, 5_000uL), runtime.seekCalls.last())
+                runtime.seekHandler = { _, _, _ -> false }
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", null, false, false, 5_000L)),
+                )
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun favoriteWorksDisconnectedWhenUnselectedAndRequiresConnectionWhenSelected() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.items["restored"] = mediaItem("restored")
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+
+                // Unselected FAVORITE bypasses Media3 connection and toggles liked idempotently.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.FAVORITE, "a", null, null, false, false)))
+                assertEquals(1, runtime.likeCalls.size)
+                assertEquals("a", runtime.likeCalls.single().mediaId)
+                assertTrue(runtime.likeCalls.single().liked)
+                assertTrue(runtime.connections.tryReceive().isFailure)
+
+                // Duplicate tap with stale liked=false is a no-op once item.liked is already true.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.FAVORITE, "a", null, null, false, false)))
+                assertEquals(1, runtime.likeCalls.size)
+
+                // Unselected FAVORITE rejects non-preview or missing items.
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "restored", null, null, false, false)),
+                )
+                runtime.items.remove("b")
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "b", null, null, false, false)),
+                )
+
+                // Selected non-preview restored track requires connection before FAVORITE succeeds.
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("restored"),
+                    loadId = null,
+                    state = FfiPlaybackState.PAUSED,
+                    seekable = true,
+                )
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                assertTrue(events.receive() is Player)
+                val conn = runtime.connections.receive()
+
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "restored", "restored", null, false, false)),
+                )
+                assertEquals(1, runtime.likeCalls.size)
+
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                assertNull(
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "restored", "restored", null, false, false)),
+                )
+                assertEquals(2, runtime.likeCalls.size)
+                assertEquals("restored", runtime.likeCalls.last().mediaId)
+                assertTrue(runtime.likeCalls.last().liked)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun hostExceptionsPlayerErrorsAndObservationFailureMapToTypedProblems() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 3uL,
+                state = FfiPlaybackState.PAUSED,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(3uL, 0uL, 60_000uL, 0uL, false, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+
+            val observer = launch {
+                observePlayback(events::trySend) { forward ->
+                    val session = PlaybackSession(runtime, this, forward, tick = { awaitCancellation() })
+                    // Exercise dispatch exception mapping inside the active session.
+                    val sessionJob = launch { session.observe() }
+                    try {
+                        assertEquals(Connection(false), events.receive())
+                        assertTrue(events.receive() is Player)
+                        assertTrue(events.receive() is Position)
+                        val conn = runtime.connections.receive()
+                        runtime.playbackGeneration = Any()
+                        conn.connect()
+                        assertEquals(Connection(true), events.receive())
+
+                        val expectedExceptions = listOf(
+                            FfiException.Storage("disk") to PlaybackProblem.STORAGE,
+                            FfiException.Offline("net") to PlaybackProblem.OFFLINE,
+                            FfiException.NotFound("missing") to PlaybackProblem.UNAVAILABLE,
+                            FfiException.Plugin("boom") to PlaybackProblem.FAILED,
+                        )
+                        for ((error, expected) in expectedExceptions) {
+                            runtime.toggleHandler = { _, _, _ -> throw error }
+                            assertEquals(
+                                expected,
+                                session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 3L, false, false)),
+                            )
+                        }
+
+                        val expectedPlayerErrors = listOf(
+                            FfiPlayerError.Storage to PlaybackProblem.STORAGE,
+                            FfiPlayerError.Offline to PlaybackProblem.OFFLINE,
+                            FfiPlayerError.Revoked to PlaybackProblem.UNAVAILABLE,
+                            FfiPlayerError.HttpStatus(503u) to PlaybackProblem.FAILED,
+                        )
+                        for ((index, entry) in expectedPlayerErrors.withIndex()) {
+                            val (error, expected) = entry
+                            runtime.snapshot = runtime.snapshot.copy(lastError = error)
+                            runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, (index + 1).toULong())
+                            val player = events.receive() as Player
+                            assertEquals(expected, player.problem)
+                        }
+
+                        // Trigger an observation failure; observePlayback must disconnect and emit STORAGE.
+                        runtime.playerSnapshotHook = { throw FfiException.Storage("corrupt") }
+                        runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 99uL)
+                        sessionJob.join()
+                    } catch (error: Throwable) {
+                        sessionJob.cancelAndJoin()
+                        throw error
+                    }
+                }
+            }
+
+            observer.join()
+            assertEquals(Connection(false), events.receive())
+            assertEquals(
+                Player(
+                    choices = emptyList(),
+                    playing = false,
+                    selected = false,
+                    problem = PlaybackProblem.STORAGE,
+                    seekable = false,
+                ),
+                events.receive(),
+            )
+            assertTrue(events.tryReceive().isFailure)
+        }
+    }
+
+    @Test
+    fun disconnectAndGenerationChangesFenceQueuedCommandsWithoutReplay() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val gatedExecutor = GatedDispatcher(dispatcher)
+            val runtime = FakePlaybackRuntime(dispatcher, executor = gatedExecutor)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 4uL,
+                state = FfiPlaybackState.PAUSED,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(4uL, 0uL, 60_000uL, 0uL, false, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+                assertTrue(events.receive() is Position)
+                val conn = runtime.connections.receive()
+                val token1 = Any()
+                runtime.playbackGeneration = token1
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Unexpected disconnect rejects selected commands immediately instead of waiting for reconnect.
+                conn.disconnect()
+                assertEquals(Connection(false), events.receive())
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false)),
+                )
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 4L, false, false, 1_000L)),
+                )
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.START, "b", "a", 4L, false, false)),
+                )
+                assertTrue(runtime.toggleCalls.isEmpty())
+                assertTrue(runtime.seekCalls.isEmpty())
+                assertTrue(runtime.setQueueCalls.isEmpty())
+
+                // Reconnect on token2 restores command delivery.
+                val token2 = Any()
+                runtime.playbackGeneration = token2
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Pause the next executor dispatch, rotate playbackGeneration to token3, then release.
+                gatedExecutor.pauseNext()
+                val queuedToggle = async {
+                    session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false))
+                }
+                gatedExecutor.awaitPaused()
+                val token3 = Any()
+                runtime.playbackGeneration = token3
+                conn.disconnect()
+                assertEquals(Connection(false), events.receive())
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+                gatedExecutor.release()
+
+                assertEquals(PlaybackProblem.DISCONNECTED, queuedToggle.await())
+                assertTrue(runtime.toggleCalls.isEmpty())
+
+                // A fresh command on token3 succeeds.
+                assertNull(session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false)))
+                assertEquals(1, runtime.toggleCalls.size)
+            } finally {
+                gatedExecutor.release()
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun delayedDisconnectFromCancelledConnectionCannotClobberReplacement() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val ticks = Channel<Unit>(Channel.RENDEZVOUS)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { ticks.receive() })
+
+            val observer = launch { session.observe() }
+            var conn1: ConnectionAttempt? = null
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+
+                // First START connects on attempt 1, then fails host admission and cancels attempt 1.
+                runtime.setQueueHandler = { _, _, _, _ -> false }
+                val firstStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false))
+                }
+                conn1 = runtime.connections.receive()
+                conn1.delayDisconnect = true
+                val token1 = Any()
+                runtime.playbackGeneration = token1
+                conn1.connect()
+                assertEquals(Connection(true), events.receive())
+                assertEquals(PlaybackProblem.UNAVAILABLE, firstStart.await())
+                conn1.cancelled.await()
+                assertEquals(Connection(false), events.tryReceive().getOrNull())
+
+                // Immediately start again while conn1's onDisconnected cleanup is still in flight.
+                runtime.setQueueHandler = { mediaIds, _, _, _ ->
+                    val item = runtime.items.getValue(mediaIds.single())
+                    runtime.snapshot = snapshotOf(
+                        currentItem = item,
+                        loadId = 1uL,
+                        state = FfiPlaybackState.PAUSED,
+                        seekable = true,
+                    )
+                    runtime.playhead = FfiPlayheadSnapshot(1uL, 0uL, 60_000uL, 0uL, false, 0)
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                    true
+                }
+                val secondStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false))
+                }
+                val conn2 = runtime.connections.receive()
+                // Attempt 2 must wait for its own connection rather than reusing token1.
+                assertTrue(secondStart.isActive)
+
+                val token2 = Any()
+                runtime.playbackGeneration = token2
+                conn2.connect()
+                assertEquals(Connection(true), events.receive())
+                assertNull(secondStart.await())
+                assertTrue(events.receive() is Player)
+                assertTrue(events.receive() is Position)
+
+                // Now conn1's delayed onDisconnected finally runs; it must not drop conn2.
+                conn1.releaseDisconnect()
+                conn1.finished.await()
+                assertTrue(events.tryReceive().isFailure)
+
+                // Commands on conn2 must still succeed.
+                val problem = session.send(
+                    PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 1L, false, false),
+                )
+                assertNull(problem)
+                assertEquals(1, runtime.toggleCalls.size)
+            } finally {
+                conn1?.releaseDisconnect()
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun relistenTearsDownPreviousSessionWithoutStaleEventsAndRestoresNewSession() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 3uL,
+                state = FfiPlaybackState.PAUSED,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(3uL, 4_000uL, 60_000uL, 0uL, false, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val sessions = Channel<PlaybackSession>(Channel.UNLIMITED)
+
+            val listener1 = launch {
+                observePlayback(events::trySend) { forward ->
+                    val session = PlaybackSession(runtime, this, forward, tick = { awaitCancellation() })
+                    sessions.send(session)
+                    session.observe()
+                }
+            }
+            var conn1: ConnectionAttempt? = null
+            var listener2 = launch {}
+            listener2.join()
+            try {
+                val session1 = sessions.receive()
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+                assertEquals(Position(3L, 4_000L, 60_000L, false), events.receive())
+                conn1 = runtime.connections.receive()
+                conn1.delayDisconnect = true
+                val token1 = Any()
+                runtime.playbackGeneration = token1
+                conn1.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Relisten cancels listener1 while conn1 cleanup is delayed, then starts listener2.
+                listener1.cancel()
+                conn1.cancelled.await()
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session1.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 3L, false, false)),
+                )
+
+                listener2 = launch {
+                    observePlayback(events::trySend) { forward ->
+                        val session = PlaybackSession(runtime, this, forward, tick = { awaitCancellation() })
+                        sessions.send(session)
+                        session.observe()
+                    }
+                }
+                val session2 = sessions.receive()
+                assertEquals(Connection(false), events.receive())
+                val restored = events.receive() as Player
+                assertEquals("a", restored.track?.id)
+                assertEquals(3L, restored.loadId)
+                assertTrue(restored.selected)
+                assertTrue(restored.seekable)
+                assertEquals(Position(3L, 4_000L, 60_000L, false), events.receive())
+
+                val conn2 = runtime.connections.receive()
+                val token2 = Any()
+                runtime.playbackGeneration = token2
+                conn2.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Releasing conn1's delayed disconnect must not emit stale events over listener2.
+                conn1.releaseDisconnect()
+                listener1.join()
+                assertTrue(events.tryReceive().isFailure)
+
+                assertNull(session2.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 3L, false, false, 9_000L)))
+                assertEquals(listOf(SeekCall("a", 3uL, 9_000uL)), runtime.seekCalls)
+                assertTrue(runtime.toggleCalls.isEmpty())
+            } finally {
+                conn1?.releaseDisconnect()
+                listener1.cancelAndJoin()
+                listener2.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun pigeonBinaryChannelsRoundTripEventsCommandsAndHostForwarding() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher)
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+
+                bridge.attach(messenger)
+                try {
+                    assertTrue(SEND_CHANNEL in messenger.handlers)
+                    assertTrue(EVENTS_CHANNEL in messenger.handlers)
+
+                    // Before EventChannel listen, PlaybackApi.send over binary channel returns DISCONNECTED.
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false)),
+                    )
+                    assertTrue(runtime.setQueueCalls.isEmpty())
+
+                    // Real EventChannel listen wires PlaybackEventsStreamHandler -> PlaybackSession -> binary events.
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    val initial = messenger.events.receive() as Player
+                    assertEquals(listOf("a", "b"), initial.choices?.map { it.id })
+                    assertEquals("a", initial.track?.id)
+                    assertFalse(initial.selected)
+
+                    // Unselected FAVORITE roundtrips through PlaybackApi.setUp binary channel to VehicouleHostInterface.
+                    assertNull(
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.FAVORITE, "a", null, null, false, false)),
+                    )
+                    assertEquals(1, runtime.likeCalls.size)
+                    assertEquals("a", runtime.likeCalls.single().mediaId)
+                    assertTrue(runtime.likeCalls.single().liked)
+
+                    // First START connects lazily, streams Connection(true) over EventChannel, and forwards to host.
+                    val startReply = async {
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.START, "b", null, null, false, false))
+                    }
+                    val conn = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    assertNull(startReply.await())
+                    assertEquals(listOf(SetQueueCall(listOf("b"), 0uL, null, null)), runtime.setQueueCalls)
+
+                    // Host snapshot + playhead updates stream binary Player and Position events.
+                    runtime.snapshot = snapshotOf(
+                        currentItem = runtime.items.getValue("b"),
+                        loadId = 7uL,
+                        state = FfiPlaybackState.PLAYING,
+                        toggleWillPause = true,
+                        seekable = true,
+                    )
+                    runtime.playhead = FfiPlayheadSnapshot(7uL, 12_000uL, 60_000uL, 0uL, true, 0)
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                    val selected = messenger.events.receive() as Player
+                    assertEquals("b", selected.track?.id)
+                    assertEquals(7L, selected.loadId)
+                    assertTrue(selected.selected)
+                    assertTrue(selected.playing)
+                    assertTrue(selected.seekable)
+                    assertEquals(Position(7L, 12_000L, 60_000L, true), messenger.events.receive())
+
+                    // TOGGLE, SEEK, and FfiException -> PlaybackProblem replies roundtrip through binary codec.
+                    assertNull(
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "b", "b", 7L, true, false)),
+                    )
+                    assertEquals(listOf(ToggleCall("b", 7uL, true)), runtime.toggleCalls)
+
+                    assertNull(
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.SEEK, "b", "b", 7L, true, false, 15_000L)),
+                    )
+                    assertEquals(listOf(SeekCall("b", 7uL, 15_000uL)), runtime.seekCalls)
+
+                    runtime.seekHandler = { _, _, _ -> throw FfiException.Offline("net") }
+                    assertEquals(
+                        PlaybackProblem.OFFLINE,
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.SEEK, "b", "b", 7L, true, false, 20_000L)),
+                    )
+
+                    bridge.detach(messenger)
+                    conn.cancelled.await()
+                    assertTrue(messenger.handlers.isEmpty())
+                } finally {
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pigeonEventChannelLifecycleStopRestartCancelAndRelisten() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher)
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("a"),
+                    loadId = 5uL,
+                    state = FfiPlaybackState.PAUSED,
+                    seekable = true,
+                )
+                runtime.playhead = FfiPlayheadSnapshot(5uL, 4_000uL, 60_000uL, 0uL, false, 0)
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertTrue(messenger.events.receive() is Player)
+                    assertEquals(Position(5L, 4_000L, 60_000L, false), messenger.events.receive())
+                    val conn1 = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn1.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    // Stopping the activity tears down the session; binary commands return DISCONNECTED.
+                    owner.registry.currentState = Lifecycle.State.CREATED
+                    conn1.cancelled.await()
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 5L, false, false)),
+                    )
+                    assertTrue(runtime.toggleCalls.isEmpty())
+
+                    // Restarting the activity restores observation and command delivery.
+                    owner.registry.currentState = Lifecycle.State.STARTED
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertTrue(messenger.events.receive() is Player)
+                    assertEquals(Position(5L, 4_000L, 60_000L, false), messenger.events.receive())
+                    val conn2 = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn2.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    assertNull(
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 5L, false, false)),
+                    )
+                    assertEquals(1, runtime.toggleCalls.size)
+
+                    // Relisten replaces the active subscription cleanly; cancel tears it down.
+                    messenger.invokeEventChannel("listen")
+                    conn2.cancelled.await()
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertTrue(messenger.events.receive() is Player)
+                    assertEquals(Position(5L, 4_000L, 60_000L, false), messenger.events.receive())
+                    val conn3 = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn3.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    messenger.invokeEventChannel("cancel")
+                    conn3.cancelled.await()
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 5L, false, false)),
+                    )
+                    assertEquals(1, runtime.toggleCalls.size)
+                } finally {
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    private class FakeLifecycleOwner : LifecycleOwner {
+        val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
+        override val lifecycle: Lifecycle get() = registry
+    }
+
+    private class FakeBinaryMessenger : BinaryMessenger {
+        val handlers = linkedMapOf<String, BinaryMessenger.BinaryMessageHandler>()
+        val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+
+        override fun send(channel: String, message: ByteBuffer?) {
+            send(channel, message, null)
+        }
+
+        override fun send(channel: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) {
+            assertEquals(EVENTS_CHANNEL, channel)
+            val buffer = requireNotNull(message)
+            buffer.rewind()
+            events.trySend(PlaybackPigeonMethodCodec.decodeEnvelope(buffer) as PlaybackEvent)
+            callback?.reply(null)
+        }
+
+        override fun setMessageHandler(channel: String, handler: BinaryMessenger.BinaryMessageHandler?) {
+            if (handler == null) handlers.remove(channel) else handlers[channel] = handler
+        }
+
+        suspend fun sendCommand(command: PlaybackCommand): PlaybackProblem? {
+            val handler = requireNotNull(handlers[SEND_CHANNEL]) { "No handler for $SEND_CHANNEL" }
+            val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(listOf(command)))
+            encoded.rewind()
+            val reply = CompletableDeferred<ByteBuffer?>()
+            handler.onMessage(encoded) { response -> reply.complete(response) }
+            val response = requireNotNull(reply.await())
+            response.rewind()
+            @Suppress("UNCHECKED_CAST")
+            val wrapped = PlaybackApi.codec.decodeMessage(response) as List<Any?>
+            assertEquals(1, wrapped.size)
+            return wrapped[0] as PlaybackProblem?
+        }
+
+        fun invokeEventChannel(method: String) {
+            val handler = requireNotNull(handlers[EVENTS_CHANNEL]) { "No handler for $EVENTS_CHANNEL" }
+            val encoded = PlaybackPigeonMethodCodec.encodeMethodCall(MethodCall(method, null))
+            encoded.rewind()
+            var replyBytes: ByteBuffer? = null
+            var replied = false
+            handler.onMessage(encoded) { response ->
+                replyBytes = response
+                replied = true
+            }
+            assertTrue(replied)
+            val response = requireNotNull(replyBytes)
+            response.rewind()
+            assertNull(PlaybackPigeonMethodCodec.decodeEnvelope(response))
+        }
+    }
+
+    private data class SetQueueCall(
+        val mediaIds: List<String>,
+        val startIndex: ULong,
+        val expectedMediaId: String?,
+        val expectedLoadId: ULong?,
+    )
+
+    private data class ToggleCall(
+        val expectedMediaId: String,
+        val expectedLoadId: ULong?,
+        val expectedWillPause: Boolean,
+    )
+
+    private data class SeekCall(
+        val expectedMediaId: String,
+        val expectedLoadId: ULong?,
+        val positionMs: ULong,
+    )
+
+    private data class LikeCall(
+        val mediaId: String,
+        val liked: Boolean,
+        val nowMs: Long,
+    )
+
+    private class GatedDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+        private var pausePending = false
+        private var paused: CompletableDeferred<Unit>? = null
+        private var held: Pair<CoroutineContext, Runnable>? = null
+
+        fun pauseNext() {
+            pausePending = true
+            paused = CompletableDeferred()
+        }
+
+        suspend fun awaitPaused() {
+            paused?.await()
+        }
+
+        fun release() {
+            pausePending = false
+            paused?.complete(Unit)
+            val queued = held
+            held = null
+            if (queued != null) {
+                delegate.dispatch(queued.first, queued.second)
+            }
+        }
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (pausePending) {
+                pausePending = false
+                held = context to block
+                paused?.complete(Unit)
+            } else {
+                delegate.dispatch(context, block)
+            }
+        }
+    }
+
+    private class ConnectionAttempt(
+        private val onConnected: () -> Unit,
+        private val onDisconnected: () -> Unit,
+    ) {
+        val cancelled = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Unit>()
+        private val allowDisconnect = CompletableDeferred<Unit>()
+        var delayDisconnect: Boolean = false
+
+        fun connect() = onConnected()
+        fun disconnect() = onDisconnected()
+        fun releaseDisconnect() {
+            allowDisconnect.complete(Unit)
+        }
+
+        suspend fun run() {
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled.complete(Unit)
+                if (delayDisconnect) {
+                    withContext(NonCancellable) { allowDisconnect.await() }
+                }
+                onDisconnected()
+                finished.complete(Unit)
+            }
+        }
+    }
+
+    private class FakePlaybackRuntime(
+        dispatcher: CoroutineDispatcher,
+        override val executor: CoroutineDispatcher = dispatcher,
+        override val io: CoroutineDispatcher = dispatcher,
+    ) : PlaybackRuntime {
+        override val changes = PlaybackChanges()
+        override var preview: List<String> = listOf("a", "b")
+        @Volatile override var playbackGeneration: Any? = null
+
+        val connections = Channel<ConnectionAttempt>(Channel.UNLIMITED)
+        val items = linkedMapOf(
+            "a" to mediaItem("a"),
+            "b" to mediaItem("b"),
+        )
+        var snapshot: FfiPlayerSnapshot = snapshotOf()
+        var playhead: FfiPlayheadSnapshot = FfiPlayheadSnapshot(0uL, 0uL, 0uL, 0uL, false, 0)
+
+        var playerSnapshotHook: (() -> FfiPlayerSnapshot)? = null
+        var setQueueHandler: (List<String>, ULong, String?, ULong?) -> Boolean = { _, _, _, _ -> true }
+        var toggleHandler: (String, ULong?, Boolean) -> Boolean = { _, _, _ -> true }
+        var seekHandler: (String, ULong?, ULong) -> Boolean = { _, _, _ -> true }
+        var setLikedHandler: (String, Boolean, Long) -> Unit = { id, liked, _ ->
+            items[id]?.let { items[id] = it.copy(liked = liked) }
+        }
+
+        val setQueueCalls = mutableListOf<SetQueueCall>()
+        val toggleCalls = mutableListOf<ToggleCall>()
+        val seekCalls = mutableListOf<SeekCall>()
+        val likeCalls = mutableListOf<LikeCall>()
+
+        override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
+            override fun playerSnapshot(): FfiPlayerSnapshot =
+                playerSnapshotHook?.invoke() ?: snapshot
+
+            override fun playheadSnapshot(): FfiPlayheadSnapshot = playhead
+
+            override fun getMediaItem(mediaId: String): FfiMediaItem? = items[mediaId]
+
+            override fun playbackSetQueueForSelection(
+                mediaIds: List<String>,
+                startIndex: ULong,
+                expectedMediaId: String?,
+                expectedLoadId: ULong?,
+            ): Boolean {
+                setQueueCalls += SetQueueCall(mediaIds, startIndex, expectedMediaId, expectedLoadId)
+                return setQueueHandler(mediaIds, startIndex, expectedMediaId, expectedLoadId)
+            }
+
+            override fun playbackTogglePlayPauseForSelection(
+                expectedMediaId: String,
+                expectedLoadId: ULong?,
+                expectedWillPause: Boolean,
+            ): Boolean {
+                toggleCalls += ToggleCall(expectedMediaId, expectedLoadId, expectedWillPause)
+                return toggleHandler(expectedMediaId, expectedLoadId, expectedWillPause)
+            }
+
+            override fun playbackSeekForSelection(
+                expectedMediaId: String,
+                expectedLoadId: ULong?,
+                positionMs: ULong,
+            ): Boolean {
+                seekCalls += SeekCall(expectedMediaId, expectedLoadId, positionMs)
+                return seekHandler(expectedMediaId, expectedLoadId, positionMs)
+            }
+
+            override fun setLiked(mediaId: String, liked: Boolean, nowMs: Long) {
+                likeCalls += LikeCall(mediaId, liked, nowMs)
+                setLikedHandler(mediaId, liked, nowMs)
+            }
+        }
+
+        override suspend fun maintainConnection(
+            onConnected: () -> Unit,
+            onDisconnected: () -> Unit,
+        ) {
+            val attempt = ConnectionAttempt(onConnected, onDisconnected)
+            connections.send(attempt)
+            attempt.run()
+        }
+    }
+
+    private companion object {
+        const val SEND_CHANNEL = "dev.flutter.pigeon.vehicoule.PlaybackApi.send"
+        const val EVENTS_CHANNEL = "dev.flutter.pigeon.vehicoule.PlaybackEvents.playbackEvents"
+
+        fun unsupportedHostProxy(): VehicouleHostInterface = Proxy.newProxyInstance(
+            VehicouleHostInterface::class.java.classLoader,
+            arrayOf(VehicouleHostInterface::class.java),
+        ) { _, method, _ ->
+            throw UnsupportedOperationException("Unexpected VehicouleHostInterface.${method.name}")
+        } as VehicouleHostInterface
+        fun mediaItem(id: String, liked: Boolean = false, durationMs: ULong? = 60_000uL) = FfiMediaItem(
+            id = id,
+            universe = FfiUniverse.MUSIC,
+            kind = FfiMediaKind.TRACK,
+            title = id,
+            subtitle = null,
+            artists = listOf("Artist"),
+            album = null,
+            albumId = null,
+            trackNumber = null,
+            discNumber = null,
+            durationMs = durationMs,
+            isrc = null,
+            artworkUrl = null,
+            artworkPluginId = null,
+            explicit = false,
+            liked = liked,
+            likedAtMs = null,
+            createdAtMs = 1L,
+            updatedAtMs = 1L,
+        )
+
+        fun snapshotOf(
+            currentItem: FfiMediaItem? = null,
+            loadId: ULong? = null,
+            state: FfiPlaybackState = FfiPlaybackState.IDLE,
+            toggleWillPause: Boolean = false,
+            seekable: Boolean = false,
+            lastError: FfiPlayerError? = null,
+            version: ULong = 1uL,
+        ) = FfiPlayerSnapshot(
+            currentItem = currentItem,
+            loadId = loadId,
+            state = state,
+            toggleWillPause = toggleWillPause,
+            seekable = seekable,
+            repeatMode = FfiRepeatMode.OFF,
+            shuffle = false,
+            volume = 1.0f,
+            accent = FfiAccentSeed(0u, 0u, 0u, true),
+            lastError = lastError,
+            version = version,
+        )
+    }
+}

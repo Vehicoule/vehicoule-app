@@ -1,6 +1,8 @@
 package org.vehicoule.flutter
 
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -25,6 +27,7 @@ import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiSnapshotKind
 import org.vehicoule.ffi.SnapshotObserver
+import org.vehicoule.ffi.VehicouleHostInterface
 import org.vehicoule.maintainPlaybackConnection
 
 internal data class Sampling(val id: String, val load: Long?, val playing: Boolean, val duration: ULong?)
@@ -70,8 +73,11 @@ internal suspend fun <S> PlaybackChanges.observeSnapshots(
 }
 
 // Pigeon launches commands independently of the activity. Stop waiting when its controller dies.
-internal suspend fun Job.awaitGeneration(generation: MutableStateFlow<Any?>): Any? =
-    withTimeoutOrNull(5_000) {
+internal suspend fun Job.awaitGeneration(
+    generation: MutableStateFlow<Any?>,
+    timeoutMs: Long = 5_000,
+): Any? =
+    withTimeoutOrNull(timeoutMs) {
         val ready = async { generation.first { it != null } }
         try {
             select {
@@ -83,44 +89,91 @@ internal suspend fun Job.awaitGeneration(generation: MutableStateFlow<Any?>): An
         }
     }
 
+internal interface PlaybackRuntime {
+    val host: VehicouleHostInterface
+    val executor: CoroutineDispatcher
+    val io: CoroutineDispatcher get() = Dispatchers.IO
+    val changes: PlaybackChanges
+    val preview: List<String>
+    val playbackGeneration: Any?
+
+    suspend fun maintainConnection(onConnected: () -> Unit, onDisconnected: () -> Unit)
+}
+
+internal class AppPlaybackRuntime(private val app: FlutterPlaybackApplication) : PlaybackRuntime {
+    override val host: VehicouleHostInterface get() = app.host
+    override val executor: CoroutineDispatcher = app.playbackExecutor.asCoroutineDispatcher()
+    override val changes: PlaybackChanges get() = app.changes
+    override val preview: List<String> get() = app.preview
+    override val playbackGeneration: Any? get() = app.playbackGeneration
+
+    override suspend fun maintainConnection(
+        onConnected: () -> Unit,
+        onDisconnected: () -> Unit,
+    ) = app.maintainPlaybackConnection(
+        onConnected = { onConnected() },
+        onDisconnected = onDisconnected,
+    )
+}
+
 internal class PlaybackSession(
-    private val app: FlutterPlaybackApplication,
+    private val runtime: PlaybackRuntime,
     private val scope: CoroutineScope,
     private val emit: (PlaybackEvent) -> Unit,
+    private val tick: suspend () -> Unit = { delay(250) },
+    private val connectTimeoutMs: Long = 5_000,
 ) {
-    private val executor = app.playbackExecutor.asCoroutineDispatcher()
     private val generation = MutableStateFlow<Any?>(null)
     private var connection: Job? = null
     private var selected = false
 
     private fun connect(): Job {
         connection?.takeIf { it.isActive }?.let { return it }
-        return scope.launch {
-            app.maintainPlaybackConnection(
+        var job: Job? = null
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            runtime.maintainConnection(
                 onConnected = {
-                    generation.value = app.playbackGeneration
-                    emit(Connection(generation.value != null))
+                    if (connection !== job) return@maintainConnection
+                    val token = runtime.playbackGeneration
+                    generation.value = token
+                    emit(Connection(token != null))
                 },
                 onDisconnected = {
+                    if (connection !== job) return@maintainConnection
                     if (generation.value != null) emit(Connection(false))
                     generation.value = null
                 },
             )
-        }.also { connection = it }
+        }
+        connection = job
+        job.start()
+        return job
+    }
+
+    private fun disconnect(job: Job?, notify: Boolean = true) {
+        if (job == null) return
+        job.cancel()
+        if (connection === job) {
+            connection = null
+            if (generation.value != null) {
+                generation.value = null
+                if (notify) emit(Connection(false))
+            }
+        }
     }
 
     suspend fun observe() {
         emit(Connection(false))
-        val ids = withContext(Dispatchers.IO) { app.preview }
-        val changes = withContext(executor) { app.changes }
+        val ids = withContext(runtime.io) { runtime.preview }
+        val changes = withContext(runtime.executor) { runtime.changes }
         var sentLibrary: Long? = null
         try {
             changes.observeSnapshots(
-                readPlayer = { withContext(Dispatchers.IO) { app.host.playerSnapshot() } },
+                readPlayer = { withContext(runtime.io) { runtime.host.playerSnapshot() } },
                 project = { snapshot, library ->
                     val current = snapshot.currentItem
-                    val (item, choices) = withContext(Dispatchers.IO) {
-                        val host = app.host
+                    val (item, choices) = withContext(runtime.io) {
+                        val host = runtime.host
                         val item = resolveItem(current, ids.firstOrNull(), host::getMediaItem)
                         val choices = if (library == sentLibrary) null
                             else ids.mapNotNull { host.getMediaItem(it)?.track() }
@@ -129,7 +182,7 @@ internal class PlaybackSession(
                     sentLibrary = library
                     val wasSelected = selected
                     selected = current != null
-                    if (selected) connect() else if (wasSelected) connection?.cancel()
+                    if (selected) connect() else if (wasSelected) disconnect(connection)
                     val load = snapshot.loadId?.toLong()
                     emit(
                         Player(
@@ -146,13 +199,14 @@ internal class PlaybackSession(
                         Sampling(it.id, load, snapshot.state == FfiPlaybackState.PLAYING, item?.durationMs)
                     }
                 },
+                tick = tick,
                 readPosition = { active ->
-                    val sample = withContext(Dispatchers.IO) { app.host.playheadSnapshot() }
+                    val sample = withContext(runtime.io) { runtime.host.playheadSnapshot() }
                     sample.position(active.load, active.duration)?.let(emit)
                 },
             )
         } finally {
-            connection?.cancel()
+            disconnect(connection, notify = false)
         }
     }
 
@@ -160,26 +214,26 @@ internal class PlaybackSession(
         // Only a first selection can wait for Media3. Never replay a tap across reconnection.
         if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
         if (command.action == PlaybackAction.FAVORITE && command.selectedId == null) {
-            return withContext(executor) { dispatch(command) }
+            return withContext(runtime.executor) { dispatch(command) }
         }
         val start = command.action == PlaybackAction.START && command.selectedId == null
         val controller = (if (start) connect() else connection) ?: return PlaybackProblem.DISCONNECTED
-        val token = if (start) controller.awaitGeneration(generation) else generation.value
-        val problem = withContext(executor) {
-            if (token == null || !controller.isActive || generation.value !== token || app.playbackGeneration !== token) {
+        val token = if (start) controller.awaitGeneration(generation, connectTimeoutMs) else generation.value
+        val problem = withContext(runtime.executor) {
+            if (token == null || !controller.isActive || generation.value !== token || runtime.playbackGeneration !== token) {
                 PlaybackProblem.DISCONNECTED
             } else {
                 dispatch(command)
             }
         }
-        if (start && problem != null && !selected) controller.cancel()
+        if (start && problem != null && !selected) disconnect(controller)
         return problem
     }
 
     private fun dispatch(command: PlaybackCommand): PlaybackProblem? {
         if (!scope.isActive) return PlaybackProblem.DISCONNECTED
         return try {
-            val host = app.host
+            val host = runtime.host
             val snapshot = host.playerSnapshot()
             if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.seekable, snapshot.toggleWillPause)) {
                 return PlaybackProblem.UNAVAILABLE
@@ -187,7 +241,7 @@ internal class PlaybackSession(
             val id = command.mediaId
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in app.preview) return PlaybackProblem.UNAVAILABLE
+                    if (id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
                     if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
                         return PlaybackProblem.UNAVAILABLE
                     }
@@ -204,7 +258,7 @@ internal class PlaybackSession(
                     }
                 }
                 PlaybackAction.FAVORITE -> {
-                    if (id != command.selectedId && id !in app.preview) return PlaybackProblem.UNAVAILABLE
+                    if (id != command.selectedId && id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())
                 }

@@ -43,6 +43,7 @@ android {
 
 dependencies {
     testImplementation(libs.junit)
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${libs.kotlinx.coroutines.android.get().version}")
     implementation(project(":playback"))
     implementation(libs.androidx.lifecycle.runtime.ktx)
 }

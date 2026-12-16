@@ -5,11 +5,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.BinaryMessenger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -43,23 +45,30 @@ internal suspend fun observePlayback(
     }
 }
 
-class MainActivity : FlutterActivity(), PlaybackApi {
+internal class PlaybackBridge(
+    private val runtime: PlaybackRuntime,
+    private val scope: CoroutineScope,
+    private val lifecycle: Lifecycle,
+    private val tick: suspend () -> Unit = { delay(250) },
+    private val connectTimeoutMs: Long = 5_000,
+) : PlaybackApi {
     private var active: PlaybackSession? = null
     private var subscription: Job? = null
     private var channel: PlaybackEventsEventChannel? = null
 
-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
-        val messenger = flutterEngine.dartExecutor.binaryMessenger
-        val app = application as FlutterPlaybackApplication
+    fun attach(messenger: BinaryMessenger) {
+        subscription?.cancel()
+        subscription = null
+        active = null
+        channel?.setStreamHandler(null)
         PlaybackApi.setUp(messenger, this)
         channel = PlaybackEventsStreamHandler.register(messenger, object : PlaybackEventsStreamHandler() {
             override fun onListen(p0: Any?, sink: PigeonEventSink<PlaybackEvent>) {
                 subscription?.cancel()
-                subscription = lifecycleScope.launch {
-                    repeatOnLifecycle(Lifecycle.State.STARTED) {
+                subscription = scope.launch {
+                    lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                         observePlayback(sink::success) { forward ->
-                            val session = PlaybackSession(app, this, forward)
+                            val session = PlaybackSession(runtime, this, forward, tick, connectTimeoutMs)
                             active = session
                             try {
                                 session.observe()
@@ -83,11 +92,32 @@ class MainActivity : FlutterActivity(), PlaybackApi {
         return session.send(command)
     }
 
-    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+    fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
+        subscription = null
         active = null
-        PlaybackApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
+        PlaybackApi.setUp(messenger, null)
         channel?.setStreamHandler(null)
+        channel = null
+    }
+}
+
+class MainActivity : FlutterActivity() {
+    private var bridge: PlaybackBridge? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val app = application as FlutterPlaybackApplication
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        bridge?.detach(messenger)
+        bridge = PlaybackBridge(AppPlaybackRuntime(app), lifecycleScope, lifecycle).also {
+            it.attach(messenger)
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        bridge?.detach(flutterEngine.dartExecutor.binaryMessenger)
+        bridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 }
