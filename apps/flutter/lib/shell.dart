@@ -255,13 +255,13 @@ class _CompactShellState extends State<CompactShell> {
                 IconButton(
                   tooltip: s.search,
                   onPressed: null,
-                  disabledColor: colors.onPrimary,
+                  disabledColor: colors.onPrimary.withValues(alpha: .60),
                   icon: const Icon(Icons.search_rounded),
                 ),
                 IconButton(
                   tooltip: s.settings,
                   onPressed: null,
-                  disabledColor: colors.onPrimary,
+                  disabledColor: colors.onPrimary.withValues(alpha: .60),
                   icon: const Icon(Icons.settings_outlined, size: 22),
                 ),
               ],

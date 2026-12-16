@@ -26,6 +26,7 @@ class PlayerSheet extends StatefulWidget {
     super.key,
     required this.tracks,
     required this.current,
+    this.loadId,
     required this.playing,
     required this.play,
     required this.favorite,
@@ -38,6 +39,7 @@ class PlayerSheet extends StatefulWidget {
 
   final List<Track> tracks;
   final Track? current;
+  final int? loadId;
   final bool playing;
   final VoidCallback? Function(Track) play;
   final VoidCallback? Function(Track) favorite;
@@ -61,6 +63,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   final homeKey = GlobalKey();
   final queue = ScrollController();
   final _sheetFocus = FocusNode(debugLabel: 'PlayerSheet', skipTraversal: true);
+  final _openFocus = FocusNode(debugLabel: 'OpenPlayer');
   late final clock = PlaybackClock(
     vsync: this,
     progress: widget.progress,
@@ -116,6 +119,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   void dispose() {
     queue.dispose();
     _sheetFocus.dispose();
+    _openFocus.dispose();
     frozen.dispose();
     entrance.dispose();
     motion.dispose();
@@ -157,6 +161,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       if (!dragging && _holdPointer == null && (motion.isAnimating || motion.value != target)) {
         motion.value = target.toDouble();
         if (target < 2 && queue.hasClients) queue.jumpTo(0);
+        if (target == 0) _restoreFocus();
       }
     }
   }
@@ -189,16 +194,22 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   void _restoreFocus() {
     final node = _returnFocus;
-    _returnFocus = null;
     if (node == null) {
       if (_sheetFocus.hasPrimaryFocus) _sheetFocus.unfocus();
       return;
     }
     void restore() {
-      if (mounted && node.context != null && node.canRequestFocus) node.requestFocus();
+      if (!mounted || _playerOpen || _returnFocus != node) return;
+      if (node.context != null && node.canRequestFocus) {
+        _returnFocus = null;
+        node.requestFocus();
+      } else {
+        _returnFocus = null;
+        if (_sheetFocus.hasPrimaryFocus) _sheetFocus.unfocus();
+      }
     }
 
-    if (node.canRequestFocus) {
+    if (node.context != null && node.canRequestFocus) {
       restore();
     } else {
       WidgetsBinding.instance.addPostFrameCallback((_) => restore());
@@ -207,12 +218,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   void _settle(int open, [double velocity = 0]) {
     if (open > 0 && target == 0) _focusSheet();
-    if (open == 0) _restoreFocus();
     _clearPointers();
     setState(() => target = open);
     final end = open.toDouble();
     void finish() {
-      if (mounted && target == open && open < 2 && queue.hasClients) queue.jumpTo(0);
+      if (!mounted || target != open) return;
+      if (open < 2 && queue.hasClients) queue.jumpTo(0);
+      if (open == 0) _restoreFocus();
     }
 
     if (MediaQuery.disableAnimationsOf(context)) {
@@ -325,7 +337,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
-          excludeFromSemantics: tapToOpen,
+          excludeFromSemantics: true,
           onTap: tapToOpen ? () => _settle(1) : null,
           onVerticalDragStart: (_) {
             if (_bodyPointers.isNotEmpty || dragging) return;
@@ -371,7 +383,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 mode: SnapshotMode.permissive,
                 controller: frozen,
                 child: ExcludeFocus(
-                  excluding: target != 0 || dragging,
+                  excluding: _playerOpen,
                   child: RepaintBoundary(child: home),
                 ),
               ),
@@ -542,13 +554,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final artPadding = split ? w - divide : trailing;
     final short = h - media.padding.vertical < 690 || large > 1.45;
     final inset = split ? 0.0 : math.min(safe + 76, math.max(0.0, end - 600));
-    final sliderOffset = short ? 38.0 : 51.0;
+    final factor = math.min(large, 1.22);
     final stampStyle = text.bodyMedium!;
     final stampHeight = media.textScaler.scale(stampStyle.fontSize!) * stampStyle.height!;
+    final baseSliderOffset = short ? 38.0 : 51.0;
     // Preserve the gap below the 48 dp Material slider at large text sizes.
-    final actionOffset = math.max(
+    final baseActionOffset = math.max(
       short ? 117.0 : 128.0,
-      sliderOffset + 48 + stampHeight.ceil() + 8,
+      baseSliderOffset + 48 + stampHeight.ceil() + 8,
     );
     // Let the next title peek through the bottom fade when there is room.
     final headingOffset = split ? 50.0 : (short ? 58.0 : 56.0);
@@ -556,17 +569,53 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final peek = kDebugMode && !short && remaining > 1;
     final previewHeight = peek ? 72.0 + 8 + 40 : 72.0;
     final previewBottom = peek ? end : end - 12;
-    final rest = !kDebugMode
-        ? (split ? (safe + end - actionOffset) / 2 : end - actionOffset - 10)
-        : split
-        ? math.max(safe + 40, (safe + end - actionOffset - headingOffset - 10) / 2)
-        : previewBottom - actionOffset - headingOffset - (short ? 48 : rowOffset + previewHeight);
-    final factor = math.min(large, 1.22);
+    final stackedRest = !kDebugMode
+        ? end - baseActionOffset - 10
+        : previewBottom -
+              baseActionOffset -
+              headingOffset -
+              (short ? 48 : rowOffset + previewHeight);
+    // Compact vertical layout when stacking cannot separate artwork, controls and queue.
+    final compactStack = !split && kDebugMode && stackedRest < safe + 72 + 88 * factor;
+    final compactMinRest = safe + 48 + 32.0;
+    final compactSliderOffset = math.max(
+      20.0,
+      math.min(32.0, end - compactMinRest - 48 - stampHeight.ceil() - 4 - 50),
+    );
+    final sliderOffset = compactStack ? compactSliderOffset : baseSliderOffset;
+    final actionOffset = compactStack
+        ? math.max(104.0, sliderOffset + 48 + stampHeight.ceil() + 4)
+        : baseActionOffset;
+    final splitRest = !kDebugMode
+        ? (safe + end - actionOffset) / 2
+        : math.max(safe + 40, (safe + end - actionOffset - headingOffset - 10) / 2);
+    final compactMaxRest = end - actionOffset - 50.0;
+    final rest = split
+        ? splitRest
+        : compactStack
+        ? (compactMaxRest >= compactMinRest
+              ? math.min(compactMaxRest, (compactMinRest + compactMaxRest) / 2)
+              : math.min(compactMaxRest, compactMinRest))
+        : stackedRest;
+    final inlineHeading =
+        kDebugMode && (compactStack || (split && rest + actionOffset + headingOffset + 48 > end));
+    final normalQueueTop =
+        safe + 202 + actionOffset + (short ? headingOffset : 0) + rowOffset + (short ? 0 : 6);
+    final compactQueue = !split && kDebugMode && (compactStack || end - normalQueueTop < 140);
     _distance = math.max(1.0, restingTop - inset);
     _range = math.max(180.0, rest - safe - 202);
 
     Widget trackChange(Widget child) => AnimatedSwitcher(
       duration: reduced ? Duration.zero : Durations.medium2,
+      layoutBuilder: (currentChild, previousChildren) => Stack(
+        alignment: Alignment.center,
+        children: [
+          for (final child in previousChildren)
+            ExcludeSemantics(key: child.key, excluding: true, child: child),
+          if (currentChild != null)
+            ExcludeSemantics(key: currentChild.key, excluding: false, child: currentChild),
+        ],
+      ),
       child: KeyedSubtree(key: ValueKey(track.id), child: child),
     );
 
@@ -725,20 +774,26 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         final origin = restingTop + 12 * (1 - Curves.easeOutCubic.transform(entrance.value));
         final top = mix(origin, inset) - inset * q;
         final words = lyrics ? q : 0.0;
+        final compactQueueLift = compactQueue && !lyrics ? Curves.easeInOut.transform(q) : 0.0;
+        final queueLift = split && !lyrics ? Curves.easeInOut.transform(q) : compactQueueLift;
+        final headerMeta = compactStack ? 1.0 : compactQueueLift;
         final controlY = mix(
           mix(origin + bar / 2, rest),
           split
               ? rest
               : lyrics
-              ? end - (short ? 126 : 144)
+              ? (compactStack ? rest : end - (short ? 126 : 144))
+              : compactQueue
+              ? safe + 29
               : safe + 202,
           q,
         );
         final right = mix(w - trailing - 92, artEnd, spread);
         final left = mix(start + 14, 0, spread);
         final controlLeft = mix(start, divide, spread) + 14;
-        final queueLift = split && !lyrics ? Curves.easeInOut.transform(q) : 0.0;
-        final bottom = (split ? mix(origin + bar / 2, h) : controlY) + bar / 2 * (1 - spread);
+        final bottom =
+            (split ? mix(origin + bar / 2, h) : mix(controlY, safe + 58, compactQueueLift)) +
+            bar / 2 * (1 - spread);
         final panelTop = top + mix(inset > 0 ? 18 : safe, safe, q);
         final radius = mix(24, 38, spread) * (1 - (inset > 0 ? q : phase(.82, 1)));
         final art = Rect.fromLTRB(
@@ -747,20 +802,39 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           mix(start + 76, right, phase(0, .24)),
           bottom - (bar - 56) / 2 * (1 - spread),
         );
-        final titleX = start + mix(86, 22, phase(.08, .38));
+        final titleX = start + mix(86, mix(22, 70, headerMeta), phase(.08, .38));
         final titleY = mix(
           (top + bottom) / 2,
           split
               ? end - 62 * factor
-              : controlY -
-                    mix(65, (short ? 88 : 106) * factor, phase(.26, .94)) +
-                    q * (short ? 7 : 14),
+              : mix(
+                  controlY -
+                      mix(65, (short ? 88 : 106) * factor, phase(.26, .94)) +
+                      q * (short ? 7 : 14),
+                  safe + 24,
+                  headerMeta,
+                ),
           phase(.19, .52),
         );
-        final favoriteX = mix(w - trailing - 125, w - artPadding - 42, phase(.085, .35));
-        final playSize = mix(68, short ? 84 : 98, phase(.25, .94)) - q * 14;
-        final playX = mix(w - trailing - 48, w - trailing - 64, phase(.29, .80));
-        final titleSize = mix(42, 30, q);
+        final compactFavorite = kDebugMode
+            ? mix(w - trailing - 138, w - trailing - 102, compactQueueLift)
+            : w - trailing - 42;
+        final favoriteX = mix(
+          w - trailing - 125,
+          mix(w - artPadding - 42, compactFavorite, headerMeta),
+          phase(.085, .35),
+        );
+        final playSize =
+            mix(68, compactStack ? 64 : (short ? 84 : 98), phase(.25, .94)) -
+            (compactQueue && !lyrics
+                ? (compactStack ? 6 : 26) * compactQueueLift
+                : q * (compactStack ? 6 : 14));
+        final playX = mix(
+          w - trailing - 48,
+          mix(w - trailing - 64, w - trailing - 43, compactQueueLift),
+          phase(.29, .80),
+        );
+        final titleSize = mix(mix(42, 30, q), 22, headerMeta);
         final frame = BorderRadius.vertical(
           top: Radius.circular(radius),
           bottom: Radius.circular(mix(24, 36, spread)),
@@ -775,11 +849,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         );
         final lyricsTop = docked ? panelTop : actionTop;
         final lift = lyrics || short ? 0.0 : Curves.easeInOut.transform(q);
-        final headingTop = mix(actionTop + headingOffset * (1 - lift), controlY + 46, queueLift);
+        final restingHeadingTop = actionTop + (inlineHeading ? 0.0 : headingOffset * (1 - lift));
+        final liftedHeadingTop = compactQueue ? safe + 60.0 : controlY + 46.0;
+        final headingTop = mix(restingHeadingTop, liftedHeadingTop, queueLift);
+        final headingRamp = inlineHeading
+            ? math.min(6.0, math.max(1.0, end - rest - actionOffset - 48))
+            : (split ? 6.0 : (short ? 12.0 : 24.0));
         final headingVisibility = Curves.easeInOut.transform(
-          ((end - headingTop - 48) / (split ? 6 : (short ? 12 : 24))).clamp(0, 1),
+          ((end - headingTop - 48) / headingRamp).clamp(0, 1),
         );
-        final queueTop = headingTop + rowOffset + 6 * lift;
+        final queueTop = headingTop + mix(rowOffset, 50.0, compactQueueLift) + 6 * lift;
+        final inlineClear = inlineHeading
+            ? 1 - Curves.easeOut.transform(((queueLift - .45) / .55).clamp(0, 1))
+            : 0.0;
         final titleWidth = math.max(1.0, favoriteX - 32 - titleX);
         final artEdge = ((art.right - titleX) / titleWidth).clamp(0.0, 1.0);
         final backdropHeight = p < .27 ? h : top + radius;
@@ -796,13 +878,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: mix(2, 4),
+                    spacing: mix(2, mix(4, 2, headerMeta)),
                     children: [
                       _singleLine(
                         track.title,
                         text.titleMedium!.copyWith(
                           fontSize: mix(16, titleSize * factor / large, phase(.16, .97)),
-                          letterSpacing: mix(-.15, -1.7),
+                          letterSpacing: mix(-.15, mix(-1.7, -.6, headerMeta)),
                           fontWeight: FontWeight.lerp(FontWeight.w600, FontWeight.w700, p),
                           color: light ? Colors.white : colors.primary,
                         ),
@@ -810,7 +892,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                       _singleLine(
                         track.artist,
                         text.bodyMedium!.copyWith(
-                          fontSize: mix(13, 18 * factor / large),
+                          fontSize: mix(13, mix(18, 13, headerMeta) * factor / large),
                           color: light
                               ? Colors.white.withValues(alpha: .85)
                               : colors.onSurfaceVariant,
@@ -927,6 +1009,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   ? Padding(
                       padding: EdgeInsets.only(left: start + 14, right: w - favoriteX + 24),
                       child: TextButton(
+                        focusNode: _openFocus,
                         onPressed: () => _settle(1),
                         child: Semantics(label: strings.openPlayer),
                       ),
@@ -975,8 +1058,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   const Spacer(),
                   if (kDebugMode && !docked)
                     _sheetGate(
-                      opacity: emphasis,
-                      interactive: words <= 0,
+                      opacity: emphasis * (1 - compactQueueLift / .4).clamp(0, 1),
+                      interactive: words <= 0 && compactQueueLift <= 0,
                       child: headerTrackToggles!,
                     ),
                 ],
@@ -1019,7 +1102,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             top: controlY - TransportGroup.height / 2,
             width: TransportGroup.width,
             height: TransportGroup.height,
-            child: _sheetGate(opacity: controls, interactive: enabled, child: transportChild),
+            child: _sheetGate(
+              opacity: controls * (1 - compactQueueLift / .4).clamp(0, 1),
+              interactive: enabled && compactQueueLift <= 0,
+              child: transportChild,
+            ),
           ),
           Positioned(
             key: const ValueKey('playback-control'),
@@ -1033,6 +1120,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 owner: .play,
                 child: PlayButton(
                   clock: clock,
+                  identity: (track.id, widget.loadId),
                   diameter: playSize,
                   transfer: transfer,
                   playing: widget.playing,
@@ -1044,6 +1132,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
           if (transfer > 0 && queueLift < .3)
             Positioned(
+              key: const ValueKey('timeline-layer'),
               top: controlY + mix(34, sliderOffset, transfer),
               left: controlLeft,
               right: trailing + 14,
@@ -1067,6 +1156,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           // 6. Debug queue, mode actions, and bottom edge fade.
           if (kDebugMode && (p > .32 || dragging) && words < .35)
             Positioned(
+              key: const ValueKey('queue-layer'),
               left: controlLeft,
               right: trailing + 14,
               top: headingTop,
@@ -1079,8 +1169,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   child: Stack(
                     children: [
                       Positioned(
-                        left: 0,
-                        right: short ? 0 : 120,
+                        left: 56 * inlineClear,
+                        right: inlineHeading ? 110 * inlineClear : (short ? 0 : 120),
                         top: 0,
                         height: 48,
                         child: _buildQueueHeading(strings, text, q),

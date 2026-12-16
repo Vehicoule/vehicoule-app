@@ -588,6 +588,11 @@ void main() {
           find.widgetWithIcon(TextButton, Icons.music_note_rounded),
         );
         expect(button.style!.backgroundColor!.resolve({}), colors.onPrimary);
+        for (final icon in [Icons.search_rounded, Icons.settings_outlined]) {
+          final action = tester.widget<IconButton>(find.widgetWithIcon(IconButton, icon));
+          expect(action.onPressed, isNull);
+          expect(action.disabledColor!.a, inExclusiveRange(0, colors.onPrimary.a));
+        }
       }
 
       check(.70);

@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/main.dart';
 import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -214,6 +216,151 @@ void main() {
     await tester.pumpAndSettle();
     expect(count, 0);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Pause becoming Play during a press cancels release and preserves icon morph', (
+    tester,
+  ) async {
+    final actions = <String>[];
+    double iconProgress() {
+      final icon = find.descendant(
+        of: find.byType(PlayButton),
+        matching: find.byType(AnimatedIcon),
+      );
+      return tester.widget<AnimatedIcon>(icon).progress.value;
+    }
+
+    double buttonRadius(String label) {
+      final style = tester.widget<IconButton>(button(label)).style!;
+      final shape = style.shape!.resolve({}) as RoundedRectangleBorder;
+      return (shape.borderRadius as BorderRadius).topLeft.x;
+    }
+
+    double scale(String label) => tester.getRect(button(label)).width / (68 - 2 * 6);
+
+    await pumpPlayer(
+      tester,
+      progress: progress,
+      playing: true,
+      onToggle: () => actions.add('pause'),
+    );
+    expect(iconProgress(), closeTo(1.0, .001));
+    expect(buttonRadius('Pause'), closeTo(16.0, .01));
+
+    final press = await tester.startGesture(tester.getCenter(button('Pause')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    expect(scale('Pause'), lessThan(.96));
+
+    // Playback pauses externally while the finger is still down.
+    await pumpPlayer(
+      tester,
+      progress: progress,
+      playing: false,
+      onToggle: () => actions.add('play'),
+      settle: false,
+    );
+    await tester.pump(const Duration(milliseconds: 80));
+    // Both the play/pause icon morph and corner radius morph continue smoothly.
+    expect(iconProgress(), greaterThan(.1));
+    expect(iconProgress(), lessThan(.9));
+    expect(buttonRadius('Play'), greaterThan(17.0));
+    expect(buttonRadius('Play'), lessThan(27.0));
+
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(actions, isEmpty);
+    expect(iconProgress(), closeTo(0.0, .001));
+    expect(buttonRadius('Play'), closeTo(28.0, .01));
+    expect(scale('Play'), closeTo(1.0, .001));
+    expect(tester.takeException(), isNull);
+
+    // A fresh tap on Play works normally after the canceled press.
+    await tester.tap(button('Play'));
+    await tester.pumpAndSettle();
+    expect(actions, ['play']);
+  });
+
+  testWidgets('track, load, or action change during a press cancels stale shell commands', (
+    tester,
+  ) async {
+    final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+    addTearDown(events.close);
+    final commands = <PlaybackCommand>[];
+    Player player({String id = 'a', int loadId = 1, bool playing = true, bool liked = false}) =>
+        Player(
+          track: Track(id: id, title: 'Track $id', artist: 'Artist', liked: liked),
+          loadId: loadId,
+          selected: true,
+          seekable: true,
+          playing: playing,
+        );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        supportedLocales: const [Locale('en')],
+        theme: playerTheme(Brightness.light),
+        home: PlaybackShell(
+          events: events.stream,
+          send: (command) async {
+            commands.add(command);
+            return null;
+          },
+        ),
+      ),
+    );
+    events.add(Connection(ready: true));
+    events.add(player(id: 'a', loadId: 1, playing: true));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // 1. Same track, new loadId while finger is down on Pause.
+    var press = await tester.startGesture(tester.getCenter(button('Pause')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    events.add(player(id: 'a', loadId: 2, playing: true));
+    await tester.pump();
+    await press.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(commands, isEmpty);
+
+    // 2. Different track while finger is down on Pause.
+    press = await tester.startGesture(tester.getCenter(button('Pause')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    events.add(player(id: 'b', loadId: 2, playing: true));
+    await tester.pump();
+    await press.up();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(commands, isEmpty);
+
+    // 3. Action flips Pause -> Play while finger is down.
+    press = await tester.startGesture(tester.getCenter(button('Pause')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    events.add(player(id: 'b', loadId: 2, playing: false));
+    await tester.pump();
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(commands, isEmpty);
+
+    // 4. Unrelated favorite state change keeps an active press valid.
+    press = await tester.startGesture(tester.getCenter(button('Play')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 140));
+    events.add(player(id: 'b', loadId: 2, playing: false, liked: true));
+    await tester.pump();
+    await press.up();
+    await tester.pumpAndSettle();
+    expect(commands, hasLength(1));
+    expect(commands.single.action, PlaybackAction.toggle);
+    expect(commands.single.mediaId, 'b');
+    expect(commands.single.loadId, 2);
+    expect(commands.single.playing, isFalse);
   });
 
   testWidgets('each null callback disables only its own button', (tester) async {

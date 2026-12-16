@@ -209,6 +209,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     return PlayerSheet(
       tracks: choices.isNotEmpty ? choices : [?track],
       current: selected ? track : null,
+      loadId: selected ? player?.loadId : null,
       playing: player?.playing == true,
       message: message,
       play: (item) =>

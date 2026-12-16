@@ -14,6 +14,7 @@ class PlayButton extends StatelessWidget {
     super.key,
     required this.playing,
     required this.clock,
+    this.identity,
     this.transfer = 0,
     this.diameter = 68,
     required this.progress,
@@ -22,6 +23,7 @@ class PlayButton extends StatelessWidget {
 
   final bool playing;
   final ValueListenable<double> clock;
+  final Object? identity;
   final double diameter;
   final double transfer;
   final ValueListenable<Position?> progress;
@@ -40,6 +42,7 @@ class PlayButton extends StatelessWidget {
 
     return PressSpring(
       weights: [onPressed != null ? 1 : 0],
+      identities: [(identity, playing)],
       builder: (_, press, _, child) => Transform.scale(
         scale: (1 - 0.07 * press).clamp(0.86, 1.07),
         transformHitTests: false,
@@ -49,18 +52,7 @@ class PlayButton extends StatelessWidget {
         tween: Tween(end: playing ? 16.0 : 28.0),
         duration: morphDuration,
         curve: Curves.easeInOutCubicEmphasized,
-        child: TweenAnimationBuilder<double>(
-          tween: Tween(end: playing ? 1 : 0),
-          duration: morphDuration,
-          curve: Easing.standard,
-          builder: (_, value, _) => AnimatedIcon(
-            icon: AnimatedIcons.play_pause,
-            color: onPressed == null ? null : colors.onPrimary,
-            progress: AlwaysStoppedAnimation(value),
-            size: 30 + (size - 56) * .29,
-          ),
-        ),
-        builder: (_, radius, icon) {
+        builder: (_, radius, _) {
           final buttonRadius = radius * size / 56;
           final outerRadius = buttonRadius + gutter;
           return SizedBox.square(
@@ -92,13 +84,23 @@ class PlayButton extends StatelessWidget {
                     ),
                   ),
                 Center(
-                  child: scope.button(
-                    0,
-                    tooltip: playing ? strings.pause : strings.play,
-                    onPressed: onPressed,
-                    size: Size.square(size),
-                    radius: BorderRadius.circular(buttonRadius),
-                    icon: icon!,
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween(end: playing ? 1 : 0),
+                    duration: morphDuration,
+                    curve: Easing.standard,
+                    builder: (_, morph, _) => scope.button(
+                      0,
+                      tooltip: playing ? strings.pause : strings.play,
+                      onPressed: onPressed,
+                      size: Size.square(size),
+                      radius: BorderRadius.circular(buttonRadius),
+                      icon: AnimatedIcon(
+                        icon: AnimatedIcons.play_pause,
+                        color: onPressed == null ? null : colors.onPrimary,
+                        progress: AlwaysStoppedAnimation(morph),
+                        size: 30 + (size - 56) * .29,
+                      ),
+                    ),
                   ),
                 ),
               ],

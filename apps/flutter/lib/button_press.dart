@@ -5,11 +5,21 @@ import 'package:material_ui/material_ui.dart';
 /// Drives an M3E press spring across one or more Material buttons, starting on
 /// pointer down instead of waiting for Material's tap deadline.
 class PressSpring extends StatefulWidget {
-  const PressSpring({super.key, required this.weights, required this.builder, this.childBuilder});
+  const PressSpring({
+    super.key,
+    required this.weights,
+    this.identities,
+    required this.builder,
+    this.childBuilder,
+  }) : assert(identities == null || identities.length == weights.length);
 
   /// Non-zero weight enables a slot and contributes to the spring target while
   /// pressed; zero disables the slot and releases any active press.
   final List<double> weights;
+
+  /// Optional per-slot action identity. Changing a slot's identity while a
+  /// pointer is down releases the spring and cancels the in-flight button tap.
+  final List<Object?>? identities;
   final Widget Function(BuildContext context, double value, PressSpringState scope, Widget? child)
   builder;
   final Widget Function(BuildContext context, PressSpringState scope)? childBuilder;
@@ -25,6 +35,8 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
     (_) => WidgetStatesController()..addListener(_sync),
   );
   late final _active = List<(int, Offset)?>.filled(widget.weights.length, null);
+  late final _pointers = List.generate(widget.weights.length, (_) => <int>{});
+  late final _generations = List<int>.filled(widget.weights.length, 0);
   bool _reduced = false;
   bool _snapped = false;
   double _target = 0;
@@ -35,6 +47,21 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
   void _release(int i) {
     _active[i] = null;
     _states[i].update(WidgetState.pressed, false);
+  }
+
+  bool _identityChanged(PressSpring oldWidget, int i) {
+    final oldIds = oldWidget.identities;
+    final newIds = widget.identities;
+    if (oldIds == null && newIds == null) return false;
+    return oldIds?[i] != newIds?[i];
+  }
+
+  void _cancel(int i) {
+    _release(i);
+    if (_pointers[i].isNotEmpty) {
+      _pointers[i].clear();
+      _generations[i]++;
+    }
   }
 
   @override
@@ -57,7 +84,7 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
   void didUpdateWidget(PressSpring oldWidget) {
     super.didUpdateWidget(oldWidget);
     for (var i = 0; i < _states.length; i++) {
-      if (widget.weights[i] == 0) _release(i);
+      if (widget.weights[i] == 0 || _identityChanged(oldWidget, i)) _cancel(i);
     }
     _sync();
   }
@@ -100,6 +127,7 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
     Color? foreground,
   }) {
     void up(PointerEvent e) {
+      _pointers[i].remove(e.pointer);
       if (_active[i]?.$1 == e.pointer) _release(i);
     }
 
@@ -108,7 +136,9 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
       onPointerDown: onPressed == null
           ? null
           : (e) {
-              if (_active[i] != null || e.buttons != kPrimaryButton) return;
+              if (e.buttons != kPrimaryButton) return;
+              _pointers[i].add(e.pointer);
+              if (_active[i] != null) return;
               _active[i] = (e.pointer, e.position);
               _states[i].update(WidgetState.pressed, true);
             },
@@ -120,6 +150,7 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
       onPointerUp: up,
       onPointerCancel: up,
       child: IconButton.filled(
+        key: ValueKey(_generations[i]),
         statesController: _states[i],
         tooltip: tooltip,
         onPressed: onPressed,

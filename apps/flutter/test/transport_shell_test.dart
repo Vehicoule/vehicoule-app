@@ -200,11 +200,12 @@ void main() {
     await open(t);
     final list = find.byType(ListView).last;
     final second = find.descendant(of: list, matching: find.text(tracks[4].title));
+    // The preview intercepts input above the row until the queue settles.
     for (final tap in [true, false]) {
       if (tap) {
-        await t.tap(second);
+        await t.tapAt(t.getCenter(second));
       } else {
-        await t.drag(second, const Offset(0, -240));
+        await t.dragFrom(t.getCenter(second), const Offset(0, -240));
       }
       await settleSheet(t);
       expect(t.widget<ListView>(list).childrenDelegate.estimatedChildCount, tracks.length - 1);
@@ -225,16 +226,16 @@ void main() {
       of: find.byType(ListView).last,
       matching: find.text(tracks[4].title),
     );
-    await t.tap(second);
+    await t.tapAt(t.getCenter(second));
     await t.pump();
     await t.pump(const Duration(milliseconds: 16));
-    await t.tap(second);
+    await t.tapAt(t.getCenter(second));
     await settleSheet(t);
     expect(fake.plays, 0);
     await t.tap(find.text('Up next'));
     await t.pump();
     await t.pump(const Duration(milliseconds: 180));
-    await t.tap(second);
+    await t.tapAt(t.getCenter(second));
     await settleSheet(t);
     expect(fake.plays, 0);
     await t.tap(second);
@@ -397,6 +398,44 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('Keyboard Open player restores focus after closing via back or collapse', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    bool onOpenPlayer() =>
+        !onBackground(focused()) && focused()?.findAncestorWidgetOfExactType<TextButton>() != null;
+    for (var i = 0; i < 40 && !onOpenPlayer(); i++) {
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+    }
+    expect(onOpenPlayer(), isTrue);
+    final openNode = FocusManager.instance.primaryFocus!;
+
+    // Open with Enter, move focus inside the sheet, then close with Back.
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await settleSheet(t);
+    expect(find.byTooltip('Collapse'), findsOneWidget);
+    await t.sendKeyEvent(LogicalKeyboardKey.tab);
+    await t.pump();
+    expect(onBackground(focused()), isFalse);
+    await t.binding.handlePopRoute();
+    await settleSheet(t);
+    expect(FocusManager.instance.primaryFocus, same(openNode));
+    expect(onOpenPlayer(), isTrue);
+
+    // Re-open with Enter from the restored focus, then close via Collapse.
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await settleSheet(t);
+    expect(find.byTooltip('Collapse'), findsOneWidget);
+    await t.tap(find.byTooltip('Collapse'));
+    await settleSheet(t);
+    expect(FocusManager.instance.primaryFocus, same(openNode));
+    expect(onOpenPlayer(), isTrue);
+    expect(fake.toggles, 0);
+    expect(fake.plays, 0);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Open player keeps keyboard focus inside and restores it on close', (t) async {
     final fake = _Fake(tracks[2]);
     addTearDown(fake.progress.dispose);
@@ -454,6 +493,12 @@ void main() {
     await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
 
     await t.binding.handlePopRoute();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 48));
+    expect(anchor.canRequestFocus, isFalse);
+    await t.sendKeyEvent(LogicalKeyboardKey.tab);
+    await t.pump();
+    expect(onBackground(focused()), isFalse);
     await settleSheet(t);
     expect(FocusManager.instance.primaryFocus, same(anchor));
     await t.pumpWidget(const SizedBox());
