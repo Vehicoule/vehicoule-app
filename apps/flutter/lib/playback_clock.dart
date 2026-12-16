@@ -29,6 +29,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _onSample();
   }
 
+  static const _sampleInterval = Duration(milliseconds: 250);
   static const _coastMs = 700.0;
   static const _easeMs = 500.0;
   static const _maxRateDelta = 0.15;
@@ -221,7 +222,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _lastFrame = elapsed;
     // Samples can arrive while frames are muted. Do not count the gap again
     // on top of the latest host position.
-    if (_freshSample && gap.inMilliseconds >= _coastMs) {
+    // A seek or load already moved the anchor, even before the stall limit.
+    final missedAnchor = _phase == _Phase.anchored && gap >= _sampleInterval;
+    if (_freshSample && (missedAnchor || gap.inMilliseconds >= _coastMs)) {
       _commit(math.max(_playheadMs, _lastSampleMs.toDouble()));
       _coast();
     }

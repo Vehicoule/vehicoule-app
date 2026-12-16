@@ -526,6 +526,19 @@ void main() {
       },
     );
 
+    testWidgets('a fresh seek or load does not replay a missed sample interval', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(10000));
+      await t.pumpWidget(harness(progress: progress, clock: clock, onPressed: () {}));
+      await t.pump(const Duration(milliseconds: 16));
+      for (final sample in [pos(10600), pos(2000), pos(0, loadId: 2)]) {
+        progress.value = sample;
+        await t.pump(const Duration(milliseconds: 600));
+        expect(clock.positionMs, closeTo(sample.positionMs, 1));
+        await t.pump(const Duration(milliseconds: 16));
+        expect(clock.positionMs, closeTo(sample.positionMs + 16, 1));
+      }
+    });
+
     testWidgets(
       'long frame gap with incoming 250 ms samples resumes near latest sample without overshoot',
       (t) async {
