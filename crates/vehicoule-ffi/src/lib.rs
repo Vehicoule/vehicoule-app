@@ -2101,6 +2101,7 @@ mod tests {
         let (load_id, start) = receive_load(&cmd_rx);
         assert_eq!(start, 0);
 
+        assert!(!host.player_snapshot().seekable);
         // Unconfirmed load must reject selection-guarded seeks.
         assert!(
             !host
@@ -2126,6 +2127,7 @@ mod tests {
             .unwrap()
             .unwrap();
         });
+        assert!(host.player_snapshot().seekable);
         assert!(
             !host
                 .playback_seek_for_selection(track.id.clone(), None, 4_500)
@@ -2185,6 +2187,7 @@ mod tests {
         .unwrap();
         assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(reopened.player_snapshot().load_id, None);
+        assert!(reopened.player_snapshot().seekable);
         assert_eq!(reopened.playhead_snapshot().position_ms, 9_000);
 
         let mut reopened_player = reopened.snapshots.subscribe_player();
@@ -2204,6 +2207,7 @@ mod tests {
             .unwrap();
         });
 
+        assert!(reopened.player_snapshot().seekable);
         let (err_paused_tx, err_paused_rx) = mpsc::channel();
         reopened.attach_snapshot_observer(Box::new(PausedPlayheadObserver(
             err_paused_tx,

@@ -139,7 +139,7 @@ internal class PlaybackSession(
                             playing = snapshot.toggleWillPause,
                             selected = selected,
                             problem = snapshot.lastError?.problem(),
-                            seekable = playerSeekable(snapshot.state, load, selected),
+                            seekable = snapshot.seekable,
                         ),
                     )
                     current?.let {
@@ -181,7 +181,7 @@ internal class PlaybackSession(
         return try {
             val host = app.host
             val snapshot = host.playerSnapshot()
-            if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.state, snapshot.toggleWillPause)) {
+            if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.seekable, snapshot.toggleWillPause)) {
                 return PlaybackProblem.UNAVAILABLE
             }
             val id = command.mediaId
@@ -222,21 +222,11 @@ internal fun resolveItem(
     lookup: (String) -> FfiMediaItem?,
 ): FfiMediaItem? = (current?.id ?: fallbackId)?.let(lookup) ?: current
 
-internal fun seekAllowed(state: FfiPlaybackState, load: Long?): Boolean = when (state) {
-    FfiPlaybackState.LOADING, FfiPlaybackState.IDLE -> false
-    FfiPlaybackState.PLAYING, FfiPlaybackState.BUFFERING -> load != null && load > 0L
-    FfiPlaybackState.PAUSED -> load == null || load > 0L
-    FfiPlaybackState.ERROR -> load == null
-}
-
-internal fun playerSeekable(state: FfiPlaybackState, load: Long?, selected: Boolean): Boolean =
-    selected && seekAllowed(state, load)
-
 // Revalidate after queuing on the service executor, including a reload of the same item.
 internal fun PlaybackCommand.matches(
     currentId: String?,
     load: Long?,
-    state: FfiPlaybackState,
+    seekable: Boolean,
     willPause: Boolean,
 ): Boolean =
     selectedId == currentId && loadId == load && when (action) {
@@ -244,7 +234,8 @@ internal fun PlaybackCommand.matches(
         PlaybackAction.SEEK ->
             currentId != null &&
                 mediaId == currentId &&
-                seekAllowed(state, load) &&
+                seekable &&
+                (load == null || load > 0L) &&
                 positionMs != null &&
                 positionMs >= 0L
         PlaybackAction.START, PlaybackAction.FAVORITE -> true

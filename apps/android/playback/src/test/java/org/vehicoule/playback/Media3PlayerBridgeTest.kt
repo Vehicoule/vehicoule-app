@@ -88,6 +88,7 @@ class Media3PlayerBridgeTest {
         loadId = loadId,
         state = FfiPlaybackState.LOADING,
         toggleWillPause = true,
+        seekable = true,
         repeatMode = FfiRepeatMode.OFF,
         shuffle = false,
         volume = 1.0f,

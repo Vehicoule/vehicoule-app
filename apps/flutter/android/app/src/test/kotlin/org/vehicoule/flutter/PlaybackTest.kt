@@ -19,7 +19,6 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
-import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiSnapshotKind
 import org.vehicoule.ffi.FfiUniverse
@@ -28,75 +27,45 @@ class PlaybackTest {
     @Test
     fun queuedCommandsCannotReplaceOrToggleANewerSelection() {
         val choose = PlaybackCommand(PlaybackAction.START, "b", "a", 7L, false, false)
-        assertTrue(choose.matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(choose.matches("c", 8L, FfiPlaybackState.PLAYING, false))
-        assertFalse(choose.matches(null, null, FfiPlaybackState.IDLE, false))
+        assertTrue(choose.matches("a", 7L, true, false))
+        assertFalse(choose.matches("c", 8L, true, false))
+        assertFalse(choose.matches(null, null, false, false))
         val toggle = choose.copy(action = PlaybackAction.TOGGLE, mediaId = "a")
-        assertTrue(toggle.matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(toggle.matches("a", 8L, FfiPlaybackState.PLAYING, false))
-        assertFalse(toggle.matches("a", 7L, FfiPlaybackState.PLAYING, true))
-        assertFalse(toggle.copy(mediaId = "c").matches("a", 7L, FfiPlaybackState.PLAYING, false))
+        assertTrue(toggle.matches("a", 7L, true, false))
+        assertFalse(toggle.matches("a", 8L, true, false))
+        assertFalse(toggle.matches("a", 7L, true, true))
+        assertFalse(toggle.copy(mediaId = "c").matches("a", 7L, true, false))
     }
 
     @Test
-    fun hostSeekabilityCoversLiveAndRestoredStatesButNeverLoadingOrIdle() {
-        assertTrue(playerSeekable(FfiPlaybackState.PLAYING, 7L, true))
-        assertTrue(playerSeekable(FfiPlaybackState.BUFFERING, 7L, true))
-        assertTrue(playerSeekable(FfiPlaybackState.PAUSED, 7L, true))
-        assertTrue(playerSeekable(FfiPlaybackState.PAUSED, null, true))
-        assertTrue(playerSeekable(FfiPlaybackState.ERROR, null, true))
-        assertFalse(playerSeekable(FfiPlaybackState.ERROR, 7L, true))
-
-        assertFalse(playerSeekable(FfiPlaybackState.PAUSED, null, false))
-        assertFalse(playerSeekable(FfiPlaybackState.LOADING, 7L, true))
-        assertFalse(playerSeekable(FfiPlaybackState.LOADING, null, true))
-        assertFalse(playerSeekable(FfiPlaybackState.IDLE, 7L, true))
-        assertFalse(playerSeekable(FfiPlaybackState.IDLE, null, true))
-        assertFalse(playerSeekable(FfiPlaybackState.PLAYING, null, true))
-        assertFalse(playerSeekable(FfiPlaybackState.PLAYING, 0L, true))
-        assertFalse(playerSeekable(FfiPlaybackState.BUFFERING, null, true))
-        assertFalse(playerSeekable(FfiPlaybackState.PAUSED, 0L, true))
-        assertFalse(playerSeekable(FfiPlaybackState.PAUSED, -1L, true))
-        assertFalse(playerSeekable(FfiPlaybackState.ERROR, 0L, true))
-    }
-
-    @Test
-    fun seekMatchesActiveAndRestoredSelectionsButRejectsLoadingIdleAndBadInput() {
+    fun seekRechecksHostPermissionEvenWhenIdentityIsUnchanged() {
         val seek = PlaybackCommand(PlaybackAction.SEEK, "a", "a", 7L, false, false, 12_345L)
-        assertTrue(seek.matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertTrue(seek.matches("a", 7L, FfiPlaybackState.PAUSED, false))
-        assertTrue(seek.matches("a", 7L, FfiPlaybackState.BUFFERING, false))
-        assertTrue(seek.matches("a", 7L, FfiPlaybackState.PLAYING, true))
-        assertTrue(seek.copy(positionMs = 0L).matches("a", 7L, FfiPlaybackState.PAUSED, false))
-        assertFalse(seek.matches("a", 7L, FfiPlaybackState.ERROR, false))
+        for (command in listOf(seek, seek.copy(loadId = null))) {
+            assertTrue(command.matches("a", command.loadId, seekable = true, willPause = false))
+            assertFalse(command.matches("a", command.loadId, seekable = false, willPause = false))
+        }
+    }
 
-        // Restored suspended paused and error selections have no live load.
+    @Test
+    fun seekMatchesActiveAndRestoredSelectionsButRejectsBadInput() {
+        val seek = PlaybackCommand(PlaybackAction.SEEK, "a", "a", 7L, false, false, 12_345L)
         val suspended = seek.copy(loadId = null)
-        assertTrue(suspended.matches("a", null, FfiPlaybackState.PAUSED, false))
-        assertTrue(suspended.matches("a", null, FfiPlaybackState.ERROR, false))
-        assertFalse(suspended.matches("a", null, FfiPlaybackState.PLAYING, false))
-        assertFalse(suspended.matches("a", null, FfiPlaybackState.BUFFERING, false))
-
-        // Loading and idle reject seeks even when ids and positions line up.
-        assertFalse(seek.matches("a", 7L, FfiPlaybackState.LOADING, false))
-        assertFalse(suspended.matches("a", null, FfiPlaybackState.LOADING, false))
-        assertFalse(seek.matches("a", 7L, FfiPlaybackState.IDLE, false))
-        assertFalse(suspended.matches("a", null, FfiPlaybackState.IDLE, false))
+        assertTrue(seek.matches("a", 7L, true, true))
+        assertTrue(seek.copy(positionMs = 0L).matches("a", 7L, true, false))
 
         // Reject stale/wrong ids, non-positive live loads, and missing/negative positions.
-        assertFalse(seek.matches("a", 8L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.matches("b", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(mediaId = "b").matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(selectedId = "b").matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(selectedId = null).matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(suspended.copy(selectedId = null).matches("a", null, FfiPlaybackState.PAUSED, false))
-        assertFalse(seek.copy(loadId = null).matches("a", null, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(loadId = 0L).matches("a", 0L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(loadId = 0L).matches("a", 0L, FfiPlaybackState.PAUSED, false))
-        assertFalse(seek.copy(loadId = -1L).matches("a", -1L, FfiPlaybackState.BUFFERING, false))
-        assertFalse(seek.copy(positionMs = null).matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(positionMs = -1L).matches("a", 7L, FfiPlaybackState.PLAYING, false))
-        assertFalse(seek.copy(positionMs = Long.MIN_VALUE).matches("a", 7L, FfiPlaybackState.PLAYING, false))
+        assertFalse(seek.matches("a", 8L, true, false))
+        assertFalse(seek.matches("b", 7L, true, false))
+        assertFalse(seek.copy(mediaId = "b").matches("a", 7L, true, false))
+        assertFalse(seek.copy(selectedId = "b").matches("a", 7L, true, false))
+        assertFalse(seek.copy(selectedId = null).matches("a", 7L, true, false))
+        assertFalse(suspended.copy(selectedId = null).matches("a", null, true, false))
+        assertFalse(seek.copy(loadId = null).matches("a", null, false, false))
+        assertFalse(seek.copy(loadId = 0L).matches("a", 0L, true, false))
+        assertFalse(seek.copy(loadId = -1L).matches("a", -1L, true, false))
+        assertFalse(seek.copy(positionMs = null).matches("a", 7L, true, false))
+        assertFalse(seek.copy(positionMs = -1L).matches("a", 7L, true, false))
+        assertFalse(seek.copy(positionMs = Long.MIN_VALUE).matches("a", 7L, true, false))
     }
 
     @Test

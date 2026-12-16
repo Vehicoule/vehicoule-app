@@ -953,7 +953,8 @@ impl CoordinatorActor {
                 position_ms,
                 ack,
             } => {
-                let accepted = self.can_seek_for_selection(&expected_media_id, expected_load_id);
+                let accepted = self.matches_selection(Some(&expected_media_id), expected_load_id)
+                    && self.can_seek();
                 if accepted {
                     self.apply_seek(position_ms).await;
                 }
@@ -1088,23 +1089,15 @@ impl CoordinatorActor {
             && matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
     }
 
-    fn can_seek_for_selection(
-        &self,
-        expected_media_id: &MediaId,
-        expected_load_id: Option<u64>,
-    ) -> bool {
-        if !self.matches_selection(Some(expected_media_id), expected_load_id)
-            || self.pending_load.is_some()
-        {
-            return false;
-        }
-        match expected_load_id {
-            Some(_) => {
-                self.state != PlaybackState::Idle
-                    && self
-                        .loaded_track
-                        .as_ref()
-                        .is_some_and(|track| self.is_loaded_track_confirmed(track))
+    fn can_seek(&self) -> bool {
+        match &self.loaded_track {
+            Some(track) => {
+                self.pending_load.is_none()
+                    && matches!(
+                        self.state,
+                        PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+                    )
+                    && self.is_loaded_track_confirmed(track)
             }
             None => self.is_suspended_seekable(),
         }
@@ -1672,6 +1665,7 @@ impl CoordinatorActor {
             },
             state: self.state,
             toggle_will_pause: self.toggle_will_pause(),
+            seekable: self.can_seek(),
             repeat_mode: self.queue.repeat_mode(),
             shuffle: self.queue.shuffle(),
             volume: self.volume,

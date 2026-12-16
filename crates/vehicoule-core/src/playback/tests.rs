@@ -1640,7 +1640,8 @@ async fn seek_checkpoint_bridges_dispatch_until_the_next_report() {
                 PlaybackState::Buffering,
             ))
             .unwrap();
-        wait_watch(&mut player, |s| s.state == PlaybackState::Buffering).await;
+        let buffering = wait_watch(&mut player, |s| s.state == PlaybackState::Buffering).await;
+        assert!(buffering.seekable);
         assert!(
             coord
                 .seek_for_selection(item.id, playing.load_id, 30_000)
@@ -4384,6 +4385,7 @@ async fn seek_for_selection_rejects_pending_unconfirmed_stale_and_idle_states() 
     );
     wait_watch(&mut resolving, |started| *started).await;
     let loading = wait_watch(&mut player, |s| s.state == PlaybackState::Loading).await;
+    assert!(!loading.seekable);
     let load1 = loading.load_id.expect("loading gen");
     assert!(
         !coord
@@ -4419,6 +4421,7 @@ async fn seek_for_selection_rejects_pending_unconfirmed_stale_and_idle_states() 
     // Once confirmed, matching (media_id, Some(load1)) is accepted, while mismatches/None reject.
     backend.confirm_current_load(PlaybackState::Playing);
     let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert!(playing.seekable);
     assert_eq!(playing.load_id, Some(load1));
     assert!(
         !coord
@@ -4508,6 +4511,7 @@ async fn seek_for_selection_rejects_pending_unconfirmed_stale_and_idle_states() 
             .await
             .unwrap()
     );
+    assert!(!hub.player_snapshot().seekable);
     assert_eq!(hub.player_snapshot().resume_position_ms, None);
     assert_eq!(*paused_playhead.borrow(), paused_before_stop);
     assert_eq!(backend.seeks(), expected_seeks);
