@@ -157,10 +157,10 @@ class EvidenceTest(unittest.TestCase):
         record = evidence.receipt(self.apk)
         evidence.save_record(record, report)
         self.assertEqual(evidence.read_apk(self.apk, "flutter-debug", self.before), report)
-        del report["identity"]["native_abis"]
-        evidence.save_record(record, report)
+        evidence.save_record(record, {**report, "identity": {}})
         with self.assertRaisesRegex(ValueError, "stale"):
             evidence.read_apk(self.apk, "flutter-debug", self.before)
+        evidence.save_record(record, report)
         with self.assertRaises(ValueError):
             evidence.read_apk(self.apk, "flutter-profile", self.before)
         self.apk.write_bytes(b"replaced")
