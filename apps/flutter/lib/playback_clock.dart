@@ -21,7 +21,13 @@ final class PlaybackSeek {
   final PlaybackClock _clock;
   final int positionMs;
 
-  void admit() => _clock._seek(this);
+  bool _admitted = false;
+  bool get admitted => _admitted;
+
+  void admit() {
+    if (_admitted) return;
+    _clock._seek(this);
+  }
 
   bool reject() {
     if (_clock._unconfirmed != this) return false;
@@ -152,6 +158,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
   void _seek(PlaybackSeek request) {
     if (_disposed || _durationMs <= 0) return;
+    request._admitted = true;
     final target = request.positionMs.clamp(0, _durationMs);
     _cancelSeek();
     _unconfirmed = request;
@@ -221,7 +228,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     final pos = sample.positionMs.clamp(0, sample.durationMs);
     final confirming = _pending != null;
     if (_unconfirmed case final seek?) {
-      final target = _pending?.targetMs ?? seek.positionMs;
+      final target = _pending?.targetMs ?? seek.positionMs.clamp(0, sample.durationMs);
       final changed = pos != _lastSampleMs || pos == target;
       final near =
           (pos - target).abs() < _seekConfirmWindowMs ||

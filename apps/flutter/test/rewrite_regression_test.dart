@@ -73,37 +73,35 @@ Future<({ValueNotifier<Position?> progress, List<PlaybackSeek> seeks})> _mountSh
 }
 
 void main() {
-  testWidgets(
-    'PlaybackClock confirms late sample after timeout even for out-of-range seek',
-    tags: const ['pending-step4'],
-    (t) async {
-      final progress = ValueNotifier<Position?>(
-        Position(positionMs: 10000, durationMs: 45000, advancing: false, loadId: 7),
-      );
-      addTearDown(progress.dispose);
-      final clock = PlaybackClock(vsync: t, progress: progress, active: true, trackId: 't-1');
-      addTearDown(clock.dispose);
+  testWidgets('PlaybackClock confirms late sample after timeout even for out-of-range seek', (
+    t,
+  ) async {
+    final progress = ValueNotifier<Position?>(
+      Position(positionMs: 10000, durationMs: 45000, advancing: false, loadId: 7),
+    );
+    addTearDown(progress.dispose);
+    final clock = PlaybackClock(vsync: t, progress: progress, active: true, trackId: 't-1');
+    addTearDown(clock.dispose);
 
-      // Request a seek beyond durationMs so _pending.targetMs clamps to 45000 while
-      // seek.positionMs stays 999999.
-      final seek = PlaybackSeek(clock, 999999);
-      seek.admit();
-      expect(clock.positionMs, 45000);
+    // Request a seek beyond durationMs so _pending.targetMs clamps to 45000 while
+    // seek.positionMs stays 999999.
+    final seek = PlaybackSeek(clock, 999999);
+    seek.admit();
+    expect(clock.positionMs, 45000);
 
-      // Wait past the 900 ms optimistic timeout so _pending clears while _unconfirmed stays.
-      await t.pump(const Duration(milliseconds: 950));
-      expect(clock.hasPendingSeek, isFalse);
+    // Wait past the 900 ms optimistic timeout so _pending clears while _unconfirmed stays.
+    await t.pump(const Duration(milliseconds: 950));
+    expect(clock.hasPendingSeek, isFalse);
 
-      // Host confirms at clamped durationMs (45000). _unconfirmed must confirm and clear.
-      progress.value = Position(positionMs: 45000, durationMs: 45000, advancing: false, loadId: 7);
-      await t.pump();
-      expect(
-        seek.reject(),
-        isFalse,
-        reason: 'Confirmed seek at clamped duration must not remain rejectable after timeout',
-      );
-    },
-  );
+    // Host confirms at clamped durationMs (45000). _unconfirmed must confirm and clear.
+    progress.value = Position(positionMs: 45000, durationMs: 45000, advancing: false, loadId: 7);
+    await t.pump();
+    expect(
+      seek.reject(),
+      isFalse,
+      reason: 'Confirmed seek at clamped duration must not remain rejectable after timeout',
+    );
+  });
 
   testWidgets(
     'Lyrics tap within 4s resumes auto-follow only when seek is admitted',
