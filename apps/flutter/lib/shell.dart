@@ -136,9 +136,15 @@ class _CompactShellState extends State<CompactShell> {
                   Visibility(
                     visible: amount > 0,
                     maintainState: true,
-                    child: IgnorePointer(
-                      ignoring: !home,
-                      child: Opacity(opacity: amount, child: feed),
+                    child: ExcludeSemantics(
+                      excluding: !home,
+                      child: ExcludeFocus(
+                        excluding: !home,
+                        child: IgnorePointer(
+                          ignoring: !home,
+                          child: Opacity(opacity: amount, child: feed),
+                        ),
+                      ),
                     ),
                   ),
                   if (amount < .5)
