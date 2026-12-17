@@ -58,6 +58,12 @@ def live_report():
         windows_us=[[i * 20000, i * 20000 + 12500] for i in range(6)],
         frames=[[i * 20000 + 8333, 2000, 3000, 6500] for i in range(6)],
     )
+    report["phases"]["timeline"]["seek_jumps"] = [
+        dict(direction=1, load_id=37, before_ms=23850, target_ms=33300,
+             elapsed_ms=600, confirmed_ms=33400),
+        dict(direction=-1, load_id=37, before_ms=34000, target_ms=11700,
+             elapsed_ms=850, confirmed_ms=12000),
+    ]
     report["process_cpu"] = {
         "clock": "bionic.clock/CLOCK_PROCESS_CPUTIME_ID",
         "period_us": 100000,
@@ -67,7 +73,8 @@ def live_report():
                 "playing": name not in ("paused", "idle_paused"),
                 "track_id": "track-1", "load_id": 37,
                 "refresh_hz": [120.0, 119.9],
-                "samples": [[0, 1000000], [100000, 1050000], [200000, 1250000], [250000, 1275000]],
+                "samples": [[i * 100000, 1000000 + (i // 2) * 220000 + (i % 2) * 20000]
+                            for i in range(31)] + [[3050000, 4355000]],
             }
             for name in (*ALL_PHASES, "idle_playing", "idle_paused")
         },
@@ -82,7 +89,7 @@ class CpuTests(unittest.TestCase):
         row = data["process_cpu_summary"]["first"]
         self.assertAlmostEqual(row["mean_pct"], 110.0)
         self.assertAlmostEqual(row["p95_pct"], 200.0)
-        self.assertEqual(row["intervals"], 2)
+        self.assertEqual(row["intervals"], 30)
         self.assertEqual(row["max_gap_ms"], 100)
         data["phases"]["first"]["frames"][0][1] = 300000
         scroll.validate_run(data)
@@ -99,6 +106,33 @@ class CpuTests(unittest.TestCase):
         self.assertEqual(row["intervals"], 20)
         self.assertAlmostEqual(row["p95_pct"], 30.0)
         self.assertAlmostEqual(row["mean_pct"], 100 * 720000 / 2010000)
+
+    def test_sparse_cpu_omits_p95_and_short_idle_fails_closed(self):
+        sparse = [[0, 0], [100000, 50000], [125000, 125000]]
+        row = scroll.process_metrics(sparse)
+        self.assertAlmostEqual(row["mean_pct"], 100)
+        self.assertIsNone(row["p95_pct"])
+        rows = [[i * 300000, i * 120000] for i in range(15)]
+        self.assertIsNone(scroll.process_metrics(rows)["p95_pct"])
+        data = live_report()
+        data["process_cpu"]["phases"]["fling"]["samples"] = sparse
+        scroll.validate_run(data)
+        self.assertIn("CPU p95 unavailable", scroll.format_summary(data))
+        data["process_cpu"]["phases"]["idle_playing"]["samples"] = sparse
+        with self.assertRaisesRegex(ValueError, "truncated idle"):
+            scroll.validate_run(data)
+
+    def test_live_runs_reject_absent_wrong_load_and_natural_progress_seek_evidence(self):
+        for changes in (dict(load_id=12), dict(direction=-1), dict(target_ms=None),
+                        dict(elapsed_ms=4050, confirmed_ms=27900)):
+            data = live_report()
+            data["phases"]["timeline"]["seek_jumps"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "seek"):
+                scroll.validate_run(data)
+        data = live_report()
+        del data["phases"]["timeline"]["seek_jumps"]
+        with self.assertRaisesRegex(ValueError, "seek"):
+            scroll.validate_run(data)
 
     def test_nonmonotonic_faulty_and_incomplete_samples_are_not_cpu_evidence(self):
         for rows in ([], [[0, 100], [100, 110]], [[0, 0], [10, 4], [10, 4]],

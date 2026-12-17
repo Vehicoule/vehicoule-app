@@ -163,7 +163,7 @@ def stage(root, *, source, run=subprocess.run, offline=False):
     for folder, name in (("integration_test", "scroll_test"), ("test_driver", "scroll_driver")):
         (app / folder).mkdir()
         shutil.copyfile(HERE / f"{name}.dart.tmpl", app / folder / f"{name}.dart")
-    for helper in ("scroll_window.dart", "scroll_cpu.dart", "scroll_selector.dart"):
+    for helper in ("scroll_window.dart", "scroll_cpu.dart", "scroll_seek.dart", "scroll_selector.dart"):
         shutil.copyfile(HERE / helper, app / "integration_test" / helper)
     return app, native
 
@@ -249,7 +249,7 @@ def format_summary(data):
     lines = []
     if meta := format_metadata(data):
         lines.append(meta)
-    lines.append(f"Flutter timings at {data['refresh_rate_hz']:.1f} Hz (budget {budget / 1000:.2f} ms)")
+    lines.append(f"Flutter timings at {data['refresh_rate_hz']:.1f} Hz (reported; budget {budget / 1000:.2f} ms)")
     lines.append(
         f"{'phase':{width}} {'stage':6} {'frames':>7} {'p50':>6} {'p95':>6} {'p99':>6} "
         f"{'misses':>7}  >1 refresh"
@@ -278,8 +278,11 @@ def format_summary(data):
         lines.append("Process CPU (100% = one core; whole phase, not presentation):")
         lines.append(f"{'phase':14} {'intervals':>9} {'mean %':>9} {'p95 %':>9} {'max gap ms':>11}")
         for phase, row in cpu.items():
+            p95 = "n/a" if row["p95_pct"] is None else f"{row['p95_pct']:.2f}"
             lines.append(f"{phase:14} {row['intervals']:9} {row['mean_pct']:9.2f} "
-                         f"{row['p95_pct']:9.2f} {row['max_gap_ms']:11.2f}")
+                         f"{p95:>9} {row['max_gap_ms']:11.2f}")
+        if any(row["p95_pct"] is None for row in cpu.values()):
+            lines.append("CPU p95 unavailable: fewer than 5 intervals or a gap above 200 ms.")
     else:
         lines.append("Process CPU not measured in this recording.")
     return "\n".join(lines)
@@ -303,10 +306,11 @@ def process_metrics(rows):
     # Keep the final partial interval in the wall-weighted mean. Never let a
     # sub-millisecond stop callback dominate a percentile of periodic samples.
     complete = sorted(usage[:-1])
+    enough = len(complete) >= 5 and max(gaps) <= 200000
     return {
         "intervals": len(complete),
         "mean_pct": 100 * (rows[-1][1] - rows[0][1]) / (rows[-1][0] - rows[0][0]),
-        "p95_pct": complete[math.ceil(.95 * len(complete)) - 1],
+        "p95_pct": complete[math.ceil(.95 * len(complete)) - 1] if enough else None,
         "max_gap_ms": max(gaps) / 1000,
     }
 
@@ -325,6 +329,19 @@ def validate_run(data):
     if (phases["selector"].get("destinations") != [2, 1, 0, 1, 2, 0]
             or phases["selector"].get("legs") != 6):
         raise ValueError("Missing or incorrect selector route")
+    timeline = phases["timeline"]
+    jumps = timeline.get("seek_jumps", [])
+    if timeline.get("legs") != 2 or [j.get("direction") for j in jumps] != [1, -1]:
+        raise ValueError("Missing timeline seek evidence")
+    for jump in jumps:
+        if (jump.get("load_id") != timeline.get("load_id")
+                or any(type(jump.get(k)) is not int or jump[k] < 0
+                       for k in ("before_ms", "target_ms", "elapsed_ms", "confirmed_ms"))):
+            raise ValueError("Invalid timeline seek evidence")
+        direction = jump["direction"]
+        progress = jump["elapsed_ms"] if direction > 0 else 0
+        if (jump["confirmed_ms"] - jump["before_ms"]) * direction <= progress + 1000:
+            raise ValueError("Timeline seek indistinguishable from normal progress")
     cpu = data.get("process_cpu", {})
     if (cpu.get("clock") != "bionic.clock/CLOCK_PROCESS_CPUTIME_ID"
             or cpu.get("period_us") != 100000
@@ -345,7 +362,10 @@ def validate_run(data):
                     or row["load_id"] != phase.get("load_id") or phase.get("playing") is not playing
                     or not phase.get("windows_us") or len(phase["windows_us"]) != phase.get("legs")):
                 raise ValueError(f"{name}: CPU and frame records disagree")
-        summaries[name] = process_metrics(row.get("samples", []))
+        rows = row.get("samples", [])
+        summaries[name] = process_metrics(rows)
+        if name.startswith("idle_") and rows[-1][0] - rows[0][0] < 2_900_000:
+            raise ValueError(f"{name}: truncated idle phase")
     data["process_cpu_summary"] = summaries
 
 

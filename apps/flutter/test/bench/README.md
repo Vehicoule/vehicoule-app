@@ -28,7 +28,9 @@ APK after editing. Only the recorded ARM64 library is copied into the temporary
 profile app. The SDK integration test adds dependencies only to that copy;
 the result records the checked-in and effective stage lock digests. The
 `--stage-check` gate analyzes the assembled test and driver without a device;
-`--offline` uses cached packages for staged pub resolution.
+`--offline` uses cached packages for staged pub resolution. For offline APK
+assembly, the Flutter 3.50.1 integration plugin also requires Android SDK 36
+alongside the app's SDK 37.1, and the Android build uses CMake 3.22.1.
 
 A live run verifies the profile manifest, AOT payload, fixture bytes and JNI
 provenance before drive. It installs or updates only `org.vehicoule.flutter.scrolltest`.
@@ -37,13 +39,16 @@ The test plays fixture audio, checks progress and pauses on exit.
 Compare the first round trip separately from the six warm ones. The test then
 performs four synthetic flings and six 600 ms selector drags (Music → Books →
 Video → Music → Video → Books → Music). Each leg checks the selected button,
-not just whether the Music feed disappeared. This route differs from schema 1.
-The runner
-reloads a fresh track for opening and closing the sheet (mini-player tap, sheet
-drag, mini-player drag up, collapse tap), forward and backward timeline seek
+not just whether the Music feed disappeared. The selector frame window measures
+finger travel through the first pump after release, not the subsequent fade
+settling. This route differs from schema 1. The runner reloads a fresh track
+for opening and closing the sheet (mini-player tap, sheet drag, mini-player
+drag up, collapse tap), forward and backward timeline seek
 drags, and four paused legs. Linear feed scrolls take 900 ms each. Playback stays
 on the same load and advances through active interactions; each timeline drag
-checks its live preview and confirmed position.
+checks its live preview and a host position jump on the same load that exceeds
+ordinary 1× progress plus one second of sampling slack. The recorded jumps are
+evidence of a discontinuity near the target, not a correlated seek-ID ack.
 
 Timing windows are half-open `(start, end]` from the trigger frame through the
 final motion frame, without 16 ms edge trimming and without post-motion settle
@@ -72,8 +77,9 @@ energy consumption. No sampler runs in the standard APK.
   total elapsed), nearest-rank p95 of periodic interval percentages, interval
   count and largest sample gap. The trailing partial interval contributes only
   to the mean and gap check. 100% is one CPU core; multithreaded work can exceed
-  it. Large gaps and small sample counts limit the p95. Legacy files have no
-  CPU measurements.
+  it. Below five periodic intervals or above a 200 ms gap, p95 is reported as
+  unavailable. Inspect sample counts before comparing tails. An idle phase
+  shorter than 2.9 s fails the run. Legacy files have no CPU measurements.
 - Compare only the same device, media, volume, refresh mode and build profile
   without screen recording. Verify the starting refresh rate against the
   intended mode. The test records the rate at both ends of each phase and

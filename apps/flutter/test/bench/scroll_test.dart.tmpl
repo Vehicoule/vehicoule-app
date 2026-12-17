@@ -12,6 +12,7 @@ import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
 
 import 'scroll_cpu.dart';
+import 'scroll_seek.dart';
 import 'scroll_selector.dart';
 import 'scroll_window.dart';
 
@@ -242,6 +243,7 @@ void main() {
       final refreshHz = displayHz();
       final phases = <String, Object>{};
       final processPhases = <String, Object>{};
+      final seekJumps = <Map<String, Object?>>[];
       final mode = kProfileMode
           ? 'profile'
           : kReleaseMode
@@ -380,6 +382,7 @@ void main() {
           'load_id': loadId,
           'windows_us': [for (final (start, end) in windows) [start, end]],
           if (phase == 'selector') 'destinations': [for (final (_, to) in selectorLegs) to],
+          if (phase == 'timeline') 'seek_jumps': seekJumps,
           'playing': sheet().playing,
           'track': {'id': initialTrack.id, 'title': initialTrack.title},
           'progress_start': initial,
@@ -609,19 +612,22 @@ void main() {
         minPhaseFrames: 30,
         body: (windows) async {
           final rect = tester.getRect(find.byType(Slider));
+          final initialLoad = position()!.loadId;
           await tester.tapAt(rect.center);
           await waitFor(() {
             final sample = position();
             return sample != null &&
                 sample.advancing &&
                 sample.durationMs > 0 &&
-                (fraction(sample) - .5).abs() < .12;
+                sample.loadId == initialLoad &&
+                (sample.positionMs - sample.durationMs / 2).abs() <= 1000;
           }, what: 'timeline mid-track seek', seconds: 5);
           await Future<void>.delayed(const Duration(milliseconds: 450));
 
           Future<void> leg(int direction) async {
+            final elapsed = Stopwatch()..start();
             final before = position();
-            expect(before, isNotNull, reason: 'No position sample before timeline drag');
+            if (before == null) fail('No position sample before timeline drag');
             final beforeFraction = fraction(before);
             final sliderRect = tester.getRect(find.byType(Slider));
             final startUs = nowUs();
@@ -636,16 +642,30 @@ void main() {
               greaterThan(.04),
               reason: 'Timeline preview did not follow drag',
             );
+            late Position confirmed;
             await waitFor(() {
               final sample = position();
-              if (sample == null || !sample.advancing || sample.durationMs <= 0) {
+              final elapsedMs = elapsed.elapsedMilliseconds;
+              if (!confirmsSeek(
+                before: before,
+                after: sample,
+                target: preview,
+                elapsedMs: elapsedMs,
+                direction: direction,
+              )) {
                 return false;
               }
-              final value = fraction(sample);
-              return (value - beforeFraction) * direction > .04 &&
-                  (value - preview).abs() < .12;
-            }, what: 'timeline seek confirmation', seconds: 5);
-            final confirmed = position()!;
+              confirmed = sample!;
+              seekJumps.add({
+                'direction': direction,
+                'load_id': confirmed.loadId,
+                'before_ms': before.positionMs,
+                'target_ms': (preview * before.durationMs).round(),
+                'elapsed_ms': elapsedMs,
+                'confirmed_ms': confirmed.positionMs,
+              });
+              return true;
+            }, what: 'timeline seek discontinuity', seconds: 5);
             final confirmedMs = confirmed.positionMs;
             await waitFor(() {
               final sample = position();
