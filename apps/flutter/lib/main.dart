@@ -102,6 +102,14 @@ class _PlaybackShellState extends State<PlaybackShell> {
       case Position(:final loadId):
         if (_player case final p?
             when _link != .lost && p.selected && p.track != null && loadId == p.loadId) {
+          // A suspended selection has no load ID, so a new duration changes
+          // its identity. Normal position traffic must not cancel a drag.
+          final previous = _progress.value;
+          if (previous != null &&
+              (loadId == null && previous.durationMs != event.durationMs ||
+                  (previous.durationMs > 0) != (event.durationMs > 0))) {
+            setState(() => _seekEpoch++);
+          }
           _progress.value = event;
         }
       case Connection(:final ready):

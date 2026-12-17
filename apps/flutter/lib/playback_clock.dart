@@ -24,8 +24,9 @@ final class PlaybackSeek {
   void admit() => _clock._seek(this);
 
   bool reject() {
-    if (_clock._pending?.request != this) return false;
-    _clock._reset(_clock._sample);
+    if (_clock._unconfirmed != this) return false;
+    _clock._unconfirmed = null;
+    if (_clock.hasPendingSeek) _clock._reset(_clock._sample);
     return true;
   }
 }
@@ -71,7 +72,10 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   int _durationMs = 0;
   int _lastSampleMs = 0;
   _Phase _phase = _Phase.anchored;
-  ({PlaybackSeek request, int targetMs, Timer timeout})? _pending;
+  // Optimistic rendering can expire before the host replies. Keep ownership
+  // until a confirming sample, replacement request or identity change.
+  PlaybackSeek? _unconfirmed;
+  ({int targetMs, Timer timeout})? _pending;
 
   bool _notifyScheduled = false;
   bool _disposed = false;
@@ -89,10 +93,11 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
       _durationMs > 0 && s.loadId == _loadId && (s.loadId != null || s.durationMs == _durationMs);
 
   void cancelPendingSeek() {
-    _pending?.request.reject();
+    _unconfirmed?.reject();
   }
 
   void _cancelSeek() {
+    _unconfirmed = null;
     _pending?.timeout.cancel();
     _pending = null;
   }
@@ -123,6 +128,10 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
   void _reset(Position? sample, {bool stopTicker = true}) {
     _cancelSeek();
+    _follow(sample, stopTicker: stopTicker);
+  }
+
+  void _follow(Position? sample, {bool stopTicker = true}) {
     final advancing = _canAdvance && sample != null && sample.advancing;
     if (stopTicker || !advancing) _ticker.stop();
     _anchor(sample);
@@ -145,10 +154,13 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (_disposed || _durationMs <= 0) return;
     final target = request.positionMs.clamp(0, _durationMs);
     _cancelSeek();
+    _unconfirmed = request;
     _pending = (
-      request: request,
       targetMs: target,
-      timeout: Timer(_seekTimeout, () => _reset(_sample)),
+      timeout: Timer(_seekTimeout, () {
+        _pending = null;
+        _follow(_sample);
+      }),
     );
     _phase = _Phase.coasted;
     _commit(target.toDouble());
@@ -214,6 +226,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
         return _commit(_playheadMs, sample.durationMs);
       }
       _cancelSeek();
+    } else if (_unconfirmed case final seek?
+        when (pos - seek.positionMs).abs() < _seekConfirmWindowMs) {
+      _unconfirmed = null;
     }
 
     final advancing = _canAdvance && sample.advancing;
