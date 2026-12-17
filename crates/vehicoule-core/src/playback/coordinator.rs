@@ -138,6 +138,12 @@ struct LoadedTrack {
     seek_checkpoint: Option<SeekCheckpoint>,
 }
 
+fn positive_duration_ms(observed: Option<u64>, metadata: Option<u64>) -> Option<u64> {
+    observed
+        .filter(|&d| d > 0)
+        .or_else(|| metadata.filter(|&d| d > 0))
+}
+
 impl LoadedTrack {
     // Bridge dispatch can return before the backend reports a playhead causally after the seek.
     // Keep an admitted target until that seek is confirmed or explicitly rejected.
@@ -151,10 +157,7 @@ impl LoadedTrack {
             && sample.seek_id < checkpoint.seek_id
             && !backend.seek_was_rejected(self.load_id, checkpoint.seek_id)
         {
-            let duration_ms = sample
-                .duration_ms
-                .filter(|&d| d > 0)
-                .or_else(|| self.duration_ms.filter(|&d| d > 0));
+            let duration_ms = positive_duration_ms(sample.duration_ms, self.duration_ms);
             sample.position_ms =
                 duration_ms.map_or(checkpoint.target_ms, |d| d.min(checkpoint.target_ms));
         }
@@ -1091,17 +1094,6 @@ impl CoordinatorActor {
         }
     }
 
-    fn is_loaded_track_seekable(&self, track: &LoadedTrack) -> bool {
-        // Commands can overtake Ended in the actor mailbox. The backend has already
-        // closed this load to seeks when it publishes its terminal sample.
-        let playhead = self
-            .backend
-            .playhead_watch()
-            .borrow()
-            .for_load(Some(track.load_id));
-        !playhead.ended && (track.confirmed || playhead.confirmed)
-    }
-
     fn is_suspended_seekable(&self) -> bool {
         self.pending_load.is_none()
             && self.loaded_track.is_none()
@@ -1110,17 +1102,22 @@ impl CoordinatorActor {
     }
 
     fn can_seek(&self) -> bool {
-        match &self.loaded_track {
-            Some(track) => {
-                self.pending_load.is_none()
-                    && matches!(
-                        self.state,
-                        PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
-                    )
-                    && self.is_loaded_track_seekable(track)
-            }
-            None => self.is_suspended_seekable(),
+        let Some(track) = &self.loaded_track else {
+            return self.is_suspended_seekable();
+        };
+        // StateChanged latches confirmation from either Loaded or the matching playhead.
+        if self.pending_load.is_some()
+            || !track.confirmed
+            || !matches!(
+                self.state,
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+            )
+        {
+            return false;
         }
+        // A command can overtake Ended. Only the matching load's terminal sample vetoes it.
+        let sample = *self.backend.playhead_watch().borrow();
+        sample.load_id != track.load_id || !sample.ended
     }
 
     async fn apply_seek(&mut self, position_ms: u64) {
@@ -1415,7 +1412,6 @@ impl CoordinatorActor {
             return;
         }
         let previous_toggle = self.toggle_will_pause();
-        let previous_seekable = self.can_seek();
         let Some(track) = self.loaded_track.as_mut() else {
             return;
         };
@@ -1445,9 +1441,7 @@ impl CoordinatorActor {
                 }
             }
             BackendEvent::Loaded(_) => {
-                if previous_toggle != self.toggle_will_pause()
-                    || previous_seekable != self.can_seek()
-                {
+                if previous_toggle != self.toggle_will_pause() {
                     self.publish_player();
                 }
             }
@@ -1628,10 +1622,7 @@ impl CoordinatorActor {
             progress: PlaybackProgress {
                 media_id: loaded.media_id.clone(),
                 position_ms: ph.position_ms,
-                duration_ms: ph
-                    .duration_ms
-                    .filter(|&d| d > 0)
-                    .or_else(|| loaded.duration_ms.filter(|&d| d > 0)),
+                duration_ms: positive_duration_ms(ph.duration_ms, loaded.duration_ms),
                 completed: ph.ended,
                 updated_at_ms: now_epoch_ms(),
             },
@@ -1660,10 +1651,7 @@ impl CoordinatorActor {
             progress: PlaybackProgress {
                 media_id: loaded.media_id.clone(),
                 position_ms,
-                duration_ms: ph
-                    .duration_ms
-                    .filter(|&d| d > 0)
-                    .or_else(|| loaded.duration_ms.filter(|&d| d > 0)),
+                duration_ms: positive_duration_ms(ph.duration_ms, loaded.duration_ms),
                 completed,
                 updated_at_ms: now_epoch_ms(),
             },
@@ -1856,6 +1844,15 @@ fn spawn_persistence_worker(
 mod session_tests {
     use super::*;
     use crate::model::SessionQueueEntry;
+
+    #[test]
+    fn duration_prefers_a_positive_backend_report_then_positive_metadata() {
+        assert_eq!(positive_duration_ms(Some(12), Some(20)), Some(12));
+        assert_eq!(positive_duration_ms(Some(0), Some(20)), Some(20));
+        assert_eq!(positive_duration_ms(None, Some(20)), Some(20));
+        assert_eq!(positive_duration_ms(Some(0), Some(0)), None);
+        assert_eq!(positive_duration_ms(None, None), None);
+    }
 
     async fn fence(operations: &mpsc::Sender<PersistOp>) {
         let (ack, done) = oneshot::channel();

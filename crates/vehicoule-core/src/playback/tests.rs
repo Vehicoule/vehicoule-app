@@ -5083,6 +5083,15 @@ async fn unknown_zero_duration_does_not_clamp_seek_target() {
 
 #[tokio::test]
 async fn loaded_event_while_loading_preserves_toggle_intent_and_stale_guard() {
+    assert_seek_requires_ready_state(true).await;
+}
+
+#[tokio::test]
+async fn a_confirmed_sample_can_establish_readiness_without_a_loaded_event() {
+    assert_seek_requires_ready_state(false).await;
+}
+
+async fn assert_seek_requires_ready_state(loaded_event: bool) {
     let store = LibraryStore::open_in_memory().unwrap();
     let item = make_track(&store, "A", Some("a"));
     let backend = Arc::new(FakeBackend::new());
@@ -5105,9 +5114,12 @@ async fn loaded_event_while_loading_preserves_toggle_intent_and_stale_guard() {
 
     // Confirming the load before StateChanged(Playing) must NOT publish a bogus
     // toggle_will_pause=false snapshot while state is still Loading.
-    backend.events_tx.send(BackendEvent::Loaded(load)).unwrap();
-    backend.playhead_tx.send_modify(|p| p.confirmed = true);
-    // Fence Loaded on its own FIFO. A command can overtake backend events.
+    if loaded_event {
+        backend.events_tx.send(BackendEvent::Loaded(load)).unwrap();
+    } else {
+        backend.playhead_tx.send_modify(|p| p.confirmed = true);
+    }
+    // Fence the confirmation on the event FIFO. A command can overtake backend events.
     backend
         .events_tx
         .send(BackendEvent::StateChanged(load, PlaybackState::Loading))
@@ -5115,6 +5127,14 @@ async fn loaded_event_while_loading_preserves_toggle_intent_and_stale_guard() {
     let after_loaded = wait_watch(&mut player, |s| s.version > loading.version).await;
     assert_eq!(after_loaded.state, PlaybackState::Loading);
     assert_eq!(after_loaded.load_id, Some(load));
+    assert!(!after_loaded.seekable);
+    assert!(
+        !coord
+            .seek_for_selection(item.id.clone(), Some(load), 1_000)
+            .await
+            .unwrap()
+    );
+    assert!(backend.seeks().is_empty());
     assert!(
         after_loaded.toggle_will_pause,
         "Loaded while still Loading must keep toggle_will_pause=true when intent is play"
@@ -5124,7 +5144,15 @@ async fn loaded_event_while_loading_preserves_toggle_intent_and_stale_guard() {
         .events_tx
         .send(BackendEvent::StateChanged(load, PlaybackState::Playing))
         .unwrap();
-    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert!(playing.seekable);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 2_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.seeks(), vec![2_000]);
     // The stale guard must remain intact: a stale expected_will_pause=false is still rejected.
     assert!(
         !coord
