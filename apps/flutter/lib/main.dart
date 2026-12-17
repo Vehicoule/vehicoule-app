@@ -226,11 +226,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
       if (!canCommand) return null;
       return () {
         if (inputEpoch != _inputEpoch) return;
-        // A reordered queue can still contain the old target before rebuild.
-        if (target != null &&
-            !identical(choices, _choices) &&
-            !listEquals(choices.map((t) => t.id).toList(), _choices.map((t) => t.id).toList())) {
-          return;
+        // A relative target can change before rebuild, including by wrapping.
+        // Reordering unrelated slots must not discard the user's press.
+        if (target != null && !identical(choices, _choices)) {
+          bool moved(Track item) =>
+              choices.indexWhere((t) => t.id == item.id) !=
+              _choices.indexWhere((t) => t.id == item.id);
+          if (choices.length != _choices.length || moved(target) || track != null && moved(track)) {
+            return;
+          }
         }
         _send(session, action, player, target: target);
       };
