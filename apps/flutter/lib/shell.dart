@@ -39,6 +39,9 @@ class CompactShell extends StatefulWidget {
 }
 
 class _CompactShellState extends State<CompactShell> with SingleTickerProviderStateMixin {
+  // Three universe controls and two disabled utilities, plus both capsule insets.
+  static const _headerWidthWithUtilities = 5 * 48 + 2 * 6;
+
   int _tab = 0, _world = 0;
   final _scroll = ScrollController();
   final _solid = ValueNotifier<double>(1);
@@ -109,6 +112,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final locale = Localizations.maybeLocaleOf(context);
     final bodyWidth = bounds.maxWidth - media.padding.horizontal;
     final gutter = compactGutter(bodyWidth);
+    final headerWidth = bodyWidth - 2 * gutter;
     final top = media.padding.top + 6;
     final header = top + 65;
     final featured = widget.tracks.length >= 5;
@@ -166,7 +170,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         labelHeight = math.max(labelHeight, size.height);
       }
       final pillWidth = math.max(64.0, (labelWidth + 4).ceilToDouble());
-      _cachedExtra = labelHeight <= 48 && bodyWidth - 2 * gutter >= 252 + pillWidth + 16
+      _cachedExtra = labelHeight <= 48 && headerWidth >= _headerWidthWithUtilities + pillWidth + 16
           ? pillWidth
           : 0.0;
     }
@@ -278,7 +282,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                 top: top,
                 left: gutter,
                 right: gutter,
-                child: _headerRow(s, colors, extra),
+                child: _headerRow(
+                  s,
+                  colors,
+                  extra,
+                  showUtilities: headerWidth >= _headerWidthWithUtilities,
+                ),
               ),
             ],
           ),
@@ -330,7 +339,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     );
   }
 
-  Widget _headerRow(Strings s, ColorScheme colors, double extra) {
+  Widget _headerRow(Strings s, ColorScheme colors, double extra, {required bool showUtilities}) {
     Widget capsule(Widget child) => ClipRSuperellipse(
       borderRadius: BorderRadius.circular(27),
       child: ValueListenableBuilder<double>(
@@ -360,25 +369,26 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
             selected: _world,
             onSelected: (index) => setState(() => _world = index),
           ),
-          capsule(
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: s.search,
-                  onPressed: null,
-                  disabledColor: disabled,
-                  icon: const Icon(Icons.search_rounded),
-                ),
-                IconButton(
-                  tooltip: s.settings,
-                  onPressed: null,
-                  disabledColor: disabled,
-                  icon: const Icon(Icons.settings_outlined, size: 22),
-                ),
-              ],
+          if (showUtilities)
+            capsule(
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: s.search,
+                    onPressed: null,
+                    disabledColor: disabled,
+                    icon: const Icon(Icons.search_rounded),
+                  ),
+                  IconButton(
+                    tooltip: s.settings,
+                    onPressed: null,
+                    disabledColor: disabled,
+                    icon: const Icon(Icons.settings_outlined, size: 22),
+                  ),
+                ],
+              ),
             ),
-          ),
         ],
       ),
     );
