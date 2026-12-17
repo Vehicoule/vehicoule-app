@@ -95,35 +95,62 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
-  for (final reconnect in [true, false]) {
-    final change = reconnect ? 'reconnection' : 'loss of seekability';
-    testWidgets('A same-frame $change cancels the scrub, not the next tap', (t) async {
-      final (events, calls) = await mount(t);
-      events.add(Connection(ready: true));
-      select(events, load: 11);
-      await t.pumpAndSettle();
-      await open(t);
-      final finger = await t.startGesture(t.getCenter(slider));
-      await t.pump(const Duration(milliseconds: 150));
-      if (reconnect) {
-        events.add(Connection(ready: false));
+  for (final change in ['reconnect', 'seekability bounce', 'reload and restore']) {
+    for (final rebuild in [false, true]) {
+      final order = rebuild ? 'after' : 'before';
+      testWidgets('A $change cancels a held seek released $order rebuild', (t) async {
+        final (events, calls) = await mount(t);
         events.add(Connection(ready: true));
-      } else {
-        select(events, load: 11, seekable: false);
         select(events, load: 11);
-      }
-      await t.pump();
-      await finger.up();
-      await t.pump();
-      expect(calls, isEmpty);
-      expectProgress(t, 2 / 60);
-      await t.tap(slider);
-      await t.pump();
-      expect(calls.single.positionMs, 30000);
-      expectProgress(t, .5);
-      await t.pumpWidget(const SizedBox());
-    });
+        await t.pumpAndSettle();
+        await open(t);
+        final finger = await t.startGesture(t.getCenter(slider));
+        await t.pump(const Duration(milliseconds: 150));
+        expect(t.widget<Slider>(slider).value, closeTo(.5, .001));
+        expect(t.widget<PlayButton>(find.byType(PlayButton)).clock.value, closeTo(2 / 60, .001));
+        if (change == 'reconnect') {
+          events.add(Connection(ready: false));
+          events.add(Connection(ready: true));
+        } else {
+          final reload = change == 'reload and restore';
+          select(events, load: reload ? 12 : 11, seekable: reload);
+          select(events, load: 11);
+        }
+        if (rebuild) await t.pump();
+        await finger.up();
+        await t.pump();
+        expect(calls, isEmpty);
+        expectProgress(t, 2 / 60);
+        await t.tap(slider);
+        await t.pump();
+        expect(calls.single.positionMs, 30000);
+        expectProgress(t, .5);
+        await t.pumpWidget(const SizedBox());
+      });
+    }
   }
+
+  testWidgets('A host position confirming the seek fences a late rejection', (t) async {
+    final reply = Completer<PlaybackProblem?>();
+    final (events, calls) = await mount(t, reply: () => reply.future);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    await t.tap(slider);
+    await t.pump();
+    expect(calls.single.positionMs, 30000);
+    for (final ms in [30000, 31000]) {
+      events.add(Position(loadId: 11, positionMs: ms, durationMs: 60000, advancing: false));
+      await t.pump();
+      expectProgress(t, ms / 60000);
+    }
+    reply.complete(PlaybackProblem.unavailable);
+    await t.pumpAndSettle();
+    expectProgress(t, 31 / 60);
+    expect(find.text('Track unavailable'), findsNothing);
+    await t.pumpWidget(const SizedBox());
+  });
 
   testWidgets('Vertical movement on the actual player timeline never seeks', (t) async {
     final (events, calls) = await mount(t);
