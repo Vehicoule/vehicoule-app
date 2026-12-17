@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
@@ -10,7 +12,10 @@ void main() {
   const size = Size(400, 890);
   final track = Track(id: 'lake', title: 'Lake', artist: 'Ocean', liked: false);
 
-  Future<(StreamController<PlaybackEvent>, List<PlaybackCommand>)> mount(WidgetTester t) async {
+  Future<(StreamController<PlaybackEvent>, List<PlaybackCommand>)> mount(
+    WidgetTester t, {
+    Future<PlaybackProblem?> Function()? reply,
+  }) async {
     await t.binding.setSurfaceSize(size);
     addTearDown(() => t.binding.setSurfaceSize(null));
     final events = StreamController<PlaybackEvent>.broadcast(sync: true);
@@ -23,7 +28,7 @@ void main() {
           events: events.stream,
           send: (command) async {
             calls.add(command);
-            return null;
+            return reply?.call();
           },
         ),
       ),
@@ -55,18 +60,25 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  final slider = find.byType(Slider);
+  void expectProgress(WidgetTester t, double ratio) {
+    expect(t.widget<Slider>(slider).value, closeTo(ratio, .001));
+    expect(t.widget<PlayButton>(find.byType(PlayButton)).clock.value, closeTo(ratio, .001));
+  }
+
   testWidgets('Seek is bound to the displayed selection, including same-track reloads', (t) async {
     final (events, calls) = await mount(t);
     events.add(Connection(ready: true));
     select(events, load: 11);
     await t.pumpAndSettle();
     await open(t);
-    final slider = find.byType(Slider);
     final finger = await t.startGesture(t.getCenter(slider));
     await t.pump(const Duration(milliseconds: 150));
     select(events, load: 12);
     await finger.up();
     expect(calls, isEmpty);
+    await t.pump();
+    expectProgress(t, 2 / 60);
     await t.pumpAndSettle();
     await t.tap(slider);
     await t.pump();
@@ -78,6 +90,117 @@ void main() {
     events.add(Connection(ready: false));
     await t.pumpAndSettle();
     expect(t.widget<Slider>(slider).onChanged, isNull);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  for (final reconnect in [true, false]) {
+    final change = reconnect ? 'reconnection' : 'loss of seekability';
+    testWidgets('A same-frame $change cancels the scrub, not the next tap', (t) async {
+      final (events, calls) = await mount(t);
+      events.add(Connection(ready: true));
+      select(events, load: 11);
+      await t.pumpAndSettle();
+      await open(t);
+      final finger = await t.startGesture(t.getCenter(slider));
+      await t.pump(const Duration(milliseconds: 150));
+      if (reconnect) {
+        events.add(Connection(ready: false));
+        events.add(Connection(ready: true));
+      } else {
+        select(events, load: 11, seekable: false);
+        select(events, load: 11);
+      }
+      await t.pump();
+      await finger.up();
+      await t.pump();
+      expect(calls, isEmpty);
+      expectProgress(t, 2 / 60);
+      await t.tap(slider);
+      await t.pump();
+      expect(calls.single.positionMs, 30000);
+      expectProgress(t, .5);
+      await t.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('Vertical movement on the actual player timeline never seeks', (t) async {
+    final (events, calls) = await mount(t);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    for (final reverse in [false, true]) {
+      final finger = await t.startGesture(t.getCenter(slider));
+      await t.pump(Duration(milliseconds: reverse ? 150 : 50));
+      for (var i = 0; i < 6; i++) {
+        await finger.moveBy(Offset(0, reverse && i >= 3 ? -15 : 15));
+        await t.pump(const Duration(milliseconds: 16));
+      }
+      await finger.up();
+      await t.pumpAndSettle();
+      expect(calls, isEmpty);
+      expectProgress(t, 2 / 60);
+    }
+
+    final canceled = await t.startGesture(t.getCenter(slider));
+    await canceled.moveBy(const Offset(50, 0));
+    await canceled.cancel();
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    expectProgress(t, 2 / 60);
+    await t.drag(slider, const Offset(86, 0));
+    await t.pump();
+    expect(calls.single.positionMs, greaterThan(30000));
+    expectProgress(t, calls.single.positionMs! / 60000);
+    events.add(
+      Position(
+        loadId: 11,
+        positionMs: calls.single.positionMs!,
+        durationMs: 60000,
+        advancing: false,
+      ),
+    );
+    await t.pumpAndSettle();
+    for (var i = 0; i < 20; i++) {
+      if (FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Slider>() !=
+          null)
+        break;
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+    }
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    expect(calls, hasLength(2));
+    expect(calls.last.positionMs, greaterThan(calls.first.positionMs!));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Only a rejected seek still pending can roll back the shared clock', (t) async {
+    final first = Completer<PlaybackProblem?>();
+    final second = Completer<PlaybackProblem?>();
+    final replies = [first, second];
+    final (events, calls) = await mount(t, reply: () => replies.removeAt(0).future);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    await t.tap(slider);
+    await t.pump();
+    expectProgress(t, .5);
+    await t.tapAt(t.getCenter(slider) + const Offset(64, 0));
+    await t.pump();
+    expect(calls, hasLength(2));
+    final latest = calls.last.positionMs! / 60000;
+    expect(latest, greaterThan(.5));
+    expectProgress(t, latest);
+    first.complete(PlaybackProblem.unavailable);
+    await t.pump();
+    expectProgress(t, latest);
+    expect(find.text('Track unavailable'), findsNothing);
+    second.complete(PlaybackProblem.offline);
+    await t.pump();
+    expectProgress(t, 2 / 60);
+    expect(find.text('Offline'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 
@@ -105,7 +228,6 @@ void main() {
     select(events, load: null, seekable: true);
     await t.pumpAndSettle();
     await open(t);
-    final slider = find.byType(Slider);
     expect(t.widget<Slider>(slider).onChanged, isNotNull);
     await t.tap(slider);
     await t.pump();
@@ -125,7 +247,6 @@ void main() {
     select(events, load: 11);
     await t.pumpAndSettle();
     await open(t);
-    final slider = find.byType(Slider);
     expect(t.widget<Slider>(slider).onChanged, isNotNull);
     await t.tap(slider);
     await t.pump();
@@ -147,7 +268,6 @@ void main() {
     select(events, load: 11, seekable: true);
     await t.pumpAndSettle();
     await open(t);
-    final slider = find.byType(Slider);
     expect(t.widget<Slider>(slider).onChanged, isNotNull);
 
     // Host readiness changes for the same identity and load before the next frame.
@@ -163,6 +283,8 @@ void main() {
     );
     await t.tap(slider);
     expect(calls, isEmpty);
+    await t.pump();
+    expectProgress(t, 2 / 60);
     await t.pumpAndSettle();
     expect(t.widget<Slider>(slider).onChanged, isNull);
 
@@ -173,6 +295,8 @@ void main() {
     events.add(Connection(ready: false));
     await t.tap(slider);
     expect(calls, isEmpty);
+    await t.pump();
+    expectProgress(t, 2 / 60);
     await t.pumpAndSettle();
     expect(t.widget<Slider>(slider).onChanged, isNull);
     await t.pumpWidget(const SizedBox());
