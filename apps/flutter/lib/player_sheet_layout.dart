@@ -75,7 +75,7 @@ class SheetMetrics {
                   ? restingQueueOffset + (peek ? 120.0 : 72.0)
                   : headingOffset + (short ? 48 : rowOffset + (peek ? 120.0 : 72.0)));
     // Compact vertical layout when stacking cannot separate artwork, controls and queue.
-    compactStack = !split && showDetails && stackedRest < safe + 72 + 88 * factor;
+    compactStack = !split && stackedRest < safe + 72 + 88 * factor;
     final compactMin = safe + 80.0;
     sliderOffset = compactStack
         ? math.max(20.0, math.min(32.0, end - compactMin - 48 - stampH - 54))
