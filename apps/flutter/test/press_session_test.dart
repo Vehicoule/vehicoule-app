@@ -184,6 +184,32 @@ void main() {
     });
   }
 
+  for (final (label, control, open) in [
+    ('Next', next, true),
+    ('queue', queueRow, true),
+    ('Home', tile, false),
+  ]) {
+    testWidgets('An unrelated reorder before rebuild keeps a stable $label press', (t) async {
+      await mount(t, open: open);
+      final finger = await t.startGesture(t.getCenter(control));
+      select(choices: [tracks[0], tracks[1], tracks[2], tracks[4], tracks[3]]);
+      await finger.up();
+      expect(calls.single.mediaId, tracks[1].id);
+    });
+  }
+
+  testWidgets('A new last track changes the wrapped previous target before rebuild', (t) async {
+    await mount(t, open: true);
+    final finger = await t.startGesture(t.getCenter(previous));
+    final queue = sheetTracks(count: 6);
+    select(choices: queue);
+    await finger.up();
+    expect(calls, isEmpty);
+    await t.pump();
+    await t.tap(previous);
+    expect(calls.single.mediaId, queue.last.id);
+  });
+
   testWidgets('Home playback does not invert a changed toggle or lose unrelated presses', (
     t,
   ) async {
