@@ -344,12 +344,18 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
   for (final brightness in Brightness.values) {
-    for (final scale in [1.0, 2.0]) {
-      testWidgets('Compact player without details keeps metadata clear: $brightness x$scale', (
+    for (final (height, top, bottom, scale) in [
+      (320.0, 44.0, 24.0, 1.0),
+      (320.0, 44.0, 24.0, 2.0),
+      (280.0, 44.0, 24.0, 2.0),
+      (300.0, 44.0, 24.0, 2.0),
+      (320.0, 48.0, 44.0, 2.0),
+    ]) {
+      testWidgets('Compact details-off player: $brightness x$scale at $height with $top/$bottom', (
         t,
       ) async {
-        const size = Size(480, 320);
-        const padding = EdgeInsets.only(top: 44, bottom: 24);
+        final size = Size(480, height);
+        final padding = EdgeInsets.only(top: top, bottom: bottom);
         await t.binding.setSurfaceSize(size);
         addTearDown(() => t.binding.setSurfaceSize(null));
         await loadPlayerFonts(t);
@@ -359,6 +365,7 @@ void main() {
         );
         addTearDown(progress.dispose);
         var favorites = 0;
+        var toggles = 0;
         await t.pumpWidget(
           MaterialApp(
             theme: playerTheme(brightness),
@@ -379,7 +386,7 @@ void main() {
                 play: (_) => () {},
                 favorite: (_) => () {},
                 progress: progress,
-                onToggle: () {},
+                onToggle: () => toggles++,
                 onLike: () => favorites++,
               ),
             ),
@@ -401,6 +408,10 @@ void main() {
         expect(find.text('À suivre'), findsNothing);
         await t.tap(like);
         await t.pumpAndSettle();
+        expect(favorites, 1);
+        expect(toggles, 0);
+        await t.tap(find.byTooltip('Lire'));
+        expect(toggles, 1);
         expect(favorites, 1);
         await t.tap(collapse);
         await settleSheet(t);
