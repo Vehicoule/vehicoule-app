@@ -176,6 +176,60 @@ void main() {
     });
   }
 
+  for (final french in [false, true]) {
+    final language = french ? 'French' : 'English';
+    testWidgets('Only a layout with room for $language lyrics can open them', (t) async {
+      await mount(t, french: french, disableAnimations: french);
+      const compact = Size(480, 320);
+      const split = Size(600, 320);
+      const portrait = Size(400, 890);
+      final chip = find.ancestor(
+        of: find.byIcon(Icons.lyrics_outlined),
+        matching: find.byType(FilledButton),
+      );
+      final heading = find.text(french ? 'À suivre' : 'Up next');
+      final line = find.text(french ? 'Quand la nuit descend' : 'When the evening falls');
+      final play = find.byTooltip(french ? 'Lire' : 'Play');
+      final open = find.bySemanticsLabel(french ? 'Ouvrir le lecteur' : 'Open player');
+      t.view.physicalSize = compact;
+      select(0);
+      await t.pumpAndSettle();
+      await t.tap(open);
+      await t.pumpAndSettle();
+      await t.tapAt(t.getCenter(chip));
+      await t.pumpAndSettle();
+      expect(heading.hitTestable(), findsOneWidget);
+      expect(t.widget<FilledButton>(chip).onPressed, isNull);
+      expect(find.byType(Slider), findsOneWidget);
+
+      for (final size in [split, portrait]) {
+        t.view.physicalSize = size;
+        await t.pumpAndSettle();
+        expect(t.widget<FilledButton>(chip).onPressed, isNotNull);
+        await t.tap(chip);
+        await t.pumpAndSettle();
+        expect(line, findsOneWidget);
+        expect(heading, findsNothing);
+        t.view.physicalSize = compact;
+        await t.pumpAndSettle();
+        expect(heading.hitTestable(), findsOneWidget);
+        expect(play.hitTestable(), findsOneWidget);
+        expect(line, findsNothing);
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+        expect(t.widget<FilledButton>(chip).onPressed, isNull);
+        expect(find.byType(Slider), findsOneWidget);
+      }
+      t.view.physicalSize = portrait;
+      await t.pumpAndSettle();
+      expect(t.widget<FilledButton>(chip).onPressed, isNotNull);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(open.hitTestable(), findsOneWidget);
+      expect(calls, isEmpty);
+    });
+  }
+
   testWidgets('The backdrop is not a second, unlabeled close action', (t) async {
     await mount(t);
     select(0);
