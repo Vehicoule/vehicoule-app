@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show PointerCancelEvent;
+import 'package:flutter/gestures.dart' show PointerCancelEvent, computeHitSlop;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -45,6 +45,8 @@ class PlaybackTimeline extends StatefulWidget {
 class _PlaybackTimelineState extends State<PlaybackTimeline> {
   double? _preview;
   int? _pointer;
+  late Offset _origin;
+  Axis? _axis;
 
   int get duration => widget.sample?.durationMs ?? 0;
   bool get dragging => _preview != null;
@@ -56,11 +58,12 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
     if (oldWidget._interaction != widget._interaction) {
       _preview = null;
       _pointer = null;
+      _axis = null;
     }
   }
 
   void _setPreview(double? fraction) {
-    if (!mounted || (fraction != null && !_available)) return;
+    if (!mounted || (fraction != null && (!_available || _axis == Axis.vertical))) return;
     setState(() => _preview = fraction);
   }
 
@@ -86,6 +89,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
     final style = theme.textTheme.bodyMedium!.copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
+    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
     final wave = !reduced && _available && widget.sample!.advancing && !dragging;
     return Column(
       children: [
@@ -98,11 +102,25 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
               child: PressGuard(
                 identity: widget._interaction,
                 onDown: (event) {
-                  if (_available) _pointer ??= event.pointer;
+                  if (!_available || _pointer != null) return;
+                  _pointer = event.pointer;
+                  _origin = event.position;
+                },
+                onMove: (event) {
+                  if (_pointer != event.pointer || _axis != null) return;
+                  // Both recognizers can cross slop in one event. The child
+                  // Slider wins that tie even when the movement is vertical.
+                  final delta = event.position - _origin;
+                  final dx = delta.dx.abs();
+                  final dy = delta.dy.abs();
+                  if (math.max(dx, dy) <= computeHitSlop(event.kind, gestureSettings)) return;
+                  _axis = dy > dx ? Axis.vertical : Axis.horizontal;
+                  if (_axis == Axis.vertical && dragging) _setPreview(null);
                 },
                 onRelease: (event) {
                   if (_pointer != event.pointer) return;
                   _pointer = null;
+                  _axis = null;
                   if (event is PointerCancelEvent && dragging) _setPreview(null);
                 },
                 child: TweenAnimationBuilder<double>(
