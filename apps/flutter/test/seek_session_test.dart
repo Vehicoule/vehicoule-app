@@ -217,6 +217,33 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('A diagonal drag follows its first dominant axis outside touch slop', (t) async {
+    final (events, calls) = await mount(t);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    final vertical = await t.startGesture(t.getCenter(slider));
+    await t.pump(const Duration(milliseconds: 150));
+    for (final delta in [const Offset(20, -60), const Offset(20, -60), const Offset(84, 0)]) {
+      await vertical.moveBy(delta);
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    await vertical.up();
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    expectProgress(t, 2 / 60);
+
+    final horizontal = await t.startGesture(t.getCenter(slider));
+    for (final delta in [const Offset(60, -20), const Offset(40, -20), const Offset(0, -90)]) {
+      await horizontal.moveBy(delta);
+      await t.pump(const Duration(milliseconds: 16));
+    }
+    await horizontal.up();
+    expect(calls.single.positionMs, greaterThan(30000));
+    await t.pumpWidget(const SizedBox());
+  });
+
   for (final width in [480.0, 600.0]) {
     for (final cancel in [false, true]) {
       final finish = cancel ? 'cancel' : 'release';
