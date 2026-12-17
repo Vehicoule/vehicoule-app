@@ -35,6 +35,7 @@ class PlayerSheet extends StatefulWidget {
     required this.onLike,
     this.message,
     this.onSeek,
+    this.seekEpoch = 0,
   });
 
   final List<Track> tracks;
@@ -47,13 +48,14 @@ class PlayerSheet extends StatefulWidget {
   final ValueListenable<Position?> progress;
   final VoidCallback? onToggle;
   final VoidCallback? onLike;
-  final ValueChanged<int>? onSeek;
+  final ValueChanged<PlaybackSeek>? onSeek;
+  final int seekEpoch;
 
   @override
   State<PlayerSheet> createState() => _PlayerSheetState();
 }
 
-enum _DragSurface { sheet, favorite, transport, play, queue }
+enum _DragSurface { sheet, favorite, transport, play, timeline, queue }
 
 class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin {
   late final motion = AnimationController(vsync: this, upperBound: _maxDetent.toDouble());
@@ -1138,16 +1140,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               right: trailing + 14,
               child: IgnorePointer(
                 ignoring: !enabled,
-                child: ValueListenableBuilder<Position?>(
-                  valueListenable: widget.progress,
-                  builder: (_, sample, _) => PlaybackTimeline(
-                    key: ValueKey(track.id),
-                    sample: sample,
-                    clock: clock,
-                    onSeek: widget.onSeek,
-                    transfer: transfer * (1 - queueLift / .3),
-                    labels: controls * (1 - queueLift / .3),
-                    origin: playX - (w + controlLeft - 14 - trailing) / 2,
+                child: _wrapSheetGesture(
+                  owner: .timeline,
+                  child: ValueListenableBuilder<Position?>(
+                    valueListenable: widget.progress,
+                    builder: (_, sample, _) => PlaybackTimeline(
+                      key: ValueKey((track.id, widget.seekEpoch)),
+                      sample: sample,
+                      clock: clock,
+                      onSeek: widget.onSeek,
+                      transfer: transfer * (1 - queueLift / .3),
+                      labels: controls * (1 - queueLift / .3),
+                      origin: playX - (w + controlLeft - 14 - trailing) / 2,
+                    ),
                   ),
                 ),
               ),

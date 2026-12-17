@@ -48,7 +48,7 @@ void main() {
                     key: ValueKey('track'),
                     sample: current,
                     clock: clock,
-                    onSeek: onSeek,
+                    onSeek: acceptSeeks(onSeek),
                     transfer: 1,
                     labels: 1,
                     origin: 0,

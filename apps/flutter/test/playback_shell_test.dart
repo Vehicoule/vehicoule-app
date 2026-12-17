@@ -337,7 +337,8 @@ void main() {
     events.addError(StateError('channel lost'));
     stale.onToggle!();
     stale.onLike!();
-    stale.onSeek!(3000);
+    final clock = t.widget<PlayButton>(find.byType(PlayButton)).clock as PlaybackClock;
+    stale.onSeek!(PlaybackSeek(clock, 3000));
     events.add(_player());
     old.complete(PlaybackProblem.storage);
     await t.pump();

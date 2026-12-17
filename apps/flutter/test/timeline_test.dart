@@ -7,6 +7,8 @@ import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
+import 'playback_clock_test_support.dart';
+
 void main() {
   final slider = find.byType(Slider);
   late ValueNotifier<Position?> progress;
@@ -56,7 +58,7 @@ void main() {
                     key: keyed ? const ValueKey('track') : null,
                     sample: sample,
                     clock: clock,
-                    onSeek: enabled ? seeks.add : null,
+                    onSeek: enabled ? acceptSeeks(seeks.add) : null,
                     transfer: 1,
                     labels: 1,
                     origin: 0,

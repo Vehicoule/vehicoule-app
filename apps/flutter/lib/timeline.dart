@@ -28,7 +28,7 @@ class PlaybackTimeline extends StatefulWidget {
 
   final PlaybackClock clock;
   final Position? sample;
-  final ValueChanged<int>? onSeek;
+  final ValueChanged<PlaybackSeek>? onSeek;
   final double transfer;
   final double labels;
   final double origin;
@@ -67,8 +67,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
         target == widget.sample?.positionMs && target == widget.clock.positionMs.round();
     _setPreview(null);
     if (_pointer != null || samePosition) return;
-    widget.clock.seek(target);
-    widget.onSeek?.call(target);
+    widget.onSeek?.call(PlaybackSeek(widget.clock, target));
   }
 
   String stamp(int ms) => '${ms ~/ 60000}:${((ms ~/ 1000) % 60).toString().padLeft(2, "0")}';

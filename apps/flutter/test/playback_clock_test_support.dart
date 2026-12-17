@@ -1,4 +1,5 @@
-import 'package:flutter/foundation.dart' show ChangeNotifier, ValueListenable, ValueNotifier;
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, ValueChanged, ValueListenable, ValueNotifier;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/playback_clock.dart';
@@ -33,3 +34,9 @@ class RawPositionNotifier extends ChangeNotifier implements ValueListenable<Posi
   });
   return (progress: progress, clock: clock);
 }
+
+/// Unit harnesses without a PlaybackShell admit every request.
+ValueChanged<PlaybackSeek> acceptSeeks(ValueChanged<int> record) => (request) {
+  request.admit();
+  record(request.positionMs);
+};

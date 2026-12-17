@@ -321,7 +321,7 @@ void main() {
       await t.pump();
       await t.pump(const Duration(milliseconds: 750));
       expect(t.binding.transientCallbackCount, 0);
-      clock.seek(25000);
+      PlaybackSeek(clock, 25000).admit();
       expect(clock.positionMs, closeTo(25000, 0.01));
 
       progress.emit(pos(25000, advancing: false));

@@ -24,7 +24,7 @@ void main() {
   Widget harness({
     required ValueListenable<Position?> progress,
     required PlaybackClock clock,
-    required ValueChanged<int>? onSeek,
+    required ValueChanged<int> onSeek,
     bool playing = true,
     bool disableAnimations = false,
   }) {
@@ -49,7 +49,7 @@ void main() {
                       key: ValueKey('track'),
                       sample: current,
                       clock: clock,
-                      onSeek: onSeek,
+                      onSeek: acceptSeeks(onSeek),
                       transfer: 1,
                       labels: 1,
                       origin: 0,
@@ -73,7 +73,7 @@ void main() {
       clock.dispose();
       progress.dispose();
     });
-    clock.seek(30000);
+    PlaybackSeek(clock, 30000).admit();
     await t.pump();
     await t.pump(const Duration(milliseconds: 16));
     progress.emit(pos(29800, advancing: false));

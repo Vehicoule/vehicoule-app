@@ -13,6 +13,23 @@ extension PlaybackFraction on Position? {
   };
 }
 
+/// One proposed seek. Only the shell can admit it after checking the live selection.
+/// A host rejection may roll back this request, never a newer or confirmed one.
+final class PlaybackSeek {
+  PlaybackSeek(this._clock, this.positionMs);
+
+  final PlaybackClock _clock;
+  final int positionMs;
+
+  void admit() => _clock._seek(this);
+
+  bool reject() {
+    if (_clock._pending?.request != this) return false;
+    _clock._reset(_clock._sample);
+    return true;
+  }
+}
+
 enum _Phase { anchored, coasted, stalled }
 
 /// Shared visual playback clock for [PlayButton] and [PlaybackTimeline].
@@ -54,7 +71,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   int _durationMs = 0;
   int _lastSampleMs = 0;
   _Phase _phase = _Phase.anchored;
-  ({int targetMs, Timer timeout})? _pending;
+  ({PlaybackSeek request, int targetMs, Timer timeout})? _pending;
 
   bool _notifyScheduled = false;
   bool _disposed = false;
@@ -120,12 +137,15 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _start = _lastFrame;
   }
 
-  /// Commits a user-initiated seek target in milliseconds.
-  void seek(int targetMs) {
+  void _seek(PlaybackSeek request) {
     if (_disposed || _durationMs <= 0) return;
-    final target = targetMs.clamp(0, _durationMs);
+    final target = request.positionMs.clamp(0, _durationMs);
     _cancelSeek();
-    _pending = (targetMs: target, timeout: Timer(_seekTimeout, () => _reset(_sample)));
+    _pending = (
+      request: request,
+      targetMs: target,
+      timeout: Timer(_seekTimeout, () => _reset(_sample)),
+    );
     _phase = _Phase.coasted;
     _commit(target.toDouble());
     if (_canAdvance && (_sample?.advancing ?? false)) {

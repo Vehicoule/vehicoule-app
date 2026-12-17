@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'playback.g.dart';
+import 'playback_clock.dart';
 import 'player_sheet.dart';
 import 'strings.dart';
 import 'theme.dart';
@@ -51,6 +52,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
   late final StreamSubscription<PlaybackEvent> _subscription;
   _Link _link = .idle;
   int _session = 0;
+  // Events may invalidate a gesture and restore the old values before one frame.
+  int _seekEpoch = 0;
   int _snapshots = 0;
   ({Object token, bool awaitingConnection})? _start;
   Player? _player;
@@ -86,6 +89,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           ? (token: start.token, awaitingConnection: false)
           : null;
     }
+    if (_link != next || next == .ready) _seekEpoch++;
     _link = next;
   });
 
@@ -104,7 +108,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
         _snapshots++;
         if (_failure == null && _start == null && prev == event) return;
         final trackChanged = prev?.track?.id != event.track?.id;
-        if (!event.selected || prev?.loadId != event.loadId || trackChanged) _progress.value = null;
+        final selectionChanged =
+            trackChanged || prev?.loadId != event.loadId || prev?.selected != event.selected;
+        if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
+        if (!event.selected || selectionChanged) _progress.value = null;
         setState(() {
           if (event.selected ||
               trackChanged ||
@@ -130,7 +137,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     PlaybackAction action,
     Player displayed, {
     Track? target,
-    int? positionMs,
+    PlaybackSeek? seek,
   }) async {
     // Events can replace the selection before Flutter rebuilds the controls.
     final player = _player;
@@ -150,10 +157,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
           .toggle => player.playing == displayed.playing,
           .favorite => item.id != player.track?.id || item.liked == player.track?.liked,
           .seek =>
-            displayed.selected && displayed.seekable && player.seekable && (positionMs ?? -1) >= 0,
+            displayed.selected &&
+                displayed.seekable &&
+                player.seekable &&
+                seek != null &&
+                seek.positionMs >= 0,
         };
     if (!allowed) return;
     final snapshot = _snapshots;
+    seek?.admit();
     final token = previewStart ? Object() : null;
     if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
     PlaybackProblem? problem;
@@ -166,7 +178,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           loadId: displayed.loadId,
           playing: displayed.playing,
           liked: item.liked,
-          positionMs: positionMs,
+          positionMs: seek?.positionMs,
         ),
       );
     } on PlatformException {
@@ -176,7 +188,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final fresh = token != null
         ? _start?.token == token
         : snapshot == _snapshots && session == _session;
-    if (!mounted || problem == null || !fresh) return;
+    if (!mounted || problem == null) return;
+    if (seek != null && !seek.reject()) return;
+    if (!fresh) return;
     final failure = (action: action, problem: problem);
     setState(() {
       if (token != null) _start = null;
@@ -192,6 +206,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final choices = _choices;
     final selected = player?.selected == true;
     final session = _session;
+    final seekEpoch = _seekEpoch;
     final canCommand = player != null && _canCommand(player);
     VoidCallback? bind(PlaybackAction action, {Track? target}) =>
         canCommand ? () => _send(session, action, player, target: target) : null;
@@ -218,8 +233,11 @@ class _PlaybackShellState extends State<PlaybackShell> {
       progress: _progress,
       onToggle: toggle,
       onLike: selected ? bind(.favorite) : null,
+      seekEpoch: seekEpoch,
       onSeek: canCommand && selected && player.seekable
-          ? (ms) => _send(session, .seek, player, positionMs: ms)
+          ? (seek) {
+              if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
+            }
           : null,
     );
   }
