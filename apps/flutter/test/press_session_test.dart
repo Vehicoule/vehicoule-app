@@ -219,18 +219,20 @@ void main() {
   });
 
   for (final (label, control) in [('row', queueRow), ('favorite', queueLike)]) {
-    testWidgets('An outstanding $label press cannot survive a queue transition', (t) async {
-      await mount(t, open: true);
-      final held = await t.startGesture(t.getCenter(control), pointer: 11);
-      await t.tap(find.text('Up next'), pointer: 12);
-      await t.pumpAndSettle();
-      expect(t.getBottomLeft(queue).dy, 890);
-      await held.up();
-      await t.pump();
-      expect(calls, isEmpty);
-      await t.tap(control);
-      expect(calls.single.mediaId, tracks[1].id);
-    });
+    for (final beforeBuild in [true, false]) {
+      testWidgets('Held $label during queue transition, up before rebuild=$beforeBuild', (t) async {
+        await mount(t, open: true);
+        final held = await t.startGesture(t.getCenter(control), pointer: 11);
+        await t.tap(find.text('Up next'), pointer: 12);
+        if (!beforeBuild) await t.pumpAndSettle();
+        await held.up();
+        await t.pumpAndSettle();
+        expect(t.getBottomLeft(queue).dy, 890);
+        expect(calls, isEmpty);
+        await t.tap(control);
+        expect(calls.single.mediaId, tracks[1].id);
+      });
+    }
   }
 
   testWidgets('Home keyboard toggles keep focus after a confirmed change', (t) async {
