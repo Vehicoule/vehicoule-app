@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
@@ -113,4 +114,41 @@ void main() {
     expect(find.bySemanticsLabel('Ouvrir le lecteur').hitTestable(), findsOneWidget);
     expect(find.byType(NavigationBar), findsOneWidget);
   });
+
+  for (final universe in [true, false]) {
+    final destination = universe ? 'Books' : 'Explore';
+    testWidgets('Music Home loses focus and semantics as soon as $destination opens', (t) async {
+      await mount(t);
+      final play = find.text('Listen');
+      final spoken = find.semantics.byLabel('Listen');
+      final node = Focus.of(t.element(play));
+      node.requestFocus();
+      await t.pump();
+      expect(node.hasPrimaryFocus, isTrue);
+      expect(spoken, findsOneWidget);
+      await t.tap(find.byIcon(universe ? Icons.auto_stories_rounded : Icons.explore_outlined));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 50));
+      expect(play, findsOneWidget);
+      expect(play.hitTestable(), findsNothing);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pump();
+      expect(calls, isEmpty);
+      expect(node.canRequestFocus, isFalse);
+      expect(spoken, findsNothing);
+      await t.pumpAndSettle();
+      expect(spoken, findsNothing);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(calls, isEmpty);
+
+      await t.tap(find.byIcon(universe ? Icons.music_note_rounded : Icons.home_outlined));
+      await t.pumpAndSettle();
+      expect(spoken, findsOneWidget);
+      node.requestFocus();
+      await t.pump();
+      expect(node.hasPrimaryFocus, isTrue);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(calls.single.mediaId, tracks.first.id);
+    });
+  }
 }
