@@ -1037,9 +1037,11 @@ impl VehicouleHost {
         player.emit_error(load_id, core_err);
     }
 
-    pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot) {
+    pub fn report_playhead(&self, playhead: FfiPlayheadSnapshot, seek_id: u64) {
         if let Some(player) = &self.platform_player {
-            player.update_playhead(playhead.into());
+            let mut snapshot: PlayheadSnapshot = playhead.into();
+            snapshot.seek_id = seek_id;
+            player.update_playhead(snapshot);
         }
     }
 
@@ -1056,6 +1058,29 @@ impl VehicouleHost {
         self.tokio
             .block_on(self.coordinator.set_queue(domain_items, start))?;
         Ok(())
+    }
+
+    pub fn playback_set_queue_for_selection(
+        &self,
+        media_ids: Vec<String>,
+        start_index: u64,
+        expected_media_id: Option<String>,
+        expected_load_id: Option<u64>,
+    ) -> Result<bool, FfiError> {
+        let start = checked_index(start_index)?;
+        let _guard = self.lock_queue_admission();
+        let domain_items = self
+            .store
+            .queue_items(media_ids.into_iter().map(MediaId).collect())?;
+        let applied = self
+            .tokio
+            .block_on(self.coordinator.set_queue_for_selection(
+                domain_items,
+                start,
+                expected_media_id.map(MediaId),
+                expected_load_id,
+            ))?;
+        Ok(applied)
     }
 
     pub fn playback_enqueue_next(&self, media_id: String) -> Result<(), FfiError> {
@@ -1119,6 +1144,22 @@ impl VehicouleHost {
         Ok(())
     }
 
+    pub fn playback_toggle_play_pause_for_selection(
+        &self,
+        expected_media_id: String,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+    ) -> Result<bool, FfiError> {
+        let applied = self
+            .tokio
+            .block_on(self.coordinator.toggle_play_pause_for_selection(
+                MediaId(expected_media_id),
+                expected_load_id,
+                expected_will_pause,
+            ))?;
+        Ok(applied)
+    }
+
     pub fn playback_stop(&self) -> Result<(), FfiError> {
         self.tokio.block_on(self.coordinator.stop())?;
         Ok(())
@@ -1155,6 +1196,20 @@ impl VehicouleHost {
         self.tokio
             .block_on(self.coordinator.seek_for_load(load_id, position_ms))?;
         Ok(())
+    }
+
+    pub fn playback_seek_for_selection(
+        &self,
+        expected_media_id: String,
+        expected_load_id: Option<u64>,
+        position_ms: u64,
+    ) -> Result<bool, FfiError> {
+        let accepted = self.tokio.block_on(self.coordinator.seek_for_selection(
+            MediaId(expected_media_id),
+            expected_load_id,
+            position_ms,
+        ))?;
+        Ok(accepted)
     }
 
     pub fn playback_set_volume(&self, volume: f32) -> Result<(), FfiError> {
@@ -1718,7 +1773,7 @@ mod tests {
         #[derive(Debug, PartialEq)]
         enum Output {
             Load(u64, u64),
-            Seek(u64),
+            Seek(u64, u64, u64),
             Volume(f32),
         }
         fn receive_load(rx: &mpsc::Receiver<Output>) -> (u64, u64) {
@@ -1735,8 +1790,8 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, target: u64) {
-                self.0.send(Output::Seek(target)).unwrap();
+            fn on_seek(&self, load_id: u64, seek_id: u64, target: u64) {
+                self.0.send(Output::Seek(load_id, seek_id, target)).unwrap();
             }
             fn on_set_volume(&self, volume: f32) {
                 self.0.send(Output::Volume(volume)).unwrap();
@@ -1761,9 +1816,18 @@ mod tests {
 
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
-        host.playback_set_queue(vec![track.id.clone()], 0).unwrap();
+        assert!(
+            host.playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
         let (load_id, start) = receive_load(&load_rx);
         assert_eq!(start, 0);
+        // A second initial selection must not replace the first after it has loaded.
+        assert!(
+            !host
+                .playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
         host.playback_set_volume(0.25).unwrap();
         assert_eq!(
             load_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
@@ -1799,7 +1863,12 @@ mod tests {
         let version = host.player_snapshot().version;
         host.playback_seek_for_load(load_id + 1, 900).unwrap();
         host.playback_seek_for_load(load_id, 4_500).unwrap();
-        assert_eq!(load_rx.recv_timeout(timeout).unwrap(), Output::Seek(4_500));
+        let Output::Seek(seek_load_id, seek_id, target) = load_rx.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected seek");
+        };
+        assert_eq!((seek_load_id, target), (load_id, 4_500));
+        assert!(seek_id > 0);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
         let sample = FfiPlayheadSnapshot {
             load_id,
@@ -1809,21 +1878,27 @@ mod tests {
             is_playing: false,
             updated_at_ms: 1,
         };
-        host.report_playhead(FfiPlayheadSnapshot {
-            load_id: load_id + 1,
-            ..sample
-        });
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id: load_id + 1,
+                ..sample
+            },
+            seek_id,
+        );
         assert_eq!(host.playhead_snapshot().position_ms, 0);
-        host.report_playhead(sample);
+        host.report_playhead(sample, seek_id);
         rx.recv_timeout(timeout).unwrap();
         assert_eq!(host.player_snapshot().version, version);
         host.detach_snapshot_observer();
 
-        host.report_playhead(FfiPlayheadSnapshot {
-            is_playing: true,
-            updated_at_ms: 2,
-            ..sample
-        });
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                is_playing: true,
+                updated_at_ms: 2,
+                ..sample
+            },
+            seek_id,
+        );
         host.report_playback_state(load_id, FfiPlaybackState::Playing);
         host.tokio.block_on(async {
             let mut player = host.snapshots.subscribe_player();
@@ -1862,7 +1937,23 @@ mod tests {
         ));
         let mut player = reopened.snapshots.subscribe_player();
         std::fs::remove_file(&local).unwrap();
-        reopened.playback_play().unwrap();
+        // The restored selection has no live load. Reject the old load and
+        // a different media ID before accepting resume from its displayed state.
+        assert!(
+            !reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), Some(load_id), false)
+                .unwrap()
+        );
+        assert!(
+            !reopened
+                .playback_toggle_play_pause_for_selection("other".into(), None, false)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
         reopened.tokio.block_on(async {
             tokio::time::timeout(
                 Duration::from_secs(3),
@@ -1958,6 +2049,212 @@ mod tests {
         host.playback_suspend().unwrap();
         assert_eq!(host.player_snapshot().state, FfiPlaybackState::Idle);
         assert_eq!(host.playhead_snapshot().position_ms, 0);
+    }
+
+    #[test]
+    fn playback_seek_for_selection_enforces_selection_confirmation_and_wakes_suspended_playhead() {
+        #[derive(Debug, PartialEq)]
+        enum Output {
+            Load(u64, u64),
+            Seek(u64, u64, u64),
+        }
+        fn receive_load(rx: &mpsc::Receiver<Output>) -> (u64, u64) {
+            let Output::Load(id, start) = rx.recv_timeout(Duration::from_secs(3)).unwrap() else {
+                panic!("expected load");
+            };
+            (id, start)
+        }
+        struct Bridge(mpsc::Sender<Output>);
+        impl PlatformPlayerBridge for Bridge {
+            fn on_load(&self, id: u64, _: FfiPlaybackSource, _: bool, position_ms: u64) {
+                self.0.send(Output::Load(id, position_ms)).unwrap();
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, load_id: u64, seek_id: u64, target: u64) {
+                self.0.send(Output::Seek(load_id, seek_id, target)).unwrap();
+            }
+            fn on_set_volume(&self, _: f32) {}
+        }
+        struct PausedPlayheadObserver(mpsc::Sender<u64>, std::sync::Weak<VehicouleHost>);
+        impl SnapshotObserver for PausedPlayheadObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, _: u64) {
+                if kind == FfiSnapshotKind::PausedPlayhead
+                    && let Some(host) = self.1.upgrade()
+                {
+                    let _ = self.0.send(host.playhead_snapshot().position_ms);
+                }
+            }
+        }
+
+        let timeout = Duration::from_secs(3);
+        let root = TempDirGuard::new("vehicoule-ffi-seek-for-selection");
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let local = data.join("downloads").join("track.opus");
+        std::fs::write(&local, b"platform playback fixture").unwrap();
+        let local = std::fs::canonicalize(local).unwrap();
+        let track = sample_ffi_item("seek-track", "Seek track");
+        host.store
+            .ingest_local_file_item(local.to_str().unwrap(), track.clone().into())
+            .unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        host.attach_player_bridge(Box::new(Bridge(cmd_tx)));
+        assert!(
+            host.playback_set_queue_for_selection(vec![track.id.clone()], 0, None, None)
+                .unwrap()
+        );
+        let (load_id, start) = receive_load(&cmd_rx);
+        assert_eq!(start, 0);
+
+        assert!(!host.player_snapshot().seekable);
+        // Unconfirmed load must reject selection-guarded seeks.
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 2_000)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), None, 2_000)
+                .unwrap()
+        );
+
+        // Confirm the load and verify mismatches/None reject while matching load accepts.
+        host.report_playback_loaded(load_id);
+        let mut player = host.snapshots.subscribe_player();
+        host.report_playback_state(load_id, FfiPlaybackState::Paused);
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Paused),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+        assert!(host.player_snapshot().seekable);
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), None, 4_500)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id + 1), 4_500)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection("other".into(), Some(load_id), 4_500)
+                .unwrap()
+        );
+        assert!(
+            host.playback_seek_for_selection(track.id.clone(), Some(load_id), 4_500)
+                .unwrap()
+        );
+        let Output::Seek(seek_load_id, seek_id, target) = cmd_rx.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected seek");
+        };
+        assert_eq!((seek_load_id, target), (load_id, 4_500));
+        assert!(seek_id > 0);
+        // Accepted means dispatched, not yet rendered by the platform player.
+        assert_eq!(host.playhead_snapshot().position_ms, 0);
+
+        // Suspend to Paused with no load; only expected_load_id=None is accepted and wakes observer.
+        host.detach_player_bridge();
+        host.playback_suspend().unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(PausedPlayheadObserver(
+            paused_tx,
+            Arc::downgrade(&host),
+        )));
+        assert!(
+            !host
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 9_000)
+                .unwrap()
+        );
+        assert!(
+            !host
+                .playback_seek_for_selection("other".into(), None, 9_000)
+                .unwrap()
+        );
+        assert!(
+            host.playback_seek_for_selection(track.id.clone(), None, 9_000)
+                .unwrap()
+        );
+        assert_eq!(paused_rx.recv_timeout(timeout).unwrap(), 9_000);
+        assert_eq!(host.playhead_snapshot().position_ms, 9_000);
+        assert_eq!(host.playhead_snapshot().load_id, 0);
+        host.detach_snapshot_observer();
+        host.playback_suspend().unwrap();
+
+        // A reopened host restores the suspended seek position and supports Error-state seeks.
+        let reopened = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
+        assert_eq!(reopened.player_snapshot().load_id, None);
+        assert!(reopened.player_snapshot().seekable);
+        assert_eq!(reopened.playhead_snapshot().position_ms, 9_000);
+
+        let mut reopened_player = reopened.snapshots.subscribe_player();
+        std::fs::remove_file(&local).unwrap();
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
+        reopened.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                reopened_player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Error),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+
+        assert!(reopened.player_snapshot().seekable);
+        let (err_paused_tx, err_paused_rx) = mpsc::channel();
+        reopened.attach_snapshot_observer(Box::new(PausedPlayheadObserver(
+            err_paused_tx,
+            Arc::downgrade(&reopened),
+        )));
+        assert!(
+            !reopened
+                .playback_seek_for_selection(track.id.clone(), Some(load_id), 3_000)
+                .unwrap()
+        );
+        assert!(
+            reopened
+                .playback_seek_for_selection(track.id.clone(), None, 3_000)
+                .unwrap()
+        );
+        assert_eq!(err_paused_rx.recv_timeout(timeout).unwrap(), 3_000);
+        assert_eq!(reopened.playhead_snapshot().position_ms, 3_000);
+        reopened.detach_snapshot_observer();
+
+        std::fs::write(&local, b"platform playback fixture").unwrap();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        reopened.attach_player_bridge(Box::new(Bridge(resume_tx)));
+        assert!(
+            reopened
+                .playback_toggle_play_pause_for_selection(track.id.clone(), None, false)
+                .unwrap()
+        );
+        let (_, resumed_start) = receive_load(&resume_rx);
+        assert_eq!(resumed_start, 3_000);
     }
 
     #[derive(Debug)]
@@ -2183,7 +2480,7 @@ mod tests {
             let _ = self.events_tx.lock().unwrap().send("pause");
         }
         fn on_stop(&self) {}
-        fn on_seek(&self, _position_ms: u64) {}
+        fn on_seek(&self, _load_id: u64, _seek_id: u64, _position_ms: u64) {}
         fn on_set_volume(&self, _volume: f32) {
             let _ = self.events_tx.lock().unwrap().send("volume");
         }
@@ -2237,12 +2534,15 @@ mod tests {
             is_playing: true,
             updated_at_ms: 5_000,
         };
-        host.report_playhead(tick);
-        host.report_playhead(FfiPlayheadSnapshot {
-            load_id: 2,
-            position_ms: 0,
-            ..tick
-        });
+        host.report_playhead(tick, 0);
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id: 2,
+                position_ms: 0,
+                ..tick
+            },
+            0,
+        );
 
         let ph = backend.current_playhead();
         assert_eq!(ph.position_ms, 42_000);
@@ -2322,7 +2622,7 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _position_ms: u64) {}
+            fn on_seek(&self, _load_id: u64, _seek_id: u64, _position_ms: u64) {}
             fn on_set_volume(&self, _volume: f32) {}
         }
         host.attach_player_bridge(Box::new(TokenCaptureBridge(Mutex::new(token_tx))));
@@ -2415,7 +2715,7 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _position_ms: u64) {}
+            fn on_seek(&self, _load_id: u64, _seek_id: u64, _position_ms: u64) {}
             fn on_set_volume(&self, _volume: f32) {}
         }
         host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
@@ -2764,7 +3064,7 @@ mod tests {
             }
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _: u64) {}
+            fn on_seek(&self, _: u64, _: u64, _: u64) {}
             fn on_set_volume(&self, _: f32) {}
         }
         host.attach_player_bridge(Box::new(PanickingBridge));
@@ -2782,7 +3082,7 @@ mod tests {
             }
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _: u64) {}
+            fn on_seek(&self, _: u64, _: u64, _: u64) {}
             fn on_set_volume(&self, _: f32) {}
         }
         host.attach_player_bridge(Box::new(HealthyBridge { tx: Mutex::new(tx) }));
@@ -2855,7 +3155,7 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _: u64) {}
+            fn on_seek(&self, _: u64, _: u64, _: u64) {}
             fn on_set_volume(&self, _: f32) {}
         }
         host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
@@ -3117,7 +3417,7 @@ mod tests {
             fn on_play(&self) {}
             fn on_pause(&self) {}
             fn on_stop(&self) {}
-            fn on_seek(&self, _position_ms: u64) {}
+            fn on_seek(&self, _load_id: u64, _seek_id: u64, _position_ms: u64) {}
             fn on_set_volume(&self, _volume: f32) {}
         }
         host.attach_player_bridge(Box::new(CaptureBridge(Mutex::new(token_tx))));
@@ -3281,5 +3581,136 @@ mod tests {
             host.artwork_for_media(remote.id),
             Err(FfiError::NotInstalled { plugin_id }) if plugin_id == "org.vehicoule.missing"
         ));
+    }
+
+    #[test]
+    fn ffi_seek_causal_confirmation_survives_stale_ticks_repeated_seeks_and_zero_duration() {
+        #[derive(Debug, PartialEq)]
+        enum Cmd {
+            Load(u64, u64),
+            Seek(u64, u64, u64),
+        }
+        struct SeekBridge(mpsc::Sender<Cmd>);
+        impl PlatformPlayerBridge for SeekBridge {
+            fn on_load(&self, id: u64, _: FfiPlaybackSource, _: bool, position_ms: u64) {
+                self.0.send(Cmd::Load(id, position_ms)).unwrap();
+            }
+            fn on_play(&self) {}
+            fn on_pause(&self) {}
+            fn on_stop(&self) {}
+            fn on_seek(&self, load_id: u64, seek_id: u64, position_ms: u64) {
+                self.0
+                    .send(Cmd::Seek(load_id, seek_id, position_ms))
+                    .unwrap();
+            }
+            fn on_set_volume(&self, _: f32) {}
+        }
+
+        let timeout = Duration::from_secs(3);
+        let root = TempDirGuard::new("vehicoule-ffi-seek-causal");
+        let data = root.path().join("data");
+        let cache = root.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let local = data.join("downloads").join("track.opus");
+        std::fs::write(&local, b"causal seek fixture").unwrap();
+        let local = std::fs::canonicalize(local).unwrap();
+        let mut track = sample_ffi_item("causal-track", "Causal track");
+        track.duration_ms = None;
+        host.store
+            .ingest_local_file_item(local.to_str().unwrap(), track.clone().into())
+            .unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        host.attach_player_bridge(Box::new(SeekBridge(tx)));
+        host.playback_set_queue(vec![track.id.clone()], 0).unwrap();
+        let Cmd::Load(load_id, _) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected load");
+        };
+        host.report_playback_loaded(load_id);
+        let mut player = host.snapshots.subscribe_player();
+        host.report_playback_state(load_id, FfiPlaybackState::Paused);
+        host.tokio.block_on(async {
+            tokio::time::timeout(
+                timeout,
+                player.wait_for(|snap| snap.state == vehicoule_core::PlaybackState::Paused),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        });
+
+        // A zero duration report must be normalized to None and not clamp subsequent seeks to 0.
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id,
+                position_ms: 12_000,
+                buffered_ms: 12_000,
+                duration_ms: Some(0),
+                is_playing: false,
+                updated_at_ms: 1,
+            },
+            0,
+        );
+        assert_eq!(host.playhead_snapshot().duration_ms, None);
+
+        // Repeated seeks: seek 1 -> 40_000, seek 2 -> 90_000.
+        host.playback_seek_for_load(load_id, 40_000).unwrap();
+        let Cmd::Seek(l1, seek1, p1) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected seek 1");
+        };
+        assert_eq!((l1, p1), (load_id, 40_000));
+        host.playback_seek_for_load(load_id, 90_000).unwrap();
+        let Cmd::Seek(l2, seek2, p2) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected seek 2");
+        };
+        assert_eq!((l2, p2), (load_id, 90_000));
+        assert!(seek2 > seek1);
+
+        // Stale pre-seek tick (seek_id=0) and earlier seek confirmation (seek1) must not clear seek2.
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id,
+                position_ms: 12_250,
+                buffered_ms: 12_250,
+                duration_ms: Some(180_000),
+                is_playing: false,
+                updated_at_ms: 2,
+            },
+            0,
+        );
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id,
+                position_ms: 40_000,
+                buffered_ms: 40_000,
+                duration_ms: Some(180_000),
+                is_playing: false,
+                updated_at_ms: 3,
+            },
+            seek1,
+        );
+
+        // Regressive seek_id (0 after seek1) must be ignored at the FFI backend boundary.
+        host.report_playhead(
+            FfiPlayheadSnapshot {
+                load_id,
+                position_ms: 1_000,
+                buffered_ms: 1_000,
+                duration_ms: Some(180_000),
+                is_playing: false,
+                updated_at_ms: 4,
+            },
+            0,
+        );
+        assert_eq!(host.playhead_snapshot().position_ms, 40_000);
+
+        // Suspending before seek2 confirms must persist seek2's target (90_000 ms), not 40_000 ms.
+        host.detach_player_bridge();
+        host.playback_suspend().unwrap();
+        assert_eq!(host.playhead_snapshot().position_ms, 90_000);
     }
 }

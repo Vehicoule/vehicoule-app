@@ -28,6 +28,13 @@ pub(super) enum PlaybackCommand {
         items: Vec<MediaItem>,
         start_index: usize,
     },
+    SetQueueForSelection {
+        items: Vec<MediaItem>,
+        start_index: usize,
+        expected_media_id: Option<MediaId>,
+        expected_load_id: Option<u64>,
+        ack: oneshot::Sender<bool>,
+    },
     EnqueueNext(MediaItem),
     EnqueueEnd(MediaItem),
     RemoveAt(usize),
@@ -48,6 +55,12 @@ pub(super) enum PlaybackCommand {
     Play,
     Pause,
     TogglePlayPause,
+    TogglePlayPauseForSelection {
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+        ack: oneshot::Sender<bool>,
+    },
     Stop,
     Suspend(oneshot::Sender<Result<(), CoreError>>),
     Next,
@@ -57,6 +70,12 @@ pub(super) enum PlaybackCommand {
     Seek {
         position_ms: u64,
         load_id: Option<u64>,
+    },
+    SeekForSelection {
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        position_ms: u64,
+        ack: oneshot::Sender<bool>,
     },
     SetVolume(f32),
     SetRepeatMode(RepeatMode),
@@ -101,6 +120,12 @@ struct PendingLoad {
     task: JoinHandle<()>,
 }
 
+#[derive(Clone, Copy)]
+struct SeekCheckpoint {
+    seek_id: u64,
+    target_ms: u64,
+}
+
 struct LoadedTrack {
     load_id: u64,
     confirmed: bool,
@@ -110,6 +135,44 @@ struct LoadedTrack {
     duration_ms: Option<u64>,
     started_at_ms: i64,
     history_recorded: bool,
+    seek_checkpoint: Option<SeekCheckpoint>,
+}
+
+fn positive_duration_ms(observed: Option<u64>, metadata: Option<u64>) -> Option<u64> {
+    observed
+        .filter(|&d| d > 0)
+        .or_else(|| metadata.filter(|&d| d > 0))
+}
+
+impl LoadedTrack {
+    // Bridge dispatch can return before the backend reports a playhead causally after the seek.
+    // Keep an admitted target until that seek is confirmed or explicitly rejected.
+    fn checkpoint_sample(&self, backend: &dyn PlaybackBackend) -> PlayheadSnapshot {
+        let mut sample = *backend.playhead_watch().borrow();
+        let Some(checkpoint) = self.seek_checkpoint else {
+            return sample;
+        };
+        if sample.load_id == self.load_id
+            && !sample.ended
+            && sample.seek_id < checkpoint.seek_id
+            && !backend.seek_was_rejected(self.load_id, checkpoint.seek_id)
+        {
+            let duration_ms = positive_duration_ms(sample.duration_ms, self.duration_ms);
+            sample.position_ms =
+                duration_ms.map_or(checkpoint.target_ms, |d| d.min(checkpoint.target_ms));
+        }
+        sample
+    }
+
+    fn error_resume_position_ms(&self, sample: PlayheadSnapshot) -> u64 {
+        if sample.load_id == self.load_id
+            && (self.confirmed || sample.confirmed || sample.position_ms > 0)
+        {
+            sample.position_ms
+        } else {
+            self.start_position_ms
+        }
+    }
 }
 
 pub(super) struct LoadCompletion {
@@ -209,6 +272,28 @@ impl PlaybackCoordinator {
             .await
     }
 
+    /// Replaces the queue only if the actor still displays `expected_media_id` and
+    /// `expected_load_id` when the command executes. Returns `true` when applied.
+    pub async fn set_queue_for_selection(
+        &self,
+        items: Vec<MediaItem>,
+        start_index: usize,
+        expected_media_id: Option<MediaId>,
+        expected_load_id: Option<u64>,
+    ) -> Result<bool, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::SetQueueForSelection {
+            items,
+            start_index,
+            expected_media_id,
+            expected_load_id,
+            ack,
+        })
+        .await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+
     pub async fn enqueue_next(&self, item: MediaItem) -> Result<(), CoreError> {
         self.send(PlaybackCommand::EnqueueNext(item)).await
     }
@@ -259,6 +344,27 @@ impl PlaybackCoordinator {
         self.send(PlaybackCommand::TogglePlayPause).await
     }
 
+    /// Toggles playback only if the actor still displays `expected_media_id`, `expected_load_id`,
+    /// and toggle direction `expected_will_pause` when the command executes. Returns `true` when
+    /// applied.
+    pub async fn toggle_play_pause_for_selection(
+        &self,
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        expected_will_pause: bool,
+    ) -> Result<bool, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::TogglePlayPauseForSelection {
+            expected_media_id,
+            expected_load_id,
+            expected_will_pause,
+            ack,
+        })
+        .await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
+    }
+
     pub async fn stop(&self) -> Result<(), CoreError> {
         self.send(PlaybackCommand::Stop).await
     }
@@ -301,6 +407,27 @@ impl PlaybackCoordinator {
             load_id: Some(load_id),
         })
         .await
+    }
+
+    /// Seeks only if the actor still displays `expected_media_id` and `expected_load_id` when the
+    /// command executes, allowing a confirmed load or a suspended `Paused`/`Error` selection with
+    /// no load. Returns `true` when the command was accepted, not when the backend has rendered it.
+    pub async fn seek_for_selection(
+        &self,
+        expected_media_id: MediaId,
+        expected_load_id: Option<u64>,
+        position_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let (ack, done) = oneshot::channel();
+        self.send(PlaybackCommand::SeekForSelection {
+            expected_media_id,
+            expected_load_id,
+            position_ms,
+            ack,
+        })
+        .await?;
+        done.await
+            .map_err(|_| CoreError::Playback("playback coordinator stopped".into()))
     }
 
     pub async fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
@@ -415,6 +542,7 @@ pub(super) struct CoordinatorActor {
     session_tx: watch::Sender<Option<SessionCheckpoint>>,
 
     load_gen: u64,
+    seek_gen: u64,
     pending_load: Option<PendingLoad>,
     plugin_epoch: u64,
     invalidated_plugin_epochs: HashMap<String, u64>,
@@ -461,6 +589,7 @@ impl CoordinatorActor {
             resume_position_ms: None,
             last_persisted_position: None,
             load_gen: 0,
+            seek_gen: 0,
             pending_load: None,
             plugin_epoch: 0,
             invalidated_plugin_epochs: HashMap::new(),
@@ -525,11 +654,16 @@ impl CoordinatorActor {
                 Some(completion) = pre_done_rx.recv() => {
                     self.handle_pre_resolve_completion(completion);
                 }
-                Ok(()) = playhead_updates.changed(), if self.state == PlaybackState::Paused
+                Ok(()) = playhead_updates.changed(), if matches!(self.state, PlaybackState::Paused | PlaybackState::Buffering)
                     && self.loaded_track.is_some() => {
                     let sample = *playhead_updates.borrow_and_update();
                     if sample.confirmed && !sample.ended && !sample.is_playing
-                        && self.loaded_track.as_ref().is_some_and(|track| track.load_id == sample.load_id)
+                        && self.loaded_track.as_ref().is_some_and(|track| {
+                            track.load_id == sample.load_id
+                                && track
+                                    .seek_checkpoint
+                                    .is_none_or(|checkpoint| sample.seek_id >= checkpoint.seek_id)
+                        })
                     {
                         self.snapshots.notify_paused_playhead();
                     }
@@ -604,7 +738,7 @@ impl CoordinatorActor {
 
     fn session_position_ms(&self) -> u64 {
         if let Some(track) = &self.loaded_track {
-            let sample = *self.backend.playhead_watch().borrow();
+            let sample = track.checkpoint_sample(self.backend.as_ref());
             if sample.load_id == track.load_id && (sample.confirmed || track.confirmed) {
                 if sample.ended { 0 } else { sample.position_ms }
             } else {
@@ -651,12 +785,20 @@ impl CoordinatorActor {
     ) {
         match cmd {
             PlaybackCommand::SetQueue { items, start_index } => {
-                self.wants_pause = false;
-                self.accent = AccentSeed::brand_fallback();
-                match self.queue.replace(items, start_index) {
-                    None => self.stop_transport(PlaybackState::Idle, None).await,
-                    Some(idx) => self.switch_track(idx, load_done_tx).await,
+                self.apply_set_queue(items, start_index, load_done_tx).await;
+            }
+            PlaybackCommand::SetQueueForSelection {
+                items,
+                start_index,
+                expected_media_id,
+                expected_load_id,
+                ack,
+            } => {
+                let matched = self.matches_selection(expected_media_id.as_ref(), expected_load_id);
+                if matched {
+                    self.apply_set_queue(items, start_index, load_done_tx).await;
                 }
+                let _ = ack.send(matched);
             }
             PlaybackCommand::EnqueueNext(item) => {
                 self.queue.enqueue_next(item);
@@ -732,11 +874,20 @@ impl CoordinatorActor {
             PlaybackCommand::Play => self.play(load_done_tx).await,
             PlaybackCommand::Pause => self.pause().await,
             PlaybackCommand::TogglePlayPause => {
-                if self.toggle_will_pause() {
-                    self.pause().await;
-                } else if !self.queue.is_empty() {
-                    self.play(load_done_tx).await;
+                self.apply_toggle_play_pause(load_done_tx).await;
+            }
+            PlaybackCommand::TogglePlayPauseForSelection {
+                expected_media_id,
+                expected_load_id,
+                expected_will_pause,
+                ack,
+            } => {
+                let matched = self.matches_selection(Some(&expected_media_id), expected_load_id)
+                    && self.toggle_will_pause() == expected_will_pause;
+                if matched {
+                    self.apply_toggle_play_pause(load_done_tx).await;
                 }
+                let _ = ack.send(matched);
             }
             PlaybackCommand::Stop => {
                 self.stop_transport(PlaybackState::Idle, None).await;
@@ -755,26 +906,26 @@ impl CoordinatorActor {
                         .resume_position_ms
                         .is_some_and(|position| position > 3_000)
                 {
-                    self.resume_position_ms = Some(0);
-                    self.publish_player();
+                    self.apply_seek(0).await;
                     return;
                 }
-                let confirmed_position = self.loaded_track.as_ref().and_then(|track| {
-                    let ph = self
-                        .backend
-                        .playhead_watch()
-                        .borrow()
+                let confirmed = self.loaded_track.as_ref().and_then(|track| {
+                    let ph = track
+                        .checkpoint_sample(self.backend.as_ref())
                         .for_load(Some(track.load_id));
-                    (track.confirmed || ph.confirmed).then_some(ph.position_ms)
+                    (track.confirmed || ph.confirmed).then_some(ph)
                 });
-                if self.pending_load.is_none() && confirmed_position.is_some_and(|pos| pos > 3_000)
+                if self.pending_load.is_none()
+                    && let Some(ph) = confirmed
+                    && ph.position_ms > 3_000
                 {
-                    // Restart current track without discarding pre-resolved next track.
-                    self.flush_current_progress(false, false).await;
-                    let _ = self.backend.seek(0);
+                    // EOF blocks a restart seek, not navigation to a different entry below.
+                    if !ph.ended {
+                        self.apply_seek(0).await;
+                    }
                     return;
                 }
-                let restart_unconfirmed = confirmed_position.is_none()
+                let restart_unconfirmed = confirmed.is_none()
                     && (self.pending_load.is_some() || self.loaded_track.is_some());
                 let target_index = self
                     .queue
@@ -782,12 +933,12 @@ impl CoordinatorActor {
                     .or_else(|| self.queue.current_index().filter(|_| restart_unconfirmed));
                 if let Some(index) = target_index {
                     self.switch_track(index, load_done_tx).await;
-                } else if confirmed_position.is_some() {
-                    self.flush_current_progress(false, false).await;
-                    let _ = self.backend.seek(0);
-                } else if self.state == PlaybackState::Paused && self.resume_position_ms.is_some() {
-                    self.resume_position_ms = Some(0);
-                    self.publish_player();
+                } else if confirmed.is_some_and(|ph| !ph.ended)
+                    || (self.loaded_track.is_none()
+                        && self.state == PlaybackState::Paused
+                        && self.resume_position_ms.is_some())
+                {
+                    self.apply_seek(0).await;
                 }
             }
             PlaybackCommand::JumpTo(idx) => {
@@ -812,21 +963,22 @@ impl CoordinatorActor {
                 {
                     return;
                 }
-                if self.pending_load.is_some() || self.queue.current_index().is_none() {
-                    return;
+                if self.can_seek() {
+                    self.apply_seek(position_ms).await;
                 }
-                if matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
-                    && self.loaded_track.is_none()
-                {
-                    self.resume_position_ms = Some(position_ms);
-                    self.publish_player();
-                    return;
+            }
+            PlaybackCommand::SeekForSelection {
+                expected_media_id,
+                expected_load_id,
+                position_ms,
+                ack,
+            } => {
+                let accepted = self.matches_selection(Some(&expected_media_id), expected_load_id)
+                    && self.can_seek();
+                if accepted {
+                    self.apply_seek(position_ms).await;
                 }
-                if let Err(err) = self.backend.seek(position_ms) {
-                    self.fail_loaded_with_error(err).await;
-                } else {
-                    self.flush_current_progress(false, false).await;
-                }
+                let _ = ack.send(accepted);
             }
             PlaybackCommand::SetVolume(vol) => {
                 self.volume = vol.clamp(0.0, 1.0);
@@ -904,10 +1056,102 @@ impl CoordinatorActor {
         }
     }
 
-    fn toggle_will_pause(&self) -> bool {
-        // While resolving, awaiting confirmation or buffering, only our intent is authoritative.
+    fn active_load_id(&self) -> Option<u64> {
+        self.pending_load
+            .as_ref()
+            .map(|load| load.generation)
+            .or_else(|| self.loaded_track.as_ref().map(|track| track.load_id))
+    }
+
+    fn matches_selection(
+        &self,
+        expected_media_id: Option<&MediaId>,
+        expected_load_id: Option<u64>,
+    ) -> bool {
+        self.queue.current_item().map(|item| &item.id) == expected_media_id
+            && self.active_load_id() == expected_load_id
+    }
+
+    async fn apply_set_queue(
+        &mut self,
+        items: Vec<MediaItem>,
+        start_index: usize,
+        load_done_tx: &mpsc::Sender<LoadCompletion>,
+    ) {
+        self.wants_pause = false;
+        self.accent = AccentSeed::brand_fallback();
+        match self.queue.replace(items, start_index) {
+            None => self.stop_transport(PlaybackState::Idle, None).await,
+            Some(idx) => self.switch_track(idx, load_done_tx).await,
+        }
+    }
+
+    async fn apply_toggle_play_pause(&mut self, load_done_tx: &mpsc::Sender<LoadCompletion>) {
+        if self.toggle_will_pause() {
+            self.pause().await;
+        } else if !self.queue.is_empty() {
+            self.play(load_done_tx).await;
+        }
+    }
+
+    fn is_suspended_seekable(&self) -> bool {
+        self.pending_load.is_none()
+            && self.loaded_track.is_none()
+            && self.queue.current_index().is_some()
+            && matches!(self.state, PlaybackState::Paused | PlaybackState::Error)
+    }
+
+    fn can_seek(&self) -> bool {
+        let Some(track) = &self.loaded_track else {
+            return self.is_suspended_seekable();
+        };
+        // StateChanged latches confirmation from either Loaded or the matching playhead.
         if self.pending_load.is_some()
-            || self.state == PlaybackState::Buffering
+            || !track.confirmed
+            || !matches!(
+                self.state,
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+            )
+        {
+            return false;
+        }
+        // A command can overtake Ended. Only the matching load's terminal sample vetoes it.
+        let sample = *self.backend.playhead_watch().borrow();
+        sample.load_id != track.load_id || !sample.ended
+    }
+
+    async fn apply_seek(&mut self, position_ms: u64) {
+        if self.is_suspended_seekable() {
+            self.resume_position_ms = Some(position_ms);
+            self.publish_player();
+            self.snapshots.notify_paused_playhead();
+            return;
+        }
+        let Some(load_id) = self.loaded_track.as_ref().map(|track| track.load_id) else {
+            return;
+        };
+        self.seek_gen = self.seek_gen.wrapping_add(1).max(1);
+        let seek_id = self.seek_gen;
+        if let Err(err) = self.backend.seek(load_id, seek_id, position_ms) {
+            self.fail_loaded_with_error(err).await;
+        } else {
+            if let Some(track) = &mut self.loaded_track {
+                track.seek_checkpoint = Some(SeekCheckpoint {
+                    seek_id,
+                    target_ms: position_ms,
+                });
+            }
+            self.flush_current_progress(false, false).await;
+        }
+    }
+
+    fn toggle_will_pause(&self) -> bool {
+        // While resolving, loading, awaiting confirmation or buffering, only our intent is authoritative.
+        if self.pending_load.is_some()
+            || matches!(
+                self.state,
+                PlaybackState::Loading | PlaybackState::Buffering
+            )
             || self
                 .loaded_track
                 .as_ref()
@@ -1139,6 +1383,7 @@ impl CoordinatorActor {
             duration_ms: done.duration_ms,
             started_at_ms: now_epoch_ms(),
             history_recorded: false,
+            seek_checkpoint: None,
         });
     }
 
@@ -1170,7 +1415,7 @@ impl CoordinatorActor {
         let Some(track) = self.loaded_track.as_mut() else {
             return;
         };
-        let playhead = *self.backend.playhead_watch().borrow();
+        let playhead = track.checkpoint_sample(self.backend.as_ref());
         track.confirmed |= playhead.load_id == track.load_id && playhead.confirmed;
         track.confirmed |= matches!(event, BackendEvent::Loaded(_));
         if track.confirmed
@@ -1181,6 +1426,20 @@ impl CoordinatorActor {
                 .try_send(PersistOp::AttachPlaybackRef(reference, grant));
         }
         match event {
+            BackendEvent::SeekRejected { seek_id, .. } => {
+                if track
+                    .seek_checkpoint
+                    .is_some_and(|pending| pending.seek_id == seek_id)
+                {
+                    // This is not a source failure. Undo the provisional target, keep the
+                    // transport and any newer request, and wake paused clients to resample.
+                    track.seek_checkpoint = None;
+                    self.flush_current_progress(false, false).await;
+                    if matches!(self.state, PlaybackState::Paused | PlaybackState::Buffering) {
+                        self.snapshots.notify_paused_playhead();
+                    }
+                }
+            }
             BackendEvent::Loaded(_) => {
                 if previous_toggle != self.toggle_will_pause() {
                     self.publish_player();
@@ -1221,13 +1480,7 @@ impl CoordinatorActor {
                 }
             }
             BackendEvent::Error(_, err) => {
-                let resume_pos = if playhead.load_id == track.load_id
-                    && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
-                {
-                    playhead.position_ms
-                } else {
-                    track.start_position_ms
-                };
+                let resume_pos = track.error_resume_position_ms(playhead);
                 // Single automatic refresh retry if a cached stream URL expired or failed
                 // transiently (e.g. HTTP 403/410), preserving the reached playback position.
                 // Never retry non-retryable security/policy errors (`Revoked`, `PolicyDenied`).
@@ -1355,7 +1608,7 @@ impl CoordinatorActor {
         let Some(loaded) = self.loaded_track.as_ref() else {
             return;
         };
-        let ph = *self.backend.playhead_watch().borrow();
+        let ph = loaded.checkpoint_sample(self.backend.as_ref());
         if ph.load_id != loaded.load_id
             || !(loaded.confirmed || ph.confirmed)
             || ph.position_ms == 0
@@ -1369,7 +1622,7 @@ impl CoordinatorActor {
             progress: PlaybackProgress {
                 media_id: loaded.media_id.clone(),
                 position_ms: ph.position_ms,
-                duration_ms: ph.duration_ms.or(loaded.duration_ms),
+                duration_ms: positive_duration_ms(ph.duration_ms, loaded.duration_ms),
                 completed: ph.ended,
                 updated_at_ms: now_epoch_ms(),
             },
@@ -1384,7 +1637,7 @@ impl CoordinatorActor {
         let Some(loaded) = self.loaded_track.as_mut() else {
             return;
         };
-        let ph = *self.backend.playhead_watch().borrow();
+        let ph = loaded.checkpoint_sample(self.backend.as_ref());
         if ph.load_id != loaded.load_id || !(loaded.confirmed || ph.confirmed) {
             return;
         }
@@ -1398,7 +1651,7 @@ impl CoordinatorActor {
             progress: PlaybackProgress {
                 media_id: loaded.media_id.clone(),
                 position_ms,
-                duration_ms: ph.duration_ms.or(loaded.duration_ms),
+                duration_ms: positive_duration_ms(ph.duration_ms, loaded.duration_ms),
                 completed,
                 updated_at_ms: now_epoch_ms(),
             },
@@ -1417,23 +1670,12 @@ impl CoordinatorActor {
         }
     }
 
-    fn current_error_resume_position_ms(&self) -> Option<u64> {
-        let track = self.loaded_track.as_ref()?;
-        let playhead = *self.backend.playhead_watch().borrow();
-        let pos = if playhead.load_id == track.load_id
-            && (track.confirmed || playhead.confirmed || playhead.position_ms > 0)
-        {
-            playhead.position_ms
-        } else {
-            track.start_position_ms
-        };
-        (pos > 0).then_some(pos)
-    }
-
     async fn fail_loaded_with_error(&mut self, err: CoreError) {
         self.flush_current_progress(false, false).await;
-        if let Some(pos) = self.current_error_resume_position_ms() {
-            self.resume_position_ms = Some(pos);
+        if let Some(track) = &self.loaded_track {
+            let sample = track.checkpoint_sample(self.backend.as_ref());
+            let pos = track.error_resume_position_ms(sample);
+            self.resume_position_ms = (pos > 0).then_some(pos);
         }
         self.loaded_track = None;
         self.active_remote = None;
@@ -1455,11 +1697,7 @@ impl CoordinatorActor {
         let current_item = self.queue.current_item().cloned();
         self.snapshots.publish_player(PlayerSnapshot {
             current_item,
-            load_id: self
-                .pending_load
-                .as_ref()
-                .map(|load| load.generation)
-                .or_else(|| self.loaded_track.as_ref().map(|track| track.load_id)),
+            load_id: self.active_load_id(),
             resume_position_ms: if self.loaded_track.is_none() {
                 self.resume_position_ms
             } else {
@@ -1467,6 +1705,7 @@ impl CoordinatorActor {
             },
             state: self.state,
             toggle_will_pause: self.toggle_will_pause(),
+            seekable: self.can_seek(),
             repeat_mode: self.queue.repeat_mode(),
             shuffle: self.queue.shuffle(),
             volume: self.volume,
@@ -1605,6 +1844,15 @@ fn spawn_persistence_worker(
 mod session_tests {
     use super::*;
     use crate::model::SessionQueueEntry;
+
+    #[test]
+    fn duration_prefers_a_positive_backend_report_then_positive_metadata() {
+        assert_eq!(positive_duration_ms(Some(12), Some(20)), Some(12));
+        assert_eq!(positive_duration_ms(Some(0), Some(20)), Some(20));
+        assert_eq!(positive_duration_ms(None, Some(20)), Some(20));
+        assert_eq!(positive_duration_ms(Some(0), Some(0)), None);
+        assert_eq!(positive_duration_ms(None, None), None);
+    }
 
     async fn fence(operations: &mpsc::Sender<PersistOp>) {
         let (ack, done) = oneshot::channel();

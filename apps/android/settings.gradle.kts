@@ -15,5 +15,5 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "vehicoule-android"
-include(":app", ":shared")
+include(":app", ":playback", ":shared")
 project(":shared").projectDir = file("../shared")

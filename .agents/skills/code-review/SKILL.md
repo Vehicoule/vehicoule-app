@@ -6,7 +6,7 @@ description: Review a Vehicoule branch or PR against a fixed base using independ
 Resolve the requested base (default `origin/main`) to a commit. Inspect its merge-base diff against the reviewed head, excluding generated files:
 
 ```sh
-git diff "$base"...HEAD -- . ':!Cargo.lock' ':!apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt'
+git diff "$base"...HEAD -- . ':!Cargo.lock' ':!apps/android/playback/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt'
 git log --oneline "$base"..HEAD
 ```
 

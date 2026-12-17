@@ -23,12 +23,13 @@ SKILL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ROOT_DOCS_ALLOWLIST = frozenset({"README.md", "AGENTS.md"})
 ALLOWED_FILE_MODES = frozenset({"000000", "100644"})
-# Only Compose sources and resources covered by the Android + desktop job.
+# Only Compose and Flutter sources and resources covered by the Android + desktop job.
 # Host adapters, generated bindings, manifests and build inputs stay on full CI.
 UI_PATH_RE = re.compile(
     r"apps/(?:"
     r"android/app/src/main/java/org/vehicoule/(?:AndroidShell|MiniPlayer)\.kt"
     r"|android/app/src/main/res/(?:drawable|values|values-fr|values-night)/[a-z0-9_]+\.xml"
+    r"|flutter/(?:lib|test)/(?:[a-z0-9_]+/)*[a-z0-9_]+\.dart"
     r"|desktop/src/main/kotlin/org/vehicoule/desktop/Main\.kt"
     r"|shared/src/common(?:Main|Test)/kotlin/org/vehicoule/shared/(?:player|theme)/[A-Za-z0-9_]+\.kt"
     r"|shared/src/commonMain/composeResources/values(?:-fr)?/[a-z0-9_]+\.xml"
@@ -94,7 +95,7 @@ def classify_paths(paths: Iterable[str]) -> tuple[str, str]:
         if not UI_PATH_RE.fullmatch(path):
             return "full", f"path outside docs and UI allowlists: {path!r}"
     if non_docs:
-        return "ui", f"all {len(non_docs)} non-docs file(s) match Compose UI allowlist"
+        return "ui", f"all {len(non_docs)} non-docs file(s) match UI allowlist"
     return "docs", f"all {len(path_list)} changed file(s) match inert docs/skills allowlist"
 
 

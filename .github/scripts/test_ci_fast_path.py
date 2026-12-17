@@ -91,6 +91,13 @@ class ClassifyTests(unittest.TestCase):
             head = _git(repo, "rev-parse", "HEAD")
             self.assertEqual(fp.classify_git_pr("pull_request", base, head, repo)[0], "full")
 
+    def test_flutter_ui_fast_path(self) -> None:
+        paths = ["apps/flutter/lib/main.dart", "apps/flutter/test/player/widget_test.dart"]
+        for path in paths:
+            self.assertEqual(fp.classify_paths([path])[0], "ui")
+        self.assertEqual(fp.classify_paths(paths + ["README.md"])[0], "ui")
+        self.assertEqual(fp.classify_paths(paths + ["crates/core/lib.rs"])[0], "full")
+
     def test_ui_allowlist_and_mixed_changes(self) -> None:
         paths = [
             "apps/android/app/src/main/res/drawable/ic_play.xml",
@@ -104,14 +111,19 @@ class ClassifyTests(unittest.TestCase):
         for path in (
             "apps/android/app/src/main/java/org/vehicoule/MainActivity.kt",
             "apps/android/app/src/main/java/org/vehicoule/Unknown.kt",
-            "apps/android/app/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
-            "apps/android/app/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
+            "apps/android/playback/src/main/java/org/vehicoule/ffi/vehicoule_ffi.kt",
+            "apps/android/playback/src/main/java/org/vehicoule/playback/Media3PlayerBridge.kt",
             "apps/android/app/src/main/java/org/vehicoule/../Unknown.kt",
             "apps/android/app/src/main/AndroidManifest.xml",
             "apps/android/build-rust-ffi.sh",
             "apps/shared/src/hostMain/kotlin/org/vehicoule/shared/player/FfiPlaybackUi.kt",
             "apps/shared/build.gradle.kts",
-            "apps/flutter/lib/main.dart",
+            "apps/flutter/pubspec.yaml",
+            "apps/flutter/pubspec.lock",
+            "apps/flutter/android/app/build.gradle.kts",
+            "apps/flutter/lib/../main.dart",
+            "apps/flutter/lib/generated.g.dart",
+            "apps/flutter/tool/build.dart",
             ".github/workflows/ci.yml",
             "Cargo.lock",
             "VEHICOULE_PLUGINS_REV",

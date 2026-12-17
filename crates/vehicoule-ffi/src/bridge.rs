@@ -257,7 +257,7 @@ pub trait PlatformPlayerBridge: Send + Sync {
     fn on_play(&self);
     fn on_pause(&self);
     fn on_stop(&self);
-    fn on_seek(&self, position_ms: u64);
+    fn on_seek(&self, load_id: u64, seek_id: u64, position_ms: u64);
     fn on_set_volume(&self, volume: f32);
 }
 
@@ -266,7 +266,7 @@ enum BridgeCmd {
     Play,
     Pause,
     Stop,
-    Seek(u64),
+    Seek(u64, u64, u64),
     SetVolume(f32),
 }
 
@@ -531,11 +531,16 @@ impl FfiPlaybackBackend {
 
     pub fn update_playhead(&self, snap: PlayheadSnapshot) {
         self.playhead_tx.send_if_modified(|current| {
-            if snap.load_id == 0 || current.load_id != snap.load_id || current.ended {
+            if snap.load_id == 0
+                || current.load_id != snap.load_id
+                || current.ended
+                || snap.seek_id < current.seek_id
+            {
                 return false;
             }
             *current = PlayheadSnapshot {
                 confirmed: current.confirmed,
+                duration_ms: snap.duration_ms.filter(|&d| d > 0),
                 ..snap
             };
             true
@@ -673,8 +678,8 @@ impl PlaybackBackend for FfiPlaybackBackend {
         self.dispatch(BridgeCmd::Stop)
     }
 
-    fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
-        self.dispatch(BridgeCmd::Seek(position_ms))
+    fn seek(&self, load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError> {
+        self.dispatch(BridgeCmd::Seek(load_id, seek_id, position_ms))
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
@@ -699,7 +704,7 @@ fn run_bridge_dispatcher(rx: mpsc::Receiver<Option<BridgeCall>>) {
             BridgeCmd::Play => bridge.on_play(),
             BridgeCmd::Pause => bridge.on_pause(),
             BridgeCmd::Stop => bridge.on_stop(),
-            BridgeCmd::Seek(pos) => bridge.on_seek(pos),
+            BridgeCmd::Seek(load_id, seek_id, pos) => bridge.on_seek(load_id, seek_id, pos),
             BridgeCmd::SetVolume(vol) => bridge.on_set_volume(vol),
         }));
     }

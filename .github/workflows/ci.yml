@@ -291,11 +291,11 @@ jobs:
         run: cargo nextest run -p vehicoule-egress -p vehicoule-core -p vehicoule-plugins-host --locked
 
   android:
-    name: Android FFI, Bindings Freshness, Unit Tests & APK
+    name: Android FFI, Bindings, Compose & Flutter
     needs: [classify]
     if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -332,7 +332,10 @@ jobs:
             "platforms;android-37.1" \
             "build-tools;37.0.0" \
             "ndk;30.0.16248370"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/30.0.16248370"
+          } >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain (1.100.0 with Android arm64 target)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -359,23 +362,60 @@ jobs:
 
       - name: Run Android and shared JVM unit tests and assemble debug APK
         working-directory: vehicoule-app/apps/android
-        run: gradle :app:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :playback:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
 
-      - name: Verify Android native library and UniFFI bindings
+      - name: Verify packaged Compose ARM64 JNI and UniFFI bindings
         working-directory: vehicoule-app
         run: |
-          set -euo pipefail
-          app=apps/android/app
-          packaged="$(mktemp -d)"
-          trap 'rm -rf "$packaged"' EXIT
-          unzip -p "$app/build/outputs/apk/debug/app-debug.apk" lib/arm64-v8a/libvehicoule_ffi.so \
-            > "$packaged/libvehicoule_ffi.so"
-          test -s "$packaged/libvehicoule_ffi.so"
-          apps/android/build-rust-ffi.sh verify
+          python3 apps/android/apk_evidence_test.py
+          python3 apps/android/apk_evidence.py verify compose-debug
 
       - name: Run Compose Desktop and shared playback adapter tests
         working-directory: vehicoule-app/apps/desktop
         run: gradle :shared:desktopTest :test --no-daemon
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
+        with:
+          flutter-version: "3.50.1"
+          channel: stable
+
+      - name: Check Flutter formatting, analysis and widget tests
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          flutter pub get --enforce-lockfile
+          dart format --output=none --set-exit-if-changed lib test pigeons
+          flutter analyze --no-pub
+          flutter test --no-pub
+          python3 test/android_session_test.py
+          python3 test/bench/scroll_bench_test.py
+
+      - name: Verify Flutter Pigeon bindings
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          set -euo pipefail
+          flutter pub run pigeon --input pigeons/playback.dart
+          dart format lib/playback.g.dart
+          sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+          test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
+
+      - name: Build and verify each Flutter ARM64 APK, JNI bindings and fixtures
+        working-directory: vehicoule-app/apps/flutter
+        run: |
+          set -euo pipefail
+          for variant in debug profile release; do
+            flutter build apk "--$variant" --target-platform android-arm64 --no-pub
+            python3 ../android/apk_evidence.py verify "flutter-$variant"
+          done
+
+      - name: Analyze the assembled profile benchmark and driver
+        working-directory: vehicoule-app/apps/flutter
+        run: python3 test/bench/scroll.py --stage-check
+
+      - name: Test Flutter Android playback adapter
+        working-directory: vehicoule-app/apps/flutter/android
+        run: ./gradlew -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon
 
   weekly-mutation-test:
     name: Weekly Security Mutation Testing (egress)

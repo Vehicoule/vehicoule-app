@@ -21,8 +21,27 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 VEHICOULE_REQUIRE_LIVE_LIBMPV=1 cargo test --workspace --locked
 cargo test --workspace --doc --locked
 shellcheck apps/android/build-rust-ffi.sh
-(cd apps/android && gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon)
+(cd apps/android && gradle :app:testDebugUnitTest :playback:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon)
 apps/android/build-rust-ffi.sh verify
+```
+
+For Flutter changes, also run these gates from `apps/flutter` in the [Flutter shell](README.md#flutter-shell) (release APKs must exclude `android/app/src/debug/assets` fixtures, enforced in [CI](.github/workflows/ci.yml)).
+
+```sh
+flutter pub get --enforce-lockfile
+dart format --output=none --set-exit-if-changed lib test pigeons
+flutter analyze --no-pub
+flutter test --no-pub
+python3 test/android_session_test.py
+python3 test/bench/scroll_bench_test.py
+flutter pub run pigeon --input pigeons/playback.dart
+dart format lib/playback.g.dart
+sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
+test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
+flutter build apk --debug --target-platform android-arm64 --no-pub
+flutter build apk --release --target-platform android-arm64 --no-pub
+(cd android && ./gradlew --project-cache-dir="$PWD/.gradle" -Pkotlin.project.persistent.dir="$PWD/.gradle/kotlin" -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon)
 ```
 
 Use [independent review](.agents/skills/code-review/SKILL.md) before opening a PR and for subsequent changes before merging. Push the branch and open a PR against `main`. Never push directly to `main`. Require a clean merge and green CI, CodeQL and quality checks. Before a new milestone, run an independent read-only cross-model audit of the consolidated milestone diff.

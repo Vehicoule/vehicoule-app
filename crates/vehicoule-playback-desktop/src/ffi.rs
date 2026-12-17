@@ -25,9 +25,11 @@ pub const MPV_FORMAT_DOUBLE: c_int = 5;
 // Exact `libmpv 0.42` (`mpv/client.h`) event IDs.
 pub const MPV_EVENT_NONE: c_int = 0;
 pub const MPV_EVENT_SHUTDOWN: c_int = 1;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
 pub const MPV_EVENT_START_FILE: c_int = 6;
 pub const MPV_EVENT_END_FILE: c_int = 7;
 pub const MPV_EVENT_FILE_LOADED: c_int = 8;
+pub const MPV_EVENT_SEEK: c_int = 20;
 pub const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
 pub const MPV_EVENT_PROPERTY_CHANGE: c_int = 22;
 
@@ -100,6 +102,7 @@ type FnMpvTerminateDestroy = unsafe extern "C" fn(*mut MpvHandle);
 type FnMpvSetOptionString =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
 type FnMpvCommand = unsafe extern "C" fn(*mut MpvHandle, *mut *const c_char) -> c_int;
+type FnMpvCommandAsync = unsafe extern "C" fn(*mut MpvHandle, u64, *mut *const c_char) -> c_int;
 type FnMpvSetProperty =
     unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
 type FnMpvGetProperty =
@@ -120,6 +123,7 @@ pub struct MpvApi {
     pub terminate_destroy: FnMpvTerminateDestroy,
     pub set_option_string: FnMpvSetOptionString,
     pub command: FnMpvCommand,
+    pub command_async: FnMpvCommandAsync,
     pub set_property: FnMpvSetProperty,
     pub get_property: FnMpvGetProperty,
     pub observe_property: FnMpvObserveProperty,
@@ -168,6 +172,9 @@ impl MpvApi {
                 .get::<FnMpvSetOptionString>(b"mpv_set_option_string\0")
                 .map_err(sym_err)?;
             let command = *lib.get::<FnMpvCommand>(b"mpv_command\0").map_err(sym_err)?;
+            let command_async = *lib
+                .get::<FnMpvCommandAsync>(b"mpv_command_async\0")
+                .map_err(sym_err)?;
             let set_property = *lib
                 .get::<FnMpvSetProperty>(b"mpv_set_property\0")
                 .map_err(sym_err)?;
@@ -192,6 +199,7 @@ impl MpvApi {
                 terminate_destroy,
                 set_option_string,
                 command,
+                command_async,
                 set_property,
                 get_property,
                 observe_property,

@@ -47,10 +47,13 @@ struct FakeBackend {
     loaded_local_files: Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
     loaded_start_positions_ms: Mutex<Vec<u64>>,
     seeks: Mutex<Vec<u64>>,
+    seek_requests: Mutex<Vec<(u64, u64, u64)>>,
+    rejected_seek: Mutex<Option<(u64, u64)>>,
     load_count_tx: watch::Sender<usize>,
     fail_loads: AtomicUsize,
     fail_next_stop: AtomicBool,
     auto_confirm: AtomicBool,
+    defer_seek: bool,
 }
 
 impl FakeBackend {
@@ -65,10 +68,13 @@ impl FakeBackend {
             loaded_local_files: Mutex::new(Vec::new()),
             loaded_start_positions_ms: Mutex::new(Vec::new()),
             seeks: Mutex::new(Vec::new()),
+            seek_requests: Mutex::new(Vec::new()),
+            rejected_seek: Mutex::new(None),
             load_count_tx,
             fail_loads: AtomicUsize::new(0),
             fail_next_stop: AtomicBool::new(false),
             auto_confirm: AtomicBool::new(true),
+            defer_seek: false,
         }
     }
 
@@ -76,8 +82,37 @@ impl FakeBackend {
         self.auto_confirm.store(auto_confirm, Ordering::SeqCst);
     }
 
+    fn confirm_current_load(&self, state: PlaybackState) {
+        let load_id = self.playhead_tx.borrow().load_id;
+        let _ = self.events_tx.send(BackendEvent::Loaded(load_id));
+        self.playhead_tx
+            .send_modify(|playhead| playhead.confirmed = true);
+        let _ = self
+            .events_tx
+            .send(BackendEvent::StateChanged(load_id, state));
+    }
+
     fn seeks(&self) -> Vec<u64> {
         self.seeks.lock().unwrap().clone()
+    }
+
+    fn last_seek_id(&self) -> u64 {
+        self.seek_requests
+            .lock()
+            .unwrap()
+            .last()
+            .map_or(0, |&(_, seek_id, _)| seek_id)
+    }
+
+    fn reject_seek(&self, load_id: u64, seek_id: u64) {
+        *self.rejected_seek.lock().unwrap() = Some((load_id, seek_id));
+        self.events_tx
+            .send(BackendEvent::SeekRejected {
+                load_id,
+                seek_id,
+                error: CoreError::Playback("refused seek".into()),
+            })
+            .unwrap();
     }
 
     fn load_count_watch(&self) -> watch::Receiver<usize> {
@@ -87,6 +122,20 @@ impl FakeBackend {
     fn emit_playhead(&self, position_ms: u64) {
         self.playhead_tx.send_modify(|current| {
             *current = PlayheadSnapshot {
+                position_ms,
+                buffered_ms: position_ms + 5_000,
+                duration_ms: Some(180_000),
+                is_playing: true,
+                updated_at_ms: now_epoch_ms(),
+                ..*current
+            }
+        });
+    }
+
+    fn emit_playhead_for_seek(&self, seek_id: u64, position_ms: u64) {
+        self.playhead_tx.send_modify(|current| {
+            *current = PlayheadSnapshot {
+                seek_id,
                 position_ms,
                 buffered_ms: position_ms + 5_000,
                 duration_ms: Some(180_000),
@@ -199,10 +248,20 @@ impl PlaybackBackend for FakeBackend {
         Ok(())
     }
 
-    fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
+    fn seek(&self, load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError> {
         self.seeks.lock().unwrap().push(position_ms);
-        self.emit_playhead(position_ms);
+        self.seek_requests
+            .lock()
+            .unwrap()
+            .push((load_id, seek_id, position_ms));
+        if !self.defer_seek {
+            self.emit_playhead_for_seek(seek_id, position_ms);
+        }
         Ok(())
+    }
+
+    fn seek_was_rejected(&self, load_id: u64, seek_id: u64) -> bool {
+        *self.rejected_seek.lock().unwrap() == Some((load_id, seek_id))
     }
 
     fn set_volume(&self, _volume: f32) -> Result<(), CoreError> {
@@ -1591,6 +1650,115 @@ async fn toggling_twice_during_resolution_updates_the_action_without_reloading()
     assert!(playing.toggle_will_pause);
     assert_eq!(playing.load_id, loading.load_id);
     assert_eq!(*backend.load_count_tx.borrow(), 1);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn seek_checkpoint_bridges_dispatch_until_confirmation() {
+    for reported in [None, Some(29_800)] {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let item = make_track(&store, "A", Some("a"));
+        let backend = Arc::new(FakeBackend {
+            defer_seek: true,
+            ..FakeBackend::new()
+        });
+        let hub = SnapshotHub::new();
+        let mut player = hub.subscribe_player();
+        let mut updates = hub.subscribe_paused_playhead();
+        let coord = PlaybackCoordinator::spawn(
+            store,
+            Arc::new(MockGateway::new()),
+            backend.clone(),
+            hub.clone(),
+            CoordinatorConfig::default(),
+        );
+        coord.set_queue(vec![item.clone()], 0).await.unwrap();
+        let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+        backend.emit_playhead(1000);
+        backend
+            .events_tx
+            .send(BackendEvent::StateChanged(
+                playing.load_id.unwrap(),
+                PlaybackState::Buffering,
+            ))
+            .unwrap();
+        let buffering = wait_watch(&mut player, |s| s.state == PlaybackState::Buffering).await;
+        assert!(buffering.seekable);
+        assert!(
+            coord
+                .seek_for_selection(item.id, playing.load_id, 30_000)
+                .await
+                .unwrap()
+        );
+        if let Some(position) = reported {
+            let before = *updates.borrow_and_update();
+            let seek_id = backend.last_seek_id();
+            backend.playhead_tx.send_modify(|sample| {
+                sample.seek_id = seek_id;
+                sample.position_ms = position;
+                sample.is_playing = false;
+            });
+            wait_watch(&mut updates, |v| *v > before).await;
+        }
+        coord.suspend().await.unwrap();
+        assert_eq!(
+            hub.player_snapshot().resume_position_ms,
+            Some(reported.unwrap_or(30_000))
+        );
+        tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn seek_checkpoint_survives_automatic_retry_and_manual_resume() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    let mut playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    for (from, target, manual) in [(1_000, 30_000, false), (31_000, 5_000, true)] {
+        backend.emit_playhead(from);
+        let load = playing.load_id;
+        assert!(
+            coord
+                .seek_for_selection(item.id.clone(), load, target)
+                .await
+                .unwrap()
+        );
+        backend.emit_error("stream expired before seek report");
+        // Only the first error retries automatically.
+        if manual {
+            let error = wait_watch(&mut player, |s| s.state == PlaybackState::Error).await;
+            assert_eq!(error.resume_position_ms, Some(target));
+            coord.play().await.unwrap();
+        }
+        playing = wait_watch(&mut player, |s| {
+            s.state == PlaybackState::Playing && s.load_id != load
+        })
+        .await;
+        assert_eq!(
+            backend.loaded_start_positions_ms.lock().unwrap().last(),
+            Some(&target)
+        );
+    }
     tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
         .await
         .unwrap()
@@ -3153,11 +3321,18 @@ async fn coordinator_preserves_start_position_on_unconfirmed_zero_playhead_and_r
             Ok(())
         }
 
-        fn seek(&self, position_ms: u64) -> Result<(), CoreError> {
+        fn seek(&self, _load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError> {
             if self.fail_next_seek.swap(false, Ordering::SeqCst) {
                 return Err(CoreError::Playback("seek ipc failed".into()));
             }
-            self.emit_playhead(position_ms);
+            self.playhead_tx.send_modify(|current| {
+                current.seek_id = seek_id;
+                current.position_ms = position_ms;
+                current.buffered_ms = position_ms + 5_000;
+                current.duration_ms = Some(180_000);
+                current.is_playing = true;
+                current.updated_at_ms = now_epoch_ms();
+            });
             Ok(())
         }
 
@@ -4109,4 +4284,1029 @@ async fn invalidate_revoked_plugin_preserves_live_replacement_grant_and_cache() 
     );
 
     coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn guarded_commands_recheck_loading_intent_and_selection_when_dequeued() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "Track A", Some("ra"));
+    let b = make_track(&store, "Track B", Some("rb"));
+    let c = make_track(&store, "Track C", Some("rc"));
+    let gateway = Arc::new(MockGateway::new());
+    let (mut resolving, release) = gateway.block_resolve("ra");
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord.wait_until_ready().await.unwrap();
+
+    assert!(
+        coord
+            .set_queue_for_selection(vec![a.clone()], 0, None, None)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut resolving, |started| *started).await;
+    let loading = wait_watch(&mut player, |s| s.state == PlaybackState::Loading).await;
+    let load1 = loading.load_id.expect("loading gen");
+    assert!(loading.toggle_will_pause);
+
+    // Two concurrent pause toggles for the same loading state: only one may apply, never flipping back.
+    let (first, second) = tokio::join!(
+        coord.toggle_play_pause_for_selection(a.id.clone(), Some(load1), true),
+        coord.toggle_play_pause_for_selection(a.id.clone(), Some(load1), true),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+    let paused_intent = wait_watch(&mut player, |s| !s.toggle_will_pause).await;
+    assert_eq!(paused_intent.state, PlaybackState::Loading);
+    assert_eq!(paused_intent.load_id, Some(load1));
+
+    // Valid resume intent while still loading flips toggle_will_pause back to true.
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load1), false)
+            .await
+            .unwrap()
+    );
+    release.notify_one();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(playing.load_id, Some(load1));
+
+    // RepeatMode::One reloads the same track with a new load_id on Ended(load1).
+    coord.set_repeat_mode(RepeatMode::One).await.unwrap();
+    wait_watch(&mut player, |s| s.repeat_mode == RepeatMode::One).await;
+    backend.emit_ended();
+    let reloaded = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id.is_some_and(|id| id != load1)
+    })
+    .await;
+    let load2 = reloaded.load_id.expect("reloaded gen");
+    assert_eq!(reloaded.current_item.as_ref().unwrap().id, a.id);
+
+    // Stale toggle and queue replacement captured before RepeatOne reload must be rejected.
+    assert!(
+        !coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load1), true)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .set_queue_for_selection(vec![b.clone()], 0, Some(a.id.clone()), Some(load1))
+            .await
+            .unwrap()
+    );
+    assert_eq!(player.borrow().state, PlaybackState::Playing);
+    assert_eq!(player.borrow().load_id, Some(load2));
+
+    // Two concurrent queue replacements targeting (A, load2): only one wins; the loser cannot clobber it.
+    let (replace_b, replace_c) = tokio::join!(
+        coord.set_queue_for_selection(vec![b.clone()], 0, Some(a.id.clone()), Some(load2)),
+        coord.set_queue_for_selection(vec![c.clone()], 0, Some(a.id.clone()), Some(load2)),
+    );
+    let (won_b, won_c) = (replace_b.unwrap(), replace_c.unwrap());
+    assert_ne!(won_b, won_c);
+    // A pause sent from the previous screen cannot apply to the winning load.
+    assert!(
+        !coord
+            .toggle_play_pause_for_selection(a.id.clone(), Some(load2), true)
+            .await
+            .unwrap()
+    );
+    let expected_winner = if won_b { b.id } else { c.id };
+    let final_snap = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item
+                .as_ref()
+                .is_some_and(|item| item.id == expected_winner)
+    })
+    .await;
+    assert_eq!(final_snap.current_item.unwrap().id, expected_winner);
+
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn previous_at_the_end_of_a_short_track_still_navigates() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let previous = make_track(&store, "A", Some("a"));
+    let mut short = make_track(&store, "B", Some("b"));
+    short.duration_ms = Some(2_000);
+    let next = make_track(&store, "C", Some("c"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![previous.clone(), short, next], 1)
+        .await
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    backend.playhead_tx.send_modify(|sample| {
+        sample.position_ms = 2_000;
+        sample.duration_ms = Some(2_000);
+    });
+    tokio::task::unconstrained(async {
+        backend.emit_ended();
+        coord.previous().await.unwrap();
+    })
+    .await;
+    let switched = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != playing.load_id
+    })
+    .await;
+    assert_eq!(switched.current_item.as_ref().unwrap().id, previous.id);
+    assert_eq!(*backend.load_count_tx.borrow(), 2);
+    assert!(backend.seeks().is_empty());
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_sample_rejects_seeks_before_the_actor_processes_eof() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let first = make_track(&store, "A", Some("a"));
+    let next = make_track(&store, "B", Some("b"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![first.clone(), next.clone()], 0)
+        .await
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load = playing.load_id.unwrap();
+    backend.emit_playhead(180_000);
+
+    // On this single-thread runtime the actor cannot poll again until we yield at the ACK.
+    // Disable cooperative yields so both the commands and EOF are ready for its biased select.
+    let accepted = tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::unconstrained(async {
+            backend.emit_ended();
+            coord.seek_for_load(load, 1_000).await.unwrap();
+            coord.seek(2_000).await.unwrap();
+            coord.previous().await.unwrap();
+            coord
+                .seek_for_selection(first.id.clone(), Some(load), 3_000)
+                .await
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!accepted, "a known EOF must reject selection-scoped seeks");
+    assert!(backend.seeks().is_empty());
+
+    let advanced = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != Some(load)
+    })
+    .await;
+    assert_eq!(advanced.current_item.as_ref().unwrap().id, next.id);
+    assert_eq!(*backend.load_count_tx.borrow(), 2);
+    coord.flush_persistence().await;
+    let history = store.recent_history(Universe::Music, 5).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].1.id, first.id);
+    assert!(history[0].0.completed);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn seek_for_selection_rejects_pending_unconfirmed_stale_and_idle_states() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "Track A", Some("ra"));
+    let b = make_track(&store, "Track B", Some("rb"));
+
+    let gateway = Arc::new(MockGateway::new());
+    let (mut resolving, release) = gateway.block_resolve("ra");
+    let backend = Arc::new(FakeBackend::new());
+    backend.set_auto_confirm_loads(false);
+    let mut loads = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut paused_playhead = hub.subscribe_paused_playhead();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord.wait_until_ready().await.unwrap();
+
+    // Empty idle queue rejects both None and Some load IDs.
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), None, 1_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(1), 1_000)
+            .await
+            .unwrap()
+    );
+    assert!(backend.seeks().is_empty());
+
+    // Pending resolution must reject both matching load_id and None.
+    assert!(
+        coord
+            .set_queue_for_selection(vec![a.clone(), b.clone()], 0, None, None)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut resolving, |started| *started).await;
+    let loading = wait_watch(&mut player, |s| s.state == PlaybackState::Loading).await;
+    assert!(!loading.seekable);
+    let load1 = loading.load_id.expect("loading gen");
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load1), 5_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), None, 5_000)
+            .await
+            .unwrap()
+    );
+    assert!(backend.seeks().is_empty());
+
+    // Resolved and passed to backend, but still unconfirmed: must still reject.
+    release.notify_one();
+    wait_watch(&mut loads, |&count| count == 1).await;
+    coord.seek(4_000).await.unwrap();
+    coord.seek_for_load(load1, 5_000).await.unwrap();
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load1), 6_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), None, 6_000)
+            .await
+            .unwrap()
+    );
+    assert!(backend.seeks().is_empty());
+
+    // Once confirmed, matching (media_id, Some(load1)) is accepted, while mismatches/None reject.
+    backend.confirm_current_load(PlaybackState::Playing);
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert!(playing.seekable);
+    assert_eq!(playing.load_id, Some(load1));
+    assert!(
+        !coord
+            .seek_for_selection(b.id.clone(), Some(load1), 7_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load1 + 1), 7_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), None, 7_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .seek_for_selection(a.id.clone(), Some(load1), 15_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.seeks(), vec![15_000]);
+
+    // RepeatMode::One reloads the same track with a new load_id; stale load1 seek must reject.
+    backend.set_auto_confirm_loads(true);
+    coord.set_repeat_mode(RepeatMode::One).await.unwrap();
+    wait_watch(&mut player, |s| s.repeat_mode == RepeatMode::One).await;
+    backend.emit_ended();
+    let reloaded = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id.is_some_and(|id| id != load1)
+    })
+    .await;
+    let load2 = reloaded.load_id.expect("reloaded gen");
+    assert_eq!(reloaded.current_item.as_ref().unwrap().id, a.id);
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load1), 20_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .seek_for_selection(a.id.clone(), Some(load2), 25_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.seeks(), vec![15_000, 25_000]);
+
+    // Racing track replacement against a seek for the old selection: if replacement executes
+    // first, the seek is rejected; either way, a seek for (A, load2) after replacement rejects.
+    let (replaced, raced_seek) = tokio::join!(
+        coord.set_queue_for_selection(vec![b.clone()], 0, Some(a.id.clone()), Some(load2)),
+        coord.seek_for_selection(a.id.clone(), Some(load2), 30_000),
+    );
+    assert!(replaced.unwrap());
+    let switched = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing
+            && s.current_item.as_ref().is_some_and(|item| item.id == b.id)
+    })
+    .await;
+    let load3 = switched.load_id.expect("track B load");
+    assert_ne!(load3, load2);
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load2), 31_000)
+            .await
+            .unwrap()
+    );
+    let expected_seeks = if raced_seek.unwrap() {
+        vec![15_000, 25_000, 30_000]
+    } else {
+        vec![15_000, 25_000]
+    };
+    assert_eq!(backend.seeks(), expected_seeks);
+
+    // Stopped/Idle selection with no load is not suspended Paused/Error and must reject None.
+    let paused_before_stop = *paused_playhead.borrow_and_update();
+    coord.stop().await.unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Idle).await;
+    assert!(
+        !coord
+            .seek_for_selection(b.id.clone(), None, 10_000)
+            .await
+            .unwrap()
+    );
+    assert!(!hub.player_snapshot().seekable);
+    assert_eq!(hub.player_snapshot().resume_position_ms, None);
+    assert_eq!(*paused_playhead.borrow(), paused_before_stop);
+    assert_eq!(backend.seeks(), expected_seeks);
+
+    coord.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn seek_for_selection_updates_suspended_paused_and_error_resume_position_and_wakes_playhead()
+{
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "Track A", Some("ra"));
+    let b = make_track(&store, "Track B", Some("rb"));
+
+    let gateway = Arc::new(MockGateway::new());
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut paused_playhead = hub.subscribe_paused_playhead();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        gateway.clone(),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig {
+            progress_persist_interval: Duration::ZERO,
+            ..CoordinatorConfig::default()
+        },
+    );
+    coord.wait_until_ready().await.unwrap();
+
+    coord.set_queue(vec![a.clone()], 0).await.unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load1 = playing.load_id.expect("initial load");
+    backend.emit_playhead(45_000);
+    coord.suspend().await.unwrap();
+
+    let suspended = hub.player_snapshot();
+    assert_eq!(suspended.state, PlaybackState::Paused);
+    assert_eq!(suspended.load_id, None);
+    assert_eq!(suspended.resume_position_ms, Some(45_000));
+
+    // Stale load_id and wrong media_id must reject without updating position or waking playhead.
+    let paused_version = *paused_playhead.borrow_and_update();
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load1), 10_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !coord
+            .seek_for_selection(b.id.clone(), None, 10_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(45_000));
+    assert_eq!(*paused_playhead.borrow(), paused_version);
+
+    // Suspended Paused seek with expected_load_id=None updates resume_position_ms and wakes playhead.
+    assert!(
+        coord
+            .seek_for_selection(a.id.clone(), None, 12_000)
+            .await
+            .unwrap()
+    );
+    let woke = wait_watch(&mut paused_playhead, |&version| version > paused_version).await;
+    assert!(woke > paused_version);
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(12_000));
+    assert_eq!(
+        hub.scope_playhead(*backend.playhead_watch().borrow())
+            .position_ms,
+        12_000
+    );
+    assert!(backend.seeks().is_empty());
+
+    // Shutdown and reopen to verify the updated suspended position is persisted and restored.
+    coord.shutdown().await.unwrap();
+
+    let backend = Arc::new(FakeBackend::new());
+    let mut loads = backend.load_count_watch();
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut paused_playhead = hub.subscribe_paused_playhead();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        gateway,
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig {
+            progress_persist_interval: Duration::ZERO,
+            ..CoordinatorConfig::default()
+        },
+    );
+    let restored = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert_eq!(restored.load_id, None);
+    assert_eq!(restored.resume_position_ms, Some(12_000));
+    assert_eq!(
+        hub.scope_playhead(*backend.playhead_watch().borrow())
+            .position_ms,
+        12_000
+    );
+
+    // Seek on restored selection, then resume and verify load starts from the new position.
+    let paused_version = *paused_playhead.borrow_and_update();
+    assert!(
+        coord
+            .seek_for_selection(a.id.clone(), None, 18_000)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut paused_playhead, |&version| version > paused_version).await;
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(18_000));
+    assert_eq!(*loads.borrow(), 0);
+
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(a.id.clone(), None, false)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut loads, |&count| count == 1).await;
+    let resumed = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load_after_resume = resumed.load_id.expect("resumed load");
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![18_000]
+    );
+
+    // Enter suspended Error state with no load; None seeks must update resume_position_ms and wake.
+    backend.emit_core_error(CoreError::Revoked);
+    let errored = wait_watch(&mut player, |s| s.state == PlaybackState::Error).await;
+    assert_eq!(errored.load_id, None);
+    let paused_version = *paused_playhead.borrow_and_update();
+    assert!(
+        !coord
+            .seek_for_selection(a.id.clone(), Some(load_after_resume), 5_000)
+            .await
+            .unwrap()
+    );
+    assert!(
+        coord
+            .seek_for_selection(a.id.clone(), None, 22_000)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut paused_playhead, |&version| version > paused_version).await;
+    assert_eq!(hub.player_snapshot().state, PlaybackState::Error);
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(22_000));
+    assert_eq!(
+        hub.scope_playhead(*backend.playhead_watch().borrow())
+            .position_ms,
+        22_000
+    );
+
+    // Resuming from Error starts at the seeked position.
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(a.id.clone(), None, false)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut loads, |&count| count == 2).await;
+    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![18_000, 22_000]
+    );
+
+    coord.shutdown().await.unwrap();
+}
+
+async fn playing_with_deferred_seek() -> (
+    PlaybackCoordinator,
+    Arc<FakeBackend>,
+    SnapshotHub,
+    MediaItem,
+) {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    (coord, backend, hub, item)
+}
+
+#[tokio::test]
+async fn rejection_reconciles_only_the_matching_seek_and_preserves_playback() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut paused = hub.subscribe_paused_playhead();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load = playing.load_id.unwrap();
+    backend.emit_playhead(1_500);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 30_000)
+            .await
+            .unwrap()
+    );
+    let first = backend.last_seek_id();
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 60_000)
+            .await
+            .unwrap()
+    );
+    let second = backend.last_seek_id();
+
+    backend.reject_seek(load, first);
+    backend.reject_seek(load + 1, second);
+    coord.pause().await.unwrap();
+    let same = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert_eq!(same.load_id, Some(load));
+    assert!(same.seekable && same.last_error.is_none());
+    coord.flush_persistence().await;
+    assert_eq!(
+        store.load_playback_session().unwrap().unwrap().position_ms,
+        60_000
+    );
+
+    let before = *paused.borrow_and_update();
+    backend.reject_seek(load, second);
+    wait_watch(&mut paused, |&version| version > before).await;
+    coord.flush_persistence().await;
+    assert_eq!(
+        store.load_playback_session().unwrap().unwrap().position_ms,
+        1_500
+    );
+    assert_eq!(
+        store.recent_progress(Universe::Music, 1).unwrap()[0]
+            .1
+            .position_ms,
+        1_500
+    );
+    assert_eq!(backend.playhead_tx.borrow().seek_id, 0);
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(item.id, Some(load), false)
+            .await
+            .unwrap()
+    );
+    let resumed = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(resumed.load_id, Some(load));
+    assert_eq!(*backend.load_count_tx.borrow(), 1);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_overtaking_a_rejection_uses_the_observed_position() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let load = hub.player_snapshot().load_id.unwrap();
+    backend.emit_playhead(2_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id, Some(load), 30_000)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::unconstrained(async {
+            backend.reject_seek(load, backend.last_seek_id());
+            coord.suspend().await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(2_000));
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_report_before_suspend_preserves_seek_target() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let playing = hub.player_snapshot();
+
+    backend.emit_playhead(1_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 30_000)
+            .await
+            .unwrap()
+    );
+    // A 250 ms tick that started before the seek reports the old position first.
+    backend.emit_playhead(1_000);
+    coord.suspend().await.unwrap();
+    assert_eq!(
+        hub.player_snapshot().resume_position_ms,
+        Some(30_000),
+        "accepted seek target 30_000 must not be replaced by an in-flight pre-seek report"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn stale_report_before_retry_preserves_seek_target() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let playing = hub.player_snapshot();
+    let mut player = hub.subscribe_player();
+
+    backend.emit_playhead(1_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 30_000)
+            .await
+            .unwrap()
+    );
+    // The stale tick lands before the seek is rendered, then the stream errors.
+    backend.emit_playhead(1_000);
+    backend.emit_error("stream expired before seek report");
+    wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != playing.load_id
+    })
+    .await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 30_000],
+        "automatic retry must resume at the accepted seek target, not the stale pre-seek report"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn previous_restart_checkpoints_zero_before_suspend() {
+    let (coord, backend, hub, _) = playing_with_deferred_seek().await;
+
+    backend.emit_playhead(45_000);
+    coord.previous().await.unwrap();
+    coord.suspend().await.unwrap();
+    assert_eq!(backend.seeks(), vec![0]);
+    assert_eq!(
+        hub.player_snapshot().resume_position_ms,
+        Some(0),
+        "Previous restart target 0 must be checkpointed"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unknown_zero_duration_does_not_clamp_seek_target() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let playing = hub.player_snapshot();
+
+    backend.emit_playhead(1_000);
+    backend.playhead_tx.send_modify(|p| p.duration_ms = Some(0));
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 30_000)
+            .await
+            .unwrap()
+    );
+    coord.suspend().await.unwrap();
+    assert_eq!(
+        hub.player_snapshot().resume_position_ms,
+        Some(30_000),
+        "a Some(0) duration report must not clamp the accepted seek target to 0"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn loaded_event_while_loading_preserves_toggle_intent_and_stale_guard() {
+    assert_seek_requires_ready_state(true).await;
+}
+
+#[tokio::test]
+async fn a_confirmed_sample_can_establish_readiness_without_a_loaded_event() {
+    assert_seek_requires_ready_state(false).await;
+}
+
+async fn assert_seek_requires_ready_state(loaded_event: bool) {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend::new());
+    backend.set_auto_confirm_loads(false);
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut loads = backend.load_count_watch();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    let loading = wait_watch(&mut player, |s| s.state == PlaybackState::Loading).await;
+    wait_watch(&mut loads, |&n| n == 1).await;
+    let load = loading.load_id.expect("load id");
+    assert!(loading.toggle_will_pause);
+
+    // Confirming the load before StateChanged(Playing) must NOT publish a bogus
+    // toggle_will_pause=false snapshot while state is still Loading.
+    if loaded_event {
+        backend.events_tx.send(BackendEvent::Loaded(load)).unwrap();
+    } else {
+        backend.playhead_tx.send_modify(|p| p.confirmed = true);
+    }
+    // Fence the confirmation on the event FIFO. A command can overtake backend events.
+    backend
+        .events_tx
+        .send(BackendEvent::StateChanged(load, PlaybackState::Loading))
+        .unwrap();
+    let after_loaded = wait_watch(&mut player, |s| s.version > loading.version).await;
+    assert_eq!(after_loaded.state, PlaybackState::Loading);
+    assert_eq!(after_loaded.load_id, Some(load));
+    assert!(!after_loaded.seekable);
+    assert!(
+        !coord
+            .seek_for_selection(item.id.clone(), Some(load), 1_000)
+            .await
+            .unwrap()
+    );
+    assert!(backend.seeks().is_empty());
+    assert!(
+        after_loaded.toggle_will_pause,
+        "Loaded while still Loading must keep toggle_will_pause=true when intent is play"
+    );
+
+    backend
+        .events_tx
+        .send(BackendEvent::StateChanged(load, PlaybackState::Playing))
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert!(playing.seekable);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 2_000)
+            .await
+            .unwrap()
+    );
+    assert_eq!(backend.seeks(), vec![2_000]);
+    // The stale guard must remain intact: a stale expected_will_pause=false is still rejected.
+    assert!(
+        !coord
+            .toggle_play_pause_for_selection(item.id.clone(), Some(load), false)
+            .await
+            .unwrap()
+    );
+    // Matching expected_will_pause=true succeeds and pauses the track.
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(item.id.clone(), Some(load), true)
+            .await
+            .unwrap()
+    );
+    wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn repeated_seeks_keep_latest_target_across_earlier_seek_confirmations() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let playing = hub.player_snapshot();
+    let mut player = hub.subscribe_player();
+
+    backend.emit_playhead(1_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 30_000)
+            .await
+            .unwrap()
+    );
+    let seek1 = backend.last_seek_id();
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 60_000)
+            .await
+            .unwrap()
+    );
+    let seek2 = backend.last_seek_id();
+    assert!(seek2 > seek1);
+
+    // Seek #1 confirms after seek #2 was accepted: must not overwrite seek #2's target.
+    backend.emit_playhead_for_seek(seek1, 30_500);
+    backend.emit_error("stream expired before second seek rendered");
+    let retried = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != playing.load_id
+    })
+    .await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 60_000],
+        "earlier seek confirmation must not clobber a newer pending seek target"
+    );
+
+    // Once seek #3 confirms, subsequent reports are trusted again.
+    backend.emit_playhead(60_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), retried.load_id, 90_000)
+            .await
+            .unwrap()
+    );
+    let seek3 = backend.last_seek_id();
+    backend.emit_playhead_for_seek(seek3, 91_200);
+    coord.suspend().await.unwrap();
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(91_200));
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn state_only_playhead_update_before_error_preserves_seek_target() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let playing = hub.player_snapshot();
+    let mut player = hub.subscribe_player();
+
+    backend.emit_playhead(2_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), playing.load_id, 42_000)
+            .await
+            .unwrap()
+    );
+    // Simulate mpv emitting buffering / end-file state-only updates before BackendEvent::Error.
+    backend.playhead_tx.send_modify(|sample| {
+        sample.is_playing = false;
+        sample.updated_at_ms = now_epoch_ms();
+    });
+    backend.emit_error("mpv end-file error before seek completed");
+    wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != playing.load_id
+    })
+    .await;
+    assert_eq!(
+        *backend.loaded_start_positions_ms.lock().unwrap(),
+        vec![0, 42_000]
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn previous_restarts_using_unconfirmed_seek_target_above_threshold() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let a = make_track(&store, "A", Some("a"));
+    let b = make_track(&store, "B", Some("b"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![a.clone(), b.clone()], 1)
+        .await
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+
+    backend.emit_playhead(500);
+    assert!(
+        coord
+            .seek_for_selection(b.id.clone(), playing.load_id, 45_000)
+            .await
+            .unwrap()
+    );
+    // Before the seek confirms, Previous sees checkpoint_sample (45_000 > 3_000) and restarts B at 0.
+    coord.previous().await.unwrap();
+    coord.suspend().await.unwrap();
+    assert_eq!(
+        hub.player_snapshot().current_item.as_ref().map(|i| &i.id),
+        Some(&b.id)
+    );
+    assert_eq!(backend.seeks(), vec![45_000, 0]);
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(0));
+
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }

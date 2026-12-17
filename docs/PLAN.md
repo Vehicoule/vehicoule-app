@@ -35,7 +35,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-Flutter is the target UI for Android and desktop. See [architecture](ARCHITECTURE.md) for the transition from Compose and existing host contracts.
+Flutter is the target UI for Android and desktop. The [Android compact shell](../apps/flutter/README.md) previews Home, Explore and Library with debug-only local music, persistent playback controls and paused selection restoration. macOS has a launch check only. See [architecture](ARCHITECTURE.md) for the transition from Compose and existing host contracts.
 
 ## 4. Security invariants
 
@@ -49,7 +49,7 @@ Flutter is the target UI for Android and desktop. See [architecture](ARCHITECTUR
 - SQLite (WAL and FTS5) stores all three universes in one schema. JSON backup import is limited to 32 MiB. Downloads bind the media item, provider item and destination. Partial-file resume requires the recorded strong ETag. Media deletion records pending file cleanup in the same transaction.
 - The queue exposes effective playback order and stable entry IDs. Shuffle is reversible. Preload the next item after a short debounce, cancel on rapid skips, and reuse resolved streams only within their expiry. Retry a recoverable mid-track failure once from the reached position. Revocation and policy denial stop recovery.
 - Load IDs scope transport events, backend confirmation and playhead samples. SQLite progress writes run off the playback actor. Catalog requests fan out across active providers and return in deterministic order.
-- Artwork requests share in-flight work per activation and use a bounded disk cache. The existing Rust palette extractor is available to the engine. UI controls follow the fixed [Zinc and Graphite tokens](DESIGN.md#color-tokens).
+- Artwork requests share in-flight work per activation and use a bounded disk cache. The existing Rust palette extractor is available to the engine. UI controls follow the fixed [Zinc and Graphite tokens](DESIGN.md#flutter-color-tokens).
 - Home, Library, Player and Queue have separate snapshots. `SnapshotObserver` reports the changed kind and version so the UI can read only the affected scope. The playhead has a separate 4 Hz update path.
 
 ## 6. Milestones
@@ -58,7 +58,7 @@ Flutter is the target UI for Android and desktop. See [architecture](ARCHITECTUR
 | --- | --- | --- |
 | M0 · Workspace and contracts | Complete | Pinned Nix shell and plugin contract, verified Wasm host, UniFFI bindings, Android stream bridge and debug APK. |
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
-| M2 · Android Shell & Player | In progress | Validate Flutter with real Rust playback on Android and a desktop startup check. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Verify Media3 playback and paused session restoration across restarts. |
+| M2 · Android Shell & Player | In progress | Validate Flutter with real Rust playback on Android and a desktop startup check. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Debug previews do not complete the queue or lyrics milestones. Verify Media3 playback and paused session restoration across restarts. |
 | M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Start the desktop layout after mobile Home approval. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
 | M4 · Desktop Music | Planned | Deliver Music with Flutter on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
 | M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |

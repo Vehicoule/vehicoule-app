@@ -2204,7 +2204,7 @@ mod tests {
             Ok(())
         }
 
-        fn seek(&self, _position_ms: u64) -> Result<(), CoreError> {
+        fn seek(&self, _load_id: u64, _seek_id: u64, _position_ms: u64) -> Result<(), CoreError> {
             Ok(())
         }
 
