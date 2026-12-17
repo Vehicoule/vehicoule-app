@@ -253,6 +253,32 @@ void main() {
     });
   }
 
+  testWidgets('Lyrics requires a usable viewport in a very short split sheet', (t) async {
+    await mount(t, french: true, textScale: 2);
+    t.view.physicalSize = const Size(600, 270);
+    select(0, positionMs: 44000, durationMs: 45000);
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('Ouvrir le lecteur'));
+    await t.pumpAndSettle();
+    final chip = find.ancestor(
+      of: find.byIcon(Icons.lyrics_outlined),
+      matching: find.byType(FilledButton),
+    );
+    final body = find.byKey(const ValueKey('lyrics-scroll'));
+    await t.tapAt(t.getCenter(chip));
+    await t.pumpAndSettle();
+    expect(body, findsNothing);
+    expect(t.widget<FilledButton>(chip).onPressed, isNull);
+
+    t.view.physicalSize = const Size(600, 320);
+    await t.pumpAndSettle();
+    await t.tap(chip);
+    await t.pumpAndSettle();
+    expect(t.getSize(body).height, greaterThanOrEqualTo(48));
+    expect(find.text('Il reste un peu de jour').hitTestable(), findsOneWidget);
+    expect(calls, isEmpty);
+  });
+
   testWidgets('A disabled lyric line cannot change the active line, clock or dispatch', (t) async {
     await mount(t);
     select(0, seekable: false);
