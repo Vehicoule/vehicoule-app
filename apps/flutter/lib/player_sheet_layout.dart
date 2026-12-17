@@ -33,6 +33,7 @@ class SheetMetrics {
     required TextTheme text,
     required this.showDetails,
     required int remaining,
+    required double firstRowHeight,
   }) {
     final Size(width: w, height: h) = media.size;
     final EdgeInsets(left: s, top: topInset, right: t, bottom: bp) = media.padding;
@@ -66,14 +67,17 @@ class SheetMetrics {
     peek = showDetails && !short && remaining > 1;
     previewBottom = peek ? end : end - 12;
 
-    final canHideQueueHeading = showDetails && !split && !short;
+    final canHideQueueHeading = showDetails && !split && !short && remaining != 1;
+    // The preview uses the first row's 8 dp resting gap to reach 48 dp
+    // without moving the controls. Reserve more only when text grows.
+    final previewHeight = peek ? firstRowHeight.ceilToDouble() + 48 : 72.0;
     final stackedRest = !showDetails
         ? end - baseAction - 10
         : previewBottom -
               baseAction -
               (canHideQueueHeading
-                  ? restingQueueOffset + (peek ? 120.0 : 72.0)
-                  : headingOffset + (short ? 48 : rowOffset + (peek ? 120.0 : 72.0)));
+                  ? restingQueueOffset + previewHeight
+                  : headingOffset + (short ? 48 : rowOffset + previewHeight));
     // Compact vertical layout when stacking cannot separate artwork, controls and queue.
     compactStack = !split && stackedRest < safe + 72 + 88 * factor;
     final compactMin = safe + 80.0;

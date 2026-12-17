@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'button_press.dart';
 import 'cover.dart';
+import 'home.dart' show measureText;
 import 'play_button.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
@@ -153,7 +154,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     _syncClock();
   }
 
-  Widget _queueRow(Track track, int index, int count, ThemeData theme, Strings s) {
+  Widget _queueRow(
+    Track track,
+    int index,
+    int count,
+    ThemeData theme,
+    Strings s,
+    double bottomGap,
+  ) {
     // A heading tap can move the detent before the next build gates the rows.
     final detent = _controller.target;
     VoidCallback? whenSettled(VoidCallback? command) => command == null
@@ -166,7 +174,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final text = theme.textTheme;
     final colors = theme.colorScheme;
     return Padding(
-      padding: EdgeInsets.only(bottom: first ? 8 : 3),
+      padding: EdgeInsets.only(bottom: bottomGap),
       child: Material(
         color: colors.surface,
         shape: g2Border(
@@ -262,6 +270,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       text: text,
       showDetails: widget.showDetails,
       remaining: remaining,
+      firstRowHeight: widget.showDetails && remaining > 1
+          ? math.max(
+              72,
+              16 +
+                  measureText(context, rel(1).title, text.titleLarge!).height +
+                  measureText(context, rel(1).artist, text.bodyMedium!).height,
+            )
+          : 72,
     );
     _controller.updateMetrics(hasTrack: true, distance: m.distance, range: m.range);
 
@@ -354,32 +370,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         nextLabel: s.next,
       ),
     );
-    Widget queueRow(int i) => _queueRow(rel(i + 1), i, remaining, theme, s);
+    Widget queueRow(int i, double gap) => _queueRow(rel(i + 1), i, remaining, theme, s, gap);
     final nextPreview = m.peek
-        ? (m.hideQueueHeading
-              ? Semantics(
-                  container: true,
-                  button: true,
-                  label: s.coming,
-                  onTap: () => _controller.openDetail(false),
-                  excludeSemantics: true,
-                  child: ExcludeFocus(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _controller.openDetail(false),
-                      child: IgnorePointer(child: queueRow(1)),
-                    ),
-                  ),
-                )
-              : ExcludeSemantics(
-                  child: ExcludeFocus(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: () => _controller.openDetail(false),
-                      child: IgnorePointer(child: queueRow(1)),
-                    ),
-                  ),
-                ))
+        ? ExcludeSemantics(
+            child: ExcludeFocus(child: IgnorePointer(child: queueRow(1, 3))),
+          )
         : null;
     final repeatTooltip = switch (_repeat) {
       _RepeatMode.off => s.repeatMode,
@@ -839,7 +834,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     required bool reduced,
     required int remaining,
     required Widget? nextPreview,
-    required Widget Function(int) queueRow,
+    required Widget Function(int, double) queueRow,
     required Widget? modeActions,
   }) {
     final lyricsOpen = f.words >= .5;
@@ -853,7 +848,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             : m.hideQueueHeading
             ? (1 - f.queueLift / .45).clamp(0.0, 1.0)
             : (1 - f.q / .25).clamp(0.0, 1.0));
-    final showQueueHeading = !m.hideQueueHeading;
+    final showQueueHeading = remaining > 0 && !m.hideQueueHeading;
     final queueHeadingInteractive =
         showQueueHeading && f.enabled && f.words <= 0 && f.headingVisibility > 0;
     final lyricsMoving = (f.q > 0 && f.q < 1) || (f.words > 0 && f.words < 1);
@@ -923,9 +918,35 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                         padding: EdgeInsets.only(bottom: m.bottomPadding + 24),
                         itemCount: f.q > 0 ? remaining : math.min(remaining, m.short ? 0 : 2),
                         itemBuilder: (_, i) {
-                          if (i == 1 && f.q < 1 && nextPreview != null) return nextPreview;
+                          if (i == 1 && f.q < 1 && nextPreview != null) {
+                            void openQueue() => _controller.openDetail(false);
+                            if (rowsReady && m.hideQueueHeading) {
+                              return Semantics(
+                                container: true,
+                                button: true,
+                                label: s.coming,
+                                child: Material(
+                                  type: MaterialType.transparency,
+                                  child: InkWell(onTap: openQueue, child: nextPreview),
+                                ),
+                              );
+                            }
+                            // The visual peek can still reopen during a reversal without
+                            // offering transient keyboard or screen-reader actions.
+                            return GestureDetector(
+                              excludeFromSemantics: true,
+                              behavior: HitTestBehavior.opaque,
+                              onTap: openQueue,
+                              child: nextPreview,
+                            );
+                          }
                           // Bind the current detent here, not in the static animation child.
-                          return _sheetGate(opacity: 1, interactive: rowsReady, child: queueRow(i));
+                          final gap = i == 0 ? (m.peek && m.hideQueueHeading ? 8 * f.q : 8.0) : 3.0;
+                          return _sheetGate(
+                            opacity: 1,
+                            interactive: rowsReady,
+                            child: queueRow(i, gap),
+                          );
                         },
                       ),
                     ),
