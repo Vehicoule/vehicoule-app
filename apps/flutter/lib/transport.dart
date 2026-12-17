@@ -8,6 +8,8 @@ class TransportGroup extends StatelessWidget {
     super.key,
     this.previous,
     this.next,
+    this.previousIdentity,
+    this.nextIdentity,
     required this.previousLabel,
     required this.nextLabel,
   });
@@ -20,6 +22,8 @@ class TransportGroup extends StatelessWidget {
 
   final VoidCallback? previous;
   final VoidCallback? next;
+  final Object? previousIdentity;
+  final Object? nextIdentity;
   final String previousLabel;
   final String nextLabel;
 
@@ -49,6 +53,7 @@ class TransportGroup extends StatelessWidget {
       height: height,
       child: PressSpring(
         weights: [previous != null ? 1 : 0, next != null ? -1 : 0],
+        identities: [previousIdentity, nextIdentity],
         builder: (_, bias, scope, _) {
           final delta = (bias * 10).clamp(-18.0, 18.0);
           double halfWidth(int i) => _restWidth + (i == 0 ? delta : -delta);

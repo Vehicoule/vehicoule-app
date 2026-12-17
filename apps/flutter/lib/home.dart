@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'button_press.dart';
 import 'cover.dart';
 import 'playback.g.dart';
 import 'strings.dart';
@@ -65,6 +66,7 @@ class MusicHome extends StatelessWidget {
     required this.header,
     required this.bannerHeight,
     required this.tracks,
+    this.playbackIdentity,
     required this.current,
     required this.playing,
     required this.play,
@@ -74,10 +76,14 @@ class MusicHome extends StatelessWidget {
   final ScrollController scroll;
   final double header, bannerHeight;
   final List<Track> tracks;
+  final Object? playbackIdentity;
   final Track? current;
   final bool playing;
   final VoidCallback? Function(Track) play;
   final VoidCallback? Function(Track) favorite;
+
+  Object _playIdentity(Track t) =>
+      (playbackIdentity, current?.id, t.id, current?.id == t.id && playing);
 
   bool get featured => tracks.length >= 5;
 
@@ -214,14 +220,17 @@ class MusicHome extends StatelessWidget {
         shape: const StadiumBorder(),
         color: theme.scaffoldBackgroundColor,
       ),
-      child: FilledButton.icon(
-        onPressed: play(lead),
-        icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
-        label: Text(active ? s.pause : s.listen),
-        style: FilledButton.styleFrom(
-          minimumSize: const Size(128, 54),
-          padding: const EdgeInsets.symmetric(horizontal: 17),
-          textStyle: theme.textTheme.titleMedium,
+      child: PressGuard(
+        identity: _playIdentity(lead),
+        child: FilledButton.icon(
+          onPressed: play(lead),
+          icon: Icon(active ? Icons.pause_rounded : Icons.play_arrow_rounded, size: 24),
+          label: Text(active ? s.pause : s.listen),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(128, 54),
+            padding: const EdgeInsets.symmetric(horizontal: 17),
+            textStyle: theme.textTheme.titleMedium,
+          ),
         ),
       ),
     );
@@ -298,25 +307,30 @@ class MusicHome extends StatelessWidget {
           color: theme.colorScheme.surface,
           shape: RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(9)),
           clipBehavior: Clip.antiAlias,
-          child: ListTile(
-            contentPadding: const EdgeInsets.symmetric(horizontal: 9),
-            selected: t.id == current?.id,
-            minTileHeight: 68,
-            horizontalTitleGap: 13,
-            leading: _window(_FeedPart.artwork, cover),
-            title: Semantics(
-              value: active ? s.playing : null,
-              child: _line(t.title, theme.textTheme.titleMedium),
-            ),
-            subtitle: _line(t.artist, theme.textTheme.bodyMedium),
-            enabled: action != null,
-            onTap: action,
-            trailing: IconButton(
-              tooltip: t.liked ? s.removeFavorite : s.addFavorite,
-              isSelected: t.liked,
-              onPressed: favorite(t),
-              selectedIcon: const Icon(Icons.favorite_rounded),
-              icon: const Icon(Icons.favorite_border_rounded),
+          child: PressGuard(
+            // Cancel both contenders: removing only the heart would let the
+            // surrounding ListTile win the old pointer and start playback.
+            identity: (_playIdentity(t), t.liked),
+            child: ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 9),
+              selected: t.id == current?.id,
+              minTileHeight: 68,
+              horizontalTitleGap: 13,
+              leading: _window(_FeedPart.artwork, cover),
+              title: Semantics(
+                value: active ? s.playing : null,
+                child: _line(t.title, theme.textTheme.titleMedium),
+              ),
+              subtitle: _line(t.artist, theme.textTheme.bodyMedium),
+              enabled: action != null,
+              onTap: action,
+              trailing: IconButton(
+                tooltip: t.liked ? s.removeFavorite : s.addFavorite,
+                isSelected: t.liked,
+                onPressed: favorite(t),
+                selectedIcon: const Icon(Icons.favorite_rounded),
+                icon: const Icon(Icons.favorite_border_rounded),
+              ),
             ),
           ),
         ),
@@ -372,7 +386,10 @@ class MusicHome extends StatelessWidget {
               if (action == null) const ColoredBox(color: Colors.black38),
               Material(
                 type: MaterialType.transparency,
-                child: InkWell(onTap: action),
+                child: PressGuard(
+                  identity: _playIdentity(track),
+                  child: InkWell(onTap: action),
+                ),
               ),
             ],
           ),

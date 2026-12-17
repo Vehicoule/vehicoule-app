@@ -53,6 +53,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
   _Link _link = .idle;
   int _session = 0;
   // Events may invalidate a gesture and restore the old values before one frame.
+  int _inputEpoch = 0;
   int _seekEpoch = 0;
   int _snapshots = 0;
   ({Object token, bool awaitingConnection})? _start;
@@ -89,7 +90,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
           ? (token: start.token, awaitingConnection: false)
           : null;
     }
-    if (_link != next || next == .ready) _seekEpoch++;
+    if (_link != next || next == .ready) {
+      _inputEpoch++;
+      _seekEpoch++;
+    }
     _link = next;
   });
 
@@ -110,6 +114,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
         final trackChanged = prev?.track?.id != event.track?.id;
         final selectionChanged =
             trackChanged || prev?.loadId != event.loadId || prev?.selected != event.selected;
+        if (selectionChanged) _inputEpoch++;
         if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
         if (!event.selected || selectionChanged) _progress.value = null;
         setState(() {
@@ -206,10 +211,23 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final choices = _choices;
     final selected = player?.selected == true;
     final session = _session;
+    final inputEpoch = _inputEpoch;
     final seekEpoch = _seekEpoch;
     final canCommand = player != null && _canCommand(player);
-    VoidCallback? bind(PlaybackAction action, {Track? target}) =>
-        canCommand ? () => _send(session, action, player, target: target) : null;
+    VoidCallback? bind(PlaybackAction action, {Track? target}) {
+      if (!canCommand) return null;
+      return () {
+        if (inputEpoch != _inputEpoch) return;
+        // A reordered queue can still contain the old target before rebuild.
+        if (target != null &&
+            !identical(choices, _choices) &&
+            !listEquals(choices.map((t) => t.id).toList(), _choices.map((t) => t.id).toList())) {
+          return;
+        }
+        _send(session, action, player, target: target);
+      };
+    }
+
     final toggle = selected ? bind(.toggle) : (_start == null ? bind(.start) : null);
     final message = switch (_link == .lost
         ? PlaybackProblem.disconnected
@@ -225,6 +243,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
       tracks: choices.isNotEmpty ? choices : [?track],
       current: selected ? track : null,
       loadId: selected ? player?.loadId : null,
+      inputEpoch: inputEpoch,
       playing: player?.playing == true,
       message: message,
       play: (item) =>

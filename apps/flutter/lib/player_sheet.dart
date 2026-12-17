@@ -7,6 +7,7 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'button_press.dart';
 import 'cover.dart';
 import 'play_button.dart';
 import 'playback.g.dart';
@@ -27,6 +28,7 @@ class PlayerSheet extends StatefulWidget {
     required this.tracks,
     required this.current,
     this.loadId,
+    this.inputEpoch = 0,
     required this.playing,
     required this.play,
     required this.favorite,
@@ -41,6 +43,7 @@ class PlayerSheet extends StatefulWidget {
   final List<Track> tracks;
   final Track? current;
   final int? loadId;
+  final int inputEpoch;
   final bool playing;
   final VoidCallback? Function(Track) play;
   final VoidCallback? Function(Track) favorite;
@@ -92,6 +95,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   bool shuffle = false;
   final saved = <String>{};
   final listed = <String>{};
+
+  Object get _selection => (widget.inputEpoch, widget.current?.id, widget.loadId);
 
   bool get _clockActive => widget.current != null && widget.playing && widget.onToggle != null;
 
@@ -446,32 +451,35 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         ),
         clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: widget.play(track),
-          child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: Row(
-              spacing: 12,
-              children: [
-                ClipRSuperellipse(
-                  borderRadius: BorderRadius.circular(first ? 20 : 16),
-                  child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
-                ),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _singleLine(track.title, first ? text.titleLarge : text.titleMedium),
-                      _singleLine(track.artist, text.bodyMedium),
-                    ],
+        child: PressGuard(
+          identity: (_selection, track.id, track.liked),
+          child: InkWell(
+            onTap: widget.play(track),
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                spacing: 12,
+                children: [
+                  ClipRSuperellipse(
+                    borderRadius: BorderRadius.circular(first ? 20 : 16),
+                    child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
                   ),
-                ),
-                IconButton(
-                  tooltip: _favoriteTooltip(track.liked, strings),
-                  onPressed: widget.favorite(track),
-                  icon: Icon(_favoriteIcon(track.liked)),
-                ),
-              ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _singleLine(track.title, first ? text.titleLarge : text.titleMedium),
+                        _singleLine(track.artist, text.bodyMedium),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: _favoriteTooltip(track.liked, strings),
+                    onPressed: widget.favorite(track),
+                    icon: Icon(_favoriteIcon(track.liked)),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -521,6 +529,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         return true;
       },
       tracks: widget.tracks,
+      playbackIdentity: _selection,
       current: track,
       playing: widget.playing,
       play: widget.play,
@@ -693,6 +702,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final transportChild = _wrapSheetGesture(
       owner: .transport,
       child: TransportGroup(
+        previousIdentity: remaining == 0 ? null : (_selection, relativeTrack(-1).id),
+        nextIdentity: remaining == 0 ? null : (_selection, relativeTrack(1).id),
         previous: remaining == 0 ? null : widget.play(relativeTrack(-1)),
         next: remaining == 0 ? null : widget.play(relativeTrack(1)),
         previousLabel: strings.previous,
@@ -1024,16 +1035,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             top: titleY - 24,
             child: _wrapSheetGesture(
               owner: .favorite,
-              child: IconButton.filled(
-                style: IconButton.styleFrom(
-                  animationDuration: Duration.zero,
-                  fixedSize: const Size.square(48),
-                  backgroundColor: colors.surface.withValues(alpha: phase(.07, .15)),
-                  foregroundColor: colors.primary,
+              child: PressGuard(
+                identity: (_selection, track.liked),
+                child: IconButton.filled(
+                  style: IconButton.styleFrom(
+                    animationDuration: Duration.zero,
+                    fixedSize: const Size.square(48),
+                    backgroundColor: colors.surface.withValues(alpha: phase(.07, .15)),
+                    foregroundColor: colors.primary,
+                  ),
+                  tooltip: _favoriteTooltip(track.liked, strings),
+                  onPressed: widget.onLike,
+                  icon: Icon(_favoriteIcon(track.liked)),
                 ),
-                tooltip: _favoriteTooltip(track.liked, strings),
-                onPressed: widget.onLike,
-                icon: Icon(_favoriteIcon(track.liked)),
               ),
             ),
           ),
@@ -1122,7 +1136,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 owner: .play,
                 child: PlayButton(
                   clock: clock,
-                  identity: (track.id, widget.loadId),
+                  identity: _selection,
                   diameter: playSize,
                   transfer: transfer,
                   playing: widget.playing,

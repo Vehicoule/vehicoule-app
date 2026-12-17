@@ -2,6 +2,62 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
+/// Keep Material in charge of taps, focus and semantics. Replace its recognizer
+/// only if the action under a held pointer changed. Re-keying every update
+/// would also discard keyboard focus on ordinary playback confirmations.
+class PressGuard extends StatefulWidget {
+  const PressGuard({
+    super.key,
+    required this.identity,
+    required this.child,
+    this.onDown,
+    this.onMove,
+    this.onRelease,
+  });
+
+  final Object identity;
+  final Widget child;
+  final PointerDownEventListener? onDown;
+  final PointerMoveEventListener? onMove;
+  final void Function(PointerEvent)? onRelease;
+
+  @override
+  State<PressGuard> createState() => _PressGuardState();
+}
+
+class _PressGuardState extends State<PressGuard> {
+  final _pointers = <int>{};
+  int _generation = 0;
+
+  @override
+  void didUpdateWidget(PressGuard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_pointers.isNotEmpty && widget.identity != oldWidget.identity) {
+      _pointers.clear();
+      _generation++;
+    }
+  }
+
+  void _up(PointerEvent event) {
+    if (_pointers.remove(event.pointer)) widget.onRelease?.call(event);
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    key: ValueKey(_generation),
+    behavior: HitTestBehavior.translucent,
+    onPointerDown: (event) {
+      if (event.buttons != kPrimaryButton) return;
+      _pointers.add(event.pointer);
+      widget.onDown?.call(event);
+    },
+    onPointerMove: widget.onMove,
+    onPointerUp: _up,
+    onPointerCancel: _up,
+    child: widget.child,
+  );
+}
+
 /// Drives an M3E press spring across one or more Material buttons, starting on
 /// pointer down instead of waiting for Material's tap deadline.
 class PressSpring extends StatefulWidget {
@@ -35,8 +91,6 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
     (_) => WidgetStatesController()..addListener(_sync),
   );
   late final _active = List<(int, Offset)?>.filled(widget.weights.length, null);
-  late final _pointers = List.generate(widget.weights.length, (_) => <int>{});
-  late final _generations = List<int>.filled(widget.weights.length, 0);
   bool _reduced = false;
   bool _snapped = false;
   double _target = 0;
@@ -47,21 +101,6 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
   void _release(int i) {
     _active[i] = null;
     _states[i].update(WidgetState.pressed, false);
-  }
-
-  bool _identityChanged(PressSpring oldWidget, int i) {
-    final oldIds = oldWidget.identities;
-    final newIds = widget.identities;
-    if (oldIds == null && newIds == null) return false;
-    return oldIds?[i] != newIds?[i];
-  }
-
-  void _cancel(int i) {
-    _release(i);
-    if (_pointers[i].isNotEmpty) {
-      _pointers[i].clear();
-      _generations[i]++;
-    }
   }
 
   @override
@@ -84,7 +123,9 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
   void didUpdateWidget(PressSpring oldWidget) {
     super.didUpdateWidget(oldWidget);
     for (var i = 0; i < _states.length; i++) {
-      if (widget.weights[i] == 0 || _identityChanged(oldWidget, i)) _cancel(i);
+      if (widget.weights[i] == 0 || widget.identities?[i] != oldWidget.identities?[i]) {
+        _release(i);
+      }
     }
     _sync();
   }
@@ -126,31 +167,22 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
     Color? background,
     Color? foreground,
   }) {
-    void up(PointerEvent e) {
-      _pointers[i].remove(e.pointer);
-      if (_active[i]?.$1 == e.pointer) _release(i);
-    }
-
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: onPressed == null
-          ? null
-          : (e) {
-              if (e.buttons != kPrimaryButton) return;
-              _pointers[i].add(e.pointer);
-              if (_active[i] != null) return;
-              _active[i] = (e.pointer, e.position);
-              _states[i].update(WidgetState.pressed, true);
-            },
-      onPointerMove: (e) {
+    return PressGuard(
+      identity: (widget.identities?[i], onPressed != null),
+      onDown: (e) {
+        if (onPressed == null || _active[i] != null) return;
+        _active[i] = (e.pointer, e.position);
+        _states[i].update(WidgetState.pressed, true);
+      },
+      onMove: (e) {
         if (_active[i] case (final id, final origin) when id == e.pointer) {
           if (e.buttons != kPrimaryButton || (e.position - origin).distance > _slop) _release(i);
         }
       },
-      onPointerUp: up,
-      onPointerCancel: up,
+      onRelease: (e) {
+        if (_active[i]?.$1 == e.pointer) _release(i);
+      },
       child: IconButton.filled(
-        key: ValueKey(_generations[i]),
         statesController: _states[i],
         tooltip: tooltip,
         onPressed: onPressed,

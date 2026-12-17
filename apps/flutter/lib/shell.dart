@@ -13,6 +13,7 @@ class CompactShell extends StatefulWidget {
   const CompactShell({
     super.key,
     required this.tracks,
+    this.playbackIdentity,
     required this.current,
     required this.playing,
     required this.play,
@@ -23,6 +24,7 @@ class CompactShell extends StatefulWidget {
   });
 
   final List<Track> tracks;
+  final Object? playbackIdentity;
   final Track? current;
   final bool playing;
   final VoidCallback? Function(Track) play;
@@ -105,6 +107,7 @@ class _CompactShellState extends State<CompactShell> {
       header: header,
       bannerHeight: bannerHeight,
       tracks: widget.tracks,
+      playbackIdentity: widget.playbackIdentity,
       current: widget.current,
       playing: widget.playing,
       play: widget.play,
