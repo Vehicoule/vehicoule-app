@@ -53,12 +53,8 @@ class MotionSettleTracker {
   int _lastActiveUs;
   int _stableSinceElapsedUs = 0;
 
-  /// Timestamp of the last observed frame where motion or target arrival
-  /// occurred.
-  int get lastActiveUs => _lastActiveUs;
-
-  /// Records an observation at [frameUs] / [elapsedUs] and returns
-  /// [lastActiveUs] once [atTarget] has stayed stable for [stableForUs].
+  /// Once [atTarget] has stayed stable for [stableForUs], returns the
+  /// last frame with motion or target arrival (not the end of the idle tail).
   int? observe({
     required double value,
     required bool atTarget,
