@@ -902,24 +902,23 @@ impl CoordinatorActor {
                     self.apply_seek(0).await;
                     return;
                 }
-                let confirmed_position = if let Some(track) = &self.loaded_track {
+                let confirmed = self.loaded_track.as_ref().and_then(|track| {
                     let ph = track
                         .checkpoint_sample(self.backend.as_ref())
                         .for_load(Some(track.load_id));
-                    if ph.ended {
-                        return;
-                    }
-                    (track.confirmed || ph.confirmed).then_some(ph.position_ms)
-                } else {
-                    None
-                };
-                if self.pending_load.is_none() && confirmed_position.is_some_and(|pos| pos > 3_000)
+                    (track.confirmed || ph.confirmed).then_some(ph)
+                });
+                if self.pending_load.is_none()
+                    && let Some(ph) = confirmed
+                    && ph.position_ms > 3_000
                 {
-                    // Restart current track without discarding pre-resolved next track.
-                    self.apply_seek(0).await;
+                    // EOF blocks a restart seek, not navigation to a different entry below.
+                    if !ph.ended {
+                        self.apply_seek(0).await;
+                    }
                     return;
                 }
-                let restart_unconfirmed = confirmed_position.is_none()
+                let restart_unconfirmed = confirmed.is_none()
                     && (self.pending_load.is_some() || self.loaded_track.is_some());
                 let target_index = self
                     .queue
@@ -927,8 +926,10 @@ impl CoordinatorActor {
                     .or_else(|| self.queue.current_index().filter(|_| restart_unconfirmed));
                 if let Some(index) = target_index {
                     self.switch_track(index, load_done_tx).await;
-                } else if confirmed_position.is_some()
-                    || (self.state == PlaybackState::Paused && self.resume_position_ms.is_some())
+                } else if confirmed.is_some_and(|ph| !ph.ended)
+                    || (self.loaded_track.is_none()
+                        && self.state == PlaybackState::Paused
+                        && self.resume_position_ms.is_some())
                 {
                     self.apply_seek(0).await;
                 }

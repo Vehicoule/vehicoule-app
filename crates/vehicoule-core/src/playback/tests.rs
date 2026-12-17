@@ -4376,6 +4376,50 @@ async fn guarded_commands_recheck_loading_intent_and_selection_when_dequeued() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn previous_at_the_end_of_a_short_track_still_navigates() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let previous = make_track(&store, "A", Some("a"));
+    let mut short = make_track(&store, "B", Some("b"));
+    short.duration_ms = Some(2_000);
+    let next = make_track(&store, "C", Some("c"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store,
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![previous.clone(), short, next], 1)
+        .await
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    backend.playhead_tx.send_modify(|sample| {
+        sample.position_ms = 2_000;
+        sample.duration_ms = Some(2_000);
+    });
+    tokio::task::unconstrained(async {
+        backend.emit_ended();
+        coord.previous().await.unwrap();
+    })
+    .await;
+    let switched = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != playing.load_id
+    })
+    .await;
+    assert_eq!(switched.current_item.as_ref().unwrap().id, previous.id);
+    assert_eq!(*backend.load_count_tx.borrow(), 2);
+    assert!(backend.seeks().is_empty());
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn terminal_sample_rejects_seeks_before_the_actor_processes_eof() {
     let store = LibraryStore::open_in_memory().unwrap();
     let first = make_track(&store, "A", Some("a"));
