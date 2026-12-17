@@ -284,6 +284,67 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  Future<ScrollController> openScrollableLyrics(WidgetTester t, {required int positionMs}) async {
+    await mount(t);
+    t.view.physicalSize = const Size(370, 765);
+    select(0, positionMs: positionMs, durationMs: 45000);
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Lyrics'));
+    await t.pumpAndSettle();
+    return t.widget<ListView>(find.byType(ListView).last).controller!;
+  }
+
+  testWidgets('Opening lyrics near the end follows the active line at the settled detent', (
+    t,
+  ) async {
+    final scroll = await openScrollableLyrics(t, positionMs: 44000);
+    final last = find.text('A little daylight stays');
+    expect(scroll.position.maxScrollExtent, greaterThan(150));
+    expect(scroll.offset, greaterThan(150));
+    expect(last.hitTestable(), findsOneWidget);
+    final style = find.ancestor(of: last, matching: find.byType(AnimatedDefaultTextStyle)).first;
+    expect(t.widget<AnimatedDefaultTextStyle>(style).style.fontWeight, FontWeight.w800);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(last, findsNothing);
+    await t.tap(find.text('Lyrics'));
+    await t.pumpAndSettle();
+    expect(last.hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('Lyrics never resume auto-follow until after a held drag has coasted to idle', (
+    t,
+  ) async {
+    final scroll = await openScrollableLyrics(t, positionMs: 2000);
+    final list = find.byType(ListView).last;
+    final finger = await t.startGesture(t.getCenter(list));
+    await finger.moveBy(const Offset(0, -56));
+    await t.pump(const Duration(milliseconds: 100));
+    await finger.moveBy(const Offset(0, -32));
+    await t.pump(const Duration(milliseconds: 100));
+    final manual = scroll.offset;
+    expect(manual, inExclusiveRange(30, scroll.position.maxScrollExtent - 40));
+    await t.pump(const Duration(milliseconds: 4250));
+    events.add(Position(loadId: 0, positionMs: 44000, durationMs: 45000, advancing: false));
+    await t.pump();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 380));
+    expect(scroll.offset, closeTo(manual, .1));
+    expect(calls, isEmpty);
+    await finger.up();
+    await t.pumpAndSettle();
+    final released = scroll.offset;
+    expect(released, lessThan(scroll.position.maxScrollExtent - 20));
+    await t.pump(const Duration(milliseconds: 3500));
+    expect(scroll.offset, closeTo(released, .1));
+    await t.pump(const Duration(milliseconds: 550));
+    await t.pumpAndSettle();
+    expect(scroll.offset, greaterThan(released + 20));
+    expect(find.text('A little daylight stays').hitTestable(), findsOneWidget);
+  });
+
   testWidgets('The backdrop is not a second, unlabeled close action', (t) async {
     await mount(t);
     select(0);
