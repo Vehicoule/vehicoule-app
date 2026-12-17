@@ -3,7 +3,6 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/gestures.dart' show DeviceGestureSettings, DragStartBehavior;
 import 'package:flutter/physics.dart' show SpringSimulation;
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -766,52 +765,5 @@ class _UniverseSelectorState extends State<_UniverseSelector> with TickerProvide
         ),
       ),
     );
-  }
-}
-
-/// Applies opacity without spawning an idle [OpacityLayer] at rest (0 or 1),
-/// while keeping the child mounted with a stable element identity across fades.
-class ZeroIdleOpacity extends SingleChildRenderObjectWidget {
-  const ZeroIdleOpacity({super.key, required this.opacity, required super.child});
-  final double opacity;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) => _RenderZeroIdleOpacity(opacity);
-
-  @override
-  void updateRenderObject(BuildContext context, RenderObject renderObject) {
-    (renderObject as _RenderZeroIdleOpacity).opacity = opacity;
-  }
-}
-
-class _RenderZeroIdleOpacity extends RenderProxyBox {
-  _RenderZeroIdleOpacity(double opacity) : _alpha = _toAlpha(opacity);
-  static int _toAlpha(double opacity) => (opacity.clamp(0.0, 1.0) * 255).round();
-  int _alpha;
-
-  set opacity(double value) {
-    final next = _toAlpha(value);
-    if (_alpha == next) return;
-    final wasPartial = alwaysNeedsCompositing;
-    _alpha = next;
-    if (wasPartial != alwaysNeedsCompositing) markNeedsCompositingBitsUpdate();
-    markNeedsPaint();
-  }
-
-  @override
-  bool get alwaysNeedsCompositing => _alpha > 0 && _alpha < 255;
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    if (child == null || _alpha == 0) {
-      layer = null;
-      return;
-    }
-    if (_alpha == 255) {
-      layer = null;
-      context.paintChild(child!, offset);
-      return;
-    }
-    layer = context.pushOpacity(offset, _alpha, super.paint, oldLayer: layer as OpacityLayer?);
   }
 }

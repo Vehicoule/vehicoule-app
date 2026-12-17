@@ -267,11 +267,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
     Widget trackChange(Widget child) => AnimatedSwitcher(
       duration: reduced ? Duration.zero : Durations.medium2,
-      transitionBuilder: (c, anim) => AnimatedBuilder(
-        animation: anim,
-        child: c,
-        builder: (_, inner) => ZeroIdleOpacity(opacity: anim.value, child: inner!),
-      ),
       layoutBuilder: (cur, prev) => Stack(
         alignment: Alignment.center,
         children: [
@@ -929,14 +924,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                         itemBuilder: (_, i) {
                           if (i == 1 && f.q < 1 && nextPreview != null) return nextPreview;
                           // Bind the current detent here, not in the static animation child.
-                          return ExcludeSemantics(
-                            excluding: !rowsReady,
-                            child: _sheetGate(
-                              opacity: 1,
-                              interactive: rowsReady,
-                              child: queueRow(i),
-                            ),
-                          );
+                          return _sheetGate(opacity: 1, interactive: rowsReady, child: queueRow(i));
                         },
                       ),
                     ),
@@ -1386,12 +1374,15 @@ Widget _sheetGate({
   required bool interactive,
   bool absorb = false,
   required Widget child,
-}) => ZeroIdleOpacity(
+}) => Opacity(
   opacity: opacity,
-  child: ExcludeFocus(
+  child: ExcludeSemantics(
     excluding: !interactive,
-    child: absorb
-        ? AbsorbPointer(absorbing: !interactive, child: child)
-        : IgnorePointer(ignoring: !interactive, child: child),
+    child: ExcludeFocus(
+      excluding: !interactive,
+      child: absorb
+          ? AbsorbPointer(absorbing: !interactive, child: child)
+          : IgnorePointer(ignoring: !interactive, child: child),
+    ),
   ),
 );

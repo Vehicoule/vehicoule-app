@@ -2,7 +2,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player_sheet.dart';
-import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'player_test_support.dart';
@@ -107,11 +106,11 @@ void main() {
           await t.pump();
           final label = find.text(fr ? 'À suivre' : 'Up next');
           if (label.evaluate().isEmpty) continue;
-          final visible = t
-              .widgetList<ZeroIdleOpacity>(
-                find.ancestor(of: label, matching: find.byType(ZeroIdleOpacity)),
-              )
-              .every((o) => o.opacity > 0);
+          final opacities = t.widgetList<Opacity>(
+            find.ancestor(of: label, matching: find.byType(Opacity)),
+          );
+          expect(opacities, isNotEmpty);
+          final visible = opacities.every((o) => o.opacity > 0);
           if (visible) {
             final row = find.ancestor(of: label, matching: find.byType(InkWell)).first;
             expect(t.getBottomLeft(row).dy, lessThanOrEqualTo(size.height - 24));

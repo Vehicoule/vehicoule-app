@@ -6,7 +6,6 @@ import 'package:material_ui/material_ui.dart';
 import 'button_press.dart';
 import 'cover.dart';
 import 'playback.g.dart';
-import 'shell.dart' show ZeroIdleOpacity;
 import 'strings.dart';
 
 /// Horizontal inset that keeps the two header groups apart on narrow screens.
@@ -618,7 +617,7 @@ class _ScrollBannerState extends State<_ScrollBanner> {
               Positioned(
                 right: 10,
                 bottom: 0,
-                child: ZeroIdleOpacity(
+                child: Opacity(
                   opacity: _actionAlpha,
                   child: ExpressivePillButton(
                     onPressed: widget.onPlay,

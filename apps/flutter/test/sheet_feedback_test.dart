@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'playback_clock_test_support.dart';
@@ -460,9 +459,10 @@ void main() {
     var sawMidFlight = false;
     for (var frame = 0; frame < 36; frame++) {
       await t.pump(const Duration(milliseconds: 12));
-      final opacities = t.widgetList<ZeroIdleOpacity>(
-        find.ancestor(of: button, matching: find.byType(ZeroIdleOpacity)),
+      final opacities = t.widgetList<Opacity>(
+        find.ancestor(of: button, matching: find.byType(Opacity)),
       );
+      expect(opacities, isNotEmpty);
       expect(
         opacities.every((o) => o.opacity > 0.99),
         isTrue,
