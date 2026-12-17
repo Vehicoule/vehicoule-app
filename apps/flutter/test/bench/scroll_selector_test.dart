@@ -16,7 +16,10 @@ void main() {
       MaterialApp(
         theme: playerTheme(Brightness.light),
         home: CompactShell(
-          tracks: [Track(id: 'a', title: 'A', artist: 'Artist', liked: false)],
+          tracks: [
+            for (var index = 0; index < 10; index++)
+              Track(id: 'track-$index', title: 'Track $index', artist: 'Artist', liked: false),
+          ],
           current: null,
           playing: false,
           play: (_) => null,
@@ -26,12 +29,26 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(selectedUniverse(tester), 0);
+    final homeScroller = musicHomeScroller();
+    expect(homeScroller, findsOneWidget);
+    final controller = tester.widget<CustomScrollView>(homeScroller).controller!;
+    expect(controller.position.maxScrollExtent, greaterThan(0));
+    await tester.drag(homeScroller, const Offset(0, -180));
+    await tester.pumpAndSettle();
+    expect(controller.offset, greaterThan(0));
+    controller.jumpTo(0);
+    await tester.pumpAndSettle();
     for (final (from, to) in selectorLegs) {
       expect(selectedUniverse(tester), from);
       await dragUniverse(tester, from, to, 120);
       await tester.pumpAndSettle();
       expect(selectedUniverse(tester), to);
-      expect(find.byType(SingleChildScrollView), to == 0 ? findsOneWidget : findsNothing);
+      expect(homeScroller, to == 0 ? findsOneWidget : findsNothing);
+      expect(controller.hasClients, isTrue);
+      expect(controller.offset, closeTo(0, 1));
+      if (to == 0) {
+        expect(tester.widget<CustomScrollView>(homeScroller).controller, same(controller));
+      }
     }
     expect(selectedUniverse(tester), 0);
   });

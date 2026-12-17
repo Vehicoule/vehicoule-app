@@ -63,9 +63,8 @@ void main() {
       return player.tracks.length == 10 && player.play(player.tracks.first) != null;
     });
 
-    final controller = tester
-        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-        .controller!;
+    final homeScroller = musicHomeScroller();
+    final controller = tester.widget<CustomScrollView>(homeScroller).controller!;
 
     Track freshTrack() {
       final player = sheet();
@@ -429,7 +428,7 @@ void main() {
                 controller.position.isScrollingNotifier.addListener(onScrollState);
                 try {
                   await tester.fling(
-                    find.byType(SingleChildScrollView),
+                    homeScroller,
                     Offset(0, i.isEven ? -180 : 180),
                     4200,
                   );
@@ -477,7 +476,7 @@ void main() {
             await waitFor(
               () =>
                   selectedUniverse(tester) == to &&
-                  find.byType(SingleChildScrollView).evaluate().isEmpty == (to != 0),
+                  homeScroller.evaluate().isEmpty == (to != 0),
               what: 'selector $from to $to',
               seconds: 3,
             );

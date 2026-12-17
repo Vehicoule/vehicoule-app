@@ -1,8 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home.dart';
 
 const _icons = [Icons.music_note_rounded, Icons.smart_display_rounded, Icons.auto_stories_rounded];
 const selectorLegs = [(0, 2), (2, 1), (1, 0), (0, 1), (1, 2), (2, 0)];
+
+/// Scope the profile probe to the sliver feed, not to an open lyrics pane.
+Finder musicHomeScroller() =>
+    find.descendant(of: find.byType(MusicHome), matching: find.byType(CustomScrollView));
 
 Finder _button(int index) => find.widgetWithIcon(TextButton, _icons[index]);
 
