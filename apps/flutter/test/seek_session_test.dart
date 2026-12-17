@@ -15,10 +15,14 @@ void main() {
   Future<(StreamController<PlaybackEvent>, List<PlaybackCommand>)> mount(
     WidgetTester t, {
     Future<PlaybackProblem?> Function()? reply,
+    Size viewport = size,
   }) async {
     t.view
       ..devicePixelRatio = 1
-      ..physicalSize = size;
+      ..physicalSize = viewport;
+    if (viewport.height == 320) {
+      t.view.padding = const FakeViewPadding(top: 44, bottom: 24);
+    }
     addTearDown(t.view.reset);
     final events = StreamController<PlaybackEvent>.broadcast(sync: true);
     addTearDown(events.close);
@@ -66,6 +70,21 @@ void main() {
   void expectProgress(WidgetTester t, double ratio) {
     expect(t.widget<Slider>(slider).value, closeTo(ratio, .001));
     expect(t.widget<PlayButton>(find.byType(PlayButton)).clock.value, closeTo(ratio, .001));
+  }
+
+  Future<void> focusSlider(WidgetTester t) async {
+    for (var i = 0; i < 20; i++) {
+      if (FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Slider>() !=
+          null) {
+        break;
+      }
+      await t.sendKeyEvent(LogicalKeyboardKey.tab);
+      await t.pump();
+    }
+    expect(
+      FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Slider>(),
+      isNotNull,
+    );
   }
 
   testWidgets('Seek is bound to the displayed selection, including same-track reloads', (t) async {
@@ -190,18 +209,92 @@ void main() {
       ),
     );
     await t.pumpAndSettle();
-    for (var i = 0; i < 20; i++) {
-      if (FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Slider>() !=
-          null) {
-        break;
-      }
-      await t.sendKeyEvent(LogicalKeyboardKey.tab);
-      await t.pump();
-    }
+    await focusSlider(t);
     await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await t.pump();
     expect(calls, hasLength(2));
     expect(calls.last.positionMs, greaterThan(calls.first.positionMs!));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  for (final width in [480.0, 600.0]) {
+    for (final cancel in [false, true]) {
+      final finish = cancel ? 'cancel' : 'release';
+      testWidgets(
+        'Timeline drag keeps its owner through queue lift, reversal and $finish at $width',
+        (t) async {
+          final (events, calls) = await mount(t, viewport: Size(width, 320));
+          events.add(Connection(ready: true));
+          select(events, load: 11);
+          await t.pumpAndSettle();
+          await t.tap(find.bySemanticsLabel('Open player'));
+          await t.pumpAndSettle();
+          final finger = await t.startGesture(t.getCenter(slider));
+          for (var i = 0; i < 8; i++) {
+            await finger.moveBy(const Offset(0, -16));
+            await t.pump(const Duration(milliseconds: 45));
+          }
+          // The slider itself has disappeared under the queue.
+          expect(slider, findsNothing);
+          for (var i = 0; i < 6; i++) {
+            await finger.moveBy(const Offset(0, 15));
+            await t.pump(const Duration(milliseconds: 45));
+          }
+          if (cancel) {
+            await finger.cancel();
+          } else {
+            await finger.up();
+          }
+          await t.pumpAndSettle();
+          expect(calls, isEmpty);
+          expect(find.byTooltip('Collapse').hitTestable(), findsOneWidget);
+          expect(find.byTooltip('Play').hitTestable(), findsOneWidget);
+          expectProgress(t, 2 / 60);
+          await t.tap(slider);
+          await t.pump();
+          expect(calls.single.positionMs, 30000);
+          await t.pumpWidget(const SizedBox());
+        },
+      );
+    }
+  }
+
+  testWidgets('Reconnection preserves focused slider keyboard control', (t) async {
+    final (events, calls) = await mount(t);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    await focusSlider(t);
+    events.add(Connection(ready: false));
+    events.add(Connection(ready: true));
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    expect(calls.single.positionMs, greaterThan(2000));
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Reconnection discards the old optimistic clock before its reply', (t) async {
+    final reply = Completer<PlaybackProblem?>();
+    final (events, calls) = await mount(t, reply: () => reply.future);
+    events.add(Connection(ready: true));
+    select(events, load: 11);
+    await t.pumpAndSettle();
+    await open(t);
+    await t.tap(slider);
+    await t.pump();
+    expect(calls.single.positionMs, 30000);
+    expectProgress(t, .5);
+    events.add(Connection(ready: false));
+    events.add(Connection(ready: true));
+    events.add(Position(loadId: 11, positionMs: 4000, durationMs: 60000, advancing: false));
+    await t.pump();
+    expectProgress(t, 4 / 60);
+    reply.complete(PlaybackProblem.unavailable);
+    await t.pumpAndSettle();
+    expectProgress(t, 4 / 60);
+    expect(find.text('Track unavailable'), findsNothing);
     await t.pumpWidget(const SizedBox());
   });
 
