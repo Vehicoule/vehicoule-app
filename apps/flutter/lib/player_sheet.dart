@@ -102,6 +102,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   int get _currentIndex => widget.tracks.indexWhere((track) => track.id == widget.current?.id);
 
+  bool get _rowsSettled => !dragging && motion.value == target && !motion.isAnimating;
   bool get _lyricsDocked => lyrics && motion.value - 1 >= .36;
   bool get _playerOpen => widget.current != null && (motion.value > 0 || target > 0 || dragging);
 
@@ -439,6 +440,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   );
 
   Widget _buildQueueRow(Track track, int index, int count, ThemeData theme, Strings strings) {
+    // A heading tap can move the detent before the next build gates the rows.
+    final detent = target;
+    VoidCallback? whenSettled(VoidCallback? command) => command == null
+        ? null
+        : () {
+            if (_rowsSettled && target == detent) command();
+          };
+
     final first = index == 0;
     final text = theme.textTheme;
     return Padding(
@@ -453,9 +462,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
         clipBehavior: Clip.antiAlias,
         child: PressGuard(
-          identity: (_selection, track.id, track.liked),
+          identity: (_selection, track.id, track.liked, detent),
           child: InkWell(
-            onTap: widget.play(track),
+            onTap: whenSettled(widget.play(track)),
             child: Padding(
               padding: const EdgeInsets.all(8),
               child: Row(
@@ -476,7 +485,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   ),
                   IconButton(
                     tooltip: _favoriteTooltip(track.liked, strings),
-                    onPressed: widget.favorite(track),
+                    onPressed: whenSettled(widget.favorite(track)),
                     icon: Icon(_favoriteIcon(track.liked)),
                   ),
                 ],
@@ -877,6 +886,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ? 1 - Curves.easeOut.transform(((queueLift - .45) / .55).clamp(0, 1))
             : 0.0;
         final showTimeline = transfer > 0 && queueLift < .3;
+        final rowsReady = enabled && _rowsSettled;
         final titleWidth = math.max(1.0, favoriteX - 32 - titleX);
         final artEdge = ((art.right - titleX) / titleWidth).clamp(0.0, 1.0);
         final backdropHeight = p < .27 ? h : top + radius;
@@ -1221,9 +1231,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                             padding: EdgeInsets.only(bottom: bottomPadding + 24),
                             itemCount: q > 0 ? remaining : math.min(remaining, short ? 0 : 2),
                             itemBuilder: (_, i) {
-                              if (i == 0 && firstQueueRow != null) return firstQueueRow;
                               if (i == 1 && q < 1 && nextPreview != null) return nextPreview;
-                              return queueRow(i);
+                              final row = i == 0 && firstQueueRow != null
+                                  ? firstQueueRow
+                                  : queueRow(i);
+                              return ExcludeSemantics(
+                                excluding: !rowsReady,
+                                child: _sheetGate(opacity: 1, interactive: rowsReady, child: row),
+                              );
                             },
                           ),
                         ),
