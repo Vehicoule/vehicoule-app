@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -73,10 +74,10 @@ internal suspend fun <S> PlaybackChanges.observeSnapshots(
 }
 
 // Pigeon launches commands independently of the activity. Stop waiting when its controller dies.
-internal suspend fun Job.awaitGeneration(
-    generation: MutableStateFlow<Any?>,
+internal suspend fun <T : Any> Job.awaitGeneration(
+    generation: MutableStateFlow<T?>,
     timeoutMs: Long = 5_000,
-): Any? =
+): T? =
     withTimeoutOrNull(timeoutMs) {
         val ready = async { generation.first { it != null } }
         try {
@@ -123,25 +124,29 @@ internal class PlaybackSession(
     private val tick: suspend () -> Unit = { delay(250) },
     private val connectTimeoutMs: Long = 5_000,
 ) {
-    private val generation = MutableStateFlow<Any?>(null)
+    // Both the retry job and the service can outlive a controller. Use reference identity per binding.
+    private class ControllerLease(val owner: Job, val service: Any)
+
+    private val currentLease = MutableStateFlow<ControllerLease?>(null)
     private var connection: Job? = null
     private var selected = false
 
     private fun connect(): Job {
         connection?.takeIf { it.isActive }?.let { return it }
-        var job: Job? = null
-        job = scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext.job
             runtime.maintainConnection(
                 onConnected = {
-                    if (connection !== job) return@maintainConnection
+                    if (connection !== owner || !owner.isActive) return@maintainConnection
                     val token = runtime.playbackGeneration
-                    generation.value = token
+                    currentLease.value = token?.let { ControllerLease(owner, it) }
                     emit(Connection(token != null))
                 },
                 onDisconnected = {
-                    if (connection !== job) return@maintainConnection
-                    if (generation.value != null) emit(Connection(false))
-                    generation.value = null
+                    if (connection !== owner) return@maintainConnection
+                    val wasConnected = currentLease.value != null
+                    currentLease.value = null
+                    if (wasConnected) emit(Connection(false))
                 },
             )
         }
@@ -155,8 +160,8 @@ internal class PlaybackSession(
         job.cancel()
         if (connection === job) {
             connection = null
-            if (generation.value != null) {
-                generation.value = null
+            if (currentLease.value != null) {
+                currentLease.value = null
                 if (notify) emit(Connection(false))
             }
         }
@@ -214,24 +219,29 @@ internal class PlaybackSession(
         // Only a first selection can wait for Media3. Never replay a tap across reconnection.
         if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
         if (command.action == PlaybackAction.FAVORITE && command.selectedId == null) {
-            return withContext(runtime.executor) { dispatch(command) }
+            return withContext(runtime.executor) { dispatch(command, null) }
         }
         val start = command.action == PlaybackAction.START && command.selectedId == null
         val controller = (if (start) connect() else connection) ?: return PlaybackProblem.DISCONNECTED
-        val token = if (start) controller.awaitGeneration(generation, connectTimeoutMs) else generation.value
-        val problem = withContext(runtime.executor) {
-            if (token == null || !controller.isActive || generation.value !== token || runtime.playbackGeneration !== token) {
-                PlaybackProblem.DISCONNECTED
-            } else {
-                dispatch(command)
-            }
+        val lease = if (start) controller.awaitGeneration(currentLease, connectTimeoutMs) else currentLease.value
+        val problem = if (lease == null || lease.owner !== controller) {
+            // A timed-out start must not queue even its reply behind a pending service suspension.
+            PlaybackProblem.DISCONNECTED
+        } else {
+            withContext(runtime.executor) { dispatch(command, lease) }
         }
         if (start && problem != null && !selected) disconnect(controller)
         return problem
     }
 
-    private fun dispatch(command: PlaybackCommand): PlaybackProblem? {
-        if (!scope.isActive) return PlaybackProblem.DISCONNECTED
+    // Synchronous host getters can outlive the session. Recheck immediately before each mutation,
+    // without holding a lock across FFI. This cannot cancel a mutation already admitted by Rust.
+    private fun isCurrent(lease: ControllerLease?): Boolean =
+        scope.isActive && (lease == null ||
+            (lease.owner.isActive && currentLease.value === lease && runtime.playbackGeneration === lease.service))
+
+    private fun dispatch(command: PlaybackCommand, lease: ControllerLease?): PlaybackProblem? {
+        if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
         return try {
             val host = runtime.host
             val snapshot = host.playerSnapshot()
@@ -242,17 +252,20 @@ internal class PlaybackSession(
             when (command.action) {
                 PlaybackAction.START -> {
                     if (id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
+                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                 }
                 PlaybackAction.TOGGLE -> {
+                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackTogglePlayPauseForSelection(id, snapshot.loadId, command.playing)) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                 }
                 PlaybackAction.SEEK -> {
                     val positionMs = command.positionMs?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
+                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackSeekForSelection(id, snapshot.loadId, positionMs.toULong())) {
                         return PlaybackProblem.UNAVAILABLE
                     }
@@ -260,6 +273,7 @@ internal class PlaybackSession(
                 PlaybackAction.FAVORITE -> {
                     if (id != command.selectedId && id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
+                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())
                 }
             }

@@ -7,6 +7,8 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -221,6 +223,36 @@ class PlaybackSessionTest {
             } finally {
                 observer.cancelAndJoin()
             }
+        }
+    }
+
+    @Test
+    fun firstStartTimesOutAndDisconnectsWhileTheExecutorIsBlocked() = runBlocking {
+        withTimeout(5_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val executor = Dispatchers.IO.limitedParallelism(1)
+            val runtime = FakePlaybackRuntime(dispatcher, executor = executor)
+            val session = PlaybackSession(runtime, this, {}, connectTimeoutMs = 50)
+            val gate = BlockingGate()
+            val blocked = launch(executor) { gate.block() }
+            try {
+                gate.entered.await()
+                val reply = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false))
+                }
+                val attempt = runtime.connections.receive()
+                withTimeout(1_000) {
+                    assertEquals(PlaybackProblem.DISCONNECTED, reply.await())
+                    attempt.cancelled.await()
+                }
+                // A late Media3 callback cannot resurrect the expired attempt.
+                runtime.playbackGeneration = Any()
+                attempt.connect()
+            } finally {
+                gate.release()
+                blocked.join()
+            }
+            withContext(executor) { assertTrue(runtime.setQueueCalls.isEmpty()) }
         }
     }
 
@@ -513,6 +545,21 @@ class PlaybackSessionTest {
                 conn.connect()
                 assertEquals(Connection(true), events.receive())
 
+                // Media3 can replace just the controller while the service and load stay alive.
+                val seek = PlaybackCommand(PlaybackAction.SEEK, "a", "a", 4L, false, false, 1_000L)
+                gatedExecutor.pauseNext()
+                val queuedSeek = async { session.send(seek) }
+                gatedExecutor.awaitPaused()
+                conn.disconnect()
+                assertEquals(Connection(false), events.receive())
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+                gatedExecutor.release()
+                assertEquals(PlaybackProblem.DISCONNECTED, queuedSeek.await())
+                assertTrue(runtime.seekCalls.isEmpty())
+                assertNull(session.send(seek))
+                assertEquals(listOf(SeekCall("a", 4uL, 1_000uL)), runtime.seekCalls)
+
                 // Pause the next executor dispatch, rotate playbackGeneration to token3, then release.
                 gatedExecutor.pauseNext()
                 val queuedToggle = async {
@@ -521,14 +568,14 @@ class PlaybackSessionTest {
                 gatedExecutor.awaitPaused()
                 val token3 = Any()
                 runtime.playbackGeneration = token3
+                // Service teardown may precede the disconnect callback.
+                gatedExecutor.release()
+                assertEquals(PlaybackProblem.DISCONNECTED, queuedToggle.await())
+                assertTrue(runtime.toggleCalls.isEmpty())
                 conn.disconnect()
                 assertEquals(Connection(false), events.receive())
                 conn.connect()
                 assertEquals(Connection(true), events.receive())
-                gatedExecutor.release()
-
-                assertEquals(PlaybackProblem.DISCONNECTED, queuedToggle.await())
-                assertTrue(runtime.toggleCalls.isEmpty())
 
                 // A fresh command on token3 succeeds.
                 assertNull(session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false)))
@@ -796,10 +843,10 @@ class PlaybackSessionTest {
 
     @Test
     fun pigeonEventChannelLifecycleStopRestartCancelAndRelisten() = runBlocking {
-        withTimeout(2_000) {
+        withTimeout(5_000) {
             val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
             withMainDispatcher(dispatcher) {
-                val runtime = FakePlaybackRuntime(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, executor = Dispatchers.IO.limitedParallelism(1))
                 runtime.snapshot = snapshotOf(
                     currentItem = runtime.items.getValue("a"),
                     loadId = 5uL,
@@ -823,9 +870,24 @@ class PlaybackSessionTest {
                     conn1.connect()
                     assertEquals(Connection(true), messenger.events.receive())
 
-                    // Stopping the activity tears down the session; binary commands return DISCONNECTED.
-                    owner.registry.currentState = Lifecycle.State.CREATED
-                    conn1.cancelled.await()
+                    // The generated command coroutine outlives the session, even inside a host getter.
+                    val gate = BlockingGate()
+                    runtime.playerSnapshotHook = {
+                        gate.block()
+                        runtime.snapshot
+                    }
+                    val pending = async {
+                        messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 5L, false, false))
+                    }
+                    try {
+                        gate.entered.await()
+                        owner.registry.currentState = Lifecycle.State.CREATED
+                        conn1.cancelled.await()
+                    } finally {
+                        gate.release()
+                    }
+                    assertEquals(PlaybackProblem.DISCONNECTED, pending.await())
+                    runtime.playerSnapshotHook = null
                     assertEquals(
                         PlaybackProblem.DISCONNECTED,
                         messenger.sendCommand(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 5L, false, false)),
@@ -951,6 +1013,18 @@ class PlaybackSessionTest {
         val liked: Boolean,
         val nowMs: Long,
     )
+
+    private class BlockingGate {
+        val entered = CompletableDeferred<Unit>()
+        private val released = CountDownLatch(1)
+
+        fun block() {
+            entered.complete(Unit)
+            check(released.await(3, TimeUnit.SECONDS)) { "Executor gate was not released" }
+        }
+
+        fun release() = released.countDown()
+    }
 
     private class GatedDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
         private var pausePending = false
