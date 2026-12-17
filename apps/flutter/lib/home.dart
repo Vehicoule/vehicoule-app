@@ -910,12 +910,15 @@ class _EdgeTuckBox extends RenderProxyBox {
     final viewport = RenderAbstractViewport.maybeOf(this);
     if (viewport == null) return null;
     final y = localToGlobal(Offset.zero, ancestor: viewport).dy;
+    // Slivers can retain a focused child after a jump but give it a zero paint
+    // transform. Treat an unprojectable child as outside the viewport.
+    if (!y.isFinite) return null;
     return Rect.fromLTRB(0, header - y, size.width, viewport.paintBounds.height - y);
   }
 
   bool get _inView {
     final window = _window;
-    return window == null || window.intersect(paintBounds).height > _cutoff;
+    return window != null && window.intersect(paintBounds).height > _cutoff;
   }
 
   @override
@@ -980,20 +983,19 @@ class _EdgeTuckBox extends RenderProxyBox {
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     final window = _window;
-    if (window != null) {
-      final rect = window.intersect(paintBounds);
-      if (rect.height <= _cutoff || !rect.contains(position)) return false;
-    }
-    return super.hitTest(result, position: position);
+    if (window == null) return false;
+    final rect = window.intersect(paintBounds);
+    return rect.height > _cutoff &&
+        rect.contains(position) &&
+        super.hitTest(result, position: position);
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
     final window = _window;
     if (window == null) {
-      _edgeState = _EdgeState.interior;
+      _edgeState = _EdgeState.unknown;
       _clearLayers();
-      super.paint(context, offset);
       return;
     }
     _lastPaintY = header - window.top;
