@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
@@ -16,20 +17,22 @@ void main() {
   late List<PlaybackCommand> calls;
   late ValueNotifier<bool> reduced;
 
-  void select(int? index) {
+  void select(int? index, {bool seekable = true, int positionMs = 2000, int durationMs = 60000}) {
     final track = index == null ? null : tracks[index];
     events.add(
       Player(
         selected: track != null,
         playing: false,
-        seekable: track != null,
+        seekable: track != null && seekable,
         track: track,
         choices: tracks,
         loadId: index,
       ),
     );
     if (track != null) {
-      events.add(Position(loadId: index, positionMs: 2000, durationMs: 60000, advancing: false));
+      events.add(
+        Position(loadId: index, positionMs: positionMs, durationMs: durationMs, advancing: false),
+      );
     }
   }
 
@@ -229,6 +232,57 @@ void main() {
       expect(calls, isEmpty);
     });
   }
+
+  testWidgets('A disabled lyric line cannot change the active line, clock or dispatch', (t) async {
+    await mount(t);
+    select(0, seekable: false);
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Lyrics'));
+    await t.pumpAndSettle();
+    final line = find.text('All the harbour lights');
+    await t.tap(line);
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    final play = find.byType(PlayButton);
+    expect(t.widget<PlayButton>(play).clock.value, closeTo(1 / 30, .001));
+    expect(t.getSemantics(line).getSemanticsData().hasAction(SemanticsAction.tap), isFalse);
+    final style = find.ancestor(of: line, matching: find.byType(AnimatedDefaultTextStyle)).first;
+    expect(t.widget<AnimatedDefaultTextStyle>(style).style.fontWeight, FontWeight.w600);
+
+    select(0);
+    await t.pumpAndSettle();
+    expect(t.getSemantics(line).getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    await t.tap(line);
+    await t.pumpAndSettle();
+    expect(calls.single.positionMs, 7500);
+    expect(t.widget<PlayButton>(play).clock.value, closeTo(1 / 8, .001));
+    expect(t.widget<AnimatedDefaultTextStyle>(style).style.fontWeight, FontWeight.w800);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('A held lyric line cannot follow a reconnect across rebuild', (t) async {
+    await mount(t);
+    select(0);
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('Lyrics'));
+    await t.pumpAndSettle();
+    final line = find.text('All the harbour lights');
+    final finger = await t.startGesture(t.getCenter(line));
+    events.add(Connection(ready: false));
+    events.add(Connection(ready: true));
+    await t.pump();
+    await finger.up();
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    expect(t.widget<PlayButton>(find.byType(PlayButton)).clock.value, closeTo(1 / 30, .001));
+    await t.tap(line);
+    expect(calls.single.positionMs, 7500);
+    await t.pumpWidget(const SizedBox());
+  });
 
   testWidgets('The backdrop is not a second, unlabeled close action', (t) async {
     await mount(t);
