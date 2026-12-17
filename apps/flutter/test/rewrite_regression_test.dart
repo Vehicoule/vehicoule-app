@@ -304,7 +304,6 @@ void main() {
 
   testWidgets(
     'Edge tuck interior rows skip paint and semantics ticks on fractional viewport height',
-    tags: const ['pending-step7'],
     (t) async {
       // 2671 / 3 = 890.3333333333334 triggers IEEE-754 1-ULP drift in (window.height + header)
       // on fractional scroll offsets (such as any real touch drag/fling).

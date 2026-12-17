@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'button_press.dart';
 import 'cover.dart';
+import 'home/edge_fade.dart';
 import 'playback.g.dart';
 import 'strings.dart';
 
@@ -152,9 +153,9 @@ class MusicHome extends StatelessWidget {
               )
             : Cover(asset: track.artworkAsset, size: 50),
       );
-      return _EdgeActions(
+      return EdgeActions(
         header: header,
-        kind: _EdgeKind.row,
+        kind: EdgeKind.row,
         first: first,
         last: last,
         child: Material(
@@ -204,9 +205,9 @@ class MusicHome extends StatelessWidget {
       return SizedBox(
         height: height,
         child: RepaintBoundary(
-          child: _EdgeActions(
+          child: EdgeActions(
             header: header,
-            kind: _EdgeKind.card,
+            kind: EdgeKind.card,
             child: Semantics(
               button: true,
               enabled: onPlay != null,
@@ -357,9 +358,9 @@ class MusicHome extends StatelessWidget {
           padding: EdgeInsets.fromLTRB(gutter + 6, top, gutter + 6, 11),
           sliver: SliverToBoxAdapter(
             child: RepaintBoundary(
-              child: _EdgeTuck(
+              child: EdgeTuck(
                 header: header,
-                kind: _EdgeKind.label,
+                kind: EdgeKind.label,
                 child: Text(name, style: text.headlineSmall),
               ),
             ),
@@ -379,7 +380,7 @@ class MusicHome extends StatelessWidget {
 
         final picks = tracks.length >= 6 ? quickPicks() : const <Track>[];
 
-        return _FeedViewport(
+        return FeedViewport(
           height: bounds.maxHeight,
           child: ScrollNotificationObserver(
             child: CustomScrollView(
@@ -432,9 +433,9 @@ class MusicHome extends StatelessWidget {
                     heading(s.quickPicks, top: 21),
                     SliverToBoxAdapter(
                       child: RepaintBoundary(
-                        child: _EdgeActions(
+                        child: EdgeActions(
                           header: header,
-                          kind: _EdgeKind.card,
+                          kind: EdgeKind.card,
                           radius: 22,
                           child: SizedBox(
                             height: pickShelfHeight,
@@ -654,437 +655,6 @@ class _ScrollBannerState extends State<_ScrollBanner> {
   }
 }
 
-// A viewport can resize around a cached sliver without scrolling or laying
-// out its children again (e.g. the mini-player entering or leaving).
-class _FeedViewport extends InheritedWidget {
-  const _FeedViewport({required this.height, required super.child});
-  final double height;
-
-  static double of(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<_FeedViewport>()!.height;
-
-  @override
-  bool updateShouldNotify(_FeedViewport oldWidget) => height != oldWidget.height;
-}
-
-enum _EdgeKind { label, row, card }
-
-enum _EdgeState { unknown, interior, tucking, hidden }
-
-double _edgeCutoff(_EdgeKind kind, double height) => switch (kind) {
-  _EdgeKind.card => math.min(18.0, height * .26),
-  _EdgeKind.row => math.min(16.0, height * .26),
-  _EdgeKind.label => math.min(12.0, height * .4),
-};
-
-double _edgeFadeEnd(_EdgeKind kind, double height) => switch (kind) {
-  _EdgeKind.card => math.min(height, 44.0),
-  _EdgeKind.row => math.min(height, 44.0),
-  _EdgeKind.label => height,
-};
-
-// Slivers keep clipped actions mounted. Mirror the actual tuck cutoff rather
-// than treating every cached action as available to the keyboard.
-class _EdgeActions extends StatefulWidget {
-  const _EdgeActions({
-    required this.header,
-    required this.kind,
-    this.first = false,
-    this.last = false,
-    this.radius = 24.0,
-    required this.child,
-  });
-
-  final double header, radius;
-  final _EdgeKind kind;
-  final bool first, last;
-  final Widget child;
-
-  @override
-  State<_EdgeActions> createState() => _EdgeActionsState();
-}
-
-class _EdgeActionsState extends State<_EdgeActions> {
-  final _focus = FocusNode(canRequestFocus: false, descendantsAreFocusable: false);
-
-  void _setVisible(bool visible) {
-    if (mounted) _focus.descendantsAreFocusable = visible;
-  }
-
-  @override
-  Widget build(BuildContext context) => Focus.withExternalFocusNode(
-    focusNode: _focus,
-    includeSemantics: false,
-    child: _EdgeTuck(
-      header: widget.header,
-      kind: widget.kind,
-      first: widget.first,
-      last: widget.last,
-      radius: widget.radius,
-      onVisibility: _setVisible,
-      child: widget.child,
-    ),
-  );
-
-  @override
-  void dispose() {
-    _focus.dispose();
-    super.dispose();
-  }
-}
-
-/// Lazy viewport-edge tucking for scrolled feed items: zero clips, layers, or
-/// repaints while stably inside the viewport, and continuous G2 superellipse
-/// clipping + exit fade only on the 1-2 items crossing the scroll boundary.
-class _EdgeTuck extends SingleChildRenderObjectWidget {
-  const _EdgeTuck({
-    required this.header,
-    required this.kind,
-    this.first = false,
-    this.last = false,
-    this.radius = 24.0,
-    this.onVisibility,
-    required super.child,
-  });
-
-  final double header;
-  final _EdgeKind kind;
-  final bool first, last;
-  final double radius;
-  final ValueChanged<bool>? onVisibility;
-
-  @override
-  RenderObject createRenderObject(BuildContext context) => _EdgeTuckBox(
-    _FeedViewport.of(context),
-    header,
-    kind,
-    first,
-    last,
-    radius,
-    onVisibility,
-    Scrollable.maybeOf(context)?.position,
-  );
-
-  @override
-  void updateRenderObject(BuildContext context, covariant _EdgeTuckBox box) {
-    final height = _FeedViewport.of(context);
-    final pos = Scrollable.maybeOf(context)?.position;
-    if (box.position != pos) box.position = pos;
-    if (box.height == height &&
-        box.header == header &&
-        box.kind == kind &&
-        box.first == first &&
-        box.last == last &&
-        box.onVisibility == onVisibility &&
-        box.radius == radius) {
-      return;
-    }
-    box
-      ..height = height
-      ..header = header
-      ..kind = kind
-      ..first = first
-      ..last = last
-      ..radius = radius
-      ..onVisibility = onVisibility
-      .._syncVisibility()
-      ..markNeedsSemanticsUpdate()
-      .._edgeState = _EdgeState.unknown
-      ..markNeedsPaint();
-  }
-}
-
-class _EdgeTuckBox extends RenderProxyBox {
-  _EdgeTuckBox(
-    this.height,
-    this.header,
-    this.kind,
-    this.first,
-    this.last,
-    this.radius,
-    this.onVisibility,
-    ScrollPosition? pos,
-  ) : _position = pos;
-
-  double height, header;
-  _EdgeKind kind;
-  bool first, last;
-  double radius;
-  ScrollPosition? _position;
-  ValueChanged<bool>? onVisibility;
-  bool _syncPending = false;
-  bool _visible = false;
-
-  _EdgeState _edgeState = _EdgeState.unknown;
-  double _lastPaintY = 0;
-  double _lastPaintPixels = 0;
-  double _lastViewportHeight = 0;
-
-  final _opacityLayer = LayerHandle<OpacityLayer>();
-  final _clipLayer = LayerHandle<ClipRSuperellipseLayer>();
-
-  ScrollPosition? get position => _position;
-  set position(ScrollPosition? value) {
-    if (_position == value) return;
-    if (attached) _position?.removeListener(_onScroll);
-    _position = value;
-    if (attached) _position?.addListener(_onScroll);
-    _edgeState = _EdgeState.unknown;
-  }
-
-  @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    _syncVisibility();
-    _position?.addListener(_onScroll);
-  }
-
-  @override
-  void detach() {
-    _position?.removeListener(_onScroll);
-    super.detach();
-  }
-
-  @override
-  void performLayout() {
-    super.performLayout();
-    _syncVisibility();
-    _edgeState = _EdgeState.unknown;
-  }
-
-  @override
-  bool get alwaysNeedsCompositing => false;
-
-  @override
-  void dispose() {
-    _position?.removeListener(_onScroll);
-    _opacityLayer.layer = null;
-    _clipLayer.layer = null;
-    super.dispose();
-  }
-
-  double get _cutoff => _edgeCutoff(kind, size.height);
-
-  _EdgeState _classify(double windowTop, double windowBottom) {
-    final visibleH = math.max(0.0, math.min(size.height, windowBottom) - math.max(0.0, windowTop));
-    final cutoff = _cutoff;
-    if (visibleH <= cutoff - 2.0) return _EdgeState.hidden;
-    final stableInside = windowTop <= -2.0 && windowBottom >= size.height + 2.0;
-    if (!stableInside) return _EdgeState.tucking;
-    if (kind == _EdgeKind.row) {
-      final full = _edgeFadeEnd(kind, size.height);
-      if ((!first && -windowTop < full + 4.0) ||
-          (!last && windowBottom - size.height < full + 4.0)) {
-        return _EdgeState.tucking;
-      }
-    }
-    return _EdgeState.interior;
-  }
-
-  void _onScroll() {
-    if (!attached || !hasSize) return;
-    final pos = _position;
-    if (pos == null || !pos.hasPixels) return;
-    final viewport = RenderAbstractViewport.maybeOf(this);
-    if (_edgeState == _EdgeState.unknown ||
-        viewport == null ||
-        viewport.paintBounds.height != _lastViewportHeight) {
-      _syncVisibility();
-      markNeedsSemanticsUpdate();
-      markNeedsPaint();
-      return;
-    }
-    final predictedY = _lastPaintY - (pos.pixels - _lastPaintPixels);
-    final next = _classify(header - predictedY, _lastViewportHeight - predictedY);
-    if (next == _EdgeState.tucking || (next == _EdgeState.interior) != _visible) {
-      _syncVisibility();
-      markNeedsSemanticsUpdate();
-    }
-    if (next == _EdgeState.tucking || next != _edgeState) {
-      markNeedsPaint();
-    }
-  }
-
-  Rect? get _window {
-    final viewport = RenderAbstractViewport.maybeOf(this);
-    if (viewport == null) return null;
-    final y = localToGlobal(Offset.zero, ancestor: viewport).dy;
-    // Slivers can retain a focused child after a jump but give it a zero paint
-    // transform. Treat an unprojectable child as outside the viewport.
-    if (!y.isFinite) return null;
-    return Rect.fromLTRB(0, header - y, size.width, viewport.paintBounds.height - y);
-  }
-
-  bool get _inView {
-    final window = _window;
-    return window != null && window.intersect(paintBounds).height > _cutoff;
-  }
-
-  @override
-  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
-    if (_inView) super.visitChildrenForSemantics(visitor);
-  }
-
-  // A fast jump can skip a sliver's paint entirely. Sync after layout even
-  // then, and avoid using hit tests or semantics reads to seed paint caches.
-  void _syncVisibility() {
-    if (onVisibility == null || _syncPending) return;
-    _syncPending = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _syncPending = false;
-      if (!attached || !hasSize) return;
-      final visible = _inView;
-      if (_visible == visible) return;
-      _visible = visible;
-      onVisibility?.call(visible);
-    });
-  }
-
-  void _clearLayers() {
-    _opacityLayer.layer = null;
-    _clipLayer.layer = null;
-  }
-
-  void _paintClipped(PaintingContext context, Offset offset, Rect rect, RSuperellipse shape) {
-    _clipLayer.layer = context.pushClipRSuperellipse(
-      needsCompositing,
-      offset,
-      rect,
-      shape,
-      super.paint,
-      oldLayer: _clipLayer.layer,
-    );
-  }
-
-  void _paintFaded(
-    PaintingContext context,
-    Offset offset,
-    int alpha,
-    PaintingContextCallback painter,
-  ) {
-    if (alpha <= 0) {
-      _clearLayers();
-      return;
-    }
-    if (alpha >= 254) {
-      _opacityLayer.layer = null;
-      painter(context, offset);
-      return;
-    }
-    _opacityLayer.layer = context.pushOpacity(
-      offset,
-      alpha,
-      painter,
-      oldLayer: _opacityLayer.layer,
-    );
-  }
-
-  @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) {
-    final window = _window;
-    if (window == null) return false;
-    final rect = window.intersect(paintBounds);
-    return rect.height > _cutoff &&
-        rect.contains(position) &&
-        super.hitTest(result, position: position);
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    final window = _window;
-    if (window == null) {
-      _edgeState = _EdgeState.unknown;
-      _clearLayers();
-      return;
-    }
-    _lastPaintY = header - window.top;
-    _lastViewportHeight = window.height + header;
-    final pos = _position;
-    if (pos != null && pos.hasPixels) _lastPaintPixels = pos.pixels;
-    final rect = window.intersect(paintBounds);
-    final cutoff = _cutoff;
-    if (rect.height <= cutoff) {
-      _edgeState = _EdgeState.hidden;
-      _clearLayers();
-      return;
-    }
-
-    final full = _edgeFadeEnd(kind, size.height);
-    final fullyInside = window.top <= 0 && window.bottom >= size.height;
-    if (kind == _EdgeKind.label) {
-      _clipLayer.layer = null;
-      if (fullyInside || rect.height >= full) {
-        _edgeState = _EdgeState.interior;
-        _opacityLayer.layer = null;
-        super.paint(context, offset);
-        return;
-      }
-      _edgeState = _EdgeState.tucking;
-      final span = math.max(1.0, full - cutoff);
-      final alpha = (((rect.height - cutoff) / span).clamp(0.0, 1.0) * 255).round();
-      _paintFaded(context, offset, alpha, super.paint);
-      return;
-    }
-
-    if (kind == _EdgeKind.card) {
-      if (fullyInside) {
-        _edgeState = _EdgeState.interior;
-        _clearLayers();
-        super.paint(context, offset);
-        return;
-      }
-      _edgeState = _EdgeState.tucking;
-      final shape = RSuperellipse.fromRectAndRadius(rect, Radius.circular(radius));
-      void drawClipped(PaintingContext ctx, Offset off) => _paintClipped(ctx, off, rect, shape);
-      if (rect.height >= full) {
-        _opacityLayer.layer = null;
-        drawClipped(context, offset);
-      } else {
-        final span = math.max(1.0, full - cutoff);
-        final alpha = (((rect.height - cutoff) / span).clamp(0.0, 1.0) * 255).round();
-        _paintFaded(context, offset, alpha, drawClipped);
-      }
-      return;
-    }
-
-    // _EdgeKind.row: fast-path when away from both edges; otherwise morph inner
-    // corners 9 -> 24 dp as neighbors fade out and clip/fade cleanly over the
-    // final tuck band.
-    final span = math.max(1.0, full - cutoff);
-    double corner(double gap, bool outer) {
-      if (outer) return 24.0;
-      final t = ((full + 2 - gap) / span).clamp(0.0, 1.0);
-      return 9.0 + 15.0 * t;
-    }
-
-    final topR = corner(-window.top, first);
-    final botR = corner(window.bottom - size.height, last);
-    if (fullyInside && topR <= (first ? 24.0 : 9.0) && botR <= (last ? 24.0 : 9.0)) {
-      _edgeState = _EdgeState.interior;
-      _clearLayers();
-      super.paint(context, offset);
-      return;
-    }
-
-    _edgeState = _EdgeState.tucking;
-    final shape = RSuperellipse.fromRectAndCorners(
-      rect,
-      topLeft: Radius.circular(window.top > 0 ? 24.0 : topR),
-      topRight: Radius.circular(window.top > 0 ? 24.0 : topR),
-      bottomLeft: Radius.circular(window.bottom < size.height ? 24.0 : botR),
-      bottomRight: Radius.circular(window.bottom < size.height ? 24.0 : botR),
-    );
-    void drawClipped(PaintingContext ctx, Offset off) => _paintClipped(ctx, off, rect, shape);
-    if (fullyInside || rect.height >= full) {
-      _opacityLayer.layer = null;
-      drawClipped(context, offset);
-    } else {
-      final alpha = (((rect.height - cutoff) / span).clamp(0.0, 1.0) * 255).round();
-      _paintFaded(context, offset, alpha, drawClipped);
-    }
-  }
-}
-
 Widget _photo(Track track, {bool banner = false}) => LayoutBuilder(
   builder: (context, size) => Stack(
     fit: StackFit.expand,
@@ -1163,8 +733,8 @@ class _EqualizerState extends State<_Equalizer> with SingleTickerProviderStateMi
     final inset = widget.card ? 0.0 : 9.0;
     final visibleTop = math.max(top - inset, widget.header);
     final visibleBottom = math.min(bottom + inset, viewport.paintBounds.height);
-    final kind = widget.card ? _EdgeKind.card : _EdgeKind.row;
-    final minVisible = _edgeCutoff(kind, bottom - top + 2 * inset);
+    final kind = widget.card ? EdgeKind.card : EdgeKind.row;
+    final minVisible = edgeCutoff(kind, bottom - top + 2 * inset);
     return visibleBottom - visibleTop > minVisible;
   }
 
