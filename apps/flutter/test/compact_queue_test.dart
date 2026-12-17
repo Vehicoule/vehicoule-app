@@ -343,4 +343,69 @@ void main() {
     expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 527, 149, 62));
     await t.pumpWidget(const SizedBox());
   });
+  for (final brightness in Brightness.values) {
+    for (final scale in [1.0, 2.0]) {
+      testWidgets('Compact player without details keeps metadata clear: $brightness x$scale', (
+        t,
+      ) async {
+        const size = Size(480, 320);
+        const padding = EdgeInsets.only(top: 44, bottom: 24);
+        await t.binding.setSurfaceSize(size);
+        addTearDown(() => t.binding.setSurfaceSize(null));
+        await loadPlayerFonts(t);
+        final track = Track(id: 'distinct', title: 'Rivage', artist: 'Orée', liked: false);
+        final progress = ValueNotifier<Position?>(
+          Position(positionMs: 2000, durationMs: 60000, advancing: false),
+        );
+        addTearDown(progress.dispose);
+        var favorites = 0;
+        await t.pumpWidget(
+          MaterialApp(
+            theme: playerTheme(brightness),
+            locale: const Locale('fr'),
+            supportedLocales: const [Locale('en'), Locale('fr')],
+            localizationsDelegates: GlobalMaterialLocalizations.delegates,
+            home: MediaQuery(
+              data: MediaQueryData(
+                size: size,
+                padding: padding,
+                textScaler: TextScaler.linear(scale),
+              ),
+              child: PlayerSheet(
+                showDetails: false,
+                tracks: sheetTracks(),
+                current: track,
+                playing: false,
+                play: (_) => () {},
+                favorite: (_) => () {},
+                progress: progress,
+                onToggle: () {},
+                onLike: () => favorites++,
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        await t.tap(find.bySemanticsLabel('Ouvrir le lecteur'));
+        await settleSheet(t);
+        final collapse = find.byTooltip('Réduire');
+        final like = find.byKey(const ValueKey('favorite-drag'));
+        for (final control in [find.text(track.title), find.text(track.artist), like]) {
+          final rect = t.getRect(control);
+          expect(rect.top, greaterThanOrEqualTo(padding.top));
+          expect(rect.overlaps(t.getRect(collapse)), isFalse);
+          expect(rect.overlaps(t.getRect(find.byType(TransportGroup))), isFalse);
+          expect(rect.overlaps(t.getRect(find.byType(PlayButton))), isFalse);
+        }
+        expect(find.byIcon(Icons.lyrics_outlined), findsNothing);
+        expect(find.text('À suivre'), findsNothing);
+        await t.tap(like);
+        await t.pumpAndSettle();
+        expect(favorites, 1);
+        await t.tap(collapse);
+        await settleSheet(t);
+        expect(find.bySemanticsLabel('Ouvrir le lecteur').hitTestable(), findsOneWidget);
+      });
+    }
+  }
 }
