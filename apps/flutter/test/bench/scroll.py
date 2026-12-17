@@ -6,6 +6,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +14,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 APP = HERE.parent.parent
 REPO = APP.parent.parent
+sys.path.insert(0, str(REPO / "apps/android"))
+import apk_evidence as evidence
+
 DEFAULT_MODE = "profile"
+PHASES = {"first", "warm1", "warm2", "fling", "selector", "open_close", "timeline", "paused"}
 DEVICE_PROPS = (
     "ro.product.manufacturer",
     "ro.product.model",
@@ -36,32 +41,6 @@ def replace(path, old, new):
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
-def git_metadata(repo=REPO, run=subprocess.run):
-    def read(*args):
-        try:
-            proc = run(
-                ["git", "-C", str(repo), *args],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if proc.returncode != 0:
-            return None
-        return proc.stdout.strip()
-
-    sha = read("rev-parse", "HEAD")
-    short_sha = read("rev-parse", "--short", "HEAD")
-    status = read("status", "--porcelain")
-    return {
-        "sha": sha or None,
-        "short_sha": short_sha or (sha[:7] if sha else None),
-        "dirty": None if status is None else bool(status),
-    }
 
 
 def device_metadata(device_id, run=subprocess.run):
@@ -117,7 +96,9 @@ def enrich_report(data, *, device=None, mode=DEFAULT_MODE, git_info=None, record
     return enriched
 
 
-def stage(root, *, run=subprocess.run, offline=False):
+def stage(root, *, source, run=subprocess.run, offline=False):
+    jni = APP / "build/app/rust/jniLibs"
+    native = evidence.check_prebuilt(jni, source)
     app = root / "flutter"
     skip = shutil.ignore_patterns("build", ".gradle", ".dart_tool", ".kotlin")
     for folder in ("lib", "fonts", "android", "../android/playback", "../android/gradle"):
@@ -162,7 +143,11 @@ def stage(root, *, run=subprocess.run, offline=False):
 """
         + text[text.index("    compileOptions") :]
     )
-    shutil.copytree(APP / "build/app/rust/jniLibs", android / "app/src/main/jniLibs")
+    library = android / "app/src/main/jniLibs" / evidence.LIBRARY
+    library.parent.mkdir(parents=True)
+    shutil.copyfile(jni / evidence.LIBRARY, library)
+    if evidence.file_sha256(library) != native["library_sha256"]:
+        raise ValueError("JNI changed while staging")
     pub_cmd = ["flutter", "pub", "get"]
     if offline:
         pub_cmd.append("--offline")
@@ -179,7 +164,7 @@ def stage(root, *, run=subprocess.run, offline=False):
         (app / folder).mkdir()
         shutil.copyfile(HERE / f"{name}.dart.tmpl", app / folder / f"{name}.dart")
     shutil.copyfile(HERE / "scroll_window.dart", app / "integration_test/scroll_window.dart")
-    return app
+    return app, native
 
 
 def _percentile_ms(sorted_us, quantile):
@@ -295,62 +280,103 @@ def summarize(data):
     print(format_summary(data))
 
 
+def validate_run(data):
+    # The offline summarizer deliberately still accepts historical partial files.
+    if data.get("mode") != DEFAULT_MODE:
+        raise ValueError("The live benchmark did not report profile mode")
+    hz = data.get("refresh_rate_hz", 0)
+    if not math.isfinite(hz) or hz <= 1 or not math.isclose(
+            data.get("budget_us", 0), 1_000_000 / hz, abs_tol=.01):
+        raise ValueError("Missing or inconsistent refresh rate")
+    phases = data.get("phases", {})
+    if set(phases) != PHASES or any(not p.get("frames") for p in phases.values()):
+        raise ValueError("Incomplete benchmark phases")
+
+
+def run_profile(device_id, root, run_dir, attempt, *, offline):
+    source = evidence.source_info()
+    attempt["git"] = source
+    app, native = stage(root, source=source, offline=offline)
+    attempt["staged_lock_sha256"] = evidence.file_sha256(app / "pubspec.lock")
+    attempt["status"] = "building"
+    evidence.save_record(run_dir / "attempt.json", attempt)
+    subprocess.run(
+        ["flutter", "build", "apk", "--profile", "--no-pub", "--target-platform=android-arm64",
+         "--target=integration_test/scroll_test.dart"],
+        cwd=app, check=True,
+    )
+    apk = Path("build/app/outputs/flutter-apk/app-profile.apk")
+    library = app / "android/app/src/main/jniLibs" / evidence.LIBRARY
+    attempt["apk"] = evidence.inspect_apk(app / apk, "benchmark-profile", library, native)
+    if evidence.source_info() != source:
+        raise ValueError("Sources changed during staging; rebuild before testing")
+    device = device_metadata(device_id)
+    if device.get("abi") != evidence.ABI or not device.get("model") or not device.get("sdk_int"):
+        raise ValueError("Expected an identified arm64-v8a Android device")
+    attempt.update(device=device, status="running")
+    evidence.save_record(run_dir / "attempt.json", attempt)
+    # The staging package differs from the Kotlin namespace. Launch only the
+    # already inspected profile APK; don't ask drive to rebuild the application.
+    subprocess.run(
+        [
+            "flutter", "drive", "--no-keep-app-running",
+            f"--use-application-binary={apk}", "--profile", "-d", device_id,
+            "--driver=test_driver/scroll_driver.dart", "--target=integration_test/scroll_test.dart",
+        ],
+        cwd=app, check=True, env={**os.environ, "BENCH_OUTPUT_DIR": str(run_dir)},
+    )
+    raw = json.loads((run_dir / "scroll_raw.json").read_text())
+    validate_run(raw)
+    result = enrich_report(raw, device=device, git_info=source, recorded_at=utc_now())
+    result["apk"] = attempt["apk"]
+    result["staged_lock_sha256"] = attempt["staged_lock_sha256"]
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("-d", "--device", help="Android device serial to run the profile benchmark on")
-    target.add_argument(
-        "--summarize",
-        type=Path,
-        metavar="JSON",
-        help="Summarize an existing scroll_frames.json file offline",
-    )
+    target.add_argument("--summarize", type=Path, metavar="JSON",
+                        help="Summarize an existing scroll_frames.json file offline")
+    target.add_argument("--stage-check", action="store_true",
+                        help="Assemble and analyze the integration sources without a device")
+    parser.add_argument("--offline", action="store_true", help="Resolve staged pub dependencies offline")
     args = parser.parse_args(argv)
-
     if args.summarize is not None:
         summarize(json.loads(args.summarize.read_text()))
         return 0
 
-    output = APP / "build/bench/scroll_frames.json"
     with tempfile.TemporaryDirectory(prefix="vehicoule-scroll-") as tmp:
-        source = git_metadata()
-        app = stage(Path(tmp))
-        # The staging package differs from the Kotlin namespace. Let drive read
-        # the actual application ID and launch activity from the built APK.
-        subprocess.run(
-            ["flutter", "build", "apk", "--profile", "--no-pub", "--target-platform=android-arm64",
-             "--target=integration_test/scroll_test.dart"],
-            cwd=app,
-            check=True,
-        )
-        subprocess.run(
-            [
-                "flutter",
-                "drive",
-                "--no-keep-app-running",
-                "--use-application-binary=build/app/outputs/flutter-apk/app-profile.apk",
-                "--profile",
-                "-d",
-                args.device,
-                "--driver=test_driver/scroll_driver.dart",
-                "--target=integration_test/scroll_test.dart",
-            ],
-            cwd=app,
-            check=True,
-            env={**os.environ, "BENCH_OUTPUT_DIR": tmp},
-        )
-        raw = json.loads((Path(tmp) / output.name).read_text())
-        enriched = enrich_report(
-            raw,
-            device=device_metadata(args.device),
-            mode=DEFAULT_MODE,
-            git_info=source,
-            recorded_at=utc_now(),
-        )
-        output.parent.mkdir(exist_ok=True, parents=True)
-        output.write_text(json.dumps(enriched, indent=2) + "\n")
-    summarize(enriched)
-    print(output)
+        if args.stage_check:
+            app, _ = stage(Path(tmp), source=evidence.source_info(), offline=args.offline)
+            subprocess.run(["flutter", "analyze", "--no-pub", "integration_test", "test_driver"],
+                           cwd=app, check=True)
+            return 0
+
+        history = APP / "build/bench/runs"
+        history.mkdir(parents=True, exist_ok=True)
+        started = utc_now()
+        run_dir = Path(tempfile.mkdtemp(prefix=started.replace(":", "") + "-", dir=history))
+        print(f"Benchmark attempt: {run_dir}", flush=True)
+        attempt = {"started_at": started, "device": {"id": args.device},
+                   "requested_mode": DEFAULT_MODE, "status": "preflight"}
+        record = run_dir / "attempt.json"
+        evidence.save_record(record, attempt)
+        try:
+            result = run_profile(args.device, Path(tmp), run_dir, attempt, offline=args.offline)
+            summary = format_summary(result)
+            evidence.save_record(run_dir / "scroll_frames.json", result)
+            attempt["status"] = "complete"
+        except BaseException as error:
+            attempt["status"] = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
+            attempt["error"] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            attempt["finished_at"] = utc_now()
+            evidence.save_record(record, attempt)
+    print(summary)
+    print(run_dir / "scroll_frames.json")
     return 0
 
 

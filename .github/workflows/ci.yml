@@ -409,6 +409,10 @@ jobs:
             python3 ../android/apk_evidence.py verify "flutter-$variant"
           done
 
+      - name: Analyze the assembled profile benchmark and driver
+        working-directory: vehicoule-app/apps/flutter
+        run: python3 test/bench/scroll.py --stage-check
+
       - name: Test Flutter Android playback adapter
         working-directory: vehicoule-app/apps/flutter/android
         run: ./gradlew -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon

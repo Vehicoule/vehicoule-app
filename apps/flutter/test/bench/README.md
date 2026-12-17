@@ -3,14 +3,16 @@
 In `nix develop .#flutter`, from `apps/flutter` with an unlocked arm64 Android device:
 
 ```sh
-flutter build apk --debug --target-platform android-arm64
+flutter pub get --enforce-lockfile
+flutter build apk --debug --target-platform android-arm64 --no-pub
+python3 test/bench/scroll.py --stage-check
 python3 test/bench/scroll.py -d <device-id>
 ```
 
 To re-print the summary of an existing recording offline:
 
 ```sh
-python3 test/bench/scroll.py --summarize build/bench/scroll_frames.json
+python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frames.json
 ```
 
 Offline unit checks:
@@ -20,8 +22,16 @@ flutter test test/bench/scroll_window_test.dart
 python3 -m unittest discover -s test/bench -p '*_test.py'
 ```
 
-The runner stages the SDK integration test and prebuilt Rust library in a temporary
-profile build. It installs or updates only `org.vehicoule.flutter.scrolltest`.
+The runner rejects a missing, replaced or stale JNI build receipt **before**
+staging, including changes to tracked or new source files. Rebuild the debug
+APK after editing. Only the recorded ARM64 library is copied into the temporary
+profile app. The SDK integration test adds dependencies only to that copy;
+the result records the checked-in and effective stage lock digests. The
+`--stage-check` gate analyzes the assembled test and driver without a device;
+`--offline` uses cached packages for staged pub resolution.
+
+A live run verifies the profile manifest, AOT payload, fixture bytes and JNI
+provenance before drive. It installs or updates only `org.vehicoule.flutter.scrolltest`.
 The test plays fixture audio, checks progress and pauses on exit.
 
 Compare the first round trip separately from the six warm ones. The test then
@@ -37,8 +47,12 @@ final motion frame, without 16 ms edge trimming and without post-motion settle
 or seek-confirmation idle tails. The summary reports `UI`, `raster`, and
 combined `frame` (`max(UI, raster)`) stage budget misses separately from `span`
 (`vsyncStart` through `rasterFinish`) counts over one refresh period, because
-pipelined frames can overlap without missing a frame. Raw timings and
-reproducibility metadata (git SHA/dirty state, device model/API/emulator label,
-build mode, UTC timestamp, and per-phase track) are saved in
-`build/bench/scroll_frames.json`. These measure pipeline work, not display
-presentation, cold launch or physical touch latency.
+pipelined frames can overlap without missing a frame. These timings describe pipeline work, not CPU, display presentation, cold
+launch or physical touch latency.
+
+Each attempt creates a unique `build/bench/runs/<UTC>-<suffix>/` directory.
+`attempt.json` records state, device, Git SHA and diff digest, APK and native
+hashes as available. Only `complete` plus `scroll_frames.json` is a success.
+Failures and interruptions retain their own attempt and any driver output
+(`scroll_raw.json`); a hard-killed process can leave a non-final status.
+The local records include the device serial; redact it before sharing.

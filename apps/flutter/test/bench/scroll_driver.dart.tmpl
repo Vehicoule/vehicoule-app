@@ -3,9 +3,10 @@ import 'dart:io';
 import 'package:integration_test/integration_test_driver.dart';
 
 Future<void> main() => integrationDriver(
+  writeResponseOnFailure: true,
   responseDataCallback: (data) => writeResponseData(
     data,
-    testOutputFilename: 'scroll_frames',
+    testOutputFilename: 'scroll_raw',
     destinationDirectory: Platform.environment['BENCH_OUTPUT_DIR'],
   ),
 );

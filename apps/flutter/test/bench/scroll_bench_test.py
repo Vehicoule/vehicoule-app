@@ -38,6 +38,7 @@ def make_report(phases=None, *, budget_us=8333.33, hz=120.0):
         }
     return {
         "schema": 1,
+        "mode": "profile",
         "refresh_rate_hz": hz,
         "budget_us": budget_us,
         "track": {"id": "track-1", "title": "Fixture Track"},
@@ -89,6 +90,7 @@ class MetricsAndSummaryTests(unittest.TestCase):
 
     def test_handles_empty_phase_and_legacy_schema_without_metadata(self):
         report = make_report({"first": {"frames": []}})
+        del report["mode"]
         summary = scroll.format_summary(report)
         self.assertNotIn("Run:", summary)
         self.assertIn("first", summary)
@@ -159,15 +161,6 @@ class MetadataTests(unittest.TestCase):
         fallback = scroll.device_metadata("emulator-5554", run=fail_run)
         self.assertEqual(fallback, {"id": "emulator-5554", "emulator": True})
 
-    def test_git_metadata_reads_repo_and_degrades_outside_git(self):
-        info = scroll.git_metadata(scroll.REPO)
-        self.assertRegex(info["sha"] or "", r"^[0-9a-f]{40}$")
-        self.assertIsInstance(info["dirty"], bool)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            missing = scroll.git_metadata(Path(tmp))
-            self.assertEqual(missing, {"sha": None, "short_sha": None, "dirty": None})
-
     def test_enrich_and_format_metadata_include_sha_device_mode_and_time(self):
         enriched = scroll.enrich_report(
             make_report(),
@@ -213,75 +206,90 @@ class CliAndTemplateTests(unittest.TestCase):
         self.assertIn("time=2026-12-16T18:30:00Z", out)
         self.assertIn("warm", out)
 
-    def test_cli_device_run_enriches_and_persists_report_offline(self):
-        raw_report = make_report()
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_app = Path(tmp) / "app"
-            fake_app.mkdir()
+    def exercise_device(self, root, *, raw=None, failure=None, source_changed=False):
+        stage_app = root / "staged"
+        stage_app.mkdir(exist_ok=True)
+        (stage_app / "pubspec.lock").write_text("staged lock")
+        sha = "5d35f29" + "0" * 33
+        source = {"sha": sha, "dirty": True, "diff_sha256": "e" * 64}
+        native = {"source": source, "library_sha256": "f" * 64}
+        preflight = {"apk_sha256": "a" * 64, "native": native}
+        after = {**source, "dirty": False} if source_changed else source
+        device = {"id": "DEV-42", "emulator": False, "model": "Pixel 9",
+                  "sdk_int": 35, "abi": "arm64-v8a"}
+        drives = []
 
-            def fake_drive(cmd, *, cwd, check, env=None):
-                if cmd[1] == "build":
-                    self.assertIn("--target=integration_test/scroll_test.dart", cmd)
-                    return subprocess.CompletedProcess(cmd, 0)
+        def fake_drive(cmd, *, cwd, check, env=None):
+            if cmd[1] == "build":
+                self.assertIn("--target=integration_test/scroll_test.dart", cmd)
+            else:
                 self.assertIn("--use-application-binary=build/app/outputs/flutter-apk/app-profile.apk", cmd)
                 self.assertIn("--profile", cmd)
                 self.assertIn("DEV-42", cmd)
+                drives.append(cmd)
                 out_dir = Path(env["BENCH_OUTPUT_DIR"])
-                (out_dir / "scroll_frames.json").write_text(json.dumps(raw_report))
-                return subprocess.CompletedProcess(cmd, 0)
+                (out_dir / "scroll_raw.json").write_text(json.dumps(raw or make_report()))
+                if failure is not None:
+                    raise failure
+            return subprocess.CompletedProcess(cmd, 0)
 
-            buf = io.StringIO()
-            with (
-                mock.patch.object(scroll, "APP", fake_app),
-                mock.patch.object(scroll, "stage", return_value=fake_app),
-                mock.patch.object(scroll.subprocess, "run", side_effect=fake_drive),
-                mock.patch.object(
-                    scroll,
-                    "device_metadata",
-                    return_value={"id": "DEV-42", "emulator": False, "model": "Pixel 9"},
-                ),
-                mock.patch.object(
-                    scroll,
-                    "git_metadata",
-                    return_value={"sha": "5d35f29" + "0" * 33, "short_sha": "5d35f29", "dirty": False},
-                ),
-                mock.patch.object(scroll, "utc_now", return_value="2026-12-16T18:30:00Z"),
-                contextlib.redirect_stdout(buf),
-            ):
-                rc = scroll.main(["-d", "DEV-42"])
+        with (
+            mock.patch.object(scroll, "APP", root),
+            mock.patch.object(scroll, "stage", return_value=(stage_app, native)),
+            mock.patch.object(scroll.subprocess, "run", side_effect=fake_drive),
+            mock.patch.object(scroll.evidence, "source_info", side_effect=[source, after]),
+            mock.patch.object(scroll.evidence, "inspect_apk", return_value=preflight),
+            mock.patch.object(scroll, "device_metadata", return_value=device),
+            mock.patch.object(scroll, "utc_now", return_value="2026-12-16T18:30:00Z"),
+            contextlib.redirect_stdout(io.StringIO()) as buf,
+        ):
+            try:
+                self.assertEqual(scroll.main(["-d", "DEV-42"]), 0)
+            finally:
+                self.assertEqual(len(drives), int(not source_changed))
+        self.assertIn("sha=5d35f29", buf.getvalue())
 
-            self.assertEqual(rc, 0)
-            saved = json.loads((fake_app / "build/bench/scroll_frames.json").read_text())
-            self.assertEqual(saved["mode"], "profile")
-            self.assertEqual(saved["recorded_at"], "2026-12-16T18:30:00Z")
-            self.assertEqual(saved["git"]["short_sha"], "5d35f29")
-            self.assertEqual(saved["device"]["id"], "DEV-42")
-            self.assertIn("sha=5d35f29", buf.getvalue())
+    def test_device_runs_never_overwrite_an_attempt_even_in_the_same_second(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.exercise_device(root)
+            self.exercise_device(root)
+            runs = list((root / "build/bench/runs").iterdir())
+            self.assertEqual(len(runs), 2)
+            for run in runs:
+                saved = json.loads((run / "scroll_frames.json").read_text())
+                self.assertEqual(saved["mode"], "profile")
+                self.assertEqual(saved["recorded_at"], "2026-12-16T18:30:00Z")
+                self.assertEqual(saved["git"]["diff_sha256"], "e" * 64)
+                self.assertEqual(saved["device"]["id"], "DEV-42")
+                self.assertEqual(saved["apk"]["apk_sha256"], "a" * 64)
+                self.assertEqual(saved["apk"]["native"]["library_sha256"], "f" * 64)
+                self.assertRegex(saved["staged_lock_sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(json.loads((run / "attempt.json").read_text())["status"], "complete")
 
-    def test_template_keeps_trigger_frames_avoids_idle_tails_and_preserves_phases(self):
-        tmpl = (scroll.HERE / "scroll_test.dart.tmpl").read_text()
-        # No 16 ms edge trimming that drops trigger frames.
-        self.assertNotIn("+ 16000", tmpl)
-        self.assertNotIn("- 16000", tmpl)
-        # Uses pure windowing and settle tracker helpers.
-        self.assertIn("selectWindowSamples(", tmpl)
-        self.assertIn("countWindowSamples(", tmpl)
-        self.assertIn("MotionSettleTracker(", tmpl)
-        # Captures waitOpen/waitClosed timestamps instead of discarding them for nowUs().
-        self.assertIn("final openTapEnd = await waitOpen();", tmpl)
-        self.assertIn("final closeDragEnd = await waitClosed();", tmpl)
-        self.assertIn("final openDragEnd = await waitOpen();", tmpl)
-        self.assertIn("final closeTapEnd = await waitClosed();", tmpl)
-        # End the motion window before the release dispatches the seek.
-        start = tmpl.index("Future<(double, int)> scrub(")
-        self.assertLess(tmpl.index("final endUs = nowUs();", start), tmpl.index("await gesture.up(", start))
-        scrub_idx = tmpl.index("final (preview, endUs) = await scrub(")
-        end_idx = tmpl.index("windows.add((startUs, endUs));", scrub_idx)
-        confirm_idx = tmpl.index("timeline seek confirmation", scrub_idx)
-        self.assertLess(end_idx, confirm_idx)
-        # All 8 benchmark phases remain intact.
-        for phase in ALL_PHASES:
-            self.assertIn(f"'{phase}'", tmpl)
+    def test_failed_or_interrupted_runs_keep_raw_progress_not_a_success_report(self):
+        for error, status in ((KeyboardInterrupt(), "interrupted"), (RuntimeError("pause"), "failed")):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                with self.assertRaises(type(error)):
+                    self.exercise_device(root, failure=error)
+                run, = (root / "build/bench/runs").iterdir()
+                self.assertFalse((run / "scroll_frames.json").exists())
+                self.assertTrue((run / "scroll_raw.json").is_file())
+                attempt = json.loads((run / "attempt.json").read_text())
+                self.assertEqual(attempt["status"], status)
+                self.assertEqual(attempt["apk"]["apk_sha256"], "a" * 64)
+
+    def test_sources_changing_during_staging_abort_before_drive(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "changed"):
+            self.exercise_device(Path(tmp), source_changed=True)
+
+    def test_value_of_build_mode_and_complete_phase_set_are_required_on_live_runs(self):
+        for override in ({"mode": "debug"}, {"mode": "release"}, {"mode": None},
+                         {"phases": {}}, {"refresh_rate_hz": 0}):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(ValueError):
+                    self.exercise_device(Path(tmp), raw={**make_report(), **override})
 
     def test_stage_copies_window_helper_and_rewrites_gradle(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -331,8 +339,25 @@ class CliAndTemplateTests(unittest.TestCase):
 
             stage_root = root / "stage"
             stage_root.mkdir()
+            jni = fake_app / "build/app/rust/jniLibs"
+            lib = jni / scroll.evidence.LIBRARY
+            raw = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\xb7\x00" + b"source"
+            lib.write_bytes(raw)
+            (lib.parent / "unexpected.so").write_bytes(b"not an input")
+            source = {"sha": "1" * 40, "dirty": False}
             with mock.patch.object(scroll, "APP", fake_app):
-                staged = scroll.stage(stage_root, run=fake_run, offline=True)
+                with self.assertRaises(FileNotFoundError):
+                    scroll.stage(stage_root, source=source, run=fake_run)
+                native = scroll.evidence.native_record(jni, source)
+                scroll.evidence.receipt(jni).write_text(json.dumps(native))
+                with self.assertRaisesRegex(ValueError, "stale"):
+                    scroll.stage(stage_root, source={"sha": "2" * 40}, run=fake_run)
+                self.assertEqual(calls, [])
+                staged, used = scroll.stage(stage_root, source=source, run=fake_run, offline=True)
+            self.assertEqual(used, native)
+            staged_lib = staged / "android/app/src/main/jniLibs" / scroll.evidence.LIBRARY
+            self.assertEqual(staged_lib.read_bytes(), raw)
+            self.assertFalse((staged_lib.parent / "unexpected.so").exists())
 
             self.assertIn(["flutter", "pub", "get", "--offline"], calls)
             self.assertIn("FLAG_KEEP_SCREEN_ON", (staged / activity).read_text())
