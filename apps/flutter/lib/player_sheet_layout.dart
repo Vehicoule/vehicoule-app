@@ -88,7 +88,8 @@ class SheetMetrics {
     final splitRest = !showDetails
         ? (safe + end - actionOffset) / 2
         : math.max(safe + 40, (safe + end - actionOffset - headingOffset - 10) / 2);
-    final compactMax = end - actionOffset - 50.0;
+    // Only the detail layout needs an extra row below the timeline.
+    final compactMax = end - actionOffset - (showDetails ? 50 : 0);
     rest = split
         ? splitRest
         : compactStack
