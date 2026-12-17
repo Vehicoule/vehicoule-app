@@ -86,6 +86,7 @@ class _CompactShellState extends State<CompactShell> {
     final home = _world == 0 && _tab == 0;
     final dark = theme.brightness == Brightness.dark;
     final motion = media.disableAnimations ? Duration.zero : Durations.medium2;
+    final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     var labelWidth = 0.0;
     var labelHeight = 0.0;
     for (final name in s.universes) {
@@ -188,12 +189,15 @@ class _CompactShellState extends State<CompactShell> {
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),
                 ),
-              AnimatedSize(
-                duration: motion,
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.topCenter,
-                child: widget.miniPlayer ?? const SizedBox(width: double.infinity),
-              ),
+              if (media.disableAnimations)
+                miniPlayer
+              else
+                AnimatedSize(
+                  duration: motion,
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: miniPlayer,
+                ),
               FractionallySizedBox(
                 widthFactor: .80,
                 child: NavigationBar(
