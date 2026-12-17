@@ -311,7 +311,18 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     );
     final nextPreview = m.peek
         ? ExcludeSemantics(
-            child: ExcludeFocus(child: IgnorePointer(child: queueRow(1, 3))),
+            child: ExcludeFocus(
+              child: IgnorePointer(
+                child: buildQueueRowContent(
+                  track: rel(2),
+                  index: 1,
+                  count: remaining,
+                  theme: theme,
+                  strings: s,
+                  onFavorite: widget.favorite(rel(2)) != null ? () {} : null,
+                ),
+              ),
+            ),
           )
         : null;
     final repeatTooltip = switch (_repeat) {

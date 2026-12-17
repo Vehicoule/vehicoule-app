@@ -80,7 +80,7 @@ void main() {
     expect(find.byTooltip('Collapse'), findsOneWidget);
     expect(find.byTooltip('Previous'), findsOneWidget);
     expect(find.byTooltip('Next'), findsOneWidget);
-    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 527, 149, 62));
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 519, 149, 62));
   }
 
   testWidgets('expanded player exposes one visible live status', (t) async {

@@ -135,9 +135,8 @@ class SheetMetrics {
 
     // Keep the accessible 48 dp "Up next" opener visible when exactly one track remains.
     final canHideQueueHeading = showDetails && !split && !short && remaining != 1;
-    // The preview uses the first row's 8 dp resting gap to reach 48 dp
-    // without moving the controls. Reserve more only when text grows.
-    final previewHeight = peek ? firstRowHeight.ceilToDouble() + 48 : 72.0;
+    // Reserve the first row, its real 8 dp resting gap, and 48 dp for the peeking opener.
+    final previewHeight = peek ? firstRowHeight.ceilToDouble() + 56 : 72.0;
     final stackedRest = !showDetails
         ? end - baseAction - 10
         : previewBottom -

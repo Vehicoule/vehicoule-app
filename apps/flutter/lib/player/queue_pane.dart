@@ -31,6 +31,52 @@ Widget sheetGate({
   ),
 );
 
+Widget buildQueueRowContent({
+  required Track track,
+  required int index,
+  required int count,
+  required ThemeData theme,
+  required Strings strings,
+  VoidCallback? onFavorite,
+}) {
+  final first = index == 0;
+  final text = theme.textTheme;
+  final colors = theme.colorScheme;
+  return Padding(
+    padding: const EdgeInsets.all(8),
+    child: Row(
+      spacing: 12,
+      children: [
+        ClipRSuperellipse(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(first ? 20 : (index == 1 ? 16 : 10)),
+            bottom: Radius.circular(first ? 20 : (index == count - 1 ? 16 : 10)),
+          ),
+          child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
+        ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              singleLineText(track.title, first ? text.titleLarge : text.titleMedium),
+              singleLineText(track.artist, text.bodyMedium),
+            ],
+          ),
+        ),
+        ExpressiveIconButton(
+          tooltip: track.liked ? strings.removeFavorite : strings.addFavorite,
+          selected: track.liked,
+          onPressed: onFavorite,
+          background: Colors.transparent,
+          foreground: track.liked ? colors.primary : colors.onSurfaceVariant,
+          icon: const Icon(Icons.favorite_border_rounded),
+          selectedIcon: const Icon(Icons.favorite_rounded),
+        ),
+      ],
+    ),
+  );
+}
+
 Widget buildQueueRow({
   required Track track,
   required int index,
@@ -52,7 +98,6 @@ Widget buildQueueRow({
         };
 
   final first = index == 0;
-  final text = theme.textTheme;
   final colors = theme.colorScheme;
   return Padding(
     padding: EdgeInsets.only(bottom: bottomGap),
@@ -69,38 +114,13 @@ Widget buildQueueRow({
         identity: (selection, track.id, track.liked, detent),
         child: InkWell(
           onTap: whenSettled(play(track)),
-          child: Padding(
-            padding: const EdgeInsets.all(8),
-            child: Row(
-              spacing: 12,
-              children: [
-                ClipRSuperellipse(
-                  borderRadius: BorderRadius.vertical(
-                    top: Radius.circular(first ? 20 : (index == 1 ? 16 : 10)),
-                    bottom: Radius.circular(first ? 20 : (index == count - 1 ? 16 : 10)),
-                  ),
-                  child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
-                ),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      singleLineText(track.title, first ? text.titleLarge : text.titleMedium),
-                      singleLineText(track.artist, text.bodyMedium),
-                    ],
-                  ),
-                ),
-                ExpressiveIconButton(
-                  tooltip: track.liked ? strings.removeFavorite : strings.addFavorite,
-                  selected: track.liked,
-                  onPressed: whenSettled(favorite(track)),
-                  background: Colors.transparent,
-                  foreground: track.liked ? colors.primary : colors.onSurfaceVariant,
-                  icon: const Icon(Icons.favorite_border_rounded),
-                  selectedIcon: const Icon(Icons.favorite_rounded),
-                ),
-              ],
-            ),
+          child: buildQueueRowContent(
+            track: track,
+            index: index,
+            count: count,
+            theme: theme,
+            strings: strings,
+            onFavorite: whenSettled(favorite(track)),
           ),
         ),
       ),
@@ -138,6 +158,7 @@ class QueuePane extends StatelessWidget {
     final showQueueHeading = remaining > 0 && !m.hideQueueHeading;
     final queueHeadingInteractive =
         showQueueHeading && f.enabled && f.words <= 0 && f.headingVisibility > 0;
+    final surface = Theme.of(context).colorScheme.surface;
 
     return sheetGate(
       opacity: f.headingVisibility * (1 - f.words / .35),
@@ -197,28 +218,41 @@ class QueuePane extends StatelessWidget {
                   itemBuilder: (_, i) {
                     if (i == 1 && f.q < 1 && nextPreview != null) {
                       void openQueue() => controller.openDetail(false);
-                      if (rowsReady && m.hideQueueHeading) {
-                        return Semantics(
-                          container: true,
-                          button: true,
-                          label: strings.coming,
-                          child: Material(
-                            type: MaterialType.transparency,
-                            child: InkWell(onTap: openQueue, child: nextPreview),
+                      final exposeOpener = rowsReady && m.hideQueueHeading;
+                      final openerShape = g2Border(
+                        BorderRadius.vertical(
+                          top: const Radius.circular(24),
+                          bottom: Radius.circular(remaining == 2 ? 24 : 7),
+                        ),
+                      );
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 3),
+                        child: ExcludeSemantics(
+                          excluding: !exposeOpener,
+                          child: ExcludeFocus(
+                            excluding: !exposeOpener,
+                            child: Semantics(
+                              container: exposeOpener,
+                              button: exposeOpener,
+                              label: exposeOpener ? strings.coming : null,
+                              child: Material(
+                                color: surface,
+                                shape: openerShape,
+                                clipBehavior: Clip.antiAlias,
+                                child: InkWell(
+                                  canRequestFocus: exposeOpener,
+                                  customBorder: openerShape,
+                                  onTap: openQueue,
+                                  child: nextPreview,
+                                ),
+                              ),
+                            ),
                           ),
-                        );
-                      }
-                      // The visual peek can still reopen during a reversal without
-                      // offering transient keyboard or screen-reader actions.
-                      return GestureDetector(
-                        excludeFromSemantics: true,
-                        behavior: HitTestBehavior.opaque,
-                        onTap: openQueue,
-                        child: nextPreview,
+                        ),
                       );
                     }
                     // Bind the current detent here, not in the static animation child.
-                    final gap = i == 0 ? (m.peek && m.hideQueueHeading ? 8 * f.q : 8.0) : 3.0;
+                    final gap = i == 0 ? 8.0 : 3.0;
                     return sheetGate(opacity: 1, interactive: rowsReady, child: queueRow(i, gap));
                   },
                 ),

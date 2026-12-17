@@ -232,50 +232,48 @@ void main() {
     );
   });
 
-  testWidgets(
-    'Resting portrait queue preserves 8 dp card gap and stable G2 opener wrapper',
-    tags: const ['pending-step6b'],
-    (t) async {
-      final catalog = sheetTracks();
-      await _mountSheet(t, tracks: catalog);
-      await t.tapAt(_closedPoint);
-      await settleSheet(t);
+  testWidgets('Resting portrait queue preserves 8 dp card gap and stable G2 opener wrapper', (
+    t,
+  ) async {
+    final catalog = sheetTracks();
+    await _mountSheet(t, tracks: catalog);
+    await t.tapAt(_closedPoint);
+    await settleSheet(t);
 
-      final list = find.byType(ListView).last;
-      final firstTitle = find.descendant(of: list, matching: find.text(catalog[1].title));
-      final secondTitle = find.descendant(of: list, matching: find.text(catalog[2].title));
-      final firstCard = find.ancestor(of: firstTitle, matching: find.byType(Material)).first;
-      final secondCard = find.ancestor(of: secondTitle, matching: find.byType(Material)).first;
-      final gap = t.getRect(secondCard).top - t.getRect(firstCard).bottom;
-      expect(
-        gap,
-        closeTo(8.0, 0.5),
-        reason: 'Resting portrait queue preview must keep the real 8 dp gap between cards',
-      );
+    final list = find.byType(ListView).last;
+    final firstTitle = find.descendant(of: list, matching: find.text(catalog[1].title));
+    final secondTitle = find.descendant(of: list, matching: find.text(catalog[2].title));
+    final firstCard = find.ancestor(of: firstTitle, matching: find.byType(Material)).first;
+    final secondCard = find.ancestor(of: secondTitle, matching: find.byType(Material)).first;
+    final gap = t.getRect(secondCard).top - t.getRect(firstCard).bottom;
+    expect(
+      gap,
+      closeTo(8.0, 0.5),
+      reason: 'Resting portrait queue preview must keep the real 8 dp gap between cards',
+    );
 
-      // The peeking opener must use a G2 RoundedSuperellipseBorder, not a sharp rectangle.
-      final openerInkWell = find.ancestor(of: secondTitle, matching: find.byType(InkWell)).first;
-      expect(
-        t.widget<InkWell>(openerInkWell).customBorder,
-        isA<RoundedSuperellipseBorder>(),
-        reason: 'Peeking queue opener InkWell must clip ripples to a G2 superellipse',
-      );
+    // The peeking opener must use a G2 RoundedSuperellipseBorder, not a sharp rectangle.
+    final openerInkWell = find.ancestor(of: secondTitle, matching: find.byType(InkWell)).first;
+    expect(
+      t.widget<InkWell>(openerInkWell).customBorder,
+      isA<RoundedSuperellipseBorder>(),
+      reason: 'Peeking queue opener InkWell must clip ripples to a G2 superellipse',
+    );
 
-      // Starting a small upward drag (leaving rowsSettled) must NOT unmount the InkWell
-      // by swapping it out for a raw GestureDetector mid-interaction.
-      final openerElement = t.element(openerInkWell);
-      final drag = await t.startGesture(t.getCenter(find.byKey(const ValueKey('sheet-surface'))));
-      await drag.moveBy(const Offset(0, -16));
-      await t.pump();
-      expect(
-        openerElement.mounted,
-        isTrue,
-        reason: 'Peeking queue opener InkWell must stay mounted when rowsSettled toggles',
-      );
-      await drag.cancel();
-      await settleSheet(t);
-    },
-  );
+    // Starting a small upward drag (leaving rowsSettled) must NOT unmount the InkWell
+    // by swapping it out for a raw GestureDetector mid-interaction.
+    final openerElement = t.element(openerInkWell);
+    final drag = await t.startGesture(t.getCenter(find.byKey(const ValueKey('sheet-artwork'))));
+    await drag.moveBy(const Offset(0, -16));
+    await t.pump();
+    expect(
+      openerElement.mounted,
+      isTrue,
+      reason: 'Peeking queue opener InkWell must stay mounted when rowsSettled toggles',
+    );
+    await drag.cancel();
+    await settleSheet(t);
+  });
 
   testWidgets('Option 1 preserves Up next opener when remaining == 1 and in compact/landscape', (
     t,
