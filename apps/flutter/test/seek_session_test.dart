@@ -16,8 +16,10 @@ void main() {
     WidgetTester t, {
     Future<PlaybackProblem?> Function()? reply,
   }) async {
-    await t.binding.setSurfaceSize(size);
-    addTearDown(() => t.binding.setSurfaceSize(null));
+    t.view
+      ..devicePixelRatio = 1
+      ..physicalSize = size;
+    addTearDown(t.view.reset);
     final events = StreamController<PlaybackEvent>.broadcast(sync: true);
     addTearDown(events.close);
     final calls = <PlaybackCommand>[];
@@ -163,8 +165,9 @@ void main() {
     await t.pumpAndSettle();
     for (var i = 0; i < 20; i++) {
       if (FocusManager.instance.primaryFocus?.context?.findAncestorWidgetOfExactType<Slider>() !=
-          null)
+          null) {
         break;
+      }
       await t.sendKeyEvent(LogicalKeyboardKey.tab);
       await t.pump();
     }
@@ -195,9 +198,11 @@ void main() {
     expectProgress(t, latest);
     first.complete(PlaybackProblem.unavailable);
     await t.pump();
+    await t.pump();
     expectProgress(t, latest);
     expect(find.text('Track unavailable'), findsNothing);
     second.complete(PlaybackProblem.offline);
+    await t.pump();
     await t.pump();
     expectProgress(t, 2 / 60);
     expect(find.text('Offline'), findsOneWidget);
