@@ -1059,7 +1059,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               right: 0,
               top: 0,
               height: top,
-              child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: _handleBack),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                excludeFromSemantics: true,
+                onTap: _handleBack,
+              ),
             ),
 
           // 4. Header bar, grab handle, and debug lyrics list.
