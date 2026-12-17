@@ -82,22 +82,24 @@ def check_prebuilt(jni, source):
     return saved
 
 
-def stripped_bytes(library):
+def stripped_bytes(raw):
     # Reproduce AGP's operation on the *build input*. Never strip the APK
     # output for comparison: doing so could hide differences in the archive.
     ndk = Path(os.environ["ANDROID_HOME"]) / "ndk" / NDK
     strip, = ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-strip")
     with tempfile.TemporaryDirectory() as tmp:
-        stripped = Path(tmp) / library.name
+        library = Path(tmp) / LIBRARY.name
+        library.write_bytes(raw)
+        stripped = Path(tmp) / "stripped.so"
         subprocess.run([strip, "--strip-unneeded", "-o", stripped, library], check=True)
         return stripped.read_bytes()
 
 
-def verify_bindings(packaged):
+def verify_bindings(raw):
     with tempfile.TemporaryDirectory() as tmp:
-        extracted = Path(tmp) / LIBRARY
-        extracted.parent.mkdir()
-        extracted.write_bytes(packaged)
+        library = Path(tmp) / LIBRARY
+        library.parent.mkdir()
+        library.write_bytes(raw)
         subprocess.run([ROOT / "apps/android/build-rust-ffi.sh", "verify", tmp], check=True)
 
 
@@ -134,14 +136,17 @@ def inspect_apk(apk, variant, library, native, assets=ASSETS):
             fixtures = check_fixtures(archive, variant, assets)
     if packaged == raw:
         packaging = "identity"
-    elif packaged == stripped_bytes(library):
+    elif packaged == stripped_bytes(raw):
         packaging = f"NDK {NDK} llvm-strip --strip-unneeded"
     else:
         raise ValueError(f"{apk}: packaged JNI differs from both raw and NDK-stripped build")
-    verify_bindings(packaged)
+    # NDK stripping removes the symbol table required by uniffi-bindgen.
+    # Check the same immutable bytes we just proved produce this APK entry.
+    verify_bindings(raw)
     return {
         "schema": 1, "variant": variant, "apk_sha256": apk_sha, "native": native,
-        "packaging": packaging, "packaged_sha256": sha256(packaged),
+        "bindings_input_sha256": sha256(raw), "packaging": packaging,
+        "packaged_sha256": sha256(packaged),
         "fixture_count": fixtures,
     }
 

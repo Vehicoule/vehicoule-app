@@ -14,7 +14,7 @@ import apk_evidence as evidence
 
 
 # ELF64 little-endian ET_DYN / AArch64 prefix. The real APK check also validates
-# the UniFFI exports from the extracted library, not from this stub.
+# the UniFFI exports from the pre-strip library, not from this stub.
 RAW = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\xb7\x00" + b"raw"
 STRIPPED = RAW[:-3] + b"stripped"
 
@@ -114,15 +114,17 @@ class EvidenceTest(unittest.TestCase):
     def inspect(self, variant="flutter-debug"):
         return evidence.inspect_apk(self.apk, variant, self.library, self.native, self.assets)
 
-    def test_binding_verification_reads_packaged_bytes_after_exact_strip(self):
+    def test_bindings_and_exact_strip_use_the_same_unstripped_input(self):
         self.archive([(evidence.ENTRY, STRIPPED)])
         observed = []
         with (
-            patch.object(evidence, "stripped_bytes", return_value=STRIPPED),
+            patch.object(evidence, "stripped_bytes", return_value=STRIPPED) as strip,
             patch.object(evidence, "verify_bindings", side_effect=lambda data: observed.append(data)),
         ):
             report = self.inspect()
-        self.assertEqual(observed, [STRIPPED])
+        strip.assert_called_once_with(RAW)
+        self.assertEqual(observed, [RAW])
+        self.assertEqual(report["bindings_input_sha256"], self.native["library_sha256"])
         self.assertEqual(report["native"], self.native)
         self.assertEqual(report["apk_sha256"], hashlib.sha256(self.apk.read_bytes()).hexdigest())
         self.assertEqual(report["packaged_sha256"], hashlib.sha256(STRIPPED).hexdigest())
