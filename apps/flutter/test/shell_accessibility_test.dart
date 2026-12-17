@@ -242,6 +242,8 @@ void main() {
 
   testWidgets('Clipped Home cards also lose both their action and their announcement', (t) async {
     await mount(t);
+    t.view.physicalSize = const Size(400, 800);
+    await t.pumpAndSettle();
     final scroll = t.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
     final card = find.bySemanticsLabel('Altitude, Artist');
     final spoken = find.semantics.byLabel('Altitude, Artist');
@@ -253,6 +255,8 @@ void main() {
     expect(focus.canRequestFocus, isTrue);
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await t.pump();
+    expect(t.getBottomLeft(action).dy, lessThan(115 + 40));
+    expect(action.hitTestable(), findsNothing);
     expect(spoken, findsNothing);
     expect(focus.canRequestFocus, isFalse);
     scroll.jumpTo(0);
