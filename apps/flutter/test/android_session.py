@@ -1,10 +1,16 @@
 """Exercise the debug APK on a dedicated Android target (English or French)."""
 
+import argparse
 import os
+from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "android"))
+import apk_evidence as evidence
 
 PACKAGE = "org.vehicoule.flutter"
 OPEN = ("Open player", "Ouvrir le lecteur")
@@ -22,6 +28,7 @@ def shell(*args):
 
 def launch():
     shell("am", "start", "-W", "-n", PACKAGE + "/.MainActivity")
+    wait_for(in_foreground)
 
 
 def wait_for(read):
@@ -105,60 +112,156 @@ def button(*labels, liked=None):
 
 def tap(bounds):
     x, y, right, bottom = map(int, re.findall(r"\d+", bounds))
-    shell("input", "tap", str((x + right) // 2), str((y + bottom) // 2))
+    send_input("tap", str((x + right) // 2), str((y + bottom) // 2))
 
 
-def media_position(dump, state):
-    # The benchmark may have a second session with the same package prefix.
-    for block in re.split(r"\bpackage=", dump)[1:]:
-        if not re.match(re.escape(PACKAGE) + r"(?:[\s,)]|$)", block) or "active=false" in block:
+def fixture_catalog():
+    # Media3's mediaId is a transient loadId, not Rust's stable track ID.
+    # Limit this probe to the bundled one-to-one (title, artist) catalog.
+    source = evidence.ASSETS.parent / "kotlin/org/vehicoule/flutter/Sample.kt"
+    text = source.read_text()
+    rows = re.findall(r'^\s*Triple\("([\w-]+)", "([^",]+)", "([^",]+)"\),', text, re.M)
+    catalog = {(title, artist): f"vehicoule-{key}" for key, title, artist in rows}
+    keys = {asset.stem for asset in evidence.ASSETS.glob("*.mp3")}
+    if ('val id = "vehicoule-$key"' not in text or not rows
+            or {key for key, _, _ in rows} != keys
+            or len(keys) != len(rows) or len(catalog) != len(rows)):
+        raise ValueError("Expected unique IDs and title/artist pairs in the debug fixture catalog")
+    return catalog
+
+
+FIXTURES = fixture_catalog()
+
+
+def mini_fixture():
+    """Expected one known title and artist inside the collapsed player's Open target."""
+    controls = nodes()
+    targets = [n for n in controls if n.get("content-desc") in OPEN and n.get("enabled") == "true"]
+    if len(targets) != 1:
+        return None
+    left, top, right, bottom = bounds_of(targets[0])
+    labels = set()
+    for control in controls:
+        x1, _, x2, _ = bounds_of(control)
+        if left <= (x1 + x2) // 2 <= right and top <= center_y(control) <= bottom:
+            label = control.get("content-desc") or control.get("text", "")
+            labels.update(line.strip() for line in label.splitlines())
+    matches = [key for (title, artist), key in FIXTURES.items() if {title, artist} <= labels]
+    return matches[0] if len(matches) == 1 else None
+
+
+def require_selection(track_id):
+    restored = wait_for(mini_fixture)
+    if restored != track_id:
+        raise AssertionError(f"Expected mini-player {track_id}, got {restored}")
+
+
+def media_sample(dump, state, *, need_button=False):
+    if need_button:
+        routed = re.findall(r"^\s*Media button session is ([\w.]+)/", dump, re.M)
+        if routed != [PACKAGE]:
+            return None
+    active = []
+    for block in re.split(r"^\s*package=", dump, flags=re.M)[1:]:
+        if not re.match(re.escape(PACKAGE) + r"(?:[\s,)]|$)", block):
             continue
-        match = re.search(r"state=" + state + r"\(\d+\),\s*position=(\d+)", block)
-        if match:
-            return int(match[1])
-    return None
+        flags = re.findall(r"(?<!\S)active=(\w+)(?=[\s,)]|$)", block)
+        if flags == ["true"]:
+            active.append(block)
+        elif flags != ["false"]:
+            return None
+    if len(active) != 1:
+        return None
+    block = active[0]
+    samples = re.findall(r"\bstate=([A-Z_]+)\(\d+\),\s*position=(\d+)\b", block)
+    metadata = re.findall(r"^\s*metadata:.*?\bdescription=([^,\n]+), ([^,\n]+),", block, re.M)
+    if len(samples) != 1 or samples[0][0] != state or len(metadata) != 1:
+        return None
+    track_id = FIXTURES.get(metadata[0])
+    return (track_id, int(samples[0][1])) if track_id else None
 
 
-def position(state, after=-1, upper=None):
-    last = None
-
+def position(state, after=-1, upper=None, *, track_id=None, need_button=False):
     def read():
-        nonlocal last
-        value = media_position(shell("dumpsys", "media_session"), state)
-        if value != last:
-            print(f"Media3 {state}: {value} ms", flush=True)
-            last = value
-        if value is not None and value > after and (upper is None or value <= upper):
-            return value
+        sample = media_sample(shell("dumpsys", "media_session"), state, need_button=need_button)
+        if sample is None:
+            return None
+        observed, value = sample
+        if track_id is not None and observed != track_id:
+            raise AssertionError(f"Expected Media3 {track_id}, got {observed}")
+        if value > after and (upper is None or value <= upper):
+            print(f"Media3 {state}: {observed} at {value} ms", flush=True)
+            return sample
         return None
 
-    read.__doc__ = f"Expected Media3 {state} after {after} ms"
+    read.__doc__ = f"Expected one active Media3 {state} ({track_id or 'fixture'}) after {after} ms"
     return wait_for(read)
+
+
+def resumed_activity():
+    dump = shell("dumpsys", "activity", "activities")
+    resumed = re.findall(
+        r"\btopResumedActivity=ActivityRecord\{[^}\n]*?\b([\w.]+)/([\w.$]+)(?=\s|})", dump
+    )
+    return resumed[0] if len(resumed) == 1 else None
+
+
+def in_foreground():
+    """Expected the Flutter MainActivity to be the only top-resumed activity."""
+    if resumed_activity() in ((PACKAGE, ".MainActivity"), (PACKAGE, PACKAGE + ".MainActivity")):
+        return True
+    return None
 
 
 def in_background():
     """Expected another activity to be resumed after Back."""
-    for line in shell("dumpsys", "activity", "activities").splitlines():
-        if "topResumedActivity=ActivityRecord" in line and PACKAGE + "/" not in line:
-            return True
-    return None
+    current = resumed_activity()
+    return True if current and current[0] != PACKAGE else None
+
+
+def send_input(*args):
+    if not in_foreground():
+        raise RuntimeError("Probe lost foreground; refusing to send input")
+    shell("input", *args)
+
+
+def installed_debug():
+    apk = evidence.FLUTTER / "build/app/outputs/flutter-apk/app-debug.apk"
+    verified = evidence.read_apk(apk, "flutter-debug", evidence.source_info())
+    match = re.fullmatch(r"package:(/[\w./~=+-]+/base\.apk)", shell("pm", "path", PACKAGE))
+    if not match:
+        raise RuntimeError("Expected one installed base APK on the dedicated test device")
+    digest = shell("sha256sum", match[1]).split()
+    if not digest or digest[0] != verified["apk_sha256"]:
+        raise RuntimeError("Installed APK does not match the verified debug build")
+    return digest[0]
 
 
 def suspend():
     # A paused notification can precede the SQLite commit. Release the controller
     # and wait for the service executor to finish the Rust suspension fence.
     pid = shell("pidof", PACKAGE)
+    if not pid.isdigit():
+        raise RuntimeError("Expected one app PID for the checkpoint fence")
     start = shell("date", "+%s.%N")
-    shell("input", "keyevent", "KEYCODE_BACK")
+    send_input("keyevent", "KEYCODE_BACK")
     wait_for(in_background)
     service = PACKAGE + "/org.vehicoule.playback.VehicoulePlaybackService"
     # Android 14 also returns 255 after a successful stop.
     subprocess.run(["adb", "shell", "am", "stopservice", "-n", service], timeout=10)
-    subprocess.run(
+    lines = subprocess.check_output(
         ["adb", "logcat", "--pid", pid, "-T", start, "-s", "VehicoulePlayback",
          "-m", "1", "-e", "Playback checkpoint committed"],
-        timeout=30, check=True,
+        timeout=30, text=True,
     )
+    if "Playback checkpoint committed" not in lines:
+        raise RuntimeError("No matching Rust checkpoint confirmation")
+
+
+def stop_for_restore(*, abrupt):
+    if not abrupt:
+        suspend()
+    shell("am", "force-stop", PACKAGE)
 
 
 def check_stamp(position_ms):
@@ -167,25 +270,29 @@ def check_stamp(position_ms):
         raise AssertionError((elapsed, position_ms))
 
 
-def main():
+def main(*, abrupt=False):
     if not os.getenv("ANDROID_SERIAL"):
         raise RuntimeError("Set ANDROID_SERIAL to an isolated Android test device")
     if not re.search(r"\b(?:pkgFlags|flags)=\[[^]]*\bDEBUGGABLE\b", shell("dumpsys", "package", PACKAGE)):
         raise RuntimeError("Install the debug APK first")
-    launch()
+    digest = installed_debug()
+    trial = "force-stop without waiting for checkpoint" if abrupt else "after committed checkpoint"
+    print(f"Flutter debug APK {digest}; restore {trial}", flush=True)
     try:
+        launch()
         # Either start the bundled track or resume an existing paused checkpoint.
         tap(button(*PLAY, "Listen", "Écouter"))
-        started = position("PLAYING")
-        shell("input", "keyevent", "KEYCODE_BACK")
+        track_id, started = position("PLAYING")
+        send_input("keyevent", "KEYCODE_BACK")
         wait_for(in_background)
-        position("PLAYING", started)
+        position("PLAYING", started, track_id=track_id, need_button=True)
         # Short tracks update progress too often for UIAutomator's idle wait.
         # Pause through the background session, then check the reattached UI.
         shell("cmd", "media_session", "dispatch", "pause")
-        paused = position("PAUSED", started)
+        _, paused = position("PAUSED", started, track_id=track_id)
         launch()
         button(*PLAY)
+        require_selection(track_id)
         heart, liked = button(*ADD, *REMOVE)
         tap(heart)
         button(*ADD, *REMOVE, liked=not liked)
@@ -197,17 +304,20 @@ def main():
         target = round(duration * 1000 * fraction)
         left, right, y = slider
         x = round(left + fraction * (right - left))
-        shell("input", "tap", str(x), str(y))
+        send_input("tap", str(x), str(y))
         # Slider padding and whole-second labels affect the tap estimate only.
         tolerance = max(1500, duration * 40)
         print(f"Seek from {paused} to {target} ms via {slider}", flush=True)
-        seeked = position("PAUSED", target - tolerance, target + tolerance)
-        check_stamp(seeked)
-        tap(button(*CLOSE))
-        button(*OPEN)
-        suspend()
-        shell("am", "force-stop", PACKAGE)
+        _, seeked = position("PAUSED", target - tolerance, target + tolerance, track_id=track_id)
+        if not abrupt:
+            check_stamp(seeked)
+            tap(button(*CLOSE))
+            button(*OPEN)
+        stop_for_restore(abrupt=abrupt)
         launch()
+        # The restored queue is paused before Media3 loads a source. Verify the
+        # mini-player pair first; confirm live session metadata once playing.
+        require_selection(track_id)
         heart, _ = button(*ADD, *REMOVE, liked=not liked)
         tap(heart)
         button(*ADD, *REMOVE, liked=liked)
@@ -217,17 +327,20 @@ def main():
         button(*OPEN)
         transport = button(*PLAY)
         tap(transport)
-        resumed = position("PLAYING")
+        _, resumed = position("PLAYING", track_id=track_id)
         if not seeked - 250 <= resumed < seeked + 1500:
             raise AssertionError((seeked, resumed))
-        position("PLAYING", resumed)
+        position("PLAYING", resumed, track_id=track_id)
         tap(transport)
-        position("PAUSED", resumed)
+        position("PAUSED", resumed, track_id=track_id)
         suspend()
-        print(f"Seeked from {paused} to {seeked} ms, resumed at {resumed} ms")
+        print(f"{track_id}: seek {paused} to {seeked} ms, resumed {trial} at {resumed} ms")
     finally:
         shell("am", "force-stop", PACKAGE)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--abrupt", action="store_true",
+                        help="force-stop after seek confirmation without waiting for a checkpoint")
+    main(abrupt=parser.parse_args().abrupt)
