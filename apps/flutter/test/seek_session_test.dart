@@ -329,6 +329,77 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  for (final confirmed in [false, true]) {
+    testWidgets(
+      'An expired seek reports a late failure only if unconfirmed (confirmed=$confirmed)',
+      (t) async {
+        final reply = Completer<PlaybackProblem?>();
+        final (events, calls) = await mount(t, reply: () => reply.future);
+        events.add(Connection(ready: true));
+        select(events, load: 11);
+        await t.pumpAndSettle();
+        await open(t);
+        await t.tap(slider);
+        await t.pump();
+        expect(calls.single.positionMs, 30000);
+        expectProgress(t, .5);
+        await t.pump(const Duration(milliseconds: 950));
+        expectProgress(t, 2 / 60);
+        final position = confirmed ? 30000 : 4000;
+        events.add(Position(loadId: 11, positionMs: position, durationMs: 60000, advancing: false));
+        await t.pump();
+        reply.complete(PlaybackProblem.offline);
+        await t.pumpAndSettle();
+        expectProgress(t, position / 60000);
+        expect(find.text('Offline'), confirmed ? findsNothing : findsOneWidget);
+        await t.pumpWidget(const SizedBox());
+      },
+    );
+  }
+
+  for (final rebuild in [false, true]) {
+    final order = rebuild ? 'after' : 'before';
+    testWidgets('A suspended duration change fences release $order rebuild', (t) async {
+      final (events, calls) = await mount(t);
+      events.add(Connection(ready: true));
+      select(events);
+      await t.pumpAndSettle();
+      await open(t);
+      final finger = await t.startGesture(t.getCenter(slider));
+      await t.pump(const Duration(milliseconds: 150));
+      expect(t.widget<Slider>(slider).value, closeTo(.5, .001));
+      events.add(Position(positionMs: 2000, durationMs: 62000, advancing: false));
+      if (rebuild) await t.pump();
+      await finger.up();
+      await t.pump();
+      expect(calls, isEmpty);
+      expectProgress(t, 2 / 62);
+      await t.tap(slider);
+      await t.pump();
+      expect(calls.single.positionMs, 31000);
+      expectProgress(t, .5);
+      await t.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('Position updates alone preserve a suspended scrub', (t) async {
+    final (events, calls) = await mount(t);
+    events.add(Connection(ready: true));
+    select(events);
+    await t.pumpAndSettle();
+    await open(t);
+    final finger = await t.startGesture(t.getCenter(slider));
+    await t.pump(const Duration(milliseconds: 150));
+    for (final ms in [2250, 2500, 2750]) {
+      events.add(Position(positionMs: ms, durationMs: 60000, advancing: false));
+      await t.pump(const Duration(milliseconds: 250));
+      expect(t.widget<Slider>(slider).value, closeTo(.5, .001));
+    }
+    await finger.up();
+    expect(calls.single.positionMs, 30000);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('Duration refinement preserves the active scrub and uses the new duration', (
     t,
   ) async {
