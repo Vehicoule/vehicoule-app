@@ -129,6 +129,7 @@ internal class PlaybackSession(
 
     private val currentLease = MutableStateFlow<ControllerLease?>(null)
     private var connection: Job? = null
+    private var startGeneration = 0L
     private var selected = false
 
     private fun connect(): Job {
@@ -222,6 +223,8 @@ internal class PlaybackSession(
             return withContext(runtime.executor) { dispatch(command, null) }
         }
         val start = command.action == PlaybackAction.START && command.selectedId == null
+        // A newer start can own this same retry job before its next lease is ready.
+        val attempt = if (start) ++startGeneration else null
         val controller = (if (start) connect() else connection) ?: return PlaybackProblem.DISCONNECTED
         val lease = if (start) controller.awaitGeneration(currentLease, connectTimeoutMs) else currentLease.value
         val problem = if (lease == null || lease.owner !== controller) {
@@ -230,7 +233,7 @@ internal class PlaybackSession(
         } else {
             withContext(runtime.executor) { dispatch(command, lease) }
         }
-        if (start && problem != null && !selected) disconnect(controller)
+        if (attempt == startGeneration && problem != null && !selected) disconnect(controller)
         return problem
     }
 

@@ -11,6 +11,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
@@ -588,6 +589,61 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun staleFirstStartCannotTearDownANewerStartOnTheSameRetryJob() = runBlocking {
+        withTimeout(3_000) {
+            for (alreadyReconnected in listOf(true, false)) {
+                val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+                val executor = GatedDispatcher(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, executor = executor)
+                val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+                val session = PlaybackSession(runtime, this, events::trySend)
+                val observer = launch { session.observe() }
+                try {
+                    assertEquals(Connection(false), events.receive())
+                    assertTrue(events.receive() is Player)
+                    executor.pauseNext()
+                    val first = async {
+                        session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false))
+                    }
+                    val attempt = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    attempt.connect()
+                    assertEquals(Connection(true), events.receive())
+                    executor.awaitPaused()
+                    attempt.disconnect()
+                    assertEquals(Connection(false), events.receive())
+                    if (alreadyReconnected) {
+                        attempt.connect()
+                        assertEquals(Connection(true), events.receive())
+                    }
+
+                    // Enter send before releasing the old command, even when waiting for a lease.
+                    executor.pauseNext()
+                    val newer = async(start = CoroutineStart.UNDISPATCHED) {
+                        session.send(PlaybackCommand(PlaybackAction.START, "b", null, null, false, false))
+                    }
+                    if (alreadyReconnected) executor.awaitPaused()
+                    executor.releaseNext()
+                    assertEquals(PlaybackProblem.DISCONNECTED, first.await())
+                    assertTrue(events.tryReceive().isFailure)
+                    assertFalse(attempt.cancelled.isCompleted)
+                    if (!alreadyReconnected) {
+                        attempt.connect()
+                        assertEquals(Connection(true), events.receive())
+                        executor.awaitPaused()
+                    }
+                    executor.releaseNext()
+                    assertNull(newer.await())
+                    assertEquals(listOf(SetQueueCall(listOf("b"), 0uL, null, null)), runtime.setQueueCalls)
+                } finally {
+                    executor.release()
+                    observer.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    @Test
     fun delayedDisconnectFromCancelledConnectionCannotClobberReplacement() = runBlocking {
         withTimeout(2_000) {
             val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
@@ -1029,7 +1085,7 @@ class PlaybackSessionTest {
     private class GatedDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
         private var pausePending = false
         private var paused: CompletableDeferred<Unit>? = null
-        private var held: Pair<CoroutineContext, Runnable>? = null
+        private val held = ArrayDeque<Pair<CoroutineContext, Runnable>>()
 
         fun pauseNext() {
             pausePending = true
@@ -1043,17 +1099,18 @@ class PlaybackSessionTest {
         fun release() {
             pausePending = false
             paused?.complete(Unit)
-            val queued = held
-            held = null
-            if (queued != null) {
-                delegate.dispatch(queued.first, queued.second)
-            }
+            while (held.isNotEmpty()) releaseNext()
+        }
+
+        fun releaseNext() {
+            val (context, block) = held.removeFirst()
+            delegate.dispatch(context, block)
         }
 
         override fun dispatch(context: CoroutineContext, block: Runnable) {
             if (pausePending) {
                 pausePending = false
-                held = context to block
+                held.addLast(context to block)
                 paused?.complete(Unit)
             } else {
                 delegate.dispatch(context, block)
