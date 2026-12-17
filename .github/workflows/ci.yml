@@ -295,7 +295,7 @@ jobs:
     needs: [classify]
     if: needs.classify.outputs.mode != 'docs'
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -332,7 +332,10 @@ jobs:
             "platforms;android-37.1" \
             "build-tools;37.0.0" \
             "ndk;30.0.16248370"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370"
+            echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/30.0.16248370"
+          } >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain (1.100.0 with Android arm64 target)
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
@@ -361,17 +364,11 @@ jobs:
         working-directory: vehicoule-app/apps/android
         run: gradle :app:testDebugUnitTest :playback:testDebugUnitTest :shared:testAndroidHostTest :app:assembleDebug --no-daemon
 
-      - name: Verify Android native library and UniFFI bindings
+      - name: Verify packaged Compose ARM64 JNI and UniFFI bindings
         working-directory: vehicoule-app
         run: |
-          set -euo pipefail
-          app=apps/android/app
-          packaged="$(mktemp -d)"
-          trap 'rm -rf "$packaged"' EXIT
-          unzip -p "$app/build/outputs/apk/debug/app-debug.apk" lib/arm64-v8a/libvehicoule_ffi.so \
-            > "$packaged/libvehicoule_ffi.so"
-          test -s "$packaged/libvehicoule_ffi.so"
-          apps/android/build-rust-ffi.sh verify
+          python3 apps/android/apk_evidence_test.py
+          python3 apps/android/apk_evidence.py verify compose-debug
 
       - name: Run Compose Desktop and shared playback adapter tests
         working-directory: vehicoule-app/apps/desktop
@@ -403,46 +400,14 @@ jobs:
           git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
           test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
 
-      - name: Build Flutter debug and release APKs for Android arm64
+      - name: Build and verify each Flutter ARM64 APK, JNI bindings and fixtures
         working-directory: vehicoule-app/apps/flutter
         run: |
           set -euo pipefail
-          flutter build apk --debug --target-platform android-arm64 --no-pub
-          flutter build apk --release --target-platform android-arm64 --no-pub
-
-      - name: Verify Flutter Android APK native library and fixture separation
-        working-directory: vehicoule-app/apps/flutter
-        run: |
-          set -euo pipefail
-          debug_apk=build/app/outputs/flutter-apk/app-debug.apk
-          release_apk=build/app/outputs/flutter-apk/app-release.apk
-          tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
-          for apk in "$debug_apk" "$release_apk"; do
-            unzip -p "$apk" lib/arm64-v8a/libvehicoule_ffi.so > "$tmp/libvehicoule_ffi.so"
-            test -s "$tmp/libvehicoule_ffi.so"
+          for variant in debug profile release; do
+            flutter build apk "--$variant" --target-platform android-arm64 --no-pub
+            python3 ../android/apk_evidence.py verify "flutter-$variant"
           done
-          unzip -Z1 "$debug_apk" > "$tmp/debug.list"
-          unzip -Z1 "$release_apk" > "$tmp/release.list"
-          fixtures=()
-          while IFS= read -r rel; do
-            fixtures+=("assets/$rel")
-          done < <(cd android/app/src/debug/assets && find . -type f | sed 's|^\./||' | sort)
-          test "${#fixtures[@]}" -gt 0
-          for asset in "${fixtures[@]}"; do
-            if ! grep -Fxq "$asset" "$tmp/debug.list"; then
-              echo "Missing debug fixture in $debug_apk: $asset" >&2
-              exit 1
-            fi
-            if grep -Fxq "$asset" "$tmp/release.list"; then
-              echo "Unexpected debug fixture in $release_apk: $asset" >&2
-              exit 1
-            fi
-          done
-          if grep -Eq '^assets/.*\.mp3$' "$tmp/release.list"; then
-            echo "Unexpected audio fixture in $release_apk" >&2
-            exit 1
-          fi
 
       - name: Test Flutter Android playback adapter
         working-directory: vehicoule-app/apps/flutter/android

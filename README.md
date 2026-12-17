@@ -20,11 +20,14 @@ For an existing checkout, verify the revision before building.
 ```sh
 test "$(git -C ../vehicoule-plugins rev-parse HEAD)" = "$(cat VEHICOULE_PLUGINS_REV)"
 cargo check --workspace
-gradle -p apps/android :shared:testAndroidHostTest :app:testDebugUnitTest :app:assembleDebug --no-daemon
+gradle -p apps/android :shared:testAndroidHostTest :app:testDebugUnitTest :playback:testDebugUnitTest :app:assembleDebug --no-daemon
+python3 apps/android/apk_evidence.py verify compose-debug
 gradle -p apps/desktop :shared:desktopTest :test --no-daemon
 ```
 
 The ARM64 APK is in `apps/android/app/build/outputs/apk/debug/`. Both hosts compile the shared playback adapter against their generated UniFFI bindings.
+
+The Android build records the Git revision, working-tree diff digest (including untracked files), clean sibling revision, lock digests, ABI and raw Cargo release library SHA-256 alongside `rust/jniLibs`. APK verification accepts **only** identical bytes or the exact output of NDK 30 `llvm-strip --strip-unneeded` on that input. It checks UniFFI bindings against the **extracted** library and writes `<apk>.evidence.json` with both hashes, the transformation and the APK SHA-256. CI logs these records without publishing APKs. These local checks detect stale inputs and packaging drift, not a malicious builder; they are not signed attestations. After changing sources, rebuild before testing. Run `python3 apps/android/apk_evidence_test.py` for the offline checks.
 
 ## Flutter shell
 

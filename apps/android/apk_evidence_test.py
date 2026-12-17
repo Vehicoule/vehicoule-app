@@ -1,0 +1,170 @@
+"""Offline provenance tests. No Android SDK, network, device or actual APK required."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+import apk_evidence as evidence
+
+
+# ELF64 little-endian ET_DYN / AArch64 prefix. The real APK check also validates
+# the UniFFI exports from the extracted library, not from this stub.
+RAW = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\xb7\x00" + b"raw"
+STRIPPED = RAW[:-3] + b"stripped"
+
+
+class EvidenceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.repo = root / "repo"
+        self.plugins = root / "vehicoule-plugins"
+        self.jni = root / "rust/jniLibs"
+        self.library = self.jni / evidence.LIBRARY
+        self.library.parent.mkdir(parents=True)
+        self.library.write_bytes(RAW)
+        self.apk = root / "app-debug.apk"
+        self.assets = root / "assets"
+        self.assets.mkdir()
+        (self.assets / "track.mp3").write_bytes(b"fixture")
+        (self.assets / "track.jpg").write_bytes(b"art")
+
+        for folder in (self.plugins, self.repo):
+            folder.mkdir()
+            self.git(folder, "init", "-q")
+            (folder / "main.rs").write_text("fn main() {}\n")
+            if folder == self.repo:
+                for path in evidence.LOCKS:
+                    (folder / path).parent.mkdir(exist_ok=True, parents=True)
+                    (folder / path).write_text("locked")
+                (folder / "VEHICOULE_PLUGINS_REV").write_text(
+                    self.git(self.plugins, "rev-parse", "HEAD")
+                )
+            self.git(folder, "add", ".")
+            self.git(folder, "commit", "-qm", "base")
+        self.before = evidence.source_info(self.repo)
+        self.native = evidence.native_record(self.jni, self.before)
+
+    @staticmethod
+    def git(repo, *args):
+        return subprocess.check_output(
+            ["git", "-C", repo, "-c", "user.name=Tester", "-c", "user.email=t@example.org",
+             "-c", "commit.gpgSign=false", *args], text=True,
+        ).strip()
+
+    def test_requires_matching_source_lock_and_library_even_in_dirty_tree(self):
+        with self.assertRaises(FileNotFoundError):
+            evidence.check_prebuilt(self.jni, self.before)
+        evidence.receipt(self.jni).write_text(json.dumps(self.native))
+        self.assertEqual(evidence.check_prebuilt(self.jni, self.before), self.native)
+        self.library.write_bytes(STRIPPED)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            evidence.check_prebuilt(self.jni, self.before)
+        self.library.write_bytes(RAW)
+        (self.repo / "main.rs").write_text("a tracked change")
+        dirty = evidence.source_info(self.repo)
+        self.assertTrue(dirty["dirty"])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            evidence.check_prebuilt(self.jni, dirty)
+        evidence.receipt(self.jni).write_text(json.dumps(evidence.native_record(self.jni, dirty)))
+        (self.repo / "main.rs").write_text("a different change")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            evidence.check_prebuilt(self.jni, evidence.source_info(self.repo))
+        (self.repo / "Cargo.lock").write_text("updated")
+        self.assertNotEqual(dirty["locks"], evidence.source_info(self.repo)["locks"])
+
+    def test_tracks_untracked_content_and_rejects_dirty_sibling(self):
+        new = self.repo / "new.rs"
+        new.write_text("first")
+        first = evidence.source_info(self.repo)
+        self.assertTrue(first["dirty"])
+        new.write_text("second")
+        self.assertNotEqual(first["diff_sha256"], evidence.source_info(self.repo)["diff_sha256"])
+        (self.plugins / "main.rs").write_text("edited")
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            evidence.source_info(self.repo)
+
+    def test_build_rejects_mid_build_changes_wrong_abi_and_empty_output(self):
+        with self.assertRaisesRegex(ValueError, "during"):
+            evidence.record_build(self.jni, self.before, {**self.before, "sha": "0" * 40})
+        self.assertFalse(evidence.receipt(self.jni).exists())
+        for data in (b"", RAW.replace(b"\xb7", b"\x3e"), b"not an ELF"):
+            self.library.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "AArch64"):
+                evidence.native_record(self.jni, self.before)
+
+    def archive(self, libraries, *, fixtures=True, extra=None):
+        with zipfile.ZipFile(self.apk, "w") as archive, warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for path, data in libraries:
+                archive.writestr(path, data)
+            if fixtures:
+                for asset in self.assets.iterdir():
+                    archive.write(asset, "assets/" + asset.name)
+            if extra:
+                archive.writestr(*extra)
+
+    def inspect(self, variant="flutter-debug"):
+        return evidence.inspect_apk(self.apk, variant, self.library, self.native, self.assets)
+
+    def test_binding_verification_reads_packaged_bytes_after_exact_strip(self):
+        self.archive([(evidence.ENTRY, STRIPPED)])
+        observed = []
+        with (
+            patch.object(evidence, "stripped_bytes", return_value=STRIPPED),
+            patch.object(evidence, "verify_bindings", side_effect=lambda data: observed.append(data)),
+        ):
+            report = self.inspect()
+        self.assertEqual(observed, [STRIPPED])
+        self.assertEqual(report["native"], self.native)
+        self.assertEqual(report["apk_sha256"], hashlib.sha256(self.apk.read_bytes()).hexdigest())
+        self.assertEqual(report["packaged_sha256"], hashlib.sha256(STRIPPED).hexdigest())
+        self.assertIn("strip-unneeded", report["packaging"])
+        self.assertEqual(report["fixture_count"], 2)
+
+    def test_identity_allowed_but_missing_or_different_library_fails_before_bindgen(self):
+        with (
+            patch.object(evidence, "stripped_bytes", return_value=STRIPPED),
+            patch.object(evidence, "verify_bindings") as bindgen,
+        ):
+            self.archive([(evidence.ENTRY, RAW)])
+            self.assertEqual(self.inspect()["packaging"], "identity")
+            for libs in (
+                [], [(evidence.ENTRY, RAW + b"broken")],
+                [(evidence.ENTRY, RAW)] * 2,
+                [(evidence.ENTRY, RAW), (evidence.ENTRY.replace("arm64-v8a", "x86"), RAW)],
+            ):
+                self.archive(libs)
+                with self.assertRaises(ValueError):
+                    self.inspect()
+            bindgen.assert_called_once_with(RAW)
+
+    def test_debug_and_benchmark_need_exact_fixtures_regular_profile_and_release_must_exclude(self):
+        with patch.object(evidence, "verify_bindings"):
+            self.archive([(evidence.ENTRY, RAW)], fixtures=False)
+            for variant in ("flutter-debug", "benchmark-profile"):
+                with self.assertRaisesRegex(ValueError, "fixture"):
+                    self.inspect(variant)
+            for variant in ("flutter-profile", "flutter-release", "compose-debug"):
+                self.assertEqual(self.inspect(variant)["fixture_count"], 0)
+            for extra in (("assets/track.jpg", b"art"), ("assets/other.mp3", b"leaked")):
+                self.archive([(evidence.ENTRY, RAW)], fixtures=False, extra=extra)
+                for variant in ("flutter-profile", "flutter-release"):
+                    with self.assertRaisesRegex(ValueError, "fixture"):
+                        self.inspect(variant)
+            self.archive([(evidence.ENTRY, RAW)])
+            self.assertEqual(self.inspect("benchmark-profile")["fixture_count"], 2)
+            (self.assets / "track.mp3").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "fixture"):
+                self.inspect()
+
+
+if __name__ == "__main__":
+    unittest.main()

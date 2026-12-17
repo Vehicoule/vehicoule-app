@@ -25,11 +25,16 @@ case "$mode" in
         fi
         staging_dir="$(mktemp -d "$stage_parent/vehicoule-ffi.XXXXXXXX")"
         trap 'rm -rf "$staging_dir"' EXIT
+        if [[ "$mode" == build ]]; then
+            python3 apps/android/apk_evidence.py snapshot > "$staging_dir/source.json"
+        fi
         cargo ndk -t arm64-v8a -o "$staging_dir" build -p vehicoule-ffi --release --locked
         staged_library="$staging_dir/arm64-v8a/libvehicoule_ffi.so"
         test -s "$staged_library"
         if [[ "$mode" == build ]]; then
+            python3 apps/android/apk_evidence.py record "$staging_dir" "$staging_dir/source.json" > "$staging_dir/native.json"
             mv -f "$staged_library" "$library"
+            mv -f "$staging_dir/native.json" "${jni_dir%/}.evidence.json"
             exit 0
         fi
         library="$staged_library"
