@@ -111,8 +111,69 @@ class EvidenceTest(unittest.TestCase):
             if extra:
                 archive.writestr(*extra)
 
+    @staticmethod
+    def badge(variant):
+        package = {"compose-debug": "org.vehicoule",
+                   "benchmark-profile": "org.vehicoule.flutter.scrolltest"}.get(
+                       variant, "org.vehicoule.flutter")
+        lines = [f"package: name='{package}' versionCode='1'"]
+        if variant != "flutter-release":
+            lines += ["application-debuggable",
+                      "uses-permission: name='android.permission.INTERNET'"]
+        return "\n".join(lines)
+
+    @staticmethod
+    def payload(variant):
+        if variant == "compose-debug":
+            return set()
+        return {"lib/arm64-v8a/libflutter.so", "assets/flutter_assets/kernel_blob.bin"
+                if variant == "flutter-debug" else "lib/arm64-v8a/libapp.so"}
+
     def inspect(self, variant="flutter-debug"):
-        return evidence.inspect_apk(self.apk, variant, self.library, self.native, self.assets)
+        with (
+            patch.object(evidence, "badging", return_value=self.badge(variant)),
+            patch.object(evidence, "check_variant", return_value={}),
+        ):
+            return evidence.inspect_apk(self.apk, variant, self.library, self.native, self.assets)
+
+    def test_application_mode_and_payload_cannot_be_swapped(self):
+        for variant in (*evidence.VARIANTS, "benchmark-profile"):
+            package = self.badge(variant)
+            entries = self.payload(variant)
+            evidence.check_variant(variant, package, entries)
+            for other in (*evidence.VARIANTS, "benchmark-profile"):
+                if variant == other:
+                    continue
+                with self.subTest(expected=variant, actual=other):
+                    with self.assertRaisesRegex(ValueError, "variant"):
+                        evidence.check_variant(variant, self.badge(other), self.payload(other))
+        with self.assertRaisesRegex(ValueError, "variant"):
+            evidence.check_variant("flutter-debug", self.badge("flutter-debug"), set())
+
+    def test_receipt_is_bound_to_the_actual_apk_and_invalidated_before_a_failed_check(self):
+        self.archive([(evidence.ENTRY, RAW)])
+        with patch.object(evidence, "verify_bindings"):
+            report = self.inspect()
+        record = evidence.receipt(self.apk)
+        evidence.save_record(record, report)
+        self.assertEqual(evidence.read_apk(self.apk, "flutter-debug", self.before), report)
+        with self.assertRaises(ValueError):
+            evidence.read_apk(self.apk, "flutter-profile", self.before)
+        self.apk.write_bytes(b"replaced")
+        with self.assertRaisesRegex(ValueError, "stale"):
+            evidence.read_apk(self.apk, "flutter-debug", self.before)
+        with patch.object(evidence, "source_info", return_value=self.before), self.assertRaises(FileNotFoundError):
+            evidence.check_apk("flutter-debug", self.apk, self.jni)
+        self.assertFalse(record.exists())
+
+    def test_atomic_apk_replacement_during_binding_check_is_not_attested(self):
+        self.archive([(evidence.ENTRY, RAW)])
+        with (
+            patch.object(evidence, "verify_bindings",
+                         side_effect=lambda _: self.apk.write_bytes(b"replacement")),
+            self.assertRaisesRegex(ValueError, "changed"),
+        ):
+            self.inspect()
 
     def test_bindings_and_exact_strip_use_the_same_unstripped_input(self):
         self.archive([(evidence.ENTRY, STRIPPED)])

@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -121,19 +123,61 @@ def check_fixtures(archive, variant, assets):
     return 0
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def badging(apk):
+    aapt = Path(os.environ["ANDROID_HOME"]) / "build-tools/37.0.0/aapt2"
+    return subprocess.check_output([aapt, "dump", "badging", apk], text=True)
+
+
+def check_variant(variant, badge, entries):
+    # Contract of the pinned SDK and *these* manifests. Profile and release
+    # both ship AOT code; they must not be relabelled by swapping filenames.
+    package, debuggable, internet, payload = {
+        "compose-debug": ("org.vehicoule", True, True, "compose"),
+        "flutter-debug": ("org.vehicoule.flutter", True, True, "kernel"),
+        "flutter-profile": ("org.vehicoule.flutter", True, True, "aot"),
+        "flutter-release": ("org.vehicoule.flutter", False, False, "aot"),
+        "benchmark-profile": ("org.vehicoule.flutter.scrolltest", True, True, "aot"),
+    }[variant]
+    lines = badge.splitlines()
+    expected_files = (payload != "compose", payload == "kernel", payload == "aot")
+    files = (f"lib/{ABI}/libflutter.so", "assets/flutter_assets/kernel_blob.bin",
+             f"lib/{ABI}/libapp.so")
+    if (re.findall(r"^package: name='([^']+)'", badge, re.M) != [package]
+            or ("application-debuggable" in lines) != debuggable
+            or ("uses-permission: name='android.permission.INTERNET'" in lines) != internet
+            or tuple(name in entries for name in files) != expected_files):
+        raise ValueError(f"APK manifest or payload does not match variant {variant}")
+    return {"package": package, "debuggable": debuggable, "internet": internet,
+            "payload": payload}
+
+
 def inspect_apk(apk, variant, library, native, assets=ASSETS):
     raw = library.read_bytes()
     if sha256(raw) != native["library_sha256"]:
         raise ValueError("JNI input no longer matches the build record")
-    with apk.open("rb") as stream:
-        apk_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-        with zipfile.ZipFile(stream) as archive:
+    # Keep aapt, ZIP extraction and hashing on one snapshot even if a concurrent
+    # build replaces the original. Never run extracted code or trust ZIP paths.
+    with tempfile.TemporaryDirectory() as tmp:
+        snapshot = Path(tmp) / "snapshot.apk"
+        shutil.copyfile(apk, snapshot)
+        apk_sha = file_sha256(snapshot)
+        with zipfile.ZipFile(snapshot) as archive:
             entries = [n for n in archive.namelist() if n.startswith("lib/")
                        and n.endswith("/" + LIBRARY.name)]
             if entries != [ENTRY]:
                 raise ValueError(f"Expected exactly one {ENTRY}, got {entries}")
             packaged = archive.read(ENTRY)
             fixtures = check_fixtures(archive, variant, assets)
+            identity = check_variant(variant, badging(snapshot),
+                                     {item.filename for item in archive.infolist() if item.file_size})
     if packaged == raw:
         packaging = "identity"
     elif packaged == stripped_bytes(raw):
@@ -143,26 +187,49 @@ def inspect_apk(apk, variant, library, native, assets=ASSETS):
     # NDK stripping removes the symbol table required by uniffi-bindgen.
     # Check the same immutable bytes we just proved produce this APK entry.
     verify_bindings(raw)
+    if file_sha256(apk) != apk_sha:
+        raise ValueError("APK changed during verification")
     return {
         "schema": 1, "variant": variant, "apk_sha256": apk_sha, "native": native,
-        "bindings_input_sha256": sha256(raw), "packaging": packaging,
-        "packaged_sha256": sha256(packaged),
-        "fixture_count": fixtures,
+        "bindings_input_sha256": sha256(raw), "packaging": packaging, "identity": identity,
+        "packaged_sha256": sha256(packaged), "fixture_count": fixtures,
     }
 
 
-def check_apk(variant):
+def save_record(path, data):
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        record = Path(tmp) / "receipt.json"
+        record.write_text(json.dumps(data, indent=2) + "\n")
+        record.replace(path)
+
+
+def read_apk(apk, variant, source):
+    record = json.loads(receipt(apk).read_text())
+    if (record.get("schema") != 1 or record.get("variant") != variant
+            or record.get("native", {}).get("source") != source
+            or record.get("apk_sha256") != file_sha256(apk)):
+        raise ValueError(f"Missing or stale APK evidence for {variant}")
+    return record
+
+
+def check_apk(variant, apk, jni):
+    receipt(apk).unlink(missing_ok=True)
+    native = check_prebuilt(jni, source_info())
+    result = inspect_apk(apk, variant, jni / LIBRARY, native)
+    if source_info() != native["source"]:
+        raise ValueError("Sources changed during APK verification")
+    save_record(receipt(apk), result)
+    print(json.dumps(result, indent=2))
+
+
+def verify_variant(variant):
     if variant == "compose-debug":
         build = ROOT / "apps/android/app/build"
         apk = build / "outputs/apk/debug/app-debug.apk"
     else:
         build = FLUTTER / "build/app"
         apk = build / "outputs/flutter-apk" / f"app-{variant.split('-')[1]}.apk"
-    jni = build / "rust/jniLibs"
-    native = check_prebuilt(jni, source_info())
-    result = inspect_apk(apk, variant, jni / LIBRARY, native)
-    receipt(apk).write_text(json.dumps(result, indent=2) + "\n")
-    print(receipt(apk).read_text())
+    check_apk(variant, apk, build / "rust/jniLibs")
 
 
 def main():
@@ -180,7 +247,7 @@ def main():
     elif args.action == "record":
         print(json.dumps(record_build(args.jni, json.loads(args.before.read_text()), source_info())))
     else:
-        check_apk(args.variant)
+        verify_variant(args.variant)
 
 
 if __name__ == "__main__":
