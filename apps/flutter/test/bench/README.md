@@ -18,7 +18,7 @@ python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frame
 Offline unit checks:
 
 ```sh
-flutter test test/bench/scroll_window_test.dart
+flutter test --no-pub test/bench
 python3 -m unittest discover -s test/bench -p '*_test.py'
 ```
 
@@ -35,7 +35,10 @@ provenance before drive. It installs or updates only `org.vehicoule.flutter.scro
 The test plays fixture audio, checks progress and pauses on exit.
 
 Compare the first round trip separately from the six warm ones. The test then
-performs four synthetic flings, six 600 ms drags between Music and Books, and
+performs four synthetic flings and six 600 ms selector drags (Music → Books →
+Video → Music → Video → Books → Music). Each leg checks the selected button,
+not just whether the Music feed disappeared. This route differs from schema 1.
+The runner
 reloads a fresh track for opening and closing the sheet (mini-player tap, sheet
 drag, mini-player drag up, collapse tap), forward and backward timeline seek
 drags, and four paused legs. Linear feed scrolls take 900 ms each. Playback stays
@@ -47,8 +50,37 @@ final motion frame, without 16 ms edge trimming and without post-motion settle
 or seek-confirmation idle tails. The summary reports `UI`, `raster`, and
 combined `frame` (`max(UI, raster)`) stage budget misses separately from `span`
 (`vsyncStart` through `rasterFinish`) counts over one refresh period, because
-pipelined frames can overlap without missing a frame. These timings describe pipeline work, not CPU, display presentation, cold
-launch or physical touch latency.
+pipelined frames can overlap without missing a frame. These timings describe
+pipeline work, not CPU, display presentation, cold launch or physical touch
+latency.
+
+## Process CPU (schema 2)
+
+An Android ARM64 test-only isolate reads Bionic
+[`clock()`](https://android.googlesource.com/platform/bionic/+/master/libc/bionic/clock.cpp)
+(`CLOCK_PROCESS_CPUTIME_ID`, microseconds in NDK 30) for **all threads in
+the app process**, including the sampler. This is neither system-wide CPU nor
+energy consumption. No sampler runs in the standard APK.
+
+- `process_cpu.phases.<name>.samples` contains cumulative
+  `[elapsed_us, process_cpu_us]` at start, nominally every 100 ms and at stop.
+  CPU spans the entire interaction body, including inter-leg waits and seek
+  confirmation, not just the narrower frame windows. The separate three-second
+  `idle_playing` and `idle_paused` phases have no gestures. The `paused` phase
+  still scrolls.
+- `process_cpu_summary` reports wall-weighted mean (100 × total CPU delta /
+  total elapsed), nearest-rank p95 of periodic interval percentages, interval
+  count and largest sample gap. The trailing partial interval contributes only
+  to the mean and gap check. 100% is one CPU core; multithreaded work can exceed
+  it. Large gaps and small sample counts limit the p95. Legacy files have no
+  CPU measurements.
+- Compare only the same device, media, volume, refresh mode and build profile
+  without screen recording. Verify the starting refresh rate against the
+  intended mode. The test records the rate at both ends of each phase and
+  fails on missing rates or drift above 0.5 Hz. These are reported display
+  rates, not a continuous panel trace or presented-frame counts.
+
+## Evidence
 
 Each attempt creates a unique `build/bench/runs/<UTC>-<suffix>/` directory.
 `attempt.json` records state, device, Git SHA and diff digest, APK and native

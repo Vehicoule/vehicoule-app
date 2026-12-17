@@ -163,7 +163,8 @@ def stage(root, *, source, run=subprocess.run, offline=False):
     for folder, name in (("integration_test", "scroll_test"), ("test_driver", "scroll_driver")):
         (app / folder).mkdir()
         shutil.copyfile(HERE / f"{name}.dart.tmpl", app / folder / f"{name}.dart")
-    shutil.copyfile(HERE / "scroll_window.dart", app / "integration_test/scroll_window.dart")
+    for helper in ("scroll_window.dart", "scroll_cpu.dart", "scroll_selector.dart"):
+        shutil.copyfile(HERE / helper, app / "integration_test" / helper)
     return app, native
 
 
@@ -273,6 +274,14 @@ def format_summary(data):
         "Note: misses count frames with UI or raster over budget; "
         "span >1 refresh can overlap without a miss."
     )
+    if cpu := data.get("process_cpu_summary"):
+        lines.append("Process CPU (100% = one core; whole phase, not presentation):")
+        lines.append(f"{'phase':14} {'intervals':>9} {'mean %':>9} {'p95 %':>9} {'max gap ms':>11}")
+        for phase, row in cpu.items():
+            lines.append(f"{phase:14} {row['intervals']:9} {row['mean_pct']:9.2f} "
+                         f"{row['p95_pct']:9.2f} {row['max_gap_ms']:11.2f}")
+    else:
+        lines.append("Process CPU not measured in this recording.")
     return "\n".join(lines)
 
 
@@ -280,10 +289,32 @@ def summarize(data):
     print(format_summary(data))
 
 
+def process_metrics(rows):
+    if not isinstance(rows, list) or len(rows) < 3 or any(
+            not isinstance(row, list) or len(row) != 2 or any(type(x) is not int or x < 0 for x in row)
+            for row in rows):
+        raise ValueError("Invalid process CPU samples")
+    gaps, usage = [], []
+    for (start, before), (end, after) in zip(rows, rows[1:]):
+        if end <= start or after < before:
+            raise ValueError("Nonmonotonic process CPU samples")
+        gaps.append(end - start)
+        usage.append(100 * (after - before) / (end - start))
+    # Keep the final partial interval in the wall-weighted mean. Never let a
+    # sub-millisecond stop callback dominate a percentile of periodic samples.
+    complete = sorted(usage[:-1])
+    return {
+        "intervals": len(complete),
+        "mean_pct": 100 * (rows[-1][1] - rows[0][1]) / (rows[-1][0] - rows[0][0]),
+        "p95_pct": complete[math.ceil(.95 * len(complete)) - 1],
+        "max_gap_ms": max(gaps) / 1000,
+    }
+
+
 def validate_run(data):
     # The offline summarizer deliberately still accepts historical partial files.
-    if data.get("mode") != DEFAULT_MODE:
-        raise ValueError("The live benchmark did not report profile mode")
+    if data.get("schema") != 2 or data.get("mode") != DEFAULT_MODE:
+        raise ValueError("Expected a schema 2 profile benchmark")
     hz = data.get("refresh_rate_hz", 0)
     if not math.isfinite(hz) or hz <= 1 or not math.isclose(
             data.get("budget_us", 0), 1_000_000 / hz, abs_tol=.01):
@@ -291,6 +322,31 @@ def validate_run(data):
     phases = data.get("phases", {})
     if set(phases) != PHASES or any(not p.get("frames") for p in phases.values()):
         raise ValueError("Incomplete benchmark phases")
+    if (phases["selector"].get("destinations") != [2, 1, 0, 1, 2, 0]
+            or phases["selector"].get("legs") != 6):
+        raise ValueError("Missing or incorrect selector route")
+    cpu = data.get("process_cpu", {})
+    if (cpu.get("clock") != "bionic.clock/CLOCK_PROCESS_CPUTIME_ID"
+            or cpu.get("period_us") != 100000
+            or cpu.get("columns") != ["elapsed_us", "process_cpu_us"]
+            or set(cpu.get("phases", {})) != PHASES | {"idle_playing", "idle_paused"}):
+        raise ValueError("Missing or invalid process CPU evidence")
+    summaries = {}
+    for name, row in cpu["phases"].items():
+        rates = row.get("refresh_hz", [])
+        playing = name not in ("paused", "idle_paused")
+        if (len(rates) != 2 or not all(math.isclose(rate, hz, abs_tol=.5) for rate in rates)
+                or row.get("playing") is not playing or not row.get("track_id")
+                or row.get("load_id") is None):
+            raise ValueError(f"{name}: unstable refresh rate or invalid playback metadata")
+        if name in phases:
+            phase = phases[name]
+            if (row["track_id"] != phase.get("track", {}).get("id")
+                    or row["load_id"] != phase.get("load_id") or phase.get("playing") is not playing
+                    or not phase.get("windows_us") or len(phase["windows_us"]) != phase.get("legs")):
+                raise ValueError(f"{name}: CPU and frame records disagree")
+        summaries[name] = process_metrics(row.get("samples", []))
+    data["process_cpu_summary"] = summaries
 
 
 def run_profile(device_id, root, run_dir, attempt, *, offline):

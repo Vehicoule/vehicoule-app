@@ -47,6 +47,85 @@ def make_report(phases=None, *, budget_us=8333.33, hz=120.0):
     }
 
 
+def live_report():
+    report = make_report()
+    report["schema"] = 2
+    for phase in report["phases"].values():
+        phase.update(track=report["track"], load_id=37,
+                     windows_us=[[95000, 110000], [115000, 130000]])
+    report["phases"]["selector"].update(
+        destinations=[2, 1, 0, 1, 2, 0], legs=6,
+        windows_us=[[i * 20000, i * 20000 + 12500] for i in range(6)],
+        frames=[[i * 20000 + 8333, 2000, 3000, 6500] for i in range(6)],
+    )
+    report["process_cpu"] = {
+        "clock": "bionic.clock/CLOCK_PROCESS_CPUTIME_ID",
+        "period_us": 100000,
+        "columns": ["elapsed_us", "process_cpu_us"],
+        "phases": {
+            name: {
+                "playing": name not in ("paused", "idle_paused"),
+                "track_id": "track-1", "load_id": 37,
+                "refresh_hz": [120.0, 119.9],
+                "samples": [[0, 1000000], [100000, 1050000], [200000, 1250000], [250000, 1275000]],
+            }
+            for name in (*ALL_PHASES, "idle_playing", "idle_paused")
+        },
+    }
+    return report
+
+
+class CpuTests(unittest.TestCase):
+    def test_process_cpu_is_wall_weighted_uncapped_and_independent_of_ui(self):
+        data = live_report()
+        scroll.validate_run(data)
+        row = data["process_cpu_summary"]["first"]
+        self.assertAlmostEqual(row["mean_pct"], 110.0)
+        self.assertAlmostEqual(row["p95_pct"], 200.0)
+        self.assertEqual(row["intervals"], 2)
+        self.assertEqual(row["max_gap_ms"], 100)
+        data["phases"]["first"]["frames"][0][1] = 300000
+        scroll.validate_run(data)
+        self.assertEqual(data["process_cpu_summary"]["first"], row)
+        self.assertIn("idle_playing", scroll.format_summary(data))
+        self.assertIn("idle_paused", scroll.format_summary(data))
+        self.assertIn("CPU not measured", scroll.format_summary(make_report()))
+
+    def test_nearest_rank_p95_excludes_only_the_trailing_partial_interval(self):
+        # 19 intervals at 30%, one at 120%, then a 10 ms final tail at 300%.
+        rows = [[index * 100000, index * 30000] for index in range(20)]
+        rows.extend([[2000000, 690000], [2010000, 720000]])
+        row = scroll.process_metrics(rows)
+        self.assertEqual(row["intervals"], 20)
+        self.assertAlmostEqual(row["p95_pct"], 30.0)
+        self.assertAlmostEqual(row["mean_pct"], 100 * 720000 / 2010000)
+
+    def test_nonmonotonic_faulty_and_incomplete_samples_are_not_cpu_evidence(self):
+        for rows in ([], [[0, 100], [100, 110]], [[0, 0], [10, 4], [10, 4]],
+                     [[0, 0], [10, 4], [20, 2]], [[0, -1], [10, 3], [20, 4]],
+                     [[0, 0], [10, 3], [20, float("nan")]]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                scroll.process_metrics(rows)
+
+    def test_live_runs_reject_unverified_phase_identity_refresh_or_clock(self):
+        for key, value in (("playing", False), ("load_id", 9), ("track_id", "track-2"),
+                           ("refresh_hz", [120, 60]), ("refresh_hz", [120, float("nan")])):
+            data = live_report()
+            data["process_cpu"]["phases"]["selector"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                scroll.validate_run(data)
+        for key, value in (("period_us", 10), ("clock", "FrameTiming"), ("phases", {}),
+                           ("columns", ["wall_ms", "cpu_ms"])):
+            data = live_report()
+            data["process_cpu"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                scroll.validate_run(data)
+        data = live_report()
+        data["phases"]["selector"]["destinations"] = [1, 0] * 3
+        with self.assertRaises(ValueError):
+            scroll.validate_run(data)
+
+
 class MetricsAndSummaryTests(unittest.TestCase):
     def test_distinguishes_pipelined_span_from_actual_stage_misses(self):
         budget = 8333.33
@@ -228,7 +307,7 @@ class CliAndTemplateTests(unittest.TestCase):
                 self.assertIn("DEV-42", cmd)
                 drives.append(cmd)
                 out_dir = Path(env["BENCH_OUTPUT_DIR"])
-                (out_dir / "scroll_raw.json").write_text(json.dumps(raw or make_report()))
+                (out_dir / "scroll_raw.json").write_text(json.dumps(raw or live_report()))
                 if failure is not None:
                     raise failure
             return subprocess.CompletedProcess(cmd, 0)
@@ -259,6 +338,7 @@ class CliAndTemplateTests(unittest.TestCase):
             for run in runs:
                 saved = json.loads((run / "scroll_frames.json").read_text())
                 self.assertEqual(saved["mode"], "profile")
+                self.assertEqual(saved["process_cpu_summary"]["timeline"]["p95_pct"], 200.0)
                 self.assertEqual(saved["recorded_at"], "2026-12-16T18:30:00Z")
                 self.assertEqual(saved["git"]["diff_sha256"], "e" * 64)
                 self.assertEqual(saved["device"]["id"], "DEV-42")
@@ -289,7 +369,7 @@ class CliAndTemplateTests(unittest.TestCase):
                          {"phases": {}}, {"refresh_rate_hz": 0}):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(ValueError):
-                    self.exercise_device(Path(tmp), raw={**make_report(), **override})
+                    self.exercise_device(Path(tmp), raw={**live_report(), **override})
 
     def test_stage_copies_window_helper_and_rewrites_gradle(self):
         with tempfile.TemporaryDirectory() as tmp:

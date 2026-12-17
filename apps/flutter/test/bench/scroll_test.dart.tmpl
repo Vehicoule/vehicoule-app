@@ -11,6 +11,8 @@ import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
 
+import 'scroll_cpu.dart';
+import 'scroll_selector.dart';
 import 'scroll_window.dart';
 
 void main() {
@@ -231,9 +233,15 @@ void main() {
       final bottom = controller.position.maxScrollExtent;
       expect(bottom, greaterThan(200));
 
-      final reportedHz = binding.platformDispatcher.views.first.display.refreshRate;
-      final refreshHz = reportedHz.isFinite && reportedHz > 1 ? reportedHz : 60.0;
+      double displayHz() {
+        final value = binding.platformDispatcher.views.first.display.refreshRate;
+        if (!value.isFinite || value <= 1) fail('No valid display refresh rate');
+        return value;
+      }
+
+      final refreshHz = displayHz();
       final phases = <String, Object>{};
+      final processPhases = <String, Object>{};
       final mode = kProfileMode
           ? 'profile'
           : kReleaseMode
@@ -242,7 +250,13 @@ void main() {
           ? 'debug'
           : 'unknown';
       final reportData = <String, Object>{
-        'schema': 1,
+        'schema': 2,
+        'process_cpu': {
+          'clock': 'bionic.clock/CLOCK_PROCESS_CPUTIME_ID',
+          'period_us': cpuPeriodUs,
+          'columns': ['elapsed_us', 'process_cpu_us'],
+          'phases': processPhases,
+        },
         'mode': mode,
         'recorded_at': DateTime.now().toUtc().toIso8601String(),
         'refresh_rate_hz': refreshHz,
@@ -259,6 +273,41 @@ void main() {
         expect(player.current?.id, track.id, reason: 'Track changed');
         expect(player.playing, isTrue, reason: 'Playback stopped');
         expect(sample?.advancing, isTrue, reason: 'Progress stopped advancing');
+      }
+
+      Future<void> measure(String phase, bool active, Future<void> Function() body) async {
+        final initial = position();
+        final id = sheet().current?.id;
+        expect(id, isNotNull);
+        expect(initial?.loadId, isNotNull);
+        expect(sheet().playing, active);
+        final before = displayHz();
+        final samples = await sampleProcessCpu(body);
+        final after = displayHz();
+        processPhases[phase] = {
+          'track_id': id,
+          'load_id': initial!.loadId,
+          'playing': active,
+          'refresh_hz': [before, after],
+          'samples': samples,
+        };
+        expect(before, closeTo(refreshHz, .5), reason: '$phase starting refresh rate');
+        expect(after, closeTo(refreshHz, .5), reason: '$phase ending refresh rate');
+        expect(sheet().current?.id, id, reason: '$phase changed track');
+        expect(position()?.loadId, initial.loadId, reason: '$phase reloaded track');
+        expect(sheet().playing, active, reason: '$phase changed playback state');
+      }
+
+      Future<void> idle(bool playing) async {
+        final phase = playing ? 'idle_playing' : 'idle_paused';
+        final start = position()!.positionMs;
+        await measure(phase, playing, () => Future<void>.delayed(const Duration(seconds: 3)));
+        if (playing) {
+          expectContinuity();
+          expect(position()!.positionMs, greaterThan(start));
+        } else {
+          expect(position()!.positionMs, start);
+        }
       }
 
       Future<void> runPhase(
@@ -282,7 +331,7 @@ void main() {
         final loadId = startSample?.loadId;
         frames.clear();
         final windows = <(int, int)>[];
-        await body(windows);
+        await measure(phase, active, () => body(windows));
         await Future<void>.delayed(const Duration(milliseconds: 1100));
         final endSample = position();
         final endProgress = fraction(endSample);
@@ -328,6 +377,9 @@ void main() {
 
         phases[phase] = {
           'legs': legs,
+          'load_id': loadId,
+          'windows_us': [for (final (start, end) in windows) [start, end]],
+          if (phase == 'selector') 'destinations': [for (final (_, to) in selectorLegs) to],
           'playing': sheet().playing,
           'track': {'id': initialTrack.id, 'title': initialTrack.title},
           'progress_start': initial,
@@ -409,23 +461,21 @@ void main() {
 
       await runPhase(
         'selector',
-        6,
+        selectorLegs.length,
         active: true,
         body: (windows) async {
-          for (var i = 0; i < 6; i++) {
+          for (final (from, to) in selectorLegs) {
+            expect(selectedUniverse(tester), from);
             final start = nowUs();
-            await tester.timedDrag(
-              find.byIcon(i.isEven ? Icons.music_note_rounded : Icons.auto_stories_rounded),
-              Offset(i.isEven ? 96 : -96, 0),
-              const Duration(milliseconds: 600),
-              frequency: refreshHz,
-            );
+            await dragUniverse(tester, from, to, refreshHz);
             await tester.pump();
             final end = nowUs();
             windows.add((start, end));
             await waitFor(
-              () => find.byType(SingleChildScrollView).evaluate().isEmpty == i.isEven,
-              what: 'selector leg $i',
+              () =>
+                  selectedUniverse(tester) == to &&
+                  find.byType(SingleChildScrollView).evaluate().isEmpty == (to != 0),
+              what: 'selector $from to $to',
               seconds: 3,
             );
             expect(controller.offset, closeTo(0, 1));
@@ -441,6 +491,7 @@ void main() {
       await loadFresh(track);
       await Future<void>.delayed(const Duration(milliseconds: 300));
       await ensureClosed();
+      await idle(true);
 
       await runPhase(
         'open_close',
@@ -641,6 +692,7 @@ void main() {
           }
         },
       );
+      await idle(false);
     } finally {
       binding.removeTimingsCallback(onTimings);
       if (hasSheet() && sheet().playing) {
