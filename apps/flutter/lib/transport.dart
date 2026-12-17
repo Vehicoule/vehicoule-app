@@ -71,9 +71,9 @@ class TransportGroup extends StatelessWidget {
                   height: height,
                   child: IgnorePointer(
                     child: DecoratedBox(
-                      decoration: BoxDecoration(
+                      decoration: ShapeDecoration(
                         color: canvas,
-                        borderRadius: radius(i == 0, innerRadius(i), _halo),
+                        shape: g2Border(radius(i == 0, innerRadius(i), _halo)),
                       ),
                     ),
                   ),

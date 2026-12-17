@@ -46,11 +46,11 @@ void main() {
 
   Rect buttonRect(WidgetTester t, String tooltip) => t.getRect(find.byTooltip(tooltip));
 
-  RoundedRectangleBorder buttonShape(WidgetTester t, String tooltip) {
+  RoundedSuperellipseBorder buttonShape(WidgetTester t, String tooltip) {
     final button = t.widget<IconButton>(
       find.ancestor(of: find.byTooltip(tooltip), matching: find.byType(IconButton)),
     );
-    return button.style!.shape!.resolve({})! as RoundedRectangleBorder;
+    return button.style!.shape!.resolve({})! as RoundedSuperellipseBorder;
   }
 
   BorderRadius resolvedRadius(

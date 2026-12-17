@@ -17,6 +17,7 @@ final class Strings {
   String get listen => _fr ? 'Écouter' : 'Listen';
   String get discovery => _fr ? 'Découverte du jour' : 'A new find';
   String get repeat => _fr ? 'En boucle' : 'On repeat';
+  String get quickPicks => _fr ? 'Accès rapide' : 'Quick picks';
   String get forYou => _fr ? 'Pour toi' : 'For you';
   String get more => _fr ? 'Hors des radars' : 'Off the radar';
   String get noContent => _fr ? 'Aucun contenu pour le moment' : 'No content yet';
@@ -44,7 +45,10 @@ final class Strings {
   String get download => _fr ? 'Télécharger' : 'Download';
   String get shuffle => _fr ? 'Aléatoire' : 'Shuffle';
   String get repeatMode => _fr ? 'Répéter' : 'Repeat';
+  String get repeatAll => _fr ? 'Répéter tout' : 'Repeat all';
+  String get repeatOne => _fr ? 'Répéter le titre' : 'Repeat one';
   String get lyrics => _fr ? 'Paroles' : 'Lyrics';
+  String get closeLyrics => _fr ? 'Fermer les paroles' : 'Close lyrics';
   List<String> get previewLyrics => _fr
       ? const [
           'Quand la nuit descend',

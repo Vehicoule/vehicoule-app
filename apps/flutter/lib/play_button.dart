@@ -61,19 +61,23 @@ class PlayButton extends StatelessWidget {
               fit: StackFit.expand,
               children: [
                 DecoratedBox(
-                  decoration: BoxDecoration(
+                  decoration: ShapeDecoration(
                     color: theme.scaffoldBackgroundColor,
-                    borderRadius: BorderRadius.circular(outerRadius),
+                    shape: g2Border(BorderRadius.circular(outerRadius)),
                   ),
                 ),
                 if (transfer < 1)
                   ValueListenableBuilder<Position?>(
                     valueListenable: progress,
-                    child: Opacity(
-                      opacity: 1 - transfer,
-                      child: RepaintBoundary(
-                        child: CustomPaint(
-                          painter: _Track(outerRadius, clock, colors.primary, colors.outline),
+                    child: RepaintBoundary(
+                      child: CustomPaint(
+                        key: const ValueKey('play-progress-ring'),
+                        painter: _Track(
+                          outerRadius,
+                          (1 - transfer).clamp(0.0, 1.0),
+                          clock,
+                          colors.primary,
+                          colors.outline,
                         ),
                       ),
                     ),
@@ -113,62 +117,107 @@ class PlayButton extends StatelessWidget {
 }
 
 class _Track extends CustomPainter {
-  _Track(this.outerRadius, this.progress, this.active, this.inactive) : super(repaint: progress);
+  _Track(this.outerRadius, this.opacity, this.progress, this.active, this.inactive)
+    : super(repaint: progress);
 
   final double outerRadius;
+  final double opacity;
   final ValueListenable<double> progress;
   final Color active;
   final Color inactive;
 
   static const _stroke = 4.0;
-  Size? _size;
-  late PathMetric _metric;
+  static final _cache = <(Size, double), PathMetric>{};
 
-  PathMetric _outline(Size size) {
+  static PathMetric _metricFor(Size size, double outerRadius) {
+    final key = (size, outerRadius);
+    final cached = _cache[key];
+    if (cached != null) return cached;
+    final metric = _buildOutline(size, outerRadius);
+    if (_cache.length >= 16) _cache.remove(_cache.keys.first);
+    _cache[key] = metric;
+    return metric;
+  }
+
+  /// Builds a clockwise G2 superellipse centerline contour starting at 12 o'clock.
+  static PathMetric _buildOutline(Size size, double outerRadius) {
     final rect = (Offset.zero & size).deflate(_stroke / 2);
-    final r = outerRadius - _stroke / 2;
-    final c = rect.deflate(r);
-    final path = Path()..moveTo(rect.center.dx, rect.top);
-    var angle = -math.pi / 2;
-    for (final center in [c.topRight, c.bottomRight, c.bottomLeft, c.topLeft]) {
-      path.arcTo(Rect.fromCircle(center: center, radius: r), angle, math.pi / 2, false);
-      angle += math.pi / 2;
+    final r = (outerRadius - _stroke / 2).clamp(0.0, math.min(rect.width, rect.height) / 2);
+    final raw = g2Border(BorderRadius.circular(r)).getOuterPath(rect).computeMetrics().first;
+    final len = raw.length;
+    final target = rect.topCenter;
+
+    // Locate the 12 o'clock point on the closed contour via coarse scan + local refinement.
+    const samples = 32;
+    var bestS = 0.0;
+    var bestD2 = double.infinity;
+    for (var i = 0; i < samples; i++) {
+      final s = len * i / samples;
+      final d = raw.getTangentForOffset(s)!.position - target;
+      final d2 = d.distanceSquared;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        bestS = s;
+      }
     }
-    return (path..close()).computeMetrics().first;
+    var step = len / samples;
+    for (var i = 0; i < 16; i++) {
+      step /= 2;
+      for (final dir in const [-1.0, 1.0]) {
+        final s = (bestS + dir * step) % len;
+        final d = raw.getTangentForOffset(s < 0 ? s + len : s)!.position - target;
+        final d2 = d.distanceSquared;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          bestS = s < 0 ? s + len : s;
+        }
+      }
+    }
+
+    if (bestS < 1e-4 || (len - bestS) < 1e-4) return raw;
+    final rotated = raw.extractPath(bestS, len)
+      ..extendWithPath(raw.extractPath(0, bestS), Offset.zero);
+    return rotated.computeMetrics().first;
   }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (_size != size) {
-      _metric = _outline(size);
-      _size = size;
-    }
-    final length = _metric.length;
+    if (opacity <= 0) return;
+    final metric = _metricFor(size, outerRadius);
+    final length = metric.length;
     final value = progress.value;
+    final activeColor = active.withValues(alpha: active.a * opacity);
+    final inactiveColor = inactive.withValues(alpha: inactive.a * opacity);
     final pen = Paint()
       ..style = PaintingStyle.stroke
       ..strokeWidth = _stroke
       ..strokeCap = StrokeCap.round;
     if (value <= 0 || value >= 1) {
-      canvas.drawPath(_metric.extractPath(0, length), pen..color = value <= 0 ? inactive : active);
+      canvas.drawPath(
+        metric.extractPath(0, length),
+        pen..color = value <= 0 ? inactiveColor : activeColor,
+      );
       return;
     }
     final end = length * value;
     final gap = math.min(_stroke + 3, end);
     final remaining = length - end - 2 * gap;
     if (remaining > 0) {
-      pen.color = inactive.withValues(alpha: (remaining / _stroke).clamp(0, 1));
-      canvas.drawPath(_metric.extractPath(end + gap, length - gap), pen);
+      pen.color = inactiveColor.withValues(
+        alpha: inactiveColor.a * (remaining / _stroke).clamp(0.0, 1.0),
+      );
+      canvas.drawPath(metric.extractPath(end + gap, length - gap), pen);
     }
     pen
       ..strokeWidth = math.min(_stroke, end)
-      ..color = active;
-    canvas.drawPath(_metric.extractPath(0, end), pen);
+      ..color = activeColor;
+    canvas.drawPath(metric.extractPath(0, end), pen);
   }
 
   @override
   bool shouldRepaint(_Track old) =>
       outerRadius != old.outerRadius ||
+      opacity != old.opacity ||
       progress != old.progress ||
       active != old.active ||
       inactive != old.inactive;

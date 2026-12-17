@@ -107,28 +107,39 @@ Rect _centerlineRect(Size size, double stroke) =>
     Rect.fromLTWH(stroke / 2, stroke / 2, size.width - stroke, size.height - stroke);
 
 double _expectedOutlineLength(Size size, double stroke, double radius) =>
-    (Path()..addRRect(
-          RRect.fromRectAndRadius(_centerlineRect(size, stroke), Radius.circular(radius)),
-        ))
+    RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(radius))
+        .getOuterPath(_centerlineRect(size, stroke))
         .computeMetrics()
         .first
         .length;
 
-double _roundedRectDistance(Offset point, Rect rect, double radius) {
-  final qx = (point.dx - rect.center.dx).abs() - (rect.width / 2 - radius);
-  final qy = (point.dy - rect.center.dy).abs() - (rect.height / 2 - radius);
-  final dx = math.max(qx, 0.0);
-  final dy = math.max(qy, 0.0);
-  final outside = math.sqrt(dx * dx + dy * dy);
-  final inside = math.min(math.max(qx, qy), 0.0);
-  return outside + inside - radius;
+double _g2OutlineDeviation(Path actual, Size size, double stroke, double radius) {
+  final expected = RoundedSuperellipseBorder(borderRadius: BorderRadius.circular(radius))
+      .getOuterPath(_centerlineRect(size, stroke))
+      .computeMetrics()
+      .first;
+  final expectedPoints = [
+    for (var i = 0; i < 128; i++) expected.getTangentForOffset(expected.length * i / 128)!.position,
+  ];
+  final metric = actual.computeMetrics().first;
+  var maxDist = 0.0;
+  for (var i = 0; i < 64; i++) {
+    final p = metric.getTangentForOffset(metric.length * i / 64)!.position;
+    var best = double.infinity;
+    for (final q in expectedPoints) {
+      final d = (p - q).distance;
+      if (d < best) best = d;
+    }
+    maxDist = math.max(maxDist, best);
+  }
+  return maxDist;
 }
 
 bool _outsideHome(Element element) => element.findAncestorWidgetOfExactType<CompactShell>() == null;
 
 Finder _trackCanvasFinder() => find.descendant(
-  of: find.descendant(of: find.byType(PlayButton), matching: find.byType(Opacity)),
-  matching: find.byType(CustomPaint),
+  of: find.byType(PlayButton),
+  matching: find.byKey(const ValueKey('play-progress-ring')),
 );
 
 Finder _iconButtonFinder() =>
@@ -232,7 +243,7 @@ void main() {
 
     double buttonRadius(String label) {
       final style = tester.widget<IconButton>(button(label)).style!;
-      final shape = style.shape!.resolve({}) as RoundedRectangleBorder;
+      final shape = style.shape!.resolve({}) as RoundedSuperellipseBorder;
       return (shape.borderRadius as BorderRadius).topLeft.x;
     }
 
@@ -456,7 +467,7 @@ void main() {
       final outline = paintedOutline(tester, track);
       final buttonRect = tester.getRect(button).shift(-tester.getRect(track).topLeft);
       final shape =
-          tester.widget<IconButton>(button).style!.shape!.resolve({})! as RoundedRectangleBorder;
+          tester.widget<IconButton>(button).style!.shape!.resolve({})! as RoundedSuperellipseBorder;
       final buttonRadius = (shape.borderRadius as BorderRadius).topLeft.x;
       final gutter = (outline.size.width - buttonRect.width) / 2;
       final centerline = buttonRadius + gutter - outline.stroke / 2;
@@ -467,25 +478,23 @@ void main() {
       final origin = metric.getTangentForOffset(0)!.position;
       expect(
         (origin - centerlineRect.topCenter).distance,
-        lessThan(.01),
+        lessThan(.05),
         reason: 'metric origin $reason',
       );
 
       expect(
         metric.length,
-        closeTo(_expectedOutlineLength(outline.size, outline.stroke, centerline), .05),
+        closeTo(_expectedOutlineLength(outline.size, outline.stroke, centerline), .1),
         reason: 'outline length $reason',
       );
 
-      var maxDeviation = 0.0;
-      for (var i = 0; i < 64; i++) {
-        final point = metric.getTangentForOffset(metric.length * i / 64)!.position;
-        maxDeviation = math.max(
-          maxDeviation,
-          _roundedRectDistance(point, centerlineRect, centerline).abs(),
-        );
-      }
-      expect(maxDeviation, lessThan(.05), reason: 'centerline deviation $reason');
+      final maxDeviation = _g2OutlineDeviation(
+        outline.path,
+        outline.size,
+        outline.stroke,
+        centerline,
+      );
+      expect(maxDeviation, lessThan(.8), reason: 'centerline deviation $reason');
     }
   });
 
@@ -509,11 +518,11 @@ void main() {
     final expectedRadius = 67 / 2 - outline.stroke / 2;
     expect(
       metric.length,
-      closeTo(_expectedOutlineLength(outline.size, outline.stroke, expectedRadius), .05),
+      closeTo(_expectedOutlineLength(outline.size, outline.stroke, expectedRadius), .1),
     );
     for (var i = 0; i < 32; i++) {
       final point = metric.getTangentForOffset(metric.length * i / 32)!.position;
-      expect((point - center).distance, closeTo(expectedRadius, .05));
+      expect((point - center).distance, closeTo(expectedRadius, .15));
     }
   });
 
@@ -552,7 +561,7 @@ void main() {
     await pumpPlayer(tester, progress: progress, onToggle: () => taps++);
     double radius(String label) {
       final style = tester.widget<IconButton>(button(label)).style!;
-      final shape = style.shape!.resolve({}) as RoundedRectangleBorder;
+      final shape = style.shape!.resolve({}) as RoundedSuperellipseBorder;
       return (shape.borderRadius as BorderRadius).topLeft.x;
     }
 

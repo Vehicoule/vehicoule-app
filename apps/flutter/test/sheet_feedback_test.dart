@@ -3,8 +3,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 
+import 'playback_clock_test_support.dart';
 import 'player_test_support.dart';
 
 const _size = Size(400, 890);
@@ -41,16 +43,18 @@ void main() {
     String? message,
     List<Track>? tracks,
     Track? initialTrack,
+    ValueNotifier<Position?>? progressNotifier,
+    ValueChanged<int>? onSeek,
   }) async {
     await t.binding.setSurfaceSize(_size);
     addTearDown(() => t.binding.setSurfaceSize(null));
     await loadPlayerFonts(t);
     final current = ValueNotifier<Track>(initialTrack ?? _track());
     addTearDown(current.dispose);
-    final progress = ValueNotifier<Position?>(
-      Position(positionMs: 17400, durationMs: 45000, advancing: true),
-    );
-    addTearDown(progress.dispose);
+    final progress =
+        progressNotifier ??
+        ValueNotifier<Position?>(Position(positionMs: 17400, durationMs: 45000, advancing: true));
+    if (progressNotifier == null) addTearDown(progress.dispose);
     final catalog = tracks ?? sheetTracks();
     await t.pumpWidget(
       MaterialApp(
@@ -79,6 +83,7 @@ void main() {
               progress: progress,
               onToggle: () {},
               onLike: () {},
+              onSeek: onSeek == null ? null : acceptSeeks(onSeek),
             ),
           ),
         ),
@@ -96,7 +101,7 @@ void main() {
   testWidgets('the status message blocks gestures on the covered feed', (t) async {
     await mount(t, message: _message);
     await settleSheet(t);
-    final feed = t.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
+    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
     expect(feed.position.maxScrollExtent, greaterThan(0));
     await t.dragFrom(t.getCenter(find.text(_message)), const Offset(0, -140));
     await settleSheet(t);
@@ -186,7 +191,7 @@ void main() {
         (e) =>
             e.widget is Tooltip &&
             (e.widget as Tooltip).message == 'Add to favorites' &&
-            e.findAncestorWidgetOfExactType<SingleChildScrollView>() == null &&
+            e.findAncestorWidgetOfExactType<CustomScrollView>() == null &&
             e.findAncestorWidgetOfExactType<ListView>() == null,
       );
 
@@ -298,5 +303,330 @@ void main() {
     } finally {
       semantics.dispose();
     }
+  });
+
+  testWidgets('Repeat cycles off -> all -> one with inverted M3E shapes opposite Shuffle', (
+    t,
+  ) async {
+    final semantics = t.ensureSemantics();
+    try {
+      await mount(t);
+      await open(t);
+      await settleSheet(t);
+
+      double buttonRadius(Finder button) {
+        final shape =
+            t.widget<IconButton>(button).style!.shape!.resolve(const {})
+                as RoundedSuperellipseBorder;
+        return shape.borderRadius.resolve(TextDirection.ltr).topLeft.x;
+      }
+
+      final shuffleFinder = find.ancestor(
+        of: find.byIcon(Icons.shuffle_rounded),
+        matching: find.byType(IconButton),
+      );
+      final repeatOffFinder = find.ancestor(
+        of: find.byIcon(Icons.repeat_rounded),
+        matching: find.byType(IconButton),
+      );
+
+      // Shuffle starts round (24); Repeat starts rounded square (14).
+      expect(buttonRadius(shuffleFinder), closeTo(24, 0.1));
+      expect(buttonRadius(repeatOffFinder), closeTo(14, 0.1));
+
+      // Holding Repeat while off rounds it toward 24; holding Shuffle squares it toward 11.
+      final holdRepeat = await t.startGesture(t.getCenter(repeatOffFinder));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 60));
+      expect(buttonRadius(repeatOffFinder), greaterThan(18));
+      await holdRepeat.cancel();
+      await settleSheet(t);
+
+      final holdShuffle = await t.startGesture(t.getCenter(shuffleFinder));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 60));
+      expect(buttonRadius(shuffleFinder), lessThan(19));
+      await holdShuffle.cancel();
+      await settleSheet(t);
+
+      // Cycle Repeat: off -> all -> one -> off.
+      expect(
+        t.getSemantics(find.byTooltip('Repeat')),
+        isSemantics(tooltip: 'Repeat', isButton: true, isSelected: false, hasSelectedState: true),
+      );
+      await t.tap(find.byTooltip('Repeat'));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Repeat all'), findsOneWidget);
+      expect(find.byIcon(Icons.repeat_rounded), findsOneWidget);
+      expect(
+        t.getSemantics(find.byTooltip('Repeat all')),
+        isSemantics(
+          tooltip: 'Repeat all',
+          isButton: true,
+          isSelected: true,
+          hasSelectedState: true,
+        ),
+      );
+      expect(buttonRadius(repeatOffFinder), closeTo(24, 0.1));
+
+      await t.tap(find.byTooltip('Repeat all'));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Repeat one'), findsOneWidget);
+      expect(find.byIcon(Icons.repeat_one_rounded), findsOneWidget);
+      final repeatOneFinder = find.ancestor(
+        of: find.byIcon(Icons.repeat_one_rounded),
+        matching: find.byType(IconButton),
+      );
+      expect(
+        t.getSemantics(find.byTooltip('Repeat one')),
+        isSemantics(
+          tooltip: 'Repeat one',
+          isButton: true,
+          isSelected: true,
+          hasSelectedState: true,
+        ),
+      );
+      expect(buttonRadius(repeatOneFinder), closeTo(24, 0.1));
+
+      await t.tap(find.byTooltip('Repeat one'));
+      await t.pumpAndSettle();
+      expect(find.byTooltip('Repeat'), findsOneWidget);
+      expect(find.byIcon(Icons.repeat_rounded), findsOneWidget);
+      expect(buttonRadius(repeatOffFinder), closeTo(14, 0.1));
+
+      // Toggle Shuffle to selected rounded square (13).
+      await t.tap(find.byTooltip('Shuffle'));
+      await t.pumpAndSettle();
+      expect(buttonRadius(shuffleFinder), closeTo(13, 0.1));
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets('Lyrics button flies continuously without fading out and morphs into active toggle', (
+    t,
+  ) async {
+    await mount(t);
+    await open(t);
+    await settleSheet(t);
+
+    final button = find.ancestor(of: find.text('Lyrics'), matching: find.byType(FilledButton));
+    final startCenter = t.getCenter(button);
+    expect(find.byIcon(Icons.lyrics_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.lyrics_rounded), findsNothing);
+
+    await t.tap(button);
+    await t.pump();
+
+    var sawMidFlight = false;
+    for (var frame = 0; frame < 36; frame++) {
+      await t.pump(const Duration(milliseconds: 12));
+      final opacities = t.widgetList<ZeroIdleOpacity>(
+        find.ancestor(of: button, matching: find.byType(ZeroIdleOpacity)),
+      );
+      expect(
+        opacities.every((o) => o.opacity > 0.99),
+        isTrue,
+        reason: 'Lyrics chip faded out at frame $frame',
+      );
+      final center = t.getCenter(button);
+      if (center.dx > startCenter.dx + 20 &&
+          center.dx < _size.width - 100 &&
+          center.dy < startCenter.dy - 40) {
+        sawMidFlight = true;
+      }
+    }
+    expect(sawMidFlight, isTrue, reason: 'Lyrics button should fly continuously across frames');
+
+    await settleSheet(t);
+    final endCenter = t.getCenter(button);
+    expect(endCenter.dx, greaterThan(startCenter.dx + 150));
+    expect(endCenter.dy, lessThan(110));
+    expect(find.byIcon(Icons.lyrics_rounded), findsOneWidget);
+    expect(find.byTooltip('Close lyrics'), findsOneWidget);
+
+    await t.tap(find.byTooltip('Close lyrics'));
+    await settleSheet(t);
+    expect(t.getCenter(button).dy, closeTo(startCenter.dy, 0.5));
+    expect(find.byIcon(Icons.lyrics_outlined), findsOneWidget);
+  });
+
+  testWidgets(
+    'Synced lyrics view fades edges, seeks on tap, suspends follow on scroll, and blurs artwork only when open',
+    (t) async {
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 17400, durationMs: 45000, advancing: false),
+      );
+      addTearDown(progress.dispose);
+      final seeks = <int>[];
+      await mount(t, progressNotifier: progress, onSeek: seeks.add);
+      await open(t);
+      await settleSheet(t);
+
+      // Zero blur cost when lyrics are closed.
+      expect(find.byType(ImageFiltered), findsNothing);
+
+      await t.tap(find.text('Lyrics'));
+      await settleSheet(t);
+
+      expect(find.byType(ImageFiltered), findsOneWidget);
+      final mask = t.widget<ShaderMask>(
+        find.ancestor(of: find.byType(ListView).last, matching: find.byType(ShaderMask)),
+      );
+      expect(mask.blendMode, BlendMode.dstIn);
+
+      AnimatedDefaultTextStyle lineStyle(String text) => t.widget<AnimatedDefaultTextStyle>(
+        find.ancestor(of: find.text(text), matching: find.byType(AnimatedDefaultTextStyle)).first,
+      );
+
+      // 17400 / 45000 * 8 = 3.09 -> line 3 ("An upside-down town") is active;
+      // line 0 ("When the evening falls") is past; line 6 ("At the end of the pier") is upcoming.
+      final activeLine = lineStyle('An upside-down town').style;
+      final pastLine = lineStyle('When the evening falls').style;
+      final upcomingLine = lineStyle('At the end of the pier').style;
+      expect(activeLine.fontWeight, FontWeight.w800);
+      expect(pastLine.fontWeight, FontWeight.w500);
+      expect(upcomingLine.fontWeight, FontWeight.w600);
+      expect(activeLine.color!.a, closeTo(1.0, 0.02));
+      expect(upcomingLine.color!.a, greaterThan(pastLine.color!.a + 0.25));
+
+      // Tapping a lyric line seeks to its timestamp and activates it.
+      await t.tap(find.text('At the end of the pier'));
+      await t.pumpAndSettle();
+      expect(seeks, [33750]);
+      expect(lineStyle('At the end of the pier').style.fontWeight, FontWeight.w800);
+      expect(lineStyle('An upside-down town').style.fontWeight, FontWeight.w500);
+
+      // Progress updates move the active line automatically.
+      progress.value = Position(positionMs: 1000, durationMs: 45000, advancing: false);
+      await t.pumpAndSettle();
+      expect(lineStyle('When the evening falls').style.fontWeight, FontWeight.w800);
+
+      // Manual scroll suspends auto-follow without crashing or fighting the user.
+      final list = find.byType(ListView).last;
+      await t.drag(list, const Offset(0, -80));
+      await t.pump();
+      final manualOffset = t.widget<ListView>(list).controller!.offset;
+      progress.value = Position(positionMs: 42000, durationMs: 45000, advancing: false);
+      await t.pumpAndSettle();
+      expect(lineStyle('A little daylight stays').style.fontWeight, FontWeight.w800);
+      expect(t.widget<ListView>(list).controller!.offset, closeTo(manualOffset, 0.5));
+
+      // Closing lyrics unmounts blur and listeners cleanly.
+      await t.tap(find.byTooltip('Close lyrics'));
+      await settleSheet(t);
+      expect(find.byType(ImageFiltered), findsNothing);
+      expect(find.text('When the evening falls'), findsNothing);
+    },
+  );
+
+  testWidgets('Portrait queue keeps Up next hidden and transitions cleanly into lyrics', (t) async {
+    final catalog = [_track(), _nextTrack(), ...sheetTracks()];
+    await mount(t, tracks: catalog, initialTrack: catalog.first);
+    await open(t);
+    await settleSheet(t);
+
+    // Up next header is hidden at rest; queue preview starts right below the action row.
+    expect(find.text('Up next'), findsNothing);
+    final lyricsButton = find.ancestor(
+      of: find.text('Lyrics'),
+      matching: find.byType(FilledButton),
+    );
+    final restingLyricsRect = t.getRect(lyricsButton);
+    final listTop = t.getRect(find.byType(ListView).last).top;
+    expect(listTop - restingLyricsRect.bottom, closeTo(12, 1));
+
+    // Tapping the peeking second track opens the queue while keeping Up next absent and Lyrics in place.
+    final list = find.byType(ListView).last;
+    await t.tapAt(t.getCenter(find.descendant(of: list, matching: find.text(catalog[2].title))));
+    await settleSheet(t);
+    expect(find.text('Up next'), findsNothing);
+    expect(lyricsButton, findsOneWidget);
+    final queueLyricsRect = t.getRect(lyricsButton);
+    expect(queueLyricsRect.top, lessThan(restingLyricsRect.top - 100));
+    expect(
+      queueLyricsRect.center.dy,
+      closeTo(t.getCenter(find.byIcon(Icons.shuffle_rounded)).dy, 1),
+    );
+    expect(t.getRect(list).top - queueLyricsRect.bottom, closeTo(12, 1));
+
+    // Scroll queue, then tap Lyrics directly from expanded queue: button must glide up without dipping.
+    await t.drag(list, const Offset(0, -160));
+    await settleSheet(t);
+    expect(t.widget<ListView>(list).controller!.offset, greaterThan(0));
+
+    await t.tap(lyricsButton);
+    await t.pump();
+    var prevTop = queueLyricsRect.top;
+    var sawMidFlight = false;
+    for (var frame = 0; frame < 12; frame++) {
+      await t.pump(const Duration(milliseconds: 16));
+      final top = t.getRect(lyricsButton).top;
+      expect(top, lessThanOrEqualTo(prevTop + 0.5));
+      if (top < queueLyricsRect.top - 20 && top > 100) sawMidFlight = true;
+      prevTop = top;
+    }
+    expect(sawMidFlight, isTrue);
+    await settleSheet(t);
+    expect(find.text('When the evening falls'), findsOneWidget);
+    expect(find.byIcon(Icons.lyrics_rounded), findsOneWidget);
+    expect(find.text('Up next'), findsNothing);
+
+    // Closing lyrics returns to the resting player; re-opening queue and tapping collapse also returns to rest.
+    await t.tap(find.byTooltip('Close lyrics'));
+    await settleSheet(t);
+    expect(find.text('Up next'), findsNothing);
+    await t.tapAt(t.getCenter(find.descendant(of: list, matching: find.text(catalog[2].title))));
+    await settleSheet(t);
+    expect(t.widget<ListView>(list).controller!.offset, 0);
+    await t.tap(find.byTooltip('Collapse'));
+    await settleSheet(t);
+    expect(find.text('Up next'), findsNothing);
+    expect(t.getRect(lyricsButton).top, closeTo(restingLyricsRect.top, 1));
+  });
+
+  testWidgets('sheet surface, artwork, and header toggles stay continuously G2 and concentric', (
+    t,
+  ) async {
+    await mount(t);
+
+    // Mid-opening motion keeps G2 superellipse on both sheet-surface and sheet-artwork.
+    final drag = await t.startGesture(t.getCenter(find.byKey(const ValueKey('sheet-surface'))));
+    await drag.moveBy(const Offset(0, -40));
+    await t.pump();
+    final surfaceBox = t.widget<DecoratedBox>(
+      find.descendant(
+        of: find.byKey(const ValueKey('sheet-surface')),
+        matching: find.byType(DecoratedBox),
+      ),
+    );
+    expect((surfaceBox.decoration as ShapeDecoration).shape, isA<RoundedSuperellipseBorder>());
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('sheet-artwork')),
+        matching: find.byType(ClipRSuperellipse),
+      ),
+      findsOneWidget,
+    );
+    await drag.cancel();
+    await settleSheet(t);
+
+    // Expanded headerToggles capsule uses G2 radius 27 with 3 dp padding around 24 dp buttons.
+    await open(t);
+    await settleSheet(t);
+    final playlistButton = find.ancestor(
+      of: find.byTooltip('Add to playlist'),
+      matching: find.byType(IconButton),
+    );
+    final capsuleBox = t.widget<DecoratedBox>(
+      find.ancestor(of: playlistButton, matching: find.byType(DecoratedBox)).first,
+    );
+    final capsuleShape =
+        (capsuleBox.decoration as ShapeDecoration).shape as RoundedSuperellipseBorder;
+    final innerShape =
+        t.widget<IconButton>(playlistButton).style!.shape!.resolve(const {})
+            as RoundedSuperellipseBorder;
+    expect(capsuleShape.borderRadius.resolve(TextDirection.ltr).topLeft.x, closeTo(27, 0.01));
+    expect(innerShape.borderRadius.resolve(TextDirection.ltr).topLeft.x, closeTo(24, 0.01));
   });
 }

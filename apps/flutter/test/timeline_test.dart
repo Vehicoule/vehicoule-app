@@ -74,6 +74,8 @@ void main() {
 
   double value(WidgetTester t) => t.widget<Slider>(slider).value;
   double height(WidgetTester t) => SliderTheme.of(t.element(slider)).trackHeight!;
+  Size thumbSize(WidgetTester t) =>
+      SliderTheme.of(t.element(slider)).thumbSize!.resolve(<WidgetState>{})!;
   Future<TestGesture> start(WidgetTester t) async {
     final g = await t.startGesture(t.getCenter(slider));
     await t.pump();
@@ -96,14 +98,111 @@ void main() {
     expect(boundary.debugSymmetricPaintCount, 0);
   });
 
+  testWidgets('Active track stays 5.8 dp across pause and play over a 4.0 dp inactive bar', (
+    t,
+  ) async {
+    bool inactiveTrack(double expectedHeight, Symbol method, List<dynamic> args) =>
+        method == #drawRRect &&
+        args.isNotEmpty &&
+        args.first is RRect &&
+        ((args.first as RRect).height - expectedHeight).abs() < 1e-5;
+    bool activeStroke(
+      Symbol expectedMethod,
+      double expectedWidth,
+      Symbol method,
+      List<dynamic> a,
+    ) =>
+        method == expectedMethod &&
+        a.isNotEmpty &&
+        a.last is Paint &&
+        ((a.last as Paint).strokeWidth - expectedWidth).abs() < 1e-5;
+
+    await mount(t);
+    expect(height(t), 5.8);
+    expect(thumbSize(t), const Size(5, 29));
+    expect(
+      slider,
+      paints
+        ..something((m, a) => inactiveTrack(4.0, m, a))
+        ..something((m, a) => activeStroke(#drawLine, 5.8, m, a)),
+    );
+    expect(t.binding.transientCallbackCount, 0);
+
+    await mount(t, moving: true);
+    await t.pump(const Duration(milliseconds: 250));
+    expect(height(t), 5.8);
+    expect(thumbSize(t), const Size(5, 29));
+    expect(
+      slider,
+      paints
+        ..something((m, a) => inactiveTrack(4.0, m, a))
+        ..something((m, a) => activeStroke(#drawPath, 5.8, m, a)),
+    );
+
+    final g = await start(t);
+    await t.pump(const Duration(milliseconds: 100));
+    expect(height(t), 10);
+    expect(thumbSize(t), const Size(6.5, 35));
+    expect(
+      slider,
+      paints
+        ..something((m, a) => inactiveTrack(8.2, m, a))
+        ..something((m, a) => activeStroke(#drawLine, 10.0, m, a)),
+    );
+
+    await g.up();
+    await mount(t, moving: false);
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 1));
+    expect(height(t), 5.8);
+    expect(thumbSize(t), const Size(5, 29));
+    expect(t.binding.transientCallbackCount, 0);
+  });
+
+  testWidgets('Early playback draws a rounded active stub and reduced motion stays flat', (
+    t,
+  ) async {
+    await mount(t, ms: 1500, duration: 60000);
+    expect(
+      slider,
+      paints
+        ..something(
+          (m, a) =>
+              m == #drawRRect &&
+              a.isNotEmpty &&
+              a.first is RRect &&
+              ((a.first as RRect).height - 4.0).abs() < 1e-5,
+        )
+        ..circle()
+        ..circle(),
+    );
+
+    await mount(t, ms: 15000, duration: 60000, moving: true, reduced: true);
+    await t.pumpAndSettle();
+    expect(height(t), 5.8);
+    expect(
+      slider,
+      paints..something(
+        (m, a) =>
+            m == #drawLine &&
+            a.isNotEmpty &&
+            a.last is Paint &&
+            ((a.last as Paint).strokeWidth - 5.8).abs() < 1e-5,
+      ),
+    );
+    expect(t.binding.transientCallbackCount, 0);
+  });
+
   testWidgets('Drag previews locally, grows without reflow and commits once', (t) async {
     await mount(t);
     final rect = t.getRect(slider);
     expect(rect.height, greaterThanOrEqualTo(48));
-    expect(height(t), 10);
+    expect(height(t), 5.8);
+    expect(thumbSize(t), const Size(5, 29));
     final g = await start(t);
     expect(t.getRect(slider), rect);
-    expect(height(t), 20);
+    expect(height(t), 10);
+    expect(thumbSize(t), const Size(6.5, 35));
     final preview = value(t);
     expect(preview, greaterThan(.5));
     await mount(t, ms: 16800);
@@ -118,7 +217,8 @@ void main() {
     expect(value(t), clock.value);
     expect(value(t), closeTo((seeks.single + 120) / 60000, 1e-6));
     await t.pumpAndSettle();
-    expect(height(t), 10);
+    expect(height(t), 5.8);
+    expect(thumbSize(t), const Size(5, 29));
   });
   testWidgets('Playback coasts through stale reports and delayed seek confirmation', (t) async {
     await mount(t, moving: true);
@@ -203,13 +303,13 @@ void main() {
   testWidgets('Duration refinement on the same load preserves an active drag', (t) async {
     await mount(t);
     final g = await start(t);
-    expect(height(t), 20);
+    expect(height(t), 10);
     final beforeRefine = value(t);
     expect(beforeRefine, greaterThan(.5));
 
     await mount(t, ms: 15500, duration: 90000);
     expect(find.byKey(const ValueKey('track')), findsOneWidget);
-    expect(height(t), 20);
+    expect(height(t), 10);
     expect(value(t), beforeRefine);
     expect(find.text('1:30'), findsOneWidget);
     expect(seeks, isEmpty);
@@ -234,7 +334,7 @@ void main() {
     await g.up();
     await t.pumpAndSettle();
     expect(seeks, isEmpty);
-    expect(height(t), 10);
+    expect(height(t), 5.8);
 
     await t.tap(slider);
     await t.pump();
@@ -253,7 +353,7 @@ void main() {
     await g1.up();
     await t.pumpAndSettle();
     expect(seeks, isEmpty);
-    expect(height(t), 10);
+    expect(height(t), 5.8);
 
     // Disconnect then reconnect while finger stays down must not resurrect the stale drag.
     final g2 = await start(t);
@@ -264,7 +364,7 @@ void main() {
     await g2.up();
     await t.pumpAndSettle();
     expect(seeks, isEmpty);
-    expect(height(t), 10);
+    expect(height(t), 5.8);
 
     // Becoming unavailable via zero duration or null sample tears down safely.
     final g3 = await start(t);

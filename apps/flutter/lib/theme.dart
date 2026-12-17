@@ -54,6 +54,7 @@ ThemeData playerTheme(Brightness brightness) {
       ),
     ),
     iconButtonTheme: const IconButtonThemeData(variant: StyleVariant.material3Expressive),
+    filledButtonTheme: const FilledButtonThemeData(variant: StyleVariant.material3Expressive),
     textTheme: base.textTheme.copyWith(
       displayMedium: type(58, FontWeight.w700, -1.7),
       headlineSmall: type(24, FontWeight.w600, -.8),

@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/shell.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'player_test_support.dart';
@@ -84,7 +85,7 @@ void main() {
           await t.tap(find.byIcon(Icons.lyrics_outlined));
           await settleSheet(t);
           expect(find.text('Quand la nuit descend'), findsOneWidget);
-          await t.tap(find.byIcon(Icons.lyrics_outlined));
+          await t.tap(find.byIcon(Icons.lyrics_rounded));
           await settleSheet(t);
           await t.tap(heading);
           await settleSheet(t);
@@ -107,7 +108,9 @@ void main() {
           final label = find.text(fr ? 'À suivre' : 'Up next');
           if (label.evaluate().isEmpty) continue;
           final visible = t
-              .widgetList<Opacity>(find.ancestor(of: label, matching: find.byType(Opacity)))
+              .widgetList<ZeroIdleOpacity>(
+                find.ancestor(of: label, matching: find.byType(ZeroIdleOpacity)),
+              )
               .every((o) => o.opacity > 0);
           if (visible) {
             final row = find.ancestor(of: label, matching: find.byType(InkWell)).first;
@@ -178,8 +181,8 @@ void main() {
         expect(top(), closeTo(50, .01));
         expect(find.text(fr ? 'Quand la nuit descend' : 'When the evening falls'), findsOneWidget);
         expect(find.byIcon(Icons.download_rounded), findsNothing);
-        expect(t.getCenter(find.byIcon(Icons.lyrics_outlined)).dy, lessThan(105));
-        await t.tap(find.byIcon(Icons.lyrics_outlined));
+        expect(t.getCenter(find.byIcon(Icons.lyrics_rounded)).dy, lessThan(105));
+        await t.tap(find.byIcon(Icons.lyrics_rounded));
         await settleSheet(t);
         expect(top(), panel);
         expect(find.byIcon(Icons.download_rounded), findsOneWidget);
@@ -190,13 +193,16 @@ void main() {
         await settleSheet(t);
         expect(top(), panel);
         if (scale == 1) {
-          final lift = await t.startGesture(t.getCenter(find.text('À suivre')));
+          expect(find.text('À suivre'), findsNothing);
+          final lift = await t.startGesture(t.getCenter(find.byType(ListView).last));
           await lift.moveBy(const Offset(0, -35));
           await t.pump();
           await lift.moveBy(const Offset(0, -390));
           await t.pump();
           await lift.up();
           await settleSheet(t);
+          expect(find.text('À suivre'), findsNothing);
+          expect(find.byIcon(Icons.lyrics_outlined), findsOneWidget);
         } else {
           await t.tap(find.text(fr ? 'À suivre' : 'Up next'));
           await settleSheet(t);

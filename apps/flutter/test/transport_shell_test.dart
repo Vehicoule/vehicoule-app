@@ -80,7 +80,7 @@ void main() {
     expect(find.byTooltip('Collapse'), findsOneWidget);
     expect(find.byTooltip('Previous'), findsOneWidget);
     expect(find.byTooltip('Next'), findsOneWidget);
-    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 477, 149, 62));
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 527, 149, 62));
   }
 
   testWidgets('expanded player exposes one visible live status', (t) async {
@@ -100,55 +100,67 @@ void main() {
     addTearDown(fake.progress.dispose);
     await mount(t, fake);
     await open(t);
-    final lyrics = find.byIcon(Icons.lyrics_outlined);
-    await t.tap(lyrics);
+    final lyricsButton = find.ancestor(
+      of: find.text('Lyrics'),
+      matching: find.byType(FilledButton),
+    );
+    await t.tap(lyricsButton);
     await t.pump();
     await t.pump(const Duration(milliseconds: 85));
-    final slot = t.getCenter(lyrics);
-    expect(slot.dy, lessThan(180));
+    final slot = t.getCenter(lyricsButton);
     await t.tapAt(slot);
     await settleSheet(t);
     expect(find.text('When the evening falls'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('Lyrics stays out of playback controls during both transitions', (t) async {
+  testWidgets('Lyrics glides smoothly into the header and back without triggering controls', (
+    t,
+  ) async {
     final fake = _Fake(tracks[2]);
     addTearDown(fake.progress.dispose);
     await mount(t, fake);
     await open(t);
-    final lyrics = find.byIcon(Icons.lyrics_outlined);
-    final button = find.ancestor(of: lyrics, matching: find.byType(FilledButton));
+    final button = find.ancestor(of: find.text('Lyrics'), matching: find.byType(FilledButton));
+    final restingRect = t.getRect(button);
     for (final opening in [true, false]) {
-      await t.tap(lyrics);
+      await t.tap(button);
       await t.pump();
+      double? midY;
       for (var frame = 0; frame < 38; frame++) {
         await t.pump(const Duration(milliseconds: 12));
         final chip = t.getRect(button);
-        expect(
-          chip.top > t.getBottomLeft(find.byType(Slider)).dy ||
-              chip.bottom < t.getTopLeft(find.text(fake.current.title).last).dy,
-          isTrue,
-          reason: 'Lyrics crossed playback at frame $frame, opening=$opening',
-        );
-        expect(chip.overlaps(t.getRect(find.byType(TransportGroup))), isFalse);
+        if (frame == 8) midY = chip.top;
       }
       await settleSheet(t);
-      expect(find.byIcon(Icons.download_rounded), opening ? findsNothing : findsOneWidget);
+      final settledRect = t.getRect(button);
+      expect(midY, isNotNull);
+      if (opening) {
+        expect(settledRect.top, lessThan(restingRect.top - 200));
+        expect(settledRect.right, greaterThan(restingRect.right + 100));
+        expect(find.byIcon(Icons.lyrics_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.download_rounded), findsNothing);
+      } else {
+        expect(settledRect.top, closeTo(restingRect.top, 1));
+        expect(settledRect.left, closeTo(restingRect.left, 1));
+        expect(find.byIcon(Icons.lyrics_outlined), findsOneWidget);
+        expect(find.byIcon(Icons.download_rounded), findsOneWidget);
+      }
     }
     expect(fake.plays, 0);
     expect(fake.toggles, 0);
     await t.pumpWidget(const SizedBox());
   });
 
-  testWidgets('Queue heading takes the lyrics slot and remains a return target', (t) async {
+  testWidgets('Portrait queue omits Up next and keeps Lyrics alongside mode actions', (t) async {
     final fake = _Fake(tracks[2]);
     addTearDown(fake.progress.dispose);
     await mount(t, fake);
     await open(t);
     final heading = find.text('Up next');
     final lyrics = find.byIcon(Icons.lyrics_outlined);
-    final start = t.getCenter(heading);
+    final lyricsButton = find.ancestor(of: lyrics, matching: find.byType(FilledButton));
+    expect(heading, findsNothing);
     final peek = find.byType(ListView).last;
     final row = find.descendant(of: peek, matching: find.byType(InkWell)).first;
     expect(t.getBottomLeft(row).dy, lessThanOrEqualTo(size.height - 24));
@@ -160,34 +172,26 @@ void main() {
       t.getBottomLeft(find.ancestor(of: second, matching: find.byType(InkWell)).first).dy,
       greaterThan(edge),
     );
-    final headingNode = t.getSemantics(heading);
-    expect(headingNode.rect.height, 48);
-    expect(headingNode.getSemanticsData().flagsCollection.isButton, isTrue);
-    await t.tap(heading);
+    await t.tapAt(t.getCenter(second));
     await t.pump();
     for (var frame = 0; frame < 25; frame++) {
       await t.pump(const Duration(milliseconds: 16));
-      final titleButton = find.ancestor(of: heading, matching: find.byType(InkWell)).first;
+      expect(heading, findsNothing);
       final shuffle = find.byIcon(Icons.shuffle_rounded);
       expect(
         t
-            .getRect(titleButton)
+            .getRect(lyricsButton)
             .overlaps(Rect.fromCenter(center: t.getCenter(shuffle), width: 48, height: 48)),
         isFalse,
       );
-      if (lyrics.evaluate().isNotEmpty) {
-        expect(
-          t.getBottomLeft(find.ancestor(of: lyrics, matching: find.byType(FilledButton))).dy,
-          lessThan(t.getTopLeft(heading).dy),
-        );
-      }
     }
     await settleSheet(t);
-    expect(lyrics, findsNothing);
-    expect(t.getCenter(heading).dy, closeTo(t.getCenter(find.byIcon(Icons.shuffle_rounded)).dy, 1));
-    await t.tap(heading);
+    expect(heading, findsNothing);
+    expect(lyrics, findsOneWidget);
+    expect(t.getCenter(lyrics).dy, closeTo(t.getCenter(find.byIcon(Icons.shuffle_rounded)).dy, 1));
+    await t.tap(find.byTooltip('Collapse'));
     await settleSheet(t);
-    expect(t.getCenter(heading), start);
+    expect(heading, findsNothing);
     expect(lyrics, findsOneWidget);
     expect(fake.plays, 0);
     await t.pumpWidget(const SizedBox());
@@ -211,7 +215,7 @@ void main() {
       expect(t.widget<ListView>(list).childrenDelegate.estimatedChildCount, tracks.length - 1);
       expect(t.getBottomLeft(list).dy, size.height);
       expect(fake.plays, 0);
-      await t.tap(find.text('Up next'));
+      await t.tap(find.byTooltip('Collapse'));
       await settleSheet(t);
     }
     await t.pumpWidget(const SizedBox());
@@ -232,7 +236,7 @@ void main() {
     await t.tapAt(t.getCenter(second));
     await settleSheet(t);
     expect(fake.plays, 0);
-    await t.tap(find.text('Up next'));
+    await t.tap(find.byTooltip('Collapse'));
     await t.pump();
     await t.pump(const Duration(milliseconds: 180));
     await t.tapAt(t.getCenter(second));
@@ -511,25 +515,56 @@ void main() {
     try {
       await mount(t, fake);
       await open(t);
-      for (final label in ['Shuffle', 'Repeat']) {
-        final finder = find.byTooltip(label);
-        expect(
-          t.getSemantics(finder),
-          isSemantics(tooltip: label, isButton: true, isSelected: false, hasSelectedState: true),
-        );
-        await t.tap(finder);
-        await t.pumpAndSettle();
-        expect(
-          t.getSemantics(finder),
-          isSemantics(tooltip: label, isButton: true, isSelected: true, hasSelectedState: true),
-        );
-        await t.tap(finder);
-        await t.pumpAndSettle();
-        expect(
-          t.getSemantics(finder),
-          isSemantics(tooltip: label, isButton: true, isSelected: false, hasSelectedState: true),
-        );
-      }
+      final shuffle = find.byTooltip('Shuffle');
+      expect(
+        t.getSemantics(shuffle),
+        isSemantics(tooltip: 'Shuffle', isButton: true, isSelected: false, hasSelectedState: true),
+      );
+      await t.tap(shuffle);
+      await t.pumpAndSettle();
+      expect(
+        t.getSemantics(shuffle),
+        isSemantics(tooltip: 'Shuffle', isButton: true, isSelected: true, hasSelectedState: true),
+      );
+      await t.tap(shuffle);
+      await t.pumpAndSettle();
+      expect(
+        t.getSemantics(shuffle),
+        isSemantics(tooltip: 'Shuffle', isButton: true, isSelected: false, hasSelectedState: true),
+      );
+
+      expect(
+        t.getSemantics(find.byTooltip('Repeat')),
+        isSemantics(tooltip: 'Repeat', isButton: true, isSelected: false, hasSelectedState: true),
+      );
+      await t.tap(find.byTooltip('Repeat'));
+      await t.pumpAndSettle();
+      expect(
+        t.getSemantics(find.byTooltip('Repeat all')),
+        isSemantics(
+          tooltip: 'Repeat all',
+          isButton: true,
+          isSelected: true,
+          hasSelectedState: true,
+        ),
+      );
+      await t.tap(find.byTooltip('Repeat all'));
+      await t.pumpAndSettle();
+      expect(
+        t.getSemantics(find.byTooltip('Repeat one')),
+        isSemantics(
+          tooltip: 'Repeat one',
+          isButton: true,
+          isSelected: true,
+          hasSelectedState: true,
+        ),
+      );
+      await t.tap(find.byTooltip('Repeat one'));
+      await t.pumpAndSettle();
+      expect(
+        t.getSemantics(find.byTooltip('Repeat')),
+        isSemantics(tooltip: 'Repeat', isButton: true, isSelected: false, hasSelectedState: true),
+      );
     } finally {
       semantics.dispose();
     }

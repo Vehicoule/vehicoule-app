@@ -250,13 +250,14 @@ void main() {
       t,
     ) async {
       await mount(t);
-      final scrollable = find.byType(SingleChildScrollView);
-      final scroll = t.widget<SingleChildScrollView>(scrollable).controller!;
+      final scrollable = find.byType(CustomScrollView);
+      final scroll = t.widget<CustomScrollView>(scrollable).controller!;
       final name = top ? 'Outside In' : 'Low Light';
-      final title = find.text(name);
+      final title = find.descendant(of: find.byType(ListTile), matching: find.text(name));
       final row = find.ancestor(of: title, matching: find.byType(ListTile));
       final heart = find.descendant(of: row, matching: find.byIcon(Icons.favorite_border_rounded));
-      final spoken = find.semantics.byLabel(RegExp(name));
+      // Quick Picks separately exposes "title, artist"; check the actual row.
+      final spoken = find.semantics.byLabel(RegExp('^$name(?!,)'));
       final shown = top ? 0.0 : scroll.position.maxScrollExtent;
       scroll.jumpTo(shown);
       await t.pumpAndSettle();
@@ -267,7 +268,7 @@ void main() {
       rowFocus.requestFocus();
       await t.pump();
       expect(rowFocus.hasPrimaryFocus, isTrue);
-      final obscuredTop = top ? 16.0 : t.getBottomLeft(scrollable).dy - 34;
+      final obscuredTop = top ? 16.0 : t.getBottomLeft(scrollable).dy - 10;
       scroll.jumpTo(scroll.offset + t.getTopLeft(row).dy - obscuredTop);
       await t.pump();
       expect(row.hitTestable(), findsNothing);
@@ -296,11 +297,14 @@ void main() {
 
   testWidgets('Clipped Home cards also lose both their action and their announcement', (t) async {
     await mount(t);
-    t.view.physicalSize = const Size(400, 800);
+    t.view.physicalSize = const Size(400, 630);
     await t.pumpAndSettle();
-    final scroll = t.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
-    final card = find.bySemanticsLabel('Altitude, Artist');
-    final spoken = find.semantics.byLabel('Altitude, Artist');
+    final scroll = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    const shown = 640.0;
+    scroll.jumpTo(shown);
+    await t.pumpAndSettle();
+    final card = find.bySemanticsLabel('Mirage, Artist', skipOffstage: false).first;
+    final spoken = find.semantics.byLabel('Mirage, Artist');
     final action = find.descendant(of: card, matching: find.byType(InkWell));
     final focus = Focus.of(
       t.element(find.descendant(of: action, matching: find.byType(GestureDetector)).last),
@@ -309,15 +313,15 @@ void main() {
     expect(focus.canRequestFocus, isTrue);
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await t.pump();
-    expect(t.getBottomLeft(action).dy, lessThan(115 + 40));
+    expect(t.getBottomLeft(action).dy, lessThan(115 + 18));
     expect(action.hitTestable(), findsNothing);
     expect(spoken, findsNothing);
     expect(focus.canRequestFocus, isFalse);
-    scroll.jumpTo(0);
+    scroll.jumpTo(shown);
     await t.pumpAndSettle();
     expect(spoken, findsOneWidget);
     expect(focus.canRequestFocus, isTrue);
     await t.tap(action);
-    expect(calls.single.mediaId, 'altitude');
+    expect(calls.single.mediaId, 'mirage');
   });
 }

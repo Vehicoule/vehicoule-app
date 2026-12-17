@@ -347,10 +347,11 @@ void main() {
     );
     final seeks = <int>[];
 
-    // Advancing with motion enabled activates the custom wavy track shape.
+    // Advancing with motion enabled renders the wavy active track path.
     await t.pumpWidget(harness(progress: progress, clock: clock, onSeek: seeks.add, playing: true));
     await t.pump(const Duration(milliseconds: 250));
-    expect(SliderTheme.of(t.element(slider)).trackShape.runtimeType.toString(), '_ElapsedWave');
+    expect(SliderTheme.of(t.element(slider)).trackShape, isA<GappedSliderTrackShape>());
+    expect(slider, paints..path());
 
     // Reduced motion flattens the wave, stops tickers, and snaps committed seeks without coasting.
     clock.update(reduced: true);
@@ -365,10 +366,8 @@ void main() {
     );
     await t.pumpAndSettle();
     expect(SliderTheme.of(t.element(slider)).trackShape, isA<GappedSliderTrackShape>());
-    expect(
-      SliderTheme.of(t.element(slider)).trackShape.runtimeType.toString(),
-      isNot('_ElapsedWave'),
-    );
+    expect(slider, isNot(paints..path()));
+    expect(slider, paints..line());
     expect(t.binding.transientCallbackCount, 0);
 
     final s = t.widget<Slider>(slider);

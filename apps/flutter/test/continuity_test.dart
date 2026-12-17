@@ -69,8 +69,8 @@ void main() {
   double paintedArcLength(WidgetTester t, {double size = 68}) {
     final canvas = TestRecordingCanvas();
     final paint = find.descendant(
-      of: find.descendant(of: find.byType(PlayButton), matching: find.byType(Opacity)),
-      matching: find.byType(CustomPaint),
+      of: find.byType(PlayButton),
+      matching: find.byKey(const ValueKey('play-progress-ring')),
     );
     t.widget<CustomPaint>(paint).painter!.paint(canvas, Size.square(size));
     final path = canvas.invocations.last.invocation.positionalArguments.first as Path;

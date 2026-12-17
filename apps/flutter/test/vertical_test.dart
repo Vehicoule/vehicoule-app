@@ -85,7 +85,8 @@ void main() {
   }
 
   Future<void> queue(WidgetTester t) async {
-    await t.tap(find.text('Up next'));
+    final list = find.byType(ListView).last;
+    await t.tapAt(t.getCenter(find.descendant(of: list, matching: find.text(tracks[4].title))));
     await settleSheet(t);
   }
 
@@ -312,8 +313,7 @@ void main() {
     final closed = top(t);
     await open(t);
     final openTop = top(t);
-    await t.tap(find.text('Up next'));
-    await settleSheet(t);
+    await queue(t);
     expect(top(t), lessThan(openTop - 50));
     final queueList = t.widget<ListView>(find.byType(ListView).last);
     expect(queueList.controller, isNotNull);
@@ -340,8 +340,7 @@ void main() {
     expect(top(t), closeTo(openTop, .01));
     expect(find.text('When the evening falls'), findsNothing);
 
-    await t.tap(find.text('Up next'));
-    await settleSheet(t);
+    await queue(t);
     expect(top(t), lessThan(openTop - 50));
   });
 

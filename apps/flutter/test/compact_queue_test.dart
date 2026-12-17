@@ -304,7 +304,7 @@ void main() {
     await settleSheet(t);
     final list = find.byType(ListView).last;
     expect(t.widget<ListView>(list).childrenDelegate.estimatedChildCount, 2);
-    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 477, 149, 62));
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 527, 149, 62));
 
     // Resize to compact 480x320 while at detent 1, open queue, and scroll.
     await resize(compactSize);
@@ -335,7 +335,7 @@ void main() {
     // Resize back to regular 400x890: regular queue preview and layout are preserved.
     await resize(regularSize);
     expect(t.widget<ListView>(list).childrenDelegate.estimatedChildCount, 2);
-    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 477, 149, 62));
+    expect(t.getRect(find.byType(TransportGroup)), const Rect.fromLTWH(14, 527, 149, 62));
     await t.pumpWidget(const SizedBox());
   });
 }

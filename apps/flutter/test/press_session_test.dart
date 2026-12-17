@@ -249,7 +249,7 @@ void main() {
       testWidgets('Held $label during queue transition, up before rebuild=$beforeBuild', (t) async {
         await mount(t, open: true);
         final held = await t.startGesture(t.getCenter(control), pointer: 11);
-        await t.tap(find.text('Up next'), pointer: 12);
+        await t.tap(find.bySemanticsLabel('Up next'), pointer: 12);
         if (!beforeBuild) await t.pumpAndSettle();
         await held.up();
         await t.pumpAndSettle();

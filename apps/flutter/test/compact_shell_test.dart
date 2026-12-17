@@ -104,9 +104,7 @@ void main() {
   testWidgets('the equalizer sleeps outside the feed and resumes on return', (tester) async {
     await mount(tester, playing: true);
     await tester.pumpAndSettle();
-    final scroll = tester
-        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-        .controller!;
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
     expect(tester.binding.transientCallbackCount, greaterThan(0));
@@ -115,7 +113,7 @@ void main() {
     expect(tester.binding.transientCallbackCount, 0);
   });
 
-  testWidgets('holding the selector lifts the pill without moving adjacent actions', (
+  testWidgets('holding the selector compresses the pill without moving adjacent actions', (
     tester,
   ) async {
     await mount(tester);
@@ -128,7 +126,7 @@ void main() {
     final finger = await tester.startGesture(tester.getCenter(music));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 180));
-    expect(height(), greaterThan(rest + 3));
+    expect(height(), lessThan(rest - 1));
     expect(tester.getCenter(music).dx, closeTo(center.dx, .01));
     expect(tester.getCenter(search), start);
     await finger.cancel();
@@ -140,20 +138,23 @@ void main() {
   testWidgets('the pill follows a short drag and ignores a second finger', (tester) async {
     await mount(tester);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
     final start = tester.getCenter(music);
+    final pillStart = tester.getCenter(indicator);
     final first = await tester.startGesture(start);
     await tester.pump();
     await first.moveBy(const Offset(7, 0));
     await tester.pump();
-    expect(tester.getCenter(music).dx, closeTo(start.dx + 7, .01));
+    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 7, .01));
     final other = await tester.startGesture(start + const Offset(80, 0));
     await other.moveBy(const Offset(48, 0));
     await other.up();
     await tester.pump();
-    expect(tester.getCenter(music).dx, closeTo(start.dx + 7, .01));
+    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 7, .01));
     await first.cancel();
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
+    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx, .01));
     await tester.tap(find.byIcon(Icons.smart_display_rounded));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
@@ -187,19 +188,58 @@ void main() {
     expect(actions, isEmpty);
   });
 
+  testWidgets('a horizontal fling commits to the flung universe and settles cleanly', (
+    tester,
+  ) async {
+    await mount(tester);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
+
+    // Fling right by less than half a button width with brisk velocity -> commits to Video.
+    await tester.fling(music, const Offset(18, 0), 500);
+    await tester.pumpAndSettle();
+    expect(_selected(tester, video), isTrue);
+    expect(tester.getRect(indicator).left, closeTo(tester.getRect(video).left, .01));
+    expect(tester.binding.transientCallbackCount, 0);
+
+    // Fling back left briskly -> commits back to Music.
+    await tester.fling(video, const Offset(-18, 0), 500);
+    await tester.pumpAndSettle();
+    expect(_selected(tester, music), isTrue);
+    expect(tester.getRect(indicator).left, closeTo(tester.getRect(music).left, .01));
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
+  testWidgets('reduced motion snaps the universe indicator immediately', (tester) async {
+    addTearDown(tester.platformDispatcher.clearAccessibilityFeaturesTestValue);
+    tester.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+      disableAnimations: true,
+    );
+    await mount(tester);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
+    await tester.tap(find.byIcon(Icons.auto_stories_rounded));
+    await tester.pump();
+    expect(_selected(tester, books), isTrue);
+    expect(tester.getRect(indicator).left, closeTo(tester.getRect(books).left, .01));
+    expect(find.text('No content yet'), findsOneWidget);
+    await tester.pumpAndSettle();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
+
   testWidgets('the compact thumb follows the finger through a reversal at large text', (
     tester,
   ) async {
     await mount(tester, scale: 2);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
-    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
-    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
     final start = tester.getCenter(music);
     final gesture = await tester.startGesture(start);
-    for (final (distance, button) in [(81.0, books), (36.0, video), (0.0, music)]) {
+    for (final distance in [81.0, 36.0, 0.0]) {
       await gesture.moveTo(start + Offset(distance, 0));
       await tester.pump();
-      expect(tester.getCenter(button).dx, closeTo(start.dx + distance, .01));
+      expect(tester.getCenter(indicator).dx, closeTo(start.dx + distance, .01));
       expect(find.text('Listen'), findsOneWidget);
     }
     await gesture.up();
@@ -211,14 +251,14 @@ void main() {
   testWidgets('reversing a drag beyond the end moves the pill immediately', (tester) async {
     await mount(tester);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
-    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
     final gesture = await tester.startGesture(tester.getCenter(music));
     await gesture.moveBy(const Offset(150, 0));
     await tester.pumpAndSettle();
-    final edge = tester.getCenter(books).dx;
+    final edge = tester.getCenter(indicator).dx;
     await gesture.moveBy(const Offset(-12, 0));
     await tester.pump();
-    expect(tester.getCenter(books).dx, lessThan(edge - 10));
+    expect(tester.getCenter(indicator).dx, lessThan(edge - 10));
     await gesture.cancel();
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
@@ -253,9 +293,9 @@ void main() {
     final transport = tester.getCenter(find.text('Transport'));
     await tester.tap(find.text('Listen'));
     await tester.tap(find.text('Track 1'));
-    await tester.tap(find.bySemanticsLabel('Track 3, Artist 3'));
+    await tester.tap(find.text('Track 3'));
     expect(actions, ['id0', 'id1', 'id3']);
-    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -450));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
     expect(tester.getCenter(find.text('Transport')), transport);
@@ -348,7 +388,7 @@ void main() {
     final search = find.byTooltip('Search');
     final settings = find.byTooltip('Settings');
     final position = tester.getCenter(search);
-    await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -450));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
     await tester.pumpAndSettle();
     expect(tester.getCenter(search), position);
     for (final action in [search, settings]) {
@@ -360,9 +400,7 @@ void main() {
 
   testWidgets('the banner action stops receiving input before reaching the header', (tester) async {
     await mount(tester);
-    final scroll = tester
-        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-        .controller!;
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
     final action = find.text('Listen');
     final header = find.byTooltip('Settings');
     final distance = tester.getCenter(action).dy - tester.getBottomLeft(header).dy;
@@ -381,37 +419,34 @@ void main() {
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
     final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
     final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
-
-    Color background(Finder button) =>
-        tester.widget<TextButton>(button).style!.backgroundColor!.resolve({})!;
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
 
     void checkVideo() {
-      expect(background(video).a, 0);
       expect(tester.getSize(video).width, closeTo(48, .01));
       expect(_selected(tester, video), isFalse);
     }
 
     checkVideo();
-    expect(background(music), Colors.white);
-    expect(background(books).a, 0);
+    final startLeft = tester.getRect(indicator).left;
+    expect(startLeft, closeTo(tester.getRect(music).left, .01));
     expect(_selected(tester, books), isFalse);
     await tester.tap(find.byIcon(Icons.auto_stories_rounded));
     await tester.pump();
     checkVideo();
-    var sawPartialHighlight = false;
-    for (var elapsed = 10; elapsed <= Durations.medium2.inMilliseconds; elapsed += 10) {
+    var sawIntermediate = false;
+    final endTarget = startLeft + 96;
+    for (var elapsed = 10; elapsed <= 320; elapsed += 10) {
       await tester.pump(const Duration(milliseconds: 10));
       checkVideo();
-      final alpha = background(books).a;
-      if (alpha > 0 && alpha < 1) sawPartialHighlight = true;
+      final left = tester.getRect(indicator).left;
+      if (left > startLeft + 4 && left < endTarget - 4) sawIntermediate = true;
       if (elapsed == 80) expect(find.text('Listen').hitTestable(), findsNothing);
     }
-    expect(sawPartialHighlight, isTrue);
+    expect(sawIntermediate, isTrue);
     await tester.pumpAndSettle();
     checkVideo();
-    expect(background(music).a, 0);
     expect(_selected(tester, music), isFalse);
-    expect(background(books), Colors.white);
+    expect(tester.getRect(indicator).left, closeTo(tester.getRect(books).left, .01));
     expect(_selected(tester, books), isTrue);
     expect(find.text('No content yet'), findsOneWidget);
   });
@@ -462,95 +497,107 @@ void main() {
     expect(actions, isEmpty);
   });
 
-  testWidgets('inner row corners adapt as its lower neighbour exits the feed', (tester) async {
+  testWidgets('scrolling the feed keeps grouped corners with lazy edge layers only', (
+    tester,
+  ) async {
     await mount(tester);
-    final scroll = tester
-        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-        .controller!;
-    final viewport = tester.getRect(find.byType(SingleChildScrollView));
-    const rowRadius = 9.0;
-    const outerRadius = 24.0;
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
 
-    Rect rowRect(String title) =>
-        tester.getRect(find.ancestor(of: find.text(title), matching: find.byType(Material)).first);
-
-    bool sameRect(Rect a, Rect b) =>
-        (a.left - b.left).abs() < .01 &&
-        (a.top - b.top).abs() < .01 &&
-        (a.right - b.right).abs() < .01 &&
-        (a.bottom - b.bottom).abs() < .01;
-
-    ClipRSuperellipseLayer? adaptiveClip(Rect row) {
-      for (final layer in tester.layers.whereType<ClipRSuperellipseLayer>()) {
-        final shape = layer.clipRSuperellipse;
-        if (shape != null && sameRect(shape.outerRect, row)) return layer;
-      }
-      return null;
+    RoundedSuperellipseBorder rowShape(String title) {
+      final material = tester.widget<Material>(
+        find.ancestor(of: find.text(title), matching: find.byType(Material)).first,
+      );
+      return material.shape! as RoundedSuperellipseBorder;
     }
 
-    Future<void> scrollNeighbourTopTo(double top) async {
-      scroll.jumpTo(scroll.offset + rowRect('Track 8').top - top);
-      await tester.pump();
-    }
+    // Verify 3-row On repeat and 3-row Off the radar M3E grouped corner hierarchy (24 dp outer, 9 dp inner).
+    final repeatFirst = rowShape('Track 1').borderRadius as BorderRadius;
+    final repeatMid = rowShape('Track 2').borderRadius as BorderRadius;
+    final repeatLast = rowShape('Track 3').borderRadius as BorderRadius;
+    expect(repeatFirst.topLeft.x, 24);
+    expect(repeatFirst.bottomLeft.x, 9);
+    expect(repeatMid.topLeft.x, 9);
+    expect(repeatMid.bottomLeft.x, 9);
+    expect(repeatLast.topLeft.x, 9);
+    expect(repeatLast.bottomLeft.x, 24);
 
-    // Rest: the inner row and both neighbours sit fully inside the viewport.
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
-    final inner = rowRect('Track 7');
-    final lower = rowRect('Track 8');
-    expect(lower.top, greaterThan(viewport.top));
-    expect(lower.bottom, lessThan(viewport.bottom));
-    expect(adaptiveClip(inner), isNull);
-    expect(
-      tester.layers.whereType<ClipPathLayer>().where(
-        (layer) => sameRect(layer.clipPath?.getBounds() ?? Rect.zero, inner),
-      ),
-      isNotEmpty,
-    );
+    final first = rowShape('Track 7').borderRadius as BorderRadius;
+    final middle = rowShape('Track 8').borderRadius as BorderRadius;
+    final last = rowShape('Track 9').borderRadius as BorderRadius;
+    expect(first.topLeft.x, 24);
+    expect(first.bottomLeft.x, 9);
+    expect(middle.topLeft.x, 9);
+    expect(middle.bottomLeft.x, 9);
+    expect(last.topLeft.x, 9);
+    expect(last.bottomLeft.x, 24);
 
-    // Partial exit: the neighbour is cut by the bottom edge but still painted.
-    await scrollNeighbourTopTo(viewport.bottom - inner.height * .85);
-    final partialInner = rowRect('Track 7');
-    final partialLower = rowRect('Track 8');
-    expect(partialLower.top, lessThan(viewport.bottom));
-    expect(partialLower.bottom, greaterThan(viewport.bottom));
-    expect(partialInner.bottom, lessThan(viewport.bottom));
-    final partial = adaptiveClip(partialInner);
-    expect(partial, isNotNull);
-    final partialShape = partial!.clipRSuperellipse!;
-    expect(sameRect(partialShape.outerRect, partialInner), isTrue);
-    expect(partialShape.tlRadiusX, closeTo(rowRadius, .01));
-    expect(partialShape.trRadiusX, closeTo(rowRadius, .01));
-    expect(partialShape.blRadiusX, greaterThan(rowRadius));
-    expect(partialShape.blRadiusX, lessThan(outerRadius));
-    expect(partialShape.brRadius, partialShape.blRadius);
-    expect(partialShape.blRadiusY, closeTo(partialShape.blRadiusX, .01));
+    // Sweep scroll positions: zero ClipPathLayers and at most edge-crossing opacity layers.
+    for (final offset in [0.0, 60.0, 120.0, 240.0, 420.0, 680.0, scroll.position.maxScrollExtent]) {
+      scroll.jumpTo(offset.clamp(0.0, scroll.position.maxScrollExtent));
+      await tester.pump();
+      expect(
+        tester.layers
+            .whereType<OpacityLayer>()
+            .where((l) => (l.alpha ?? 255) > 0 && (l.alpha ?? 255) < 255)
+            .length,
+        lessThanOrEqualTo(3),
+        reason: 'excessive partial OpacityLayers at offset $offset',
+      );
+      expect(
+        tester.layers.whereType<ClipPathLayer>(),
+        isEmpty,
+        reason: 'ClipPathLayer at offset $offset',
+      );
+    }
+  });
 
-    // Full exit: the neighbour reaches the bottom edge and the inner row
-    // adopts the group's outer bottom corners.
-    await scrollNeighbourTopTo(viewport.bottom);
-    final fullInner = rowRect('Track 7');
-    expect(rowRect('Track 8').top, closeTo(viewport.bottom, .01));
-    expect(fullInner.bottom, lessThan(viewport.bottom));
-    final full = adaptiveClip(fullInner);
-    expect(full, isNotNull);
-    final fullShape = full!.clipRSuperellipse!;
-    expect(sameRect(fullShape.outerRect, fullInner), isTrue);
-    expect(fullShape.tlRadiusX, closeTo(rowRadius, .01));
-    expect(fullShape.trRadiusX, closeTo(rowRadius, .01));
-    expect(fullShape.blRadiusX, closeTo(outerRadius, .01));
-    expect(fullShape.blRadiusY, closeTo(outerRadius, .01));
-    expect(fullShape.brRadiusX, closeTo(outerRadius, .01));
-    expect(fullShape.brRadiusY, closeTo(outerRadius, .01));
+  testWidgets('Quick picks shelf scrolls horizontally, plays real tracks and sleeps off-screen', (
+    tester,
+  ) async {
+    await mount(tester, count: 10);
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Quick picks'), findsOneWidget);
+    final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
+    expect(shelf, findsOneWidget);
+
+    // First Quick pick leads with Track 5 (distinct from adjacent For you wide card Track 6).
+    final firstPick = find.descendant(of: shelf, matching: find.text('Track 5'));
+    expect(firstPick, findsOneWidget);
+    await tester.tap(firstPick);
+    expect(actions, ['id5']);
+
+    // Drag horizontally to reveal further picks and tap one.
+    await tester.drag(shelf, const Offset(-320, 0));
+    await tester.pumpAndSettle();
+    final laterPick = find.descendant(of: shelf, matching: find.text('Track 2'));
+    expect(laterPick, findsOneWidget);
+    await tester.tap(laterPick);
+    expect(actions, ['id5', 'id2']);
+  });
+
+  testWidgets('featured feed adapts cleanly across 1 to 10 tracks at 320 dp and 200% text', (
+    tester,
+  ) async {
+    for (var count = 1; count <= 10; count++) {
+      await mount(tester, count: count, scale: 2);
+      expect(tester.takeException(), isNull, reason: 'overflow at initial mount for count=$count');
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      scroll.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: 'overflow at bottom for count=$count');
+    }
   });
 
   testWidgets('scrolling within the header fade updates tint without rebuilding actions', (
     tester,
   ) async {
     await mount(tester);
-    final scroll = tester
-        .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-        .controller!;
+    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
     final search = find.widgetWithIcon(IconButton, Icons.search_rounded);
     final button = tester.widget<IconButton>(search);
     List<double> alphas() => [
@@ -584,10 +631,10 @@ void main() {
           expect(filter.enabled, alpha < 1);
           expect((filter.child! as Material).color, colors.primary.withValues(alpha: alpha));
         }
-        final button = tester.widget<TextButton>(
-          find.widgetWithIcon(TextButton, Icons.music_note_rounded),
+        final indicator = tester.widget<DecoratedBox>(
+          find.byKey(const ValueKey('universe-indicator')),
         );
-        expect(button.style!.backgroundColor!.resolve({}), colors.onPrimary);
+        expect((indicator.decoration as ShapeDecoration).color, colors.onPrimary);
         for (final icon in [Icons.search_rounded, Icons.settings_outlined]) {
           final action = tester.widget<IconButton>(find.widgetWithIcon(IconButton, icon));
           expect(action.onPressed, isNull);
@@ -596,9 +643,7 @@ void main() {
       }
 
       check(.70);
-      final scroll = tester
-          .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
-          .controller!;
+      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
       scroll.jumpTo(300);
       await tester.pumpAndSettle();
       check(1);
@@ -610,7 +655,7 @@ void main() {
     testWidgets('compact shell at 200% text and 320 dp, dark=$dark', (tester) async {
       await mount(tester, scale: 2, dark: dark);
       expect(tester.takeException(), isNull);
-      await tester.drag(find.byType(SingleChildScrollView), const Offset(0, -360));
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -360));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.tap(find.byIcon(Icons.explore_outlined));
@@ -623,6 +668,80 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('banner Listen button and canvas halo morph concentrically with G2 corners', (
+    tester,
+  ) async {
+    await mount(tester);
+    final button = find.ancestor(of: find.text('Listen'), matching: find.byType(FilledButton));
+    final halo = find.ancestor(of: button, matching: find.byType(DecoratedBox)).first;
+
+    double innerRadius() {
+      final shape =
+          tester.widget<FilledButton>(button).style!.shape!.resolve(const {})
+              as RoundedSuperellipseBorder;
+      return shape.borderRadius.resolve(TextDirection.ltr).topLeft.x;
+    }
+
+    double outerRadius() {
+      final decoration = tester.widget<DecoratedBox>(halo).decoration as ShapeDecoration;
+      final shape = decoration.shape as RoundedSuperellipseBorder;
+      return shape.borderRadius.resolve(TextDirection.ltr).topLeft.x;
+    }
+
+    expect(innerRadius(), closeTo(27.0, 0.01));
+    expect(outerRadius(), closeTo(31.0, 0.01));
+    expect(outerRadius() - innerRadius(), closeTo(4.0, 0.01));
+
+    final press = await tester.startGesture(tester.getCenter(button));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(innerRadius(), lessThan(22.0));
+    expect(outerRadius() - innerRadius(), closeTo(4.0, 0.01));
+
+    await press.cancel();
+    await tester.pumpAndSettle();
+    expect(innerRadius(), closeTo(27.0, 0.01));
+    expect(outerRadius(), closeTo(31.0, 0.01));
+  });
+
+  testWidgets(
+    'universe selector avoids overlapping labels at midpoint and catches mid-flight grabs without teleporting',
+    (tester) async {
+      await mount(tester);
+      final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+      final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+      final indicator = find.byKey(const ValueKey('universe-indicator'));
+
+      // Home list rows keep RepaintBoundary isolation so interior scroll skips repaints.
+      final list = tester.widget<SliverList>(find.byType(SliverList).first);
+      expect((list.delegate as SliverChildBuilderDelegate).addRepaintBoundaries, isTrue);
+
+      // At midpoint between Music and Video (24 px drag), neither label should be visible.
+      final midDrag = await tester.startGesture(tester.getCenter(music));
+      await midDrag.moveBy(const Offset(24, 0));
+      await tester.pump();
+      for (final label in ['Music', 'Video']) {
+        final found = find.text(label);
+        if (found.evaluate().isNotEmpty) {
+          expect(tester.widget<Text>(found).style!.color!.a, closeTo(0.0, 0.001));
+        }
+      }
+      await midDrag.cancel();
+      await tester.pumpAndSettle();
+
+      // Grabbing mid-flight while jumping Music -> Books must not teleport the indicator.
+      await tester.tap(books);
+      await tester.pump(const Duration(milliseconds: 64));
+      final beforeGrab = tester.getRect(indicator).left;
+      final grab = await tester.startGesture(tester.getCenter(books));
+      await grab.moveBy(const Offset(-8, 0));
+      await tester.pump();
+      expect((tester.getRect(indicator).left - beforeGrab).abs(), lessThan(18.0));
+      await grab.cancel();
+      await tester.pumpAndSettle();
+    },
+  );
 }
 
 bool? _selected(WidgetTester tester, Finder button) {

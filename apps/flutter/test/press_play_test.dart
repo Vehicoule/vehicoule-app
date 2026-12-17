@@ -57,8 +57,8 @@ void main() {
       find.descendant(of: find.byType(PlayButton), matching: find.byType(IconButton));
 
   Finder trackFinder() => find.descendant(
-    of: find.descendant(of: find.byType(PlayButton), matching: find.byType(Opacity)),
-    matching: find.byType(CustomPaint),
+    of: find.byType(PlayButton),
+    matching: find.byKey(const ValueKey('play-progress-ring')),
   );
 
   Finder haloFinder() =>
@@ -71,14 +71,15 @@ void main() {
 
   double buttonRadius(WidgetTester t, {Set<WidgetState> states = const {}}) {
     final button = t.widget<IconButton>(buttonFinder());
-    final shape = button.style!.shape!.resolve(states)! as RoundedRectangleBorder;
+    final shape = button.style!.shape!.resolve(states)! as RoundedSuperellipseBorder;
     return shape.borderRadius.resolve(TextDirection.ltr).topLeft.x;
   }
 
   double haloRadius(WidgetTester t) {
     final box = t.widget<DecoratedBox>(haloFinder().first);
-    final decoration = box.decoration as BoxDecoration;
-    return decoration.borderRadius!.resolve(TextDirection.ltr).topLeft.x;
+    final decoration = box.decoration as ShapeDecoration;
+    final shape = decoration.shape as RoundedSuperellipseBorder;
+    return shape.borderRadius.resolve(TextDirection.ltr).topLeft.x;
   }
 
   group('PlayButton immediate pointer down and M3E spring release', () {
@@ -598,5 +599,21 @@ void main() {
         }
       },
     );
+
+    testWidgets('fades progress ring directly in painter without spawning an Opacity layer', (
+      t,
+    ) async {
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 18000, durationMs: 45000, advancing: false),
+      );
+      addTearDown(progress.dispose);
+
+      await t.pumpWidget(harness(progress: progress, transfer: 0.45, onPressed: () {}));
+      expect(
+        find.descendant(of: find.byType(PlayButton), matching: find.byType(Opacity)),
+        findsNothing,
+      );
+      expect(trackFinder(), findsOneWidget);
+    });
   });
 }

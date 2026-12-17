@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -65,14 +67,13 @@ Future<void> _mount(
 }
 
 ScrollController _scrollOf(WidgetTester tester) =>
-    tester.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
+    tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
 
-double _viewportHeight(WidgetTester tester) =>
-    tester.getSize(find.byType(SingleChildScrollView)).height;
+double _viewportHeight(WidgetTester tester) => tester.getSize(find.byType(CustomScrollView)).height;
 
 double _header() => 44 + 6 + 65;
 
-/// Mounts the playing shell with its last row 50 dp above the bottom edge and
+/// Mounts the playing shell with its last row 26 dp above the bottom edge and
 /// returns the scroll controller, viewport height and resulting offset.
 Future<(ScrollController, double, double)> _mountLastRowVisible(
   WidgetTester tester, {
@@ -92,8 +93,10 @@ Future<(ScrollController, double, double)> _mountLastRowVisible(
   );
   final scroll = _scrollOf(tester);
   final viewport = _viewportHeight(tester);
+  scroll.jumpTo(scroll.position.maxScrollExtent);
+  await tester.pump();
   final row = find.ancestor(of: find.text('Low Light'), matching: find.byType(ListTile));
-  final offset = tester.getTopLeft(row).dy - (viewport - 50);
+  final offset = scroll.offset + tester.getTopLeft(row).dy - (viewport - 26);
   expect(offset, inInclusiveRange(0, scroll.position.maxScrollExtent));
   scroll.jumpTo(offset);
   await tester.pump();
@@ -237,6 +240,9 @@ void main() {
       }
       expect(_headerGap(tester, fr), greaterThanOrEqualTo(size.width < 300 ? 12 : 16));
       if (size.width < 300) {
+        final scroll = _scrollOf(tester);
+        scroll.jumpTo(math.min(200, scroll.position.maxScrollExtent));
+        await tester.pump();
         expect(
           tester.getRect(find.byType(ListTile).first).left,
           closeTo(_leftGroup(tester).left, .01),
@@ -269,18 +275,28 @@ void main() {
       );
       final scroll = _scrollOf(tester);
       final viewport = _viewportHeight(tester);
+      expect(tester.binding.transientCallbackCount, edge == 'top' ? greaterThan(0) : 0);
+      if (edge == 'bottom') {
+        scroll.jumpTo(scroll.position.maxScrollExtent);
+        await tester.pump();
+      }
       final row = find.ancestor(of: find.text(title), matching: find.byType(ListTile));
       expect(row, findsOneWidget);
-      final rowTop = tester.getTopLeft(row).dy;
+      final rowTop = scroll.offset + tester.getTopLeft(row).dy;
       final rowHeight = tester.getSize(row).height;
-      // The row stops painting at 68% of its height; the inset artwork lets it
-      // stay visible a little longer while the row itself is already gone.
-      final cut = rowHeight * .68;
-      final visible = cut - 6;
+      // Tighter cutoff (16 dp): row stays crisp and active at 30 dp visible,
+      // then stops painting and animating once tucked past 16 dp.
+      final cut = math.min(16.0, rowHeight * .26);
+      final stillVisibleTarget = edge == 'top' ? _header() + 30.0 - rowHeight : viewport - 30.0;
+      scroll.jumpTo(rowTop - stillVisibleTarget);
+      await tester.pump();
+      await tester.pump();
+      expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+      final visible = cut - 4;
       final target = edge == 'top' ? _header() + visible - rowHeight : viewport - visible;
       final offset = rowTop - target;
       expect(offset, inInclusiveRange(0, scroll.position.maxScrollExtent));
-      expect(tester.binding.transientCallbackCount, edge == 'top' ? greaterThan(0) : 0);
       scroll.jumpTo(offset);
       await tester.pump();
       await tester.pump();
@@ -288,6 +304,34 @@ void main() {
       expect(tester.binding.transientCallbackCount, 0);
     });
   }
+
+  testWidgets('Quick picks equalizer runs when visible and sleeps after horizontal scroll', (
+    tester,
+  ) async {
+    await _mount(
+      tester,
+      size: const Size(400, 890),
+      scale: 1.0,
+      fr: true,
+      playing: true,
+      currentIndex: 5,
+      reduceMotion: false,
+    );
+    final scroll = _scrollOf(tester);
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await tester.pump();
+    await tester.pump();
+    // Track 5 ('Rivages') is the first Quick pick card and is not in Off the radar.
+    final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
+    expect(shelf, findsOneWidget);
+    expect(tester.binding.transientCallbackCount, greaterThan(0));
+
+    // Scroll the Quick picks shelf horizontally so the first card leaves the shelf viewport.
+    await tester.drag(shelf, const Offset(-400, 0));
+    await tester.pump();
+    await tester.pump();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
 
   testWidgets('equalizer follows viewport height changes without scrolling', (tester) async {
     final message = ValueNotifier<String?>(null);
