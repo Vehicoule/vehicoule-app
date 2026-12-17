@@ -180,9 +180,14 @@ internal class PlaybackSession(
                     val current = snapshot.currentItem
                     val (item, choices) = withContext(runtime.io) {
                         val host = runtime.host
-                        val item = resolveItem(current, ids.firstOrNull(), host::getMediaItem)
-                        val choices = if (library == sentLibrary) null
-                            else ids.mapNotNull { host.getMediaItem(it)?.track() }
+                        // Reuse even a missing result; the selection and choices must agree
+                        // on the same library read without caching across emissions.
+                        val preview = if (library == sentLibrary) null
+                            else ids.toSet().associateWith(host::getMediaItem)
+                        val item = resolveItem(current, ids.firstOrNull()) { id ->
+                            if (preview != null && id in preview) preview[id] else host.getMediaItem(id)
+                        }
+                        val choices = preview?.let { byId -> ids.mapNotNull { byId[it]?.track() } }
                         item to choices
                     }
                     sentLibrary = library

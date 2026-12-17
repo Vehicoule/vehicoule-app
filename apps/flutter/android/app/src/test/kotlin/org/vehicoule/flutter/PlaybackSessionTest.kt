@@ -168,6 +168,51 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun previewReadsEachIdOnceAndKeepsMissingItemsAndDeltasDistinct() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            val ids = List(10) { "track-$it" }
+            runtime.preview = ids
+            ids.forEach { runtime.items[it] = mediaItem(it, liked = it == ids.last()) }
+            val restored = mediaItem(ids.last())
+            runtime.snapshot = snapshotOf(currentItem = restored, state = FfiPlaybackState.PAUSED)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend)
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                val initial = events.receive() as Player
+                assertEquals(ids, initial.choices?.map { it.id })
+                assertEquals(true, initial.track?.liked)
+                assertEquals(initial.choices?.last(), initial.track)
+                assertEquals(ids.size, runtime.itemReads.size)
+                assertEquals(ids.toSet(), runtime.itemReads.toSet())
+                assertTrue(events.receive() is Position)
+
+                runtime.itemReads.clear()
+                runtime.items.clear()
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                val cleared = events.receive() as Player
+                assertEquals(emptyList<Track>(), cleared.choices)
+                assertEquals(restored.id, cleared.track?.id)
+                assertEquals(false, cleared.track?.liked)
+                assertEquals(ids.size, runtime.itemReads.size)
+
+                runtime.itemReads.clear()
+                runtime.snapshot = snapshotOf(currentItem = mediaItem("outside"), state = FfiPlaybackState.PAUSED)
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                val delta = events.receive() as Player
+                assertNull(delta.choices)
+                assertEquals("outside", delta.track?.id)
+                assertEquals(listOf("outside"), runtime.itemReads)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun firstStartConnectsLazilyValidatesPreviewAndCancelsOnFailureOrTimeout() = runBlocking {
         withTimeout(2_000) {
             val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
@@ -1157,6 +1202,7 @@ class PlaybackSessionTest {
         @Volatile override var playbackGeneration: Any? = null
 
         val connections = Channel<ConnectionAttempt>(Channel.UNLIMITED)
+        val itemReads = mutableListOf<String>()
         val items = linkedMapOf(
             "a" to mediaItem("a"),
             "b" to mediaItem("b"),
@@ -1183,7 +1229,10 @@ class PlaybackSessionTest {
 
             override fun playheadSnapshot(): FfiPlayheadSnapshot = playhead
 
-            override fun getMediaItem(mediaId: String): FfiMediaItem? = items[mediaId]
+            override fun getMediaItem(mediaId: String): FfiMediaItem? {
+                itemReads += mediaId
+                return items[mediaId]
+            }
 
             override fun playbackSetQueueForSelection(
                 mediaIds: List<String>,
