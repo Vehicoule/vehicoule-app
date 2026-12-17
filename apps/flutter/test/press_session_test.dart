@@ -167,6 +167,40 @@ void main() {
     });
   }
 
+  for (final (label, control, open) in [
+    ('Next', next, true),
+    ('queue', queueRow, true),
+    ('Home', tile, false),
+  ]) {
+    testWidgets('A reordered $label target is rejected even before rebuild', (t) async {
+      await mount(t, open: open);
+      final finger = await t.startGesture(t.getCenter(control));
+      select(choices: [tracks[0], tracks[2], tracks[1], tracks[3], tracks[4]]);
+      await finger.up();
+      expect(calls, isEmpty);
+      await t.pump();
+      await t.tap(control);
+      expect(calls.single.mediaId, tracks[2].id);
+    });
+  }
+
+  testWidgets('Home playback does not invert a changed toggle or lose unrelated presses', (
+    t,
+  ) async {
+    await mount(t);
+    final finger = await t.startGesture(t.getCenter(listen));
+    select(playing: true);
+    await t.pump();
+    await finger.up();
+    expect(calls, isEmpty);
+    final nextPress = await t.startGesture(t.getCenter(find.text('Pause')));
+    select(playing: true, liked: 1);
+    await t.pump();
+    await nextPress.up();
+    expect(calls.single.action, PlaybackAction.toggle);
+    expect(calls.single.playing, isTrue);
+  });
+
   testWidgets('Home keyboard toggles keep focus after a confirmed change', (t) async {
     await mount(t);
     final node = Focus.of(t.element(listen));
