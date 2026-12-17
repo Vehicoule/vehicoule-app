@@ -1,6 +1,18 @@
 # Music Home and player gesture benchmark
 
-In `nix develop .#flutter`, from `apps/flutter` with an unlocked arm64 Android device:
+Enter `nix develop .#flutter`, then switch to an **already installed** Android
+SDK before building. The Nix SDK alone lacks platform 36 for Flutter 3.50.1's
+integration plugin and CMake 3.22.1 for the APK build. Keep platform 37.1,
+Build Tools 37.0.0 and NDK 30.0.16248370 in the same SDK. For example, on macOS:
+
+```sh
+export ANDROID_HOME="$HOME/Library/Android/sdk"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/30.0.16248370"
+export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+```
+
+From `apps/flutter`, with an unlocked arm64 Android device for the last step:
 
 ```sh
 flutter pub get --enforce-lockfile
@@ -28,9 +40,8 @@ APK after editing. Only the recorded ARM64 library is copied into the temporary
 profile app. The SDK integration test adds dependencies only to that copy;
 the result records the checked-in and effective stage lock digests. The
 `--stage-check` gate analyzes the assembled test and driver without a device;
-`--offline` uses cached packages for staged pub resolution. For offline APK
-assembly, the Flutter 3.50.1 integration plugin also requires Android SDK 36
-alongside the app's SDK 37.1, and the Android build uses CMake 3.22.1.
+`--offline` uses cached packages for staged pub resolution. Only the device
+run requires the full SDK preflight; `--stage-check` does not build the APK.
 
 A live run verifies the profile manifest, AOT payload, fixture bytes and JNI
 provenance before drive. It installs or updates only `org.vehicoule.flutter.scrolltest`.

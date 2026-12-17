@@ -297,6 +297,26 @@ class MetadataTests(unittest.TestCase):
 
 
 class CliAndTemplateTests(unittest.TestCase):
+    def test_device_sdk_preflight_requires_plugin_platform_and_correct_cmake(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            scroll.os.environ, {"ANDROID_HOME": tmp, "ANDROID_SDK_ROOT": tmp},
+        ):
+            for item in ("platforms/android-37.1/android.jar", "cmake/4.1.2/bin/cmake",
+                         "build-tools/37.0.0/aapt2", "ndk/30.0.16248370/source.properties"):
+                path = Path(tmp) / item
+                path.parent.mkdir(parents=True)
+                path.touch()
+            with self.assertRaisesRegex(ValueError, "android-36.*cmake/3.22.1"):
+                scroll.check_profile_sdk()
+            for item in ("platforms/android-36/android.jar", "cmake/3.22.1/bin/cmake"):
+                path = Path(tmp) / item
+                path.parent.mkdir(parents=True)
+                path.touch()
+            scroll.check_profile_sdk()
+            scroll.os.environ["ANDROID_SDK_ROOT"] = tmp + "/other"
+            with self.assertRaisesRegex(ValueError, "ANDROID_SDK_ROOT"):
+                scroll.check_profile_sdk()
+
     def test_cli_summarize_offline(self):
         report = scroll.enrich_report(
             make_report(),
@@ -348,6 +368,7 @@ class CliAndTemplateTests(unittest.TestCase):
 
         with (
             mock.patch.object(scroll, "APP", root),
+            mock.patch.object(scroll, "check_profile_sdk"),
             mock.patch.object(scroll, "stage", return_value=(stage_app, native)),
             mock.patch.object(scroll.subprocess, "run", side_effect=fake_drive),
             mock.patch.object(scroll.evidence, "source_info", side_effect=[source, after]),

@@ -369,7 +369,21 @@ def validate_run(data):
     data["process_cpu_summary"] = summaries
 
 
+def check_profile_sdk():
+    home = os.environ.get("ANDROID_HOME")
+    required = ("platforms/android-36/android.jar", "platforms/android-37.1/android.jar",
+                "cmake/3.22.1/bin/cmake", "build-tools/37.0.0/aapt2",
+                f"ndk/{evidence.NDK}/source.properties")
+    missing = [item for item in required if not home or not (Path(home) / item).is_file()]
+    if missing or os.environ.get("ANDROID_SDK_ROOT", home) != home:
+        raise ValueError(
+            "Set ANDROID_HOME and ANDROID_SDK_ROOT to the same complete SDK before a "
+            "profile build (test/bench/README.md). Missing: " + (", ".join(missing) or "none")
+        )
+
+
 def run_profile(device_id, root, run_dir, attempt, *, offline):
+    check_profile_sdk()
     source = evidence.source_info()
     attempt["git"] = source
     app, native = stage(root, source=source, offline=offline)
