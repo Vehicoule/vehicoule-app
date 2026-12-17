@@ -159,6 +159,22 @@ def check_variant(variant, badge, entries):
             "payload": payload}
 
 
+def check_native_abis(badge, entries):
+    # A stray native dependency for a second ABI suffices for Android to
+    # advertise it, even when that ABI has no Rust library or Flutter engine.
+    native_paths = [name for name in entries if name.startswith("lib/")
+                    and not name.endswith("/")]
+    matches = [re.fullmatch(r"lib/([^/]+)/[^/]+", path) for path in native_paths]
+    if any(match is None for match in matches):
+        raise ValueError("Malformed native APK entry")
+    abis = sorted({match[1] for match in matches})
+    advertised = [line.split()[1:] for line in badge.splitlines()
+                  if line.startswith("native-code:")]
+    if abis != [ABI] or advertised != [[f"'{ABI}'"]]:
+        raise ValueError(f"Expected only APK ABI {ABI}; ZIP ABIs={abis}, badging={advertised}")
+    return abis
+
+
 def inspect_apk(apk, variant, library, native, assets=ASSETS):
     raw = library.read_bytes()
     if sha256(raw) != native["library_sha256"]:
@@ -170,14 +186,18 @@ def inspect_apk(apk, variant, library, native, assets=ASSETS):
         shutil.copyfile(apk, snapshot)
         apk_sha = file_sha256(snapshot)
         with zipfile.ZipFile(snapshot) as archive:
-            entries = [n for n in archive.namelist() if n.startswith("lib/")
+            names = archive.namelist()
+            entries = [n for n in names if n.startswith("lib/")
                        and n.endswith("/" + LIBRARY.name)]
             if entries != [ENTRY]:
                 raise ValueError(f"Expected exactly one {ENTRY}, got {entries}")
             packaged = archive.read(ENTRY)
             fixtures = check_fixtures(archive, variant, assets)
-            identity = check_variant(variant, badging(snapshot),
+            badge = badging(snapshot)
+            abis = check_native_abis(badge, names)
+            identity = check_variant(variant, badge,
                                      {item.filename for item in archive.infolist() if item.file_size})
+            identity["native_abis"] = abis
     if packaged == raw:
         packaging = "identity"
     elif packaged == stripped_bytes(raw):
@@ -206,6 +226,7 @@ def save_record(path, data):
 def read_apk(apk, variant, source):
     record = json.loads(receipt(apk).read_text())
     if (record.get("schema") != 1 or record.get("variant") != variant
+            or record.get("identity", {}).get("native_abis") != [ABI]
             or record.get("native", {}).get("source") != source
             or record.get("apk_sha256") != file_sha256(apk)):
         raise ValueError(f"Missing or stale APK evidence for {variant}")

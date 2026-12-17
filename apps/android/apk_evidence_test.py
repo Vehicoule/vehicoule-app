@@ -116,7 +116,7 @@ class EvidenceTest(unittest.TestCase):
         package = {"compose-debug": "org.vehicoule",
                    "benchmark-profile": "org.vehicoule.flutter.scrolltest"}.get(
                        variant, "org.vehicoule.flutter")
-        lines = [f"package: name='{package}' versionCode='1'"]
+        lines = [f"package: name='{package}' versionCode='1'", "native-code: 'arm64-v8a'"]
         if variant != "flutter-release":
             lines += ["application-debuggable",
                       "uses-permission: name='android.permission.INTERNET'"]
@@ -129,9 +129,9 @@ class EvidenceTest(unittest.TestCase):
         return {"lib/arm64-v8a/libflutter.so", "assets/flutter_assets/kernel_blob.bin"
                 if variant == "flutter-debug" else "lib/arm64-v8a/libapp.so"}
 
-    def inspect(self, variant="flutter-debug"):
+    def inspect(self, variant="flutter-debug", *, badge=None):
         with (
-            patch.object(evidence, "badging", return_value=self.badge(variant)),
+            patch.object(evidence, "badging", return_value=self.badge(variant) if badge is None else badge),
             patch.object(evidence, "check_variant", return_value={}),
         ):
             return evidence.inspect_apk(self.apk, variant, self.library, self.native, self.assets)
@@ -157,6 +157,10 @@ class EvidenceTest(unittest.TestCase):
         record = evidence.receipt(self.apk)
         evidence.save_record(record, report)
         self.assertEqual(evidence.read_apk(self.apk, "flutter-debug", self.before), report)
+        del report["identity"]["native_abis"]
+        evidence.save_record(record, report)
+        with self.assertRaisesRegex(ValueError, "stale"):
+            evidence.read_apk(self.apk, "flutter-debug", self.before)
         with self.assertRaises(ValueError):
             evidence.read_apk(self.apk, "flutter-profile", self.before)
         self.apk.write_bytes(b"replaced")
@@ -208,6 +212,27 @@ class EvidenceTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.inspect()
             bindgen.assert_called_once_with(RAW)
+
+    def test_unrelated_native_dependencies_may_not_add_abis(self):
+        for variant in (*evidence.VARIANTS, "benchmark-profile"):
+            fixtures = variant in ("flutter-debug", "benchmark-profile")
+            for abi in ("armeabi-v7a", "x86_64"):
+                with self.subTest(variant=variant, abi=abi), patch.object(evidence, "verify_bindings") as bindgen:
+                    self.archive([(evidence.ENTRY, RAW), (f"lib/{abi}/libjnidispatch.so", b"unrelated")],
+                                 fixtures=fixtures)
+                    with self.assertRaisesRegex(ValueError, "ZIP ABIs"):
+                        self.inspect(variant)
+                    bindgen.assert_not_called()
+
+    def test_badging_must_independently_advertise_only_arm64(self):
+        self.archive([(evidence.ENTRY, RAW), ("lib/arm64-v8a/libjnidispatch.so", b"runtime")])
+        badge = self.badge("flutter-debug")
+        with patch.object(evidence, "verify_bindings") as bindgen:
+            for advertised in ("", "native-code: 'x86_64'", "native-code: 'arm64-v8a' 'x86_64'"):
+                with self.subTest(advertised=advertised), self.assertRaisesRegex(ValueError, "badging"):
+                    self.inspect(badge=badge.replace("native-code: 'arm64-v8a'", advertised))
+            bindgen.assert_not_called()
+            self.assertEqual(self.inspect()["identity"]["native_abis"], [evidence.ABI])
 
     def test_debug_and_benchmark_need_exact_fixtures_regular_profile_and_release_must_exclude(self):
         with patch.object(evidence, "verify_bindings"):
