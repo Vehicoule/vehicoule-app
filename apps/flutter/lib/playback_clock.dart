@@ -199,7 +199,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
         _ticker.stop();
         return _commit(p.targetMs.toDouble());
       }
-      return _reset(_sample);
+      return _follow(_sample);
     }
     if (wasPlayable == _canAdvance) return;
     if (!_canAdvance) {
@@ -220,15 +220,17 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
     final pos = sample.positionMs.clamp(0, sample.durationMs);
     final confirming = _pending != null;
-    if (_pending case final p?) {
-      final distance = math.min((pos - _playheadMs).abs(), (pos - p.targetMs).abs().toDouble());
-      if ((pos == _lastSampleMs && pos != p.targetMs) || distance >= _seekConfirmWindowMs) {
+    if (_unconfirmed case final seek?) {
+      final target = _pending?.targetMs ?? seek.positionMs;
+      final changed = pos != _lastSampleMs || pos == target;
+      final near =
+          (pos - target).abs() < _seekConfirmWindowMs ||
+          (confirming && (pos - _playheadMs).abs() < _seekConfirmWindowMs);
+      if (changed && near) {
+        _cancelSeek();
+      } else if (confirming) {
         return _commit(_playheadMs, sample.durationMs);
       }
-      _cancelSeek();
-    } else if (_unconfirmed case final seek?
-        when (pos - seek.positionMs).abs() < _seekConfirmWindowMs) {
-      _unconfirmed = null;
     }
 
     final advancing = _canAdvance && sample.advancing;
