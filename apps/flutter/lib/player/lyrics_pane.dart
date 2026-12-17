@@ -217,21 +217,28 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
         blendMode: BlendMode.dstIn,
         // The eight fixed demo lines can all be laid out so the active one
         // is reachable even when it starts well outside a short viewport.
-        child: SingleChildScrollView(
-          key: const ValueKey('lyrics-scroll'),
-          controller: _scroll,
-          primary: false,
-          physics: !widget.settled || widget.dragging
-              ? const NeverScrollableScrollPhysics()
-              : detailScrollPhysics,
-          padding: const EdgeInsets.only(top: 28, bottom: 48),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              for (final (i, line) in widget.lines.indexed)
-                _buildLine(i, line, count, styleDuration),
-            ],
-          ),
+        child: LayoutBuilder(
+          builder: (_, constraints) {
+            final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
+            final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
+            final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
+            return SingleChildScrollView(
+              key: const ValueKey('lyrics-scroll'),
+              controller: _scroll,
+              primary: false,
+              physics: !widget.settled || widget.dragging
+                  ? const NeverScrollableScrollPhysics()
+                  : detailScrollPhysics,
+              padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final (i, line) in widget.lines.indexed)
+                    _buildLine(i, line, count, styleDuration),
+                ],
+              ),
+            );
+          },
         ),
       ),
     );

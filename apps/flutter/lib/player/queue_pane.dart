@@ -38,10 +38,13 @@ Widget buildQueueRowContent({
   required ThemeData theme,
   required Strings strings,
   VoidCallback? onFavorite,
+  bool interactive = true,
+  bool favoriteEnabled = true,
 }) {
   final first = index == 0;
   final text = theme.textTheme;
   final colors = theme.colorScheme;
+  final favoriteColor = track.liked ? colors.primary : colors.onSurfaceVariant;
   return Padding(
     padding: const EdgeInsets.all(8),
     child: Row(
@@ -63,15 +66,27 @@ Widget buildQueueRowContent({
             ],
           ),
         ),
-        ExpressiveIconButton(
-          tooltip: track.liked ? strings.removeFavorite : strings.addFavorite,
-          selected: track.liked,
-          onPressed: onFavorite,
-          background: Colors.transparent,
-          foreground: track.liked ? colors.primary : colors.onSurfaceVariant,
-          icon: const Icon(Icons.favorite_border_rounded),
-          selectedIcon: const Icon(Icons.favorite_rounded),
-        ),
+        if (interactive)
+          ExpressiveIconButton(
+            tooltip: track.liked ? strings.removeFavorite : strings.addFavorite,
+            selected: track.liked,
+            onPressed: onFavorite,
+            background: Colors.transparent,
+            foreground: favoriteColor,
+            icon: const Icon(Icons.favorite_border_rounded),
+            selectedIcon: const Icon(Icons.favorite_rounded),
+          )
+        else
+          SizedBox.square(
+            dimension: 48,
+            child: Center(
+              child: Icon(
+                track.liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                size: 24,
+                color: favoriteEnabled ? favoriteColor : colors.onSurface.withValues(alpha: 0.38),
+              ),
+            ),
+          ),
       ],
     ),
   );
@@ -161,7 +176,7 @@ class QueuePane extends StatelessWidget {
     final surface = Theme.of(context).colorScheme.surface;
 
     return sheetGate(
-      opacity: f.headingVisibility * (1 - f.words / .35),
+      opacity: (f.headingVisibility * (1 - f.words / .35)).clamp(0.0, 1.0),
       interactive: f.enabled && f.words <= 0 && f.headingVisibility > 0,
       child: controller.wrapSheetGesture(
         owner: .queue,

@@ -109,13 +109,16 @@ def check_fixtures(archive, variant, assets):
     if variant == "compose-debug":
         return 0
     expected = {}
+    forbidden_release = set()
     for path in assets.rglob("*"):
         if not path.is_file():
             continue
         rel = path.relative_to(assets)
+        asset_name = "assets/" + rel.as_posix()
+        forbidden_release.add(asset_name)
         if any(part.startswith(".") for part in rel.parts):
             continue
-        expected["assets/" + rel.as_posix()] = path
+        expected[asset_name] = path
     if not expected:
         raise ValueError("Missing debug fixture corpus")
     names = archive.namelist()
@@ -124,7 +127,7 @@ def check_fixtures(archive, variant, assets):
             if names.count(name) != 1 or archive.read(name) != path.read_bytes():
                 raise ValueError(f"Missing, duplicate or changed fixture: {name}")
         return len(expected)
-    if any(n in expected or (n.startswith("assets/") and n.endswith(".mp3")) for n in names):
+    if any(n in forbidden_release or (n.startswith("assets/") and n.endswith(".mp3")) for n in names):
         raise ValueError(f"Unexpected debug fixture in {variant}")
     return 0
 

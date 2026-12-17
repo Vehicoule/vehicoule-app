@@ -550,5 +550,29 @@ void main() {
       expect(fCompact.headerMeta, 1.0);
       expect(fCompact.lyricsTop, fCompact.panelTop);
     });
+
+    test(
+      'peeking preview reserves firstRowHeight.ceilToDouble() + 56 for integer and fractional rows',
+      () {
+        for (final rowHeight in [72.0, 72.3, 88.6]) {
+          final m = _metrics(
+            size: const Size(400, 890),
+            showDetails: true,
+            remaining: 4,
+            firstRowHeight: rowHeight,
+          );
+          expect(m.peek, isTrue);
+          final f = SheetFrame.evaluate(
+            m,
+            motion: 1,
+            entrance: 1,
+            lyricsBlend: 0,
+            dragging: false,
+            target: 1,
+          );
+          expect(m.previewBottom - f.queueTop, rowHeight.ceilToDouble() + 56);
+        }
+      },
+    );
   });
 }

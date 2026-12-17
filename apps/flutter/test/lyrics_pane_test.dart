@@ -486,4 +486,54 @@ void main() {
     await t.pump(const Duration(seconds: 5));
     expect(t.takeException(), isNull);
   });
+
+  for (final reduced in [false, true]) {
+    testWidgets(
+      'First and last lyric lines clear the 14%..84% fade bands on a tall viewport (reduced: $reduced)',
+      (t) async {
+        final state = await _mountLyrics(
+          t,
+          viewportSize: const Size(360, 400),
+          initialPositionMs: _linePositionMs(0),
+          reduced: reduced,
+        );
+
+        final scrollFinder = find.byKey(const ValueKey('lyrics-scroll'));
+        final viewportRect = t.getRect(scrollFinder);
+        final clearTop = viewportRect.top + viewportRect.height * 0.14;
+        final clearBottom = viewportRect.top + viewportRect.height * 0.84;
+
+        // First line must start inside the clear band (not clipped by top 14% fade).
+        final firstRect = t.getRect(find.text(_lines.first));
+        expect(firstRect.top, greaterThanOrEqualTo(clearTop - 1));
+        expect(firstRect.bottom, lessThanOrEqualTo(clearBottom + 1));
+
+        // Advancing to the last line must settle completely clear of the bottom 16% fade.
+        state.progress.value = Position(
+          positionMs: _linePositionMs(_lines.length - 1),
+          durationMs: _durationMs,
+          advancing: false,
+          loadId: 1,
+        );
+        await t.pumpAndSettle();
+
+        final lastRect = t.getRect(find.text(_lines.last));
+        expect(lastRect.top, greaterThanOrEqualTo(clearTop - 1));
+        expect(lastRect.bottom, lessThanOrEqualTo(clearBottom + 1));
+
+        // Returning to the first line also lands cleanly inside the clear band.
+        state.progress.value = Position(
+          positionMs: _linePositionMs(0),
+          durationMs: _durationMs,
+          advancing: false,
+          loadId: 1,
+        );
+        await t.pumpAndSettle();
+
+        final returnedFirstRect = t.getRect(find.text(_lines.first));
+        expect(returnedFirstRect.top, greaterThanOrEqualTo(clearTop - 1));
+        expect(returnedFirstRect.bottom, lessThanOrEqualTo(clearBottom + 1));
+      },
+    );
+  }
 }

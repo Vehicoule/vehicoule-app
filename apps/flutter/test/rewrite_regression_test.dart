@@ -153,8 +153,17 @@ void main() {
     await t.pumpAndSettle();
     expect(state.seeks, hasLength(2));
 
-    // Auto-follow must resume immediately (not wait for the 4 s timer) and follow a
-    // subsequent progress update to the first line at the top.
+    // Confirm the admitted seek so PlaybackClock leaves its confirmation window,
+    // then verify auto-follow immediately tracks a new host sample to the top line.
+    state.progress.value = Position(
+      positionMs: state.seeks.last.positionMs,
+      durationMs: 45000,
+      advancing: false,
+      loadId: 1,
+    );
+    await t.pumpAndSettle();
+    final afterTapOffset = scroll.offset;
+
     state.progress.value = Position(
       positionMs: 1000,
       durationMs: 45000,
@@ -164,7 +173,7 @@ void main() {
     await t.pumpAndSettle();
     expect(
       scroll.offset,
-      lessThan(manualOffset - 20),
+      lessThan(afterTapOffset - 20),
       reason: 'An admitted lyric tap within 4 s must resume auto-follow immediately',
     );
   });
@@ -397,6 +406,51 @@ void main() {
       } finally {
         semantics.dispose();
       }
+    },
+  );
+
+  testWidgets(
+    'Lyrics layer excludes semantics and focus during mid-open and mid-close transitions',
+    (t) async {
+      await _mountSheet(t, size: const Size(400, 890));
+      await t.tap(find.bySemanticsLabel('Open player'));
+      await settleSheet(t);
+
+      FocusNode lyricsLayerFocus() =>
+          Focus.of(t.element(find.byKey(const ValueKey('lyrics-scroll'))));
+      FocusNode firstLyricFocus() => Focus.of(t.element(find.text('When the evening falls')));
+
+      // Start opening lyrics and inspect mid-transition while mounted (f.words > 0.05 && < 1.0).
+      await t.tap(find.text('Lyrics'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 120));
+      expect(find.byKey(const ValueKey('lyrics-layer')), findsOneWidget);
+      expect(find.semantics.byLabel('When the evening falls'), findsNothing);
+      expect(lyricsLayerFocus().descendantsAreFocusable, isFalse);
+      firstLyricFocus().requestFocus();
+      await t.pump();
+      expect(firstLyricFocus().hasPrimaryFocus, isFalse);
+
+      // Once settled open, lyrics are exposed to both assistive tech and keyboard focus.
+      await settleSheet(t);
+      expect(find.semantics.byLabel('When the evening falls'), findsOneWidget);
+      expect(lyricsLayerFocus().descendantsAreFocusable, isTrue);
+      firstLyricFocus().requestFocus();
+      await t.pump();
+      expect(firstLyricFocus().hasPrimaryFocus, isTrue);
+
+      // Start closing lyrics and verify semantics and focus are immediately excluded mid-transition.
+      await t.tap(find.byTooltip('Collapse'));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 120));
+      expect(find.byKey(const ValueKey('lyrics-layer')), findsOneWidget);
+      expect(find.semantics.byLabel('When the evening falls'), findsNothing);
+      expect(lyricsLayerFocus().descendantsAreFocusable, isFalse);
+      expect(firstLyricFocus().hasPrimaryFocus, isFalse);
+      firstLyricFocus().requestFocus();
+      await t.pump();
+      expect(firstLyricFocus().hasPrimaryFocus, isFalse);
+      await settleSheet(t);
     },
   );
 }

@@ -267,6 +267,17 @@ class EvidenceTest(unittest.TestCase):
             self.assertEqual(self.inspect("benchmark-profile")["fixture_count"], 2)
             self.archive([(evidence.ENTRY, RAW)], fixtures=False)
             self.assertEqual(self.inspect("flutter-release")["fixture_count"], 0)
+            hidden_fixture_dir = self.assets / ".preview"
+            hidden_fixture_dir.mkdir()
+            (hidden_fixture_dir / "cover.jpg").write_bytes(b"secret cover")
+            self.archive(
+                [(evidence.ENTRY, RAW)],
+                fixtures=False,
+                extra=("assets/.preview/cover.jpg", b"secret cover"),
+            )
+            for variant in ("flutter-profile", "flutter-release"):
+                with self.assertRaisesRegex(ValueError, "fixture"):
+                    self.inspect(variant)
             only_hidden = self.assets.parent / "only-hidden"
             only_hidden.mkdir()
             (only_hidden / ".DS_Store").write_bytes(b"finder metadata")

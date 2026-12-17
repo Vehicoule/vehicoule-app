@@ -7,11 +7,11 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home.dart' show measureText;
+import '../home/music_home.dart' show measureText;
 import '../play_button.dart';
 import '../playback.g.dart';
 import '../playback_clock.dart';
-import '../shell.dart';
+import '../shell/compact_shell.dart';
 import '../strings.dart';
 import '../theme.dart';
 import '../timeline.dart';
@@ -319,7 +319,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                   count: remaining,
                   theme: theme,
                   strings: s,
-                  onFavorite: widget.favorite(rel(2)) != null ? () {} : null,
+                  interactive: false,
+                  favoriteEnabled: widget.favorite(rel(2)) != null,
                 ),
               ),
             ),
@@ -682,20 +683,26 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         bottom: m.height - f.titleY + m.lyricsBottomPadding,
         left: m.start + 22,
         right: m.artPadding + 22,
-        child: _controller.wrapDetailBody(
-          active: f.q == 1 && f.words == 1,
-          child: SyncedLyricsView(
-            lines: s.previewLyrics,
-            seekEpoch: widget.seekEpoch,
-            progress: widget.progress,
-            clock: _clock,
-            words: f.words,
-            settled: f.q == 1 && f.words == 1,
-            dragging: _controller.dragging,
-            short: m.short,
-            reduced: reduced,
-            baseStyle: text.headlineSmall!,
-            onSeek: widget.onSeek,
+        child: ExcludeSemantics(
+          excluding: !(f.q == 1 && f.words == 1),
+          child: ExcludeFocus(
+            excluding: !(f.q == 1 && f.words == 1),
+            child: _controller.wrapDetailBody(
+              active: f.q == 1 && f.words == 1,
+              child: SyncedLyricsView(
+                lines: s.previewLyrics,
+                seekEpoch: widget.seekEpoch,
+                progress: widget.progress,
+                clock: _clock,
+                words: f.words,
+                settled: f.q == 1 && f.words == 1,
+                dragging: _controller.dragging,
+                short: m.short,
+                reduced: reduced,
+                baseStyle: text.headlineSmall!,
+                onSeek: widget.onSeek,
+              ),
+            ),
           ),
         ),
       ),

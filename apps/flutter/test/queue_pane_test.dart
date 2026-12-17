@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/press.dart';
 
 import 'player_test_support.dart';
 
@@ -151,6 +152,10 @@ void main() {
     expect(material.shape, isA<RoundedSuperellipseBorder>());
     expect(inkWell.customBorder, equals(material.shape));
     expect(inkWell.canRequestFocus, isTrue);
+    expect(
+      find.descendant(of: openerCard, matching: find.byType(ExpressiveIconButton)),
+      findsNothing,
+    );
     expect(find.semantics.byLabel('Up next'), findsOneWidget);
 
     // Starting a sheet drag toggles rowsReady to false without unmounting the InkWell,
