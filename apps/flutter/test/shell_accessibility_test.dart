@@ -17,7 +17,13 @@ void main() {
   late List<PlaybackCommand> calls;
   late ValueNotifier<bool> reduced;
 
-  void select(int? index, {bool seekable = true, int positionMs = 2000, int durationMs = 60000}) {
+  void select(
+    int? index, {
+    bool seekable = true,
+    int positionMs = 2000,
+    int durationMs = 60000,
+    List<Track>? choices,
+  }) {
     final track = index == null ? null : tracks[index];
     events.add(
       Player(
@@ -25,7 +31,7 @@ void main() {
         playing: false,
         seekable: track != null && seekable,
         track: track,
-        choices: tracks,
+        choices: choices ?? tracks,
         loadId: index,
       ),
     );
@@ -36,7 +42,13 @@ void main() {
     }
   }
 
-  Future<void> mount(WidgetTester t, {bool disableAnimations = false, bool french = false}) async {
+  Future<void> mount(
+    WidgetTester t, {
+    bool disableAnimations = false,
+    bool french = false,
+    double? textScale,
+    double? lineHeight,
+  }) async {
     t.view
       ..devicePixelRatio = 1
       ..physicalSize = const Size(400, 890)
@@ -58,9 +70,17 @@ void main() {
           valueListenable: reduced,
           child: child,
           builder: (context, value, child) => MediaQuery(
-            data: MediaQuery.of(
-              context,
-            ).copyWith(disableAnimations: value, textScaler: TextScaler.linear(french ? 1.6 : 1)),
+            data: MediaQuery.of(context)
+                .copyWith(
+                  disableAnimations: value,
+                  textScaler: TextScaler.linear(textScale ?? (french ? 1.6 : 1)),
+                )
+                .applyTextStyleOverrides(
+                  lineHeightScaleFactorOverride: lineHeight,
+                  letterSpacingOverride: null,
+                  wordSpacingOverride: null,
+                  paragraphSpacingOverride: null,
+                ),
             child: child!,
           ),
         ),
@@ -344,6 +364,58 @@ void main() {
     expect(scroll.offset, greaterThan(released + 20));
     expect(find.text('A little daylight stays').hitTestable(), findsOneWidget);
   });
+
+  for (final (count, french) in [(2, false), (10, false), (10, true)]) {
+    testWidgets('One reachable queue opener for $count tracks, French large text=$french', (
+      t,
+    ) async {
+      await mount(
+        t,
+        french: french,
+        textScale: french ? 1.45 : 1,
+        lineHeight: french ? 1.65 : null,
+      );
+      select(0, choices: tracks.take(count).toList());
+      await t.pumpAndSettle();
+      await t.tap(find.bySemanticsLabel(french ? 'Ouvrir le lecteur' : 'Open player'));
+      await t.pumpAndSettle();
+
+      final label = french ? 'À suivre' : 'Up next';
+      final spoken = find.semantics.byLabel(label);
+      final heading = find.text(label);
+      final preview = heading.evaluate().isEmpty;
+      final list = find.byType(ListView).last;
+      final opener = preview
+          ? find.bySemanticsLabel(label)
+          : find.ancestor(of: heading, matching: find.byType(InkWell)).first;
+      expect(spoken, findsOneWidget);
+      final rect = t.getRect(opener);
+      final insets = const Rect.fromLTRB(0, 44, 400, 866);
+      final visible = rect.intersect(preview ? t.getRect(list).intersect(insets) : insets);
+      expect(visible.height, greaterThanOrEqualTo(48));
+      expect(opener.hitTestable(), findsOneWidget);
+      expect(spoken.evaluate().single.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+      bool focusesOpener() =>
+          spoken.evaluate().single.getSemanticsData().flagsCollection.isFocused.toBoolOrNull() ==
+          true;
+      for (var i = 0; i < 20 && !focusesOpener(); i++) {
+        await t.sendKeyEvent(LogicalKeyboardKey.tab);
+        await t.pump();
+      }
+      expect(focusesOpener(), isTrue);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      await t.pumpAndSettle();
+      expect(t.getBottomLeft(list).dy, 890);
+      expect(calls, isEmpty);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(spoken, findsOneWidget);
+      t.semantics.performAction(spoken, SemanticsAction.tap);
+      await t.pumpAndSettle();
+      expect(t.getBottomLeft(list).dy, 890);
+      expect(calls, isEmpty);
+    });
+  }
 
   testWidgets('The backdrop is not a second, unlabeled close action', (t) async {
     await mount(t);
