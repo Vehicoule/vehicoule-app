@@ -384,6 +384,40 @@ void main() {
     );
   }
 
+  for (final reduceMotion in [false, true]) {
+    final change = reduceMotion ? 'a motion preference' : 'an unchanged nearby sample';
+    testWidgets('After timeout $change cannot confirm a seek', (t) async {
+      final reply = Completer<PlaybackProblem?>();
+      final (events, calls) = await mount(t, reply: () => reply.future);
+      events.add(Connection(ready: true));
+      select(events, load: 11);
+      await t.pumpAndSettle();
+      await open(t);
+      final rect = t.getRect(slider).deflate(8);
+      final target = reduceMotion ? 30000 : 2250;
+      await t.tapAt(Offset(rect.left + rect.width * target / 60000, rect.center.dy));
+      await t.pump();
+      expect(calls.single.positionMs, target);
+      expectProgress(t, target / 60000);
+      await t.pump(const Duration(milliseconds: 950));
+      expectProgress(t, 2 / 60);
+      if (reduceMotion) {
+        addTearDown(t.platformDispatcher.clearAccessibilityFeaturesTestValue);
+        t.platformDispatcher.accessibilityFeaturesTestValue = const FakeAccessibilityFeatures(
+          disableAnimations: true,
+        );
+      } else {
+        events.add(Position(loadId: 11, positionMs: 2000, durationMs: 60010, advancing: false));
+      }
+      await t.pump();
+      reply.complete(PlaybackProblem.offline);
+      await t.pumpAndSettle();
+      expectProgress(t, 2 / 60);
+      expect(find.text('Offline'), findsOneWidget);
+      await t.pumpWidget(const SizedBox());
+    });
+  }
+
   for (final rebuild in [false, true]) {
     final order = rebuild ? 'after' : 'before';
     testWidgets('A suspended duration change fences release $order rebuild', (t) async {
