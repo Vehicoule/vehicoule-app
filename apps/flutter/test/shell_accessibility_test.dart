@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show SemanticsAction;
 
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -151,4 +152,41 @@ void main() {
       expect(calls.single.mediaId, tracks.first.id);
     });
   }
+
+  for (final french in [false, true]) {
+    final language = french ? 'French' : 'English';
+    testWidgets('The adjustable timeline itself speaks its $language name and elapsed value', (
+      t,
+    ) async {
+      await mount(t, french: french);
+      select(0);
+      await t.pumpAndSettle();
+      await t.tap(find.bySemanticsLabel(french ? 'Ouvrir le lecteur' : 'Open player'));
+      await t.pumpAndSettle();
+      final name = french ? 'Progression de la lecture' : 'Playback progress';
+      final adjustable = find.semantics.byAction(SemanticsAction.increase).evaluate().single;
+      expect(adjustable.label, name);
+      expect(adjustable.value, '0:02');
+      expect(adjustable.getSemanticsData().hasAction(SemanticsAction.decrease), isTrue);
+      expect(find.semantics.byLabel(name), findsOneWidget);
+      t.semantics.performAction(find.semantics.byLabel(name), SemanticsAction.increase);
+      await t.pump();
+      expect(calls.single.positionMs, greaterThan(2000));
+      await t.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('The backdrop is not a second, unlabeled close action', (t) async {
+    await mount(t);
+    select(0);
+    await t.pumpAndSettle();
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await t.pumpAndSettle();
+    expect(find.byTooltip('Collapse').hitTestable(), findsOneWidget);
+    await expectLater(t, meetsGuideline(labeledTapTargetGuideline));
+    await t.tapAt(const Offset(200, 55));
+    await t.pumpAndSettle();
+    expect(find.bySemanticsLabel('Open player').hitTestable(), findsOneWidget);
+    expect(calls, isEmpty);
+  });
 }
