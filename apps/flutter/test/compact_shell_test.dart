@@ -19,9 +19,11 @@ void main() {
     int count = 10,
     bool ready = true,
     bool playing = false,
+    Size? viewport,
+    double horizontalInset = 0,
   }) async {
     actions.clear();
-    await tester.binding.setSurfaceSize(Size(scale > 1 ? 320 : 412, 800));
+    await tester.binding.setSurfaceSize(viewport ?? Size(scale > 1 ? 320 : 412, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
       MaterialApp(
@@ -32,7 +34,13 @@ void main() {
         builder: (context, child) => MediaQuery.withClampedTextScaling(
           minScaleFactor: scale,
           maxScaleFactor: scale,
-          child: child!,
+          child: Builder(
+            builder: (context) => MediaQuery(
+              data: MediaQuery.of(context)
+                  .copyWith(padding: EdgeInsets.symmetric(horizontal: horizontalInset)),
+              child: child!,
+            ),
+          ),
         ),
         home: CompactShell(
           tracks: tracks.take(count).toList(),
@@ -47,6 +55,49 @@ void main() {
     );
     if (!playing) await tester.pumpAndSettle();
   }
+
+  testWidgets('Only disabled utilities yield to real universe targets under tight safe width', (
+    t,
+  ) async {
+    await mount(t, viewport: const Size(280, 640), horizontalInset: 24, dark: true, scale: 2);
+    expect(t.takeException(), isNull);
+    final search = find.byIcon(Icons.search_rounded);
+    final settings = find.byIcon(Icons.settings_outlined);
+    expect(search, findsNothing);
+    expect(settings, findsNothing);
+    final video = find.byIcon(Icons.smart_display_rounded);
+    final books = find.byIcon(Icons.auto_stories_rounded);
+    for (final icon in [find.byIcon(Icons.music_note_rounded), video, books]) {
+      final button = find.ancestor(of: icon, matching: find.byType(TextButton));
+      final rect = t.getRect(button);
+      expect(rect.height, greaterThanOrEqualTo(48));
+      expect(rect.width, greaterThanOrEqualTo(48));
+      expect(rect.left, greaterThanOrEqualTo(24));
+      expect(rect.right, lessThanOrEqualTo(256));
+      expect(icon.hitTestable(), findsOneWidget);
+    }
+    await t.tap(video);
+    await t.pumpAndSettle();
+    expect(find.text('Écouter').hitTestable(), findsNothing);
+    await t.tap(find.byIcon(Icons.music_note_rounded));
+    await t.pumpAndSettle();
+
+    await t.binding.setSurfaceSize(const Size(320, 640));
+    await t.pumpAndSettle();
+    expect(search, findsOneWidget);
+    expect(settings, findsOneWidget);
+    expect(
+      t.widget<IconButton>(find.ancestor(of: search, matching: find.byType(IconButton))).onPressed,
+      isNull,
+    );
+    expect(
+      t
+          .widget<IconButton>(find.ancestor(of: settings, matching: find.byType(IconButton)))
+          .onPressed,
+      isNull,
+    );
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets('keyboard activation keeps focus on the new destination', (t) async {
     await mount(t);
