@@ -25,8 +25,17 @@ class SheetMetrics {
       hideQueueHeading;
 
   double get splitTitleY => end - 62 * factor;
-  double get lyricsClearance => split ? 116 : 140;
-  bool get canShowLyrics => !compactStack && (!split || splitTitleY > safe + lyricsClearance);
+  double get lyricsControlY => end - (short ? 126 : 144);
+  double get lyricsTopPadding => split ? 56 : 64;
+  double get lyricsBottomPadding => split ? 44 : 56;
+  double get lyricsClearance => lyricsTopPadding + lyricsBottomPadding + 48;
+
+  bool get canShowLyrics {
+    final settledTitle = split
+        ? splitTitleY
+        : lyricsControlY - (short ? 88 : 106) * factor + (short ? 7 : 14);
+    return !compactStack && settledTitle >= safe + lyricsClearance;
+  }
 
   SheetMetrics.compute({
     required MediaQueryData media,
@@ -155,7 +164,7 @@ class SheetFrame {
 
     final restingControlY = mix(origin + m.bar / 2, m.rest);
     final queueControlY = m.compactQueue ? m.safe + 29 : m.safe + 202;
-    final lyricsControlY = m.compactStack ? m.rest : m.end - (m.short ? 126 : 144);
+    final lyricsControlY = m.compactStack ? m.rest : m.lyricsControlY;
     controlY = mix(
       restingControlY,
       m.split ? m.rest : mix(queueControlY, lyricsControlY, lyricsBlend),

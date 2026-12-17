@@ -726,11 +726,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         ),
       ),
-    if (m.showDetails && f.words > .05 && f.titleY > f.panelTop + m.lyricsClearance)
+    if (m.showDetails && f.words > .05 && f.titleY >= f.panelTop + m.lyricsClearance)
       Positioned(
         key: const ValueKey('lyrics-layer'),
-        top: f.panelTop + (m.split ? 56 : 64),
-        bottom: m.height - f.titleY + (m.split ? 44 : 56),
+        top: f.panelTop + m.lyricsTopPadding,
+        bottom: m.height - f.titleY + m.lyricsBottomPadding,
         left: m.start + 22,
         right: m.artPadding + 22,
         child: _controller.wrapDetailBody(
