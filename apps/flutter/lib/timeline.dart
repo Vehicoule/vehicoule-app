@@ -1,8 +1,10 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart' show PointerCancelEvent;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'button_press.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'strings.dart';
@@ -13,6 +15,7 @@ class PlaybackTimeline extends StatefulWidget {
     required this.clock,
     required this.sample,
     required this.onSeek,
+    this.seekEpoch = 0,
     required this.transfer,
     required this.labels,
     required this.origin,
@@ -21,12 +24,14 @@ class PlaybackTimeline extends StatefulWidget {
   // Refining the duration of a known load must not interrupt scrubbing.
   Object get _interaction => (
     clock,
+    seekEpoch,
     sample?.loadId,
     sample?.loadId == null ? sample?.durationMs : null,
     onSeek != null && (sample?.durationMs ?? 0) > 0,
   );
 
   final PlaybackClock clock;
+  final int seekEpoch;
   final Position? sample;
   final ValueChanged<PlaybackSeek>? onSeek;
   final double transfer;
@@ -90,18 +95,15 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
             offset: Offset(widget.origin * (1 - widget.transfer), 0),
             child: Transform.scale(
               scaleX: widget.transfer.clamp(.001, 1.0),
-              child: Listener(
-                key: ValueKey(widget._interaction),
-                onPointerDown: (event) {
+              child: PressGuard(
+                identity: widget._interaction,
+                onDown: (event) {
                   if (_available) _pointer ??= event.pointer;
                 },
-                onPointerUp: (event) {
-                  if (_pointer == event.pointer) _pointer = null;
-                },
-                onPointerCancel: (event) {
+                onRelease: (event) {
                   if (_pointer != event.pointer) return;
                   _pointer = null;
-                  if (dragging) _setPreview(null);
+                  if (event is PointerCancelEvent && dragging) _setPreview(null);
                 },
                 child: TweenAnimationBuilder<double>(
                   duration: reduced ? Duration.zero : const Duration(milliseconds: 220),
@@ -142,10 +144,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                     child: Semantics(
                       label: Strings.of(context).progress,
                       child: RepaintBoundary(
-                        child: ValueListenableBuilder<double>(
-                          valueListenable: widget.clock,
-                          builder: (_, value, _) => Slider(
-                            value: (_preview ?? value).clamp(0.0, 1.0),
+                        child: ListenableBuilder(
+                          listenable: widget.clock,
+                          builder: (_, _) => Slider(
+                            value: (_preview ?? widget.clock.value).clamp(0.0, 1.0),
                             semanticFormatterCallback: (v) => stamp((duration * v).round()),
                             onChangeStart: _available ? _setPreview : null,
                             onChanged: _available ? _setPreview : null,

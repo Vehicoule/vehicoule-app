@@ -176,6 +176,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   @override
   void didUpdateWidget(PlayerSheet old) {
     super.didUpdateWidget(old);
+    if (widget.seekEpoch != old.seekEpoch) clock.cancelPendingSeek();
     _prepareNextCover();
     if (old.current == null && widget.current != null && !MediaQuery.disableAnimationsOf(context)) {
       entrance.forward(from: 0);
@@ -875,6 +876,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         final inlineClear = inlineHeading
             ? 1 - Curves.easeOut.transform(((queueLift - .45) / .55).clamp(0, 1))
             : 0.0;
+        final showTimeline = transfer > 0 && queueLift < .3;
         final titleWidth = math.max(1.0, favoriteX - 32 - titleX);
         final artEdge = ((art.right - titleX) / titleWidth).clamp(0.0, 1.0);
         final backdropHeight = p < .27 ? h : top + radius;
@@ -1146,7 +1148,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               ),
             ),
           ),
-          if (transfer > 0 && queueLift < .3)
+          // The slider can disappear mid-drag. Its vertical recognizer must
+          // still receive reversal, release or cancellation at either end.
+          if (showTimeline || _sheetDragOwner == .timeline)
             Positioned(
               key: const ValueKey('timeline-layer'),
               top: controlY + mix(34, sliderOffset, transfer),
@@ -1156,18 +1160,21 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 ignoring: !enabled,
                 child: _wrapSheetGesture(
                   owner: .timeline,
-                  child: ValueListenableBuilder<Position?>(
-                    valueListenable: widget.progress,
-                    builder: (_, sample, _) => PlaybackTimeline(
-                      key: ValueKey((track.id, widget.seekEpoch)),
-                      sample: sample,
-                      clock: clock,
-                      onSeek: widget.onSeek,
-                      transfer: transfer * (1 - queueLift / .3),
-                      labels: controls * (1 - queueLift / .3),
-                      origin: playX - (w + controlLeft - 14 - trailing) / 2,
-                    ),
-                  ),
+                  child: !showTimeline
+                      ? const SizedBox.shrink()
+                      : ValueListenableBuilder<Position?>(
+                          valueListenable: widget.progress,
+                          builder: (_, sample, _) => PlaybackTimeline(
+                            key: ValueKey(track.id),
+                            seekEpoch: widget.seekEpoch,
+                            sample: sample,
+                            clock: clock,
+                            onSeek: widget.onSeek,
+                            transfer: transfer * (1 - queueLift / .3),
+                            labels: controls * (1 - queueLift / .3),
+                            origin: playX - (w + controlLeft - 14 - trailing) / 2,
+                          ),
+                        ),
                 ),
               ),
             ),

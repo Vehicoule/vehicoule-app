@@ -88,6 +88,10 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   bool _sameLoad(Position s) =>
       _durationMs > 0 && s.loadId == _loadId && (s.loadId != null || s.durationMs == _durationMs);
 
+  void cancelPendingSeek() {
+    _pending?.request.reject();
+  }
+
   void _cancelSeek() {
     _pending?.timeout.cancel();
     _pending = null;
