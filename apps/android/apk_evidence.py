@@ -108,8 +108,14 @@ def verify_bindings(raw):
 def check_fixtures(archive, variant, assets):
     if variant == "compose-debug":
         return 0
-    expected = {"assets/" + path.relative_to(assets).as_posix(): path
-                for path in assets.rglob("*") if path.is_file()}
+    expected = {}
+    for path in assets.rglob("*"):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(assets)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        expected["assets/" + rel.as_posix()] = path
     if not expected:
         raise ValueError("Missing debug fixture corpus")
     names = archive.namelist()

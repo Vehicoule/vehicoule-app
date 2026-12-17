@@ -342,6 +342,9 @@ def validate_run(data):
         progress = jump["elapsed_ms"] if direction > 0 else 0
         if (jump["confirmed_ms"] - jump["before_ms"]) * direction <= progress + 1000:
             raise ValueError("Timeline seek indistinguishable from normal progress")
+        distance = jump["confirmed_ms"] - jump["target_ms"]
+        if distance < -1000 or distance > jump["elapsed_ms"] + 1000:
+            raise ValueError("Timeline seek missed target band")
     cpu = data.get("process_cpu", {})
     if (cpu.get("clock") != "bionic.clock/CLOCK_PROCESS_CPUTIME_ID"
             or cpu.get("period_us") != 100000
@@ -375,7 +378,13 @@ def check_profile_sdk():
                 "cmake/3.22.1/bin/cmake", "build-tools/37.0.0/aapt2",
                 f"ndk/{evidence.NDK}/source.properties")
     missing = [item for item in required if not home or not (Path(home) / item).is_file()]
-    if missing or os.environ.get("ANDROID_SDK_ROOT", home) != home:
+    sdk_root = os.environ.get("ANDROID_SDK_ROOT")
+    sdk_mismatch = (
+        bool(home)
+        and sdk_root is not None
+        and (not sdk_root or Path(sdk_root).resolve() != Path(home).resolve())
+    )
+    if missing or sdk_mismatch:
         raise ValueError(
             "Set ANDROID_HOME and ANDROID_SDK_ROOT to the same complete SDK before a "
             "profile build (test/bench/README.md). Missing: " + (", ".join(missing) or "none")

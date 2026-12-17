@@ -14,16 +14,28 @@ int Function() _androidProcessClock() {
   return DynamicLibrary.open('libc.so').lookupFunction<Long Function(), int Function()>('clock');
 }
 
-void _measure((SendPort, int Function()?) request) async {
-  final (reply, clockForTest) = request;
+void recordCpuSample(List<List<int>> rows, int elapsedUs, int cpuUs) {
+  if (cpuUs < 0) throw StateError('Process CPU clock unavailable');
+  if (rows.isNotEmpty) {
+    if (cpuUs < rows.last[1]) throw StateError('Nonmonotonic process CPU sample');
+    if (elapsedUs <= rows.last[0]) {
+      rows.last[1] = cpuUs;
+      return;
+    }
+  }
+  rows.add([elapsedUs, cpuUs]);
+}
+
+void _measure((SendPort, int Function()?, int Function()?) request) async {
+  final (reply, clockForTest, wallUsForTest) = request;
   final read = clockForTest ?? _androidProcessClock();
   final stop = ReceivePort();
-  final wall = Stopwatch()..start();
+  final wall = wallUsForTest == null ? (Stopwatch()..start()) : null;
+  int readElapsedUs() => wallUsForTest?.call() ?? wall!.elapsedMicroseconds;
   final rows = <List<int>>[];
   void capture() {
     final cpuUs = read();
-    if (cpuUs < 0) throw StateError('Process CPU clock unavailable');
-    rows.add([wall.elapsedMicroseconds, cpuUs]);
+    recordCpuSample(rows, readElapsedUs(), cpuUs);
   }
 
   capture();
@@ -42,6 +54,7 @@ void _measure((SendPort, int Function()?) request) async {
 Future<List<List<int>>> sampleProcessCpu(
   Future<void> Function() body, {
   int Function()? clockForTest,
+  int Function()? wallUsForTest,
 }) async {
   final port = ReceivePort();
   final messages = StreamIterator<dynamic>(port);
@@ -59,7 +72,7 @@ Future<List<List<int>>> sampleProcessCpu(
   try {
     worker = await Isolate.spawn(
       _measure,
-      (port.sendPort, clockForTest),
+      (port.sendPort, clockForTest, wallUsForTest),
       onError: port.sendPort,
       onExit: port.sendPort,
     );

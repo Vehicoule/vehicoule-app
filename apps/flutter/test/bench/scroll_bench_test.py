@@ -134,6 +134,28 @@ class CpuTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "seek"):
             scroll.validate_run(data)
 
+    def test_live_runs_reject_seek_outside_target_band_and_accept_boundaries(self):
+        # Forward undershoot, forward overshoot, and backward overshoot all exceed the target band
+        # even though each jump is well beyond normal playback progress.
+        for index, changes in (
+            (0, dict(elapsed_ms=500, confirmed_ms=30000)),   # distance = -3300 < -1000
+            (0, dict(elapsed_ms=600, confirmed_ms=32299)),   # distance = -1001 < -1000
+            (0, dict(elapsed_ms=600, confirmed_ms=34901)),   # distance = 1601 > 1600
+            (1, dict(elapsed_ms=850, confirmed_ms=15000)),   # distance = 3300 > 1850
+            (1, dict(elapsed_ms=850, confirmed_ms=10699)),   # distance = -1001 < -1000
+        ):
+            data = live_report()
+            data["phases"]["timeline"]["seek_jumps"][index].update(changes)
+            with self.subTest(index=index, changes=changes), self.assertRaisesRegex(ValueError, "seek"):
+                scroll.validate_run(data)
+
+        # Exact target-band boundaries [-1000, elapsed_ms + 1000] are accepted.
+        for index, confirmed_ms in ((0, 32300), (0, 34900), (1, 10700), (1, 13550)):
+            data = live_report()
+            data["phases"]["timeline"]["seek_jumps"][index]["confirmed_ms"] = confirmed_ms
+            with self.subTest(index=index, confirmed_ms=confirmed_ms):
+                scroll.validate_run(data)
+
     def test_nonmonotonic_faulty_and_incomplete_samples_are_not_cpu_evidence(self):
         for rows in ([], [[0, 100], [100, 110]], [[0, 0], [10, 4], [10, 4]],
                      [[0, 0], [10, 4], [20, 2]], [[0, -1], [10, 3], [20, 4]],
@@ -316,6 +338,40 @@ class CliAndTemplateTests(unittest.TestCase):
             scroll.os.environ["ANDROID_SDK_ROOT"] = tmp + "/other"
             with self.assertRaisesRegex(ValueError, "ANDROID_SDK_ROOT"):
                 scroll.check_profile_sdk()
+
+    def test_device_sdk_preflight_normalizes_trailing_slashes_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            for item in (
+                "platforms/android-36/android.jar",
+                "platforms/android-37.1/android.jar",
+                "cmake/3.22.1/bin/cmake",
+                "build-tools/37.0.0/aapt2",
+                f"ndk/{scroll.evidence.NDK}/source.properties",
+            ):
+                path = sdk / item
+                path.parent.mkdir(parents=True)
+                path.touch()
+            link = Path(tmp) / "sdk-link"
+            link.symlink_to(sdk)
+
+            for env in (
+                {"ANDROID_HOME": str(sdk) + "/", "ANDROID_SDK_ROOT": str(sdk)},
+                {"ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk) + "/"},
+                {"ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(link)},
+                {"ANDROID_HOME": str(link) + "/", "ANDROID_SDK_ROOT": str(sdk)},
+                {"ANDROID_HOME": str(sdk)},
+            ):
+                with self.subTest(env=env), mock.patch.dict(scroll.os.environ, env, clear=True):
+                    scroll.check_profile_sdk()
+
+            for env in (
+                {"ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": ""},
+                {"ANDROID_SDK_ROOT": str(sdk)},
+            ):
+                with self.subTest(env=env), mock.patch.dict(scroll.os.environ, env, clear=True):
+                    with self.assertRaisesRegex(ValueError, "ANDROID_SDK_ROOT"):
+                        scroll.check_profile_sdk()
 
     def test_cli_summarize_offline(self):
         report = scroll.enrich_report(

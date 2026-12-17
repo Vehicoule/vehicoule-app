@@ -634,6 +634,127 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun staleLeaseFastFailsWithoutQueueingOntoExecutor() = runBlocking {
+        withTimeout(5_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val backingExecutor = Dispatchers.IO.limitedParallelism(1)
+            val countingExecutor = CountingDispatcher(backingExecutor)
+            val runtime = FakePlaybackRuntime(dispatcher, executor = countingExecutor)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 4uL,
+                state = FfiPlaybackState.PAUSED,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(4uL, 0uL, 60_000uL, 0uL, false, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+
+            val observer = launch { session.observe() }
+            val gate = BlockingGate()
+            var blocked: kotlinx.coroutines.Job? = null
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+                assertTrue(events.receive() is Position)
+                val conn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Block the backing executor so any attempt to hop onto runtime.executor would stall.
+                blocked = launch(backingExecutor) { gate.block() }
+                gate.entered.await()
+                val dispatchesBefore = countingExecutor.dispatches
+
+                // Supersede playbackGeneration while currentLease is still held by the same controller.
+                runtime.playbackGeneration = Any()
+                withTimeout(1_000) {
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 4L, false, false, 1_000L)),
+                    )
+                }
+                assertEquals(dispatchesBefore, countingExecutor.dispatches)
+            } finally {
+                gate.release()
+                blocked?.join()
+                observer.cancelAndJoin()
+            }
+            assertTrue(runtime.toggleCalls.isEmpty())
+            assertTrue(runtime.seekCalls.isEmpty())
+        }
+    }
+
+    @Test
+    fun postSnapshotDisconnectReturnsDisconnectedInsteadOfUnavailable() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.snapshot = snapshotOf(
+                currentItem = runtime.items.getValue("a"),
+                loadId = 4uL,
+                state = FfiPlaybackState.PAUSED,
+                seekable = true,
+            )
+            runtime.playhead = FfiPlayheadSnapshot(4uL, 0uL, 60_000uL, 0uL, false, 0)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+                assertTrue(events.receive() is Position)
+                val conn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                // Disconnect occurs during host.playerSnapshot() while returning a mismatched snapshot.
+                runtime.playerSnapshotHook = {
+                    conn.disconnect()
+                    snapshotOf()
+                }
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.TOGGLE, "a", "a", 4L, false, false)),
+                )
+                assertEquals(Connection(false), events.receive())
+                assertTrue(runtime.toggleCalls.isEmpty())
+
+                // Reconnect, then rotate playbackGeneration during host.playerSnapshot() with a mismatched snapshot.
+                runtime.playerSnapshotHook = null
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+
+                runtime.playerSnapshotHook = {
+                    runtime.playbackGeneration = Any()
+                    snapshotOf(
+                        currentItem = runtime.items.getValue("b"),
+                        loadId = 9uL,
+                        state = FfiPlaybackState.PLAYING,
+                        toggleWillPause = true,
+                        seekable = false,
+                    )
+                }
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.SEEK, "a", "a", 4L, false, false, 1_000L)),
+                )
+                assertTrue(runtime.seekCalls.isEmpty())
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun staleFirstStartCannotTearDownANewerStartOnTheSameRetryJob() = runBlocking {
         withTimeout(3_000) {
             for (alreadyReconnected in listOf(true, false)) {
@@ -1125,6 +1246,16 @@ class PlaybackSessionTest {
         }
 
         fun release() = released.countDown()
+    }
+
+    private class CountingDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {
+        @Volatile var dispatches: Int = 0
+            private set
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            dispatches++
+            delegate.dispatch(context, block)
+        }
     }
 
     private class GatedDispatcher(private val delegate: CoroutineDispatcher) : CoroutineDispatcher() {

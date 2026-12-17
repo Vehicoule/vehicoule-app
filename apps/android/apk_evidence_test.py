@@ -253,6 +253,26 @@ class EvidenceTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "fixture"):
                 self.inspect()
 
+    def test_hidden_os_metadata_files_in_debug_assets_are_ignored(self):
+        self.archive([(evidence.ENTRY, RAW)])
+        (self.assets / ".DS_Store").write_bytes(b"finder metadata")
+        nested = self.assets / "nested"
+        nested.mkdir()
+        (nested / ".DS_Store").write_bytes(b"nested finder metadata")
+        hidden_dir = self.assets / ".Spotlight-V100"
+        hidden_dir.mkdir()
+        (hidden_dir / "VolumeConfiguration.plist").write_bytes(b"plist")
+        with patch.object(evidence, "verify_bindings"):
+            self.assertEqual(self.inspect("flutter-debug")["fixture_count"], 2)
+            self.assertEqual(self.inspect("benchmark-profile")["fixture_count"], 2)
+            self.archive([(evidence.ENTRY, RAW)], fixtures=False)
+            self.assertEqual(self.inspect("flutter-release")["fixture_count"], 0)
+            only_hidden = self.assets.parent / "only-hidden"
+            only_hidden.mkdir()
+            (only_hidden / ".DS_Store").write_bytes(b"finder metadata")
+            with zipfile.ZipFile(self.apk) as archive, self.assertRaisesRegex(ValueError, "Missing debug fixture"):
+                evidence.check_fixtures(archive, "flutter-debug", only_hidden)
+
 
 if __name__ == "__main__":
     unittest.main()

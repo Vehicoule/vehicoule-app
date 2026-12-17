@@ -232,8 +232,8 @@ internal class PlaybackSession(
         val attempt = if (start) ++startGeneration else null
         val controller = (if (start) connect() else connection) ?: return PlaybackProblem.DISCONNECTED
         val lease = if (start) controller.awaitGeneration(currentLease, connectTimeoutMs) else currentLease.value
-        val problem = if (lease == null || lease.owner !== controller) {
-            // A timed-out start must not queue even its reply behind a pending service suspension.
+        val problem = if (lease == null || lease.owner !== controller || !isCurrent(lease)) {
+            // A timed-out or stale lease must not queue even its reply behind a pending service suspension.
             PlaybackProblem.DISCONNECTED
         } else {
             withContext(runtime.executor) { dispatch(command, lease) }
@@ -253,6 +253,7 @@ internal class PlaybackSession(
         return try {
             val host = runtime.host
             val snapshot = host.playerSnapshot()
+            if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
             if (!command.matches(snapshot.currentItem?.id, snapshot.loadId?.toLong(), snapshot.seekable, snapshot.toggleWillPause)) {
                 return PlaybackProblem.UNAVAILABLE
             }
