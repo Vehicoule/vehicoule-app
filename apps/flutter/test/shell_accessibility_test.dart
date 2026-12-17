@@ -189,4 +189,77 @@ void main() {
     expect(find.bySemanticsLabel('Open player').hitTestable(), findsOneWidget);
     expect(calls, isEmpty);
   });
+
+  for (final top in [true, false]) {
+    final edge = top ? 'header' : 'navigation';
+    testWidgets('A Home row clipped by the $edge leaves focus and semantics until visible', (
+      t,
+    ) async {
+      await mount(t);
+      final scrollable = find.byType(SingleChildScrollView);
+      final scroll = t.widget<SingleChildScrollView>(scrollable).controller!;
+      final name = top ? 'Outside In' : 'Low Light';
+      final title = find.text(name);
+      final row = find.ancestor(of: title, matching: find.byType(ListTile));
+      final heart = find.descendant(of: row, matching: find.byIcon(Icons.favorite_border_rounded));
+      final spoken = find.semantics.byLabel(RegExp(name));
+      final shown = top ? 0.0 : scroll.position.maxScrollExtent;
+      scroll.jumpTo(shown);
+      await t.pumpAndSettle();
+      final rowFocus = Focus.of(t.element(title));
+      final heartFocus = Focus.of(t.element(heart));
+      expect(row.hitTestable(), findsOneWidget);
+      expect(spoken, findsOneWidget);
+      rowFocus.requestFocus();
+      await t.pump();
+      expect(rowFocus.hasPrimaryFocus, isTrue);
+      final obscuredTop = top ? 16.0 : t.getBottomLeft(scrollable).dy - 34;
+      scroll.jumpTo(scroll.offset + t.getTopLeft(row).dy - obscuredTop);
+      await t.pump();
+      expect(row.hitTestable(), findsNothing);
+      expect(spoken, findsNothing);
+      expect(rowFocus.canRequestFocus, isFalse);
+      expect(heartFocus.canRequestFocus, isFalse);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(calls, isEmpty);
+      for (final reverse in [false, true]) {
+        if (reverse) await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await t.sendKeyEvent(LogicalKeyboardKey.tab);
+        await t.pump();
+        expect(rowFocus.hasFocus, isFalse);
+        if (reverse) await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      }
+      scroll.jumpTo(shown);
+      await t.pumpAndSettle();
+      expect(spoken, findsOneWidget);
+      expect(heartFocus.canRequestFocus, isTrue);
+      rowFocus.requestFocus();
+      await t.pump();
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(calls.single.mediaId, top ? 'outside' : 'lowlights');
+    });
+  }
+
+  testWidgets('Clipped Home cards also lose both their action and their announcement', (t) async {
+    await mount(t);
+    final scroll = t.widget<SingleChildScrollView>(find.byType(SingleChildScrollView)).controller!;
+    final card = find.bySemanticsLabel('Altitude, Artist');
+    final spoken = find.semantics.byLabel('Altitude, Artist');
+    final action = find.descendant(of: card, matching: find.byType(InkWell));
+    final focus = Focus.of(
+      t.element(find.descendant(of: action, matching: find.byType(GestureDetector)).last),
+    );
+    expect(spoken, findsOneWidget);
+    expect(focus.canRequestFocus, isTrue);
+    scroll.jumpTo(scroll.position.maxScrollExtent);
+    await t.pump();
+    expect(spoken, findsNothing);
+    expect(focus.canRequestFocus, isFalse);
+    scroll.jumpTo(0);
+    await t.pumpAndSettle();
+    expect(spoken, findsOneWidget);
+    expect(focus.canRequestFocus, isTrue);
+    await t.tap(action);
+    expect(calls.single.mediaId, 'altitude');
+  });
 }
