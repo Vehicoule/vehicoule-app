@@ -103,142 +103,134 @@ void main() {
     );
   });
 
-  testWidgets(
-    'Lyrics tap within 4s resumes auto-follow only when seek is admitted',
-    tags: const ['pending-step6a'],
-    (t) async {
-      var shouldAdmit = false;
-      final state = await _mountSheet(
-        t,
-        size: const Size(400, 660),
-        initialPosition: Position(positionMs: 1000, durationMs: 45000, advancing: false, loadId: 1),
-        admitSeek: (_) => shouldAdmit,
-      );
+  testWidgets('Lyrics tap within 4s resumes auto-follow only when seek is admitted', (t) async {
+    var shouldAdmit = false;
+    final state = await _mountSheet(
+      t,
+      size: const Size(400, 660),
+      initialPosition: Position(positionMs: 1000, durationMs: 45000, advancing: false, loadId: 1),
+      admitSeek: (_) => shouldAdmit,
+    );
 
-      await t.tap(find.bySemanticsLabel('Open player'));
-      await settleSheet(t);
-      await t.tap(find.byIcon(Icons.lyrics_outlined));
-      await settleSheet(t);
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await settleSheet(t);
+    await t.tap(find.byIcon(Icons.lyrics_outlined));
+    await settleSheet(t);
 
-      final scrollFinder = find.byKey(const ValueKey('lyrics-scroll'));
-      final scroll = t.widget<SingleChildScrollView>(scrollFinder).controller!;
-      expect(scroll.position.maxScrollExtent, greaterThan(80));
+    final scrollFinder = find.byKey(const ValueKey('lyrics-scroll'));
+    final scroll = t.widget<SingleChildScrollView>(scrollFinder).controller!;
+    expect(scroll.position.maxScrollExtent, greaterThan(80));
 
-      // User manually scrolls down, suspending auto-follow for 4 s.
-      await t.drag(scrollFinder, const Offset(0, -140));
-      await t.pumpAndSettle();
-      final manualOffset = scroll.offset;
-      expect(manualOffset, greaterThan(40));
+    // User manually scrolls down, suspending auto-follow for 4 s.
+    await t.drag(scrollFinder, const Offset(0, -140));
+    await t.pumpAndSettle();
+    final manualOffset = scroll.offset;
+    expect(manualOffset, greaterThan(40));
 
-      // Within 4 s, tap a lyric line while the shell REJECTS the seek (stale gesture).
-      await t.pump(const Duration(milliseconds: 500));
-      await t.tap(find.text('At the end of the pier'));
-      await t.pumpAndSettle();
-      expect(state.seeks, hasLength(1));
-      expect(scroll.offset, closeTo(manualOffset, 0.5));
+    // Within 4 s, tap a lyric line while the shell REJECTS the seek (stale gesture).
+    await t.pump(const Duration(milliseconds: 500));
+    await t.tap(find.text('At the end of the pier'));
+    await t.pumpAndSettle();
+    expect(state.seeks, hasLength(1));
+    expect(scroll.offset, closeTo(manualOffset, 0.5));
 
-      // Subsequent progress update still must not yank manual scroll while rejected.
-      state.progress.value = Position(
-        positionMs: 43000,
-        durationMs: 45000,
-        advancing: false,
-        loadId: 1,
-      );
-      await t.pumpAndSettle();
-      expect(scroll.offset, closeTo(manualOffset, 0.5));
+    // Subsequent progress update still must not yank manual scroll while rejected.
+    state.progress.value = Position(
+      positionMs: 43000,
+      durationMs: 45000,
+      advancing: false,
+      loadId: 1,
+    );
+    await t.pumpAndSettle();
+    expect(scroll.offset, closeTo(manualOffset, 0.5));
 
-      // Now tap an earlier line while the shell ADMITS the seek (< 4 s after manual scroll).
-      shouldAdmit = true;
-      await t.pump(const Duration(milliseconds: 200));
-      final firstVisible = find.text('An upside-down town');
-      expect(firstVisible.hitTestable(), findsOneWidget);
-      await t.tap(firstVisible);
-      await t.pumpAndSettle();
-      expect(state.seeks, hasLength(2));
+    // Now tap an earlier line while the shell ADMITS the seek (< 4 s after manual scroll).
+    shouldAdmit = true;
+    await t.pump(const Duration(milliseconds: 200));
+    final firstVisible = find.text('An upside-down town');
+    expect(firstVisible.hitTestable(), findsOneWidget);
+    await t.tap(firstVisible);
+    await t.pumpAndSettle();
+    expect(state.seeks, hasLength(2));
 
-      // Auto-follow must resume immediately (not wait for the 4 s timer) and follow a
-      // subsequent progress update to the first line at the top.
-      state.progress.value = Position(
-        positionMs: 1000,
-        durationMs: 45000,
-        advancing: false,
-        loadId: 1,
-      );
-      await t.pumpAndSettle();
-      expect(
-        scroll.offset,
-        lessThan(manualOffset - 20),
-        reason: 'An admitted lyric tap within 4 s must resume auto-follow immediately',
-      );
-    },
-  );
+    // Auto-follow must resume immediately (not wait for the 4 s timer) and follow a
+    // subsequent progress update to the first line at the top.
+    state.progress.value = Position(
+      positionMs: 1000,
+      durationMs: 45000,
+      advancing: false,
+      loadId: 1,
+    );
+    await t.pumpAndSettle();
+    expect(
+      scroll.offset,
+      lessThan(manualOffset - 20),
+      reason: 'An admitted lyric tap within 4 s must resume auto-follow immediately',
+    );
+  });
 
-  testWidgets(
-    'Active lyric line scrolls clear of ShaderMask edge fade bands',
-    tags: const ['pending-step6a'],
-    (t) async {
-      final state = await _mountSheet(
-        t,
-        size: const Size(400, 680),
-        initialPosition: Position(positionMs: 1000, durationMs: 45000, advancing: false, loadId: 1),
-      );
+  testWidgets('Active lyric line scrolls clear of ShaderMask edge fade bands', (t) async {
+    final state = await _mountSheet(
+      t,
+      size: const Size(400, 680),
+      initialPosition: Position(positionMs: 1000, durationMs: 45000, advancing: false, loadId: 1),
+    );
 
-      await t.tap(find.bySemanticsLabel('Open player'));
-      await settleSheet(t);
-      await t.tap(find.byIcon(Icons.lyrics_outlined));
-      await settleSheet(t);
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await settleSheet(t);
+    await t.tap(find.byIcon(Icons.lyrics_outlined));
+    await settleSheet(t);
 
-      final scrollFinder = find.byKey(const ValueKey('lyrics-scroll'));
-      final viewportRect = t.getRect(scrollFinder);
-      final clearTop = viewportRect.top + viewportRect.height * 0.14;
-      final clearBottom = viewportRect.top + viewportRect.height * 0.84;
+    final scrollFinder = find.byKey(const ValueKey('lyrics-scroll'));
+    final viewportRect = t.getRect(scrollFinder);
+    final clearTop = viewportRect.top + viewportRect.height * 0.14;
+    final clearBottom = viewportRect.top + viewportRect.height * 0.84;
 
-      const lines = [
-        'When the evening falls',
-        'All the harbour lights',
-        'Draw across the water',
-        'An upside-down town',
-        'We walk up the quay',
-        'Losing track of time',
-        'At the end of the pier',
-        'A little daylight stays',
-      ];
-      int? fadeBandIndex;
-      for (var i = 1; i < lines.length - 1; i++) {
-        final rect = t.getRect(find.text(lines[i]));
-        if (rect.top < viewportRect.bottom && rect.bottom > clearBottom) {
-          fadeBandIndex = i;
-          break;
-        }
+    const lines = [
+      'When the evening falls',
+      'All the harbour lights',
+      'Draw across the water',
+      'An upside-down town',
+      'We walk up the quay',
+      'Losing track of time',
+      'At the end of the pier',
+      'A little daylight stays',
+    ];
+    int? fadeBandIndex;
+    for (var i = 1; i < lines.length - 1; i++) {
+      final rect = t.getRect(find.text(lines[i]));
+      if (rect.top < viewportRect.bottom && rect.bottom > clearBottom) {
+        fadeBandIndex = i;
+        break;
       }
-      expect(
-        fadeBandIndex,
-        isNotNull,
-        reason: 'Expected a lyric line intersecting the bottom 16% ShaderMask fade band',
-      );
+    }
+    expect(
+      fadeBandIndex,
+      isNotNull,
+      reason: 'Expected a lyric line intersecting the bottom 16% ShaderMask fade band',
+    );
 
-      final targetMs = ((fadeBandIndex! * 45000) / lines.length).ceil() + 500;
-      state.progress.value = Position(
-        positionMs: targetMs,
-        durationMs: 45000,
-        advancing: false,
-        loadId: 1,
-      );
-      await t.pumpAndSettle();
+    final targetMs = ((fadeBandIndex! * 45000) / lines.length).ceil() + 500;
+    state.progress.value = Position(
+      positionMs: targetMs,
+      durationMs: 45000,
+      advancing: false,
+      loadId: 1,
+    );
+    await t.pumpAndSettle();
 
-      final settledRect = t.getRect(find.text(lines[fadeBandIndex]));
-      expect(
-        settledRect.top,
-        greaterThanOrEqualTo(clearTop - 1),
-        reason: 'Active lyric line must settle below the top 14% fade band',
-      );
-      expect(
-        settledRect.bottom,
-        lessThanOrEqualTo(clearBottom + 1),
-        reason: 'Active lyric line must settle above the bottom 16% fade band',
-      );
-    },
-  );
+    final settledRect = t.getRect(find.text(lines[fadeBandIndex]));
+    expect(
+      settledRect.top,
+      greaterThanOrEqualTo(clearTop - 1),
+      reason: 'Active lyric line must settle below the top 14% fade band',
+    );
+    expect(
+      settledRect.bottom,
+      lessThanOrEqualTo(clearBottom + 1),
+      reason: 'Active lyric line must settle above the bottom 16% fade band',
+    );
+  });
 
   testWidgets(
     'Resting portrait queue preserves 8 dp card gap and stable G2 opener wrapper',

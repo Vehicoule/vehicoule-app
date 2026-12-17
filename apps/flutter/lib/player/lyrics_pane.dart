@@ -48,6 +48,10 @@ class SyncedLyricsView extends StatefulWidget {
 }
 
 class _SyncedLyricsViewState extends State<SyncedLyricsView> {
+  static const _fadeTopStop = 0.14;
+  static const _fadeBottomStop = 0.84;
+  static const _followAlignment = 0.32;
+
   final _scroll = ScrollController();
   late List<GlobalKey> _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
   Timer? _resumeFollowTimer;
@@ -130,15 +134,36 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       final render = lineContext?.findRenderObject();
       final viewport = render == null ? null : RenderAbstractViewport.maybeOf(render);
       if (lineContext == null || viewport == null || render == null) return;
+      final position = _scroll.position;
+      final viewportDimension = position.viewportDimension;
+      final minExtent = position.minScrollExtent;
+      final maxExtent = position.maxScrollExtent;
       final leading = viewport.getOffsetToReveal(render, 0).offset;
       final trailing = viewport.getOffsetToReveal(render, 1).offset;
-      if (_scroll.offset >= trailing && _scroll.offset <= leading) return;
-      Scrollable.ensureVisible(
-        lineContext,
-        alignment: 0.32,
-        duration: widget.reduced ? Duration.zero : Durations.medium2,
-        curve: Curves.easeOutCubic,
-      );
+      final topInset = viewportDimension * _fadeTopStop;
+      final bottomInset = viewportDimension * (1.0 - _fadeBottomStop);
+      final rawClearMin = trailing + bottomInset;
+      final rawClearMax = leading - topInset;
+      final preferred = viewport
+          .getOffsetToReveal(render, _followAlignment)
+          .offset
+          .clamp(minExtent, maxExtent);
+      final offset = _scroll.offset;
+      final double target;
+      if (rawClearMin <= rawClearMax) {
+        final clearMin = rawClearMin.clamp(minExtent, maxExtent);
+        final clearMax = rawClearMax.clamp(minExtent, maxExtent);
+        if (offset >= clearMin - 0.5 && offset <= clearMax + 0.5) return;
+        target = preferred.clamp(clearMin, clearMax);
+      } else {
+        target = preferred;
+      }
+      if ((offset - target).abs() <= 0.5) return;
+      if (widget.reduced) {
+        _scroll.jumpTo(target);
+      } else {
+        _scroll.animateTo(target, duration: Durations.medium2, curve: Curves.easeOutCubic);
+      }
     });
     // When the idle timer expires there may be no pending frame.
     binding.ensureVisualUpdate();
@@ -150,7 +175,13 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     final targetMs = ((index * durationMs) / widget.lines.length).ceil().clamp(0, durationMs);
     // The lines have demo timestamps. Only admission through the shell may
     // change the shared clock, which in turn determines the active line.
-    widget.onSeek?.call(PlaybackSeek(widget.clock, targetMs));
+    final seek = PlaybackSeek(widget.clock, targetMs);
+    widget.onSeek?.call(seek);
+    if (!mounted || !seek.admitted) return;
+    _resumeFollowTimer?.cancel();
+    _resumeFollowTimer = null;
+    _manualScroll = false;
+    _scheduleFollow();
   }
 
   bool _onUserScroll(UserScrollNotification notification) {
@@ -181,7 +212,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-          stops: [0.0, 0.14, 0.84, 1.0],
+          stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
         ).createShader(bounds),
         blendMode: BlendMode.dstIn,
         // The eight fixed demo lines can all be laid out so the active one
