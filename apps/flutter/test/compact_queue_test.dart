@@ -1,3 +1,5 @@
+import 'dart:ui' show SemanticsAction;
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/play_button.dart';
@@ -128,15 +130,23 @@ void main() {
       final heading = find.text(fr ? 'À suivre' : 'Up next');
       expect(heading, findsOneWidget);
       final headingButton = find.ancestor(of: heading, matching: find.byType(InkWell)).first;
+      void verifyHeading() {
+        final opacities = t.widgetList<Opacity>(
+          find.ancestor(of: heading, matching: find.byType(Opacity)),
+        );
+        expect(opacities, isNotEmpty);
+        expect(opacities.every((o) => o.opacity > 0.9), isTrue);
+        expect(heading.hitTestable(), findsOneWidget);
+        expect(
+          t.getSemantics(headingButton).getSemanticsData().hasAction(SemanticsAction.tap),
+          isTrue,
+        );
+      }
+
       final headingRect = t.getRect(headingButton);
       expect(headingRect.top, greaterThanOrEqualTo(padding.top));
       expect(headingRect.bottom, lessThanOrEqualTo(size.height - padding.bottom));
-      expect(
-        t
-            .widgetList<Opacity>(find.ancestor(of: heading, matching: find.byType(Opacity)))
-            .every((o) => o.opacity > 0.9),
-        isTrue,
-      );
+      verifyHeading();
       expect(headingRect.overlaps(t.getRect(find.byType(TransportGroup))), isFalse);
       expect(headingRect.overlaps(t.getRect(find.byType(PlayButton))), isFalse);
       expect(headingRect.overlaps(t.getRect(find.byType(Slider))), isFalse);
@@ -167,12 +177,7 @@ void main() {
       expect(openHeadingRect.bottom, lessThanOrEqualTo(size.height - padding.bottom));
       expect(openHeadingRect.overlaps(t.getRect(collapse)), isFalse);
       expect(openHeadingRect.overlaps(t.getRect(find.byType(PlayButton))), isFalse);
-      expect(
-        t
-            .widgetList<Opacity>(find.ancestor(of: heading, matching: find.byType(Opacity)))
-            .every((o) => o.opacity > 0.9),
-        isTrue,
-      );
+      verifyHeading();
 
       // Play button stays interactive while the compact queue is open.
       await t.tap(find.byTooltip(fr ? 'Lire' : 'Play'));

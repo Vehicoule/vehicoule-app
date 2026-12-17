@@ -45,6 +45,7 @@ void main() {
     Track? initialTrack,
     ValueNotifier<Position?>? progressNotifier,
     ValueChanged<int>? onSeek,
+    bool showDetails = true,
   }) async {
     await t.binding.setSurfaceSize(_size);
     addTearDown(() => t.binding.setSurfaceSize(null));
@@ -74,6 +75,7 @@ void main() {
             valueListenable: current,
             builder: (_, track, _) => PlayerSheet(
               tracks: catalog,
+              showDetails: showDetails,
               current: track,
               playing: false,
               play: (next) =>
@@ -142,6 +144,43 @@ void main() {
       semantics.dispose();
     }
   });
+
+  for (final details in [true, false]) {
+    testWidgets('Mini player omits invisible controls from semantics, details=$details', (t) async {
+      final catalog = [_track(), _nextTrack(), ...sheetTracks()];
+      await mount(t, tracks: catalog, initialTrack: catalog.first, showDetails: details);
+      const transport = ['Collapse', 'Previous', 'Next'];
+      const extras = ['Add to playlist', 'Download'];
+      void verify(bool expanded) {
+        for (final name in [...transport, ...extras]) {
+          final spoken = find.semantics.byPredicate((node) {
+            final data = node.getSemanticsData();
+            return data.label == name || data.tooltip == name;
+          });
+          if (expanded && (details || transport.contains(name))) {
+            expect(spoken, findsOneWidget, reason: name);
+            expect(
+              spoken.evaluate().single.getSemanticsData().hasAction(SemanticsAction.tap),
+              isTrue,
+              reason: name,
+            );
+          } else {
+            expect(spoken, findsNothing, reason: name);
+          }
+        }
+      }
+
+      verify(false);
+      await open(t);
+      await t.pump(const Duration(milliseconds: 16));
+      verify(false);
+      await settleSheet(t);
+      verify(true);
+      await t.tap(find.byTooltip('Collapse'));
+      await settleSheet(t);
+      verify(false);
+    });
+  }
 
   testWidgets('one title in semantics through metadata crossfade, expanded and mini', (t) async {
     final semantics = t.ensureSemantics();
