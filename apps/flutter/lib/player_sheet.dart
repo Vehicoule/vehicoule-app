@@ -90,7 +90,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   _DragSurface? _sheetDragOwner;
   bool get dragging => _pullPointer != null || _sheetDragOwner != null;
 
-  bool lyrics = false;
+  bool lyricsRequested = false;
   bool repeat = false;
   bool shuffle = false;
   final saved = <String>{};
@@ -103,7 +103,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   int get _currentIndex => widget.tracks.indexWhere((track) => track.id == widget.current?.id);
 
   bool get _rowsSettled => !dragging && motion.value == target && !motion.isAnimating;
-  bool get _lyricsDocked => lyrics && motion.value - 1 >= .36;
   bool get _playerOpen => widget.current != null && (motion.value > 0 || target > 0 || dragging);
 
   void _clearPointers() {
@@ -247,7 +246,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   }
 
   void _openDetail(bool words) {
-    setState(() => lyrics = words);
+    setState(() => lyricsRequested = words);
     _settle(2);
   }
 
@@ -354,7 +353,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             if (target == 0) _focusSheet();
             setState(() => _sheetDragOwner = owner);
             motion.stop();
-            if (motion.value <= 1 && target != 2) lyrics = false;
+            if (motion.value <= 1 && target != 2) lyricsRequested = false;
           },
           onVerticalDragUpdate: (details) {
             if (_sheetDragOwner == owner) {
@@ -598,6 +597,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               (short ? 48 : rowOffset + previewHeight);
     // Compact vertical layout when stacking cannot separate artwork, controls and queue.
     final compactStack = !split && kDebugMode && stackedRest < safe + 72 + 88 * factor;
+    // At the lyrics detent a compact title sits only 24 dp below the panel.
+    // Keep the queue available if a resize leaves no room for any lines.
+    final splitTitleY = end - 62 * factor;
+    final lyricsClearance = split ? 116.0 : 152.0;
+    final canShowLyrics = !compactStack && (!split || splitTitleY > safe + lyricsClearance);
+    final lyrics = canShowLyrics && lyricsRequested;
+    bool lyricsDocked() => lyrics && motion.value - 1 >= .36;
     final compactMinRest = safe + 48 + 32.0;
     final compactSliderOffset = math.max(
       20.0,
@@ -756,7 +762,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         : null;
     final lyricsChipChild = kDebugMode
         ? FilledButton(
-            onPressed: () => _lyricsDocked ? _settle(1) : _openDetail(true),
+            onPressed: canShowLyrics ? () => lyricsDocked() ? _settle(1) : _openDetail(true) : null,
             style: _pressShapeStyle(
               FilledButton.styleFrom(
                 minimumSize: Size.zero,
@@ -805,7 +811,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           split
               ? rest
               : lyrics
-              ? (compactStack ? rest : end - (short ? 126 : 144))
+              ? end - (short ? 126 : 144)
               : compactQueue
               ? safe + 29
               : safe + 202,
@@ -829,7 +835,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         final titleY = mix(
           (top + bottom) / 2,
           split
-              ? end - 62 * factor
+              ? splitTitleY
               : mix(
                   controlY -
                       mix(65, (short ? 88 : 106) * factor, phase(.26, .94)) +
@@ -866,7 +872,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         final actionTop = controlY + actionOffset;
         // Exchange the two action slots through a fade. Keep the controls
         // and metadata clear, even during a slow reversal.
-        final docked = _lyricsDocked;
+        final docked = lyricsDocked();
         final emphasis = Curves.easeOut.transform(
           (docked ? (words - .36) / .64 : 1 - words / .36).clamp(0, 1),
         );
@@ -1113,7 +1119,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 ),
               ),
             ),
-          if (kDebugMode && words > .55 && titleY > lyricsTop + (split ? 116 : 152))
+          if (kDebugMode && words > .55 && titleY > lyricsTop + lyricsClearance)
             Positioned(
               top: lyricsTop + (split ? 56 : 84),
               bottom: h - titleY + (split ? 52 : 68),
