@@ -341,6 +341,9 @@ void main() {
 
     await tester.binding.setSurfaceSize(const Size(400, 850));
     await tester.pump();
+    // A clipped row updates its native Focus descendants at the frame boundary.
+    // Drain that one-shot layout callback without advancing the equalizer.
+    await tester.pump();
     expect(tester.binding.transientCallbackCount, 0);
 
     await tester.binding.setSurfaceSize(const Size(400, 890));

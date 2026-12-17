@@ -120,8 +120,12 @@ class MusicHome extends StatelessWidget {
   static Widget _line(String value, TextStyle? style, {int maxLines = 1}) =>
       Text(value, maxLines: maxLines, overflow: TextOverflow.ellipsis, style: style);
 
-  Widget _window(_FeedPart part, Widget child) =>
-      _FeedWindow(header: header, part: part, child: child);
+  Widget _window(_FeedPart part, Widget child) => switch (part) {
+    _FeedPart.row ||
+    _FeedPart.card ||
+    _FeedPart.group => _FeedActions(header: header, part: part, child: child),
+    _ => _FeedWindow(header: header, part: part, child: child),
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -364,20 +368,20 @@ class MusicHome extends StatelessWidget {
         ),
       ),
     );
-    return Semantics(
-      button: true,
-      enabled: action != null,
-      selected: selected,
-      onTapHint: selected && playing ? s.pause : s.play,
-      label: '${track.title}, ${track.artist}',
-      value: active ? s.playing : null,
-      onTap: action,
-      excludeSemantics: true,
-      child: SizedBox(
-        height: height,
-        child: _window(
-          _FeedPart.card,
-          Stack(
+    return _window(
+      _FeedPart.card,
+      Semantics(
+        button: true,
+        enabled: action != null,
+        selected: selected,
+        onTapHint: selected && playing ? s.pause : s.play,
+        label: '${track.title}, ${track.artist}',
+        value: active ? s.playing : null,
+        onTap: action,
+        excludeSemantics: true,
+        child: SizedBox(
+          height: height,
+          child: Stack(
             fit: StackFit.expand,
             children: [
               _photo(track),
@@ -503,28 +507,75 @@ class _Bars extends CustomPainter {
 
 enum _FeedPart { label, row, artwork, group, card }
 
-class _FeedWindow extends SingleChildRenderObjectWidget {
-  const _FeedWindow({required this.header, required this.part, required super.child});
+// A clipped row is still laid out. Match its keyboard eligibility to the
+// existing paint/hit-test cutoff without rebuilding every row on each scroll.
+class _FeedActions extends StatefulWidget {
+  const _FeedActions({required this.header, required this.part, required this.child});
   final double header;
   final _FeedPart part;
+  final Widget child;
 
   @override
-  RenderObject createRenderObject(BuildContext context) => _FeedBox(header, part);
+  State<_FeedActions> createState() => _FeedActionsState();
+}
+
+class _FeedActionsState extends State<_FeedActions> {
+  final _focus = FocusNode(canRequestFocus: false, descendantsAreFocusable: false);
+
+  void _setVisible(bool visible) {
+    if (mounted) _focus.descendantsAreFocusable = visible;
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus.withExternalFocusNode(
+    focusNode: _focus,
+    includeSemantics: false,
+    child: _FeedWindow(
+      header: widget.header,
+      part: widget.part,
+      onVisibility: _setVisible,
+      child: widget.child,
+    ),
+  );
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+}
+
+class _FeedWindow extends SingleChildRenderObjectWidget {
+  const _FeedWindow({
+    required this.header,
+    required this.part,
+    this.onVisibility,
+    required super.child,
+  });
+  final double header;
+  final _FeedPart part;
+  final ValueChanged<bool>? onVisibility;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) => _FeedBox(header, part, onVisibility);
 
   @override
   void updateRenderObject(BuildContext context, covariant _FeedBox box) {
-    if (box.header == header && box.part == part) return;
+    if (box.header == header && box.part == part && box.onVisibility == onVisibility) return;
     box
       ..header = header
       ..part = part
+      ..onVisibility = onVisibility
       ..markNeedsPaint();
   }
 }
 
 class _FeedBox extends RenderProxyBox {
-  _FeedBox(this.header, this.part);
+  _FeedBox(this.header, this.part, this.onVisibility);
   double header;
   _FeedPart part;
+  ValueChanged<bool>? onVisibility;
+  bool _visible = false;
 
   @override
   bool get alwaysNeedsCompositing => true;
@@ -550,6 +601,11 @@ class _FeedBox extends RenderProxyBox {
   bool get _isVisible => _window.intersect(paintBounds).height > _cutoff;
 
   @override
+  void visitChildrenForSemantics(RenderObjectVisitor visitor) {
+    if (_isVisible) super.visitChildrenForSemantics(visitor);
+  }
+
+  @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) {
     final rect = _window.intersect(paintBounds);
     return rect.height > _cutoff &&
@@ -561,7 +617,17 @@ class _FeedBox extends RenderProxyBox {
   void paint(PaintingContext context, Offset offset) {
     final window = _window;
     final rect = window.intersect(paintBounds);
-    if (rect.height <= _cutoff) return;
+    final visible = rect.height > _cutoff;
+    if (_visible != visible) {
+      _visible = visible;
+      markNeedsSemanticsUpdate();
+      if (onVisibility != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (attached) onVisibility?.call(_visible);
+        });
+      }
+    }
+    if (!visible) return;
     RSuperellipse? clip;
     if (part == _FeedPart.row) {
       Radius corner(double gap) =>
