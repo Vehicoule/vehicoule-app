@@ -902,12 +902,17 @@ impl CoordinatorActor {
                     self.apply_seek(0).await;
                     return;
                 }
-                let confirmed_position = self.loaded_track.as_ref().and_then(|track| {
+                let confirmed_position = if let Some(track) = &self.loaded_track {
                     let ph = track
                         .checkpoint_sample(self.backend.as_ref())
                         .for_load(Some(track.load_id));
+                    if ph.ended {
+                        return;
+                    }
                     (track.confirmed || ph.confirmed).then_some(ph.position_ms)
-                });
+                } else {
+                    None
+                };
                 if self.pending_load.is_none() && confirmed_position.is_some_and(|pos| pos > 3_000)
                 {
                     // Restart current track without discarding pre-resolved next track.
@@ -1081,12 +1086,15 @@ impl CoordinatorActor {
         }
     }
 
-    fn is_loaded_track_confirmed(&self, track: &LoadedTrack) -> bool {
-        if track.confirmed {
-            return true;
-        }
-        let playhead = *self.backend.playhead_watch().borrow();
-        playhead.load_id == track.load_id && playhead.confirmed
+    fn is_loaded_track_seekable(&self, track: &LoadedTrack) -> bool {
+        // Commands can overtake Ended in the actor mailbox. The backend has already
+        // closed this load to seeks when it publishes its terminal sample.
+        let playhead = self
+            .backend
+            .playhead_watch()
+            .borrow()
+            .for_load(Some(track.load_id));
+        !playhead.ended && (track.confirmed || playhead.confirmed)
     }
 
     fn is_suspended_seekable(&self) -> bool {
@@ -1104,7 +1112,7 @@ impl CoordinatorActor {
                         self.state,
                         PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
                     )
-                    && self.is_loaded_track_confirmed(track)
+                    && self.is_loaded_track_seekable(track)
             }
             None => self.is_suspended_seekable(),
         }

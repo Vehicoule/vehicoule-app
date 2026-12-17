@@ -4375,6 +4375,66 @@ async fn guarded_commands_recheck_loading_intent_and_selection_when_dequeued() {
     coord.shutdown().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn terminal_sample_rejects_seeks_before_the_actor_processes_eof() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let first = make_track(&store, "A", Some("a"));
+    let next = make_track(&store, "B", Some("b"));
+    let backend = Arc::new(FakeBackend::new());
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub,
+        CoordinatorConfig::default(),
+    );
+    coord
+        .set_queue(vec![first.clone(), next.clone()], 0)
+        .await
+        .unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load = playing.load_id.unwrap();
+    backend.emit_playhead(180_000);
+
+    // On this single-thread runtime the actor cannot poll again until we yield at the ACK.
+    // Disable cooperative yields so both the commands and EOF are ready for its biased select.
+    let accepted = tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::unconstrained(async {
+            backend.emit_ended();
+            coord.seek_for_load(load, 1_000).await.unwrap();
+            coord.seek(2_000).await.unwrap();
+            coord.previous().await.unwrap();
+            coord
+                .seek_for_selection(first.id.clone(), Some(load), 3_000)
+                .await
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!accepted, "a known EOF must reject selection-scoped seeks");
+    assert!(backend.seeks().is_empty());
+
+    let advanced = wait_watch(&mut player, |s| {
+        s.state == PlaybackState::Playing && s.load_id != Some(load)
+    })
+    .await;
+    assert_eq!(advanced.current_item.as_ref().unwrap().id, next.id);
+    assert_eq!(*backend.load_count_tx.borrow(), 2);
+    coord.flush_persistence().await;
+    let history = store.recent_history(Universe::Music, 5).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].1.id, first.id);
+    assert!(history[0].0.completed);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn seek_for_selection_rejects_pending_unconfirmed_stale_and_idle_states() {
     let store = LibraryStore::open_in_memory().unwrap();
