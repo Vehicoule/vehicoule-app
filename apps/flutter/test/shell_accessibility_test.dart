@@ -295,6 +295,33 @@ void main() {
     });
   }
 
+  testWidgets('Jumping past a focused sliver clears it even when its paint is skipped', (t) async {
+    await mount(t);
+    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final row = find.descendant(of: find.byType(ListTile), matching: find.text('Outside In'));
+    final spoken = find.semantics.byLabel(RegExp('^Outside In(?!,)'));
+    for (var pass = 0; pass < 2; pass++) {
+      final focus = Focus.of(t.element(row));
+      focus.requestFocus();
+      await t.pump();
+      expect(focus.hasPrimaryFocus, isTrue);
+      feed.jumpTo(feed.position.maxScrollExtent);
+      await t.pump();
+      expect(row.hitTestable(), findsNothing);
+      expect(spoken, findsNothing);
+      expect(focus.hasFocus, isFalse);
+      if (focus.context?.mounted == true) expect(focus.canRequestFocus, isFalse);
+      await t.sendKeyEvent(LogicalKeyboardKey.enter);
+      expect(calls, isEmpty);
+      feed.jumpTo(0);
+      await t.pumpAndSettle();
+      expect(spoken, findsOneWidget);
+      expect(Focus.of(t.element(row)).canRequestFocus, isTrue);
+    }
+    await t.tap(row);
+    expect(calls.single.mediaId, 'outside');
+  });
+
   testWidgets('Clipped Home cards also lose both their action and their announcement', (t) async {
     await mount(t);
     t.view.physicalSize = const Size(400, 630);

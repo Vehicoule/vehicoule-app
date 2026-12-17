@@ -261,6 +261,40 @@ void main() {
     }
   }
 
+  testWidgets('First queue row admits a fresh press at each settled detent', (t) async {
+    await mount(t, open: true);
+    for (final atPlayer in [true, false, true]) {
+      await t.tap(queueRow);
+      expect(calls.single.mediaId, tracks[1].id);
+      calls.clear();
+      if (atPlayer) {
+        await t.tap(find.bySemanticsLabel('Up next'));
+      } else {
+        await t.tap(find.byTooltip('Collapse'));
+      }
+      await t.pumpAndSettle();
+      expect(t.widget<ListView>(queue).childrenDelegate.estimatedChildCount, atPlayer ? 4 : 2);
+      expect(calls, isEmpty);
+    }
+  });
+
+  testWidgets('Quick picks do not accept an outstanding press after selection changes', (t) async {
+    await mount(t);
+    final choices = sheetTracks();
+    select(choices: choices);
+    await t.pumpAndSettle();
+    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    feed.jumpTo(feed.position.maxScrollExtent);
+    await t.pumpAndSettle();
+    final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
+    final pick = find.descendant(of: shelf, matching: find.text(choices[5].title));
+    expect(pick.hitTestable(), findsOneWidget);
+    await interrupt(t, pick, () => select(choices: choices, index: 1, load: 12));
+    await t.tap(pick);
+    expect(calls.single.mediaId, choices[5].id);
+    expect(calls.single.loadId, 12);
+  });
+
   testWidgets('Home keyboard toggles keep focus after a confirmed change', (t) async {
     await mount(t);
     final node = Focus.of(t.element(listen));
