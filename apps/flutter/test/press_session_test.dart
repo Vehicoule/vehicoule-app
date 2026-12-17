@@ -201,6 +201,38 @@ void main() {
     expect(calls.single.playing, isTrue);
   });
 
+  testWidgets('A second tap at the same preview point cannot play a moving queue row', (t) async {
+    await mount(t, open: true);
+    final second = find.descendant(of: queue, matching: find.text(tracks[2].title));
+    final point = t.getCenter(second);
+    await t.tapAt(point);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 75));
+    final fourth = find.descendant(of: queue, matching: find.text(tracks[4].title));
+    final moved = find.ancestor(of: fourth, matching: find.byType(InkWell)).first;
+    expect(t.getRect(moved).contains(point), isTrue);
+    await t.tapAt(point);
+    await t.pumpAndSettle();
+    expect(calls, isEmpty);
+    await t.tap(queueRow);
+    expect(calls.single.mediaId, tracks[1].id);
+  });
+
+  for (final (label, control) in [('row', queueRow), ('favorite', queueLike)]) {
+    testWidgets('An outstanding $label press cannot survive a queue transition', (t) async {
+      await mount(t, open: true);
+      final held = await t.startGesture(t.getCenter(control), pointer: 11);
+      await t.tap(find.text('Up next'), pointer: 12);
+      await t.pumpAndSettle();
+      expect(t.getBottomLeft(queue).dy, 890);
+      await held.up();
+      await t.pump();
+      expect(calls, isEmpty);
+      await t.tap(control);
+      expect(calls.single.mediaId, tracks[1].id);
+    });
+  }
+
   testWidgets('Home keyboard toggles keep focus after a confirmed change', (t) async {
     await mount(t);
     final node = Focus.of(t.element(listen));
