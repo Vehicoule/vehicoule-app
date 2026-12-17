@@ -94,6 +94,12 @@ impl PlayheadSnapshot {
 pub enum BackendEvent {
     Loaded(u64),
     StateChanged(u64, PlaybackState),
+    /// Only this request failed. The load remains live until a terminal event.
+    SeekRejected {
+        load_id: u64,
+        seek_id: u64,
+        error: CoreError,
+    },
     Ended(u64),
     Error(u64, CoreError),
 }
@@ -101,6 +107,7 @@ pub enum BackendEvent {
 impl BackendEvent {
     pub(crate) fn load_id(&self) -> u64 {
         match self {
+            Self::SeekRejected { load_id, .. } => *load_id,
             Self::Loaded(id) | Self::StateChanged(id, _) | Self::Ended(id) | Self::Error(id, _) => {
                 *id
             }
@@ -121,6 +128,11 @@ pub trait PlaybackBackend: Send + Sync {
     fn pause(&self) -> Result<(), CoreError>;
     fn stop(&self) -> Result<(), CoreError>;
     fn seek(&self, load_id: u64, seek_id: u64, position_ms: u64) -> Result<(), CoreError>;
+    /// Backends reporting `SeekRejected` retain the latest rejection for synchronous
+    /// checkpoint reads. Suspend or shutdown can overtake its queued notification.
+    fn seek_was_rejected(&self, _load_id: u64, _seek_id: u64) -> bool {
+        false
+    }
     fn set_volume(&self, volume: f32) -> Result<(), CoreError>;
     fn subscribe_events(&self) -> broadcast::Receiver<BackendEvent>;
     fn playhead_watch(&self) -> watch::Receiver<PlayheadSnapshot>;

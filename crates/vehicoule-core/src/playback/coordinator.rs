@@ -140,13 +140,17 @@ struct LoadedTrack {
 
 impl LoadedTrack {
     // Bridge dispatch can return before the backend reports a playhead causally after the seek.
-    // Persistence and recovery use the accepted target until the backend confirms `seek_id`.
+    // Keep an admitted target until that seek is confirmed or explicitly rejected.
     fn checkpoint_sample(&self, backend: &dyn PlaybackBackend) -> PlayheadSnapshot {
         let mut sample = *backend.playhead_watch().borrow();
         let Some(checkpoint) = self.seek_checkpoint else {
             return sample;
         };
-        if sample.load_id == self.load_id && !sample.ended && sample.seek_id < checkpoint.seek_id {
+        if sample.load_id == self.load_id
+            && !sample.ended
+            && sample.seek_id < checkpoint.seek_id
+            && !backend.seek_was_rejected(self.load_id, checkpoint.seek_id)
+        {
             let duration_ms = sample
                 .duration_ms
                 .filter(|&d| d > 0)
@@ -1426,6 +1430,20 @@ impl CoordinatorActor {
                 .try_send(PersistOp::AttachPlaybackRef(reference, grant));
         }
         match event {
+            BackendEvent::SeekRejected { seek_id, .. } => {
+                if track
+                    .seek_checkpoint
+                    .is_some_and(|pending| pending.seek_id == seek_id)
+                {
+                    // This is not a source failure. Undo the provisional target, keep the
+                    // transport and any newer request, and wake paused clients to resample.
+                    track.seek_checkpoint = None;
+                    self.flush_current_progress(false, false).await;
+                    if matches!(self.state, PlaybackState::Paused | PlaybackState::Buffering) {
+                        self.snapshots.notify_paused_playhead();
+                    }
+                }
+            }
             BackendEvent::Loaded(_) => {
                 if previous_toggle != self.toggle_will_pause()
                     || previous_seekable != self.can_seek()

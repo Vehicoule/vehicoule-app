@@ -48,6 +48,7 @@ struct FakeBackend {
     loaded_start_positions_ms: Mutex<Vec<u64>>,
     seeks: Mutex<Vec<u64>>,
     seek_requests: Mutex<Vec<(u64, u64, u64)>>,
+    rejected_seek: Mutex<Option<(u64, u64)>>,
     load_count_tx: watch::Sender<usize>,
     fail_loads: AtomicUsize,
     fail_next_stop: AtomicBool,
@@ -68,6 +69,7 @@ impl FakeBackend {
             loaded_start_positions_ms: Mutex::new(Vec::new()),
             seeks: Mutex::new(Vec::new()),
             seek_requests: Mutex::new(Vec::new()),
+            rejected_seek: Mutex::new(None),
             load_count_tx,
             fail_loads: AtomicUsize::new(0),
             fail_next_stop: AtomicBool::new(false),
@@ -100,6 +102,17 @@ impl FakeBackend {
             .unwrap()
             .last()
             .map_or(0, |&(_, seek_id, _)| seek_id)
+    }
+
+    fn reject_seek(&self, load_id: u64, seek_id: u64) {
+        *self.rejected_seek.lock().unwrap() = Some((load_id, seek_id));
+        self.events_tx
+            .send(BackendEvent::SeekRejected {
+                load_id,
+                seek_id,
+                error: CoreError::Playback("refused seek".into()),
+            })
+            .unwrap();
     }
 
     fn load_count_watch(&self) -> watch::Receiver<usize> {
@@ -245,6 +258,10 @@ impl PlaybackBackend for FakeBackend {
             self.emit_playhead_for_seek(seek_id, position_ms);
         }
         Ok(())
+    }
+
+    fn seek_was_rejected(&self, load_id: u64, seek_id: u64) -> bool {
+        *self.rejected_seek.lock().unwrap() == Some((load_id, seek_id))
     }
 
     fn set_volume(&self, _volume: f32) -> Result<(), CoreError> {
@@ -4851,6 +4868,112 @@ async fn playing_with_deferred_seek() -> (
     coord.set_queue(vec![item.clone()], 0).await.unwrap();
     wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
     (coord, backend, hub, item)
+}
+
+#[tokio::test]
+async fn rejection_reconciles_only_the_matching_seek_and_preserves_playback() {
+    let store = LibraryStore::open_in_memory().unwrap();
+    let item = make_track(&store, "A", Some("a"));
+    let backend = Arc::new(FakeBackend {
+        defer_seek: true,
+        ..FakeBackend::new()
+    });
+    let hub = SnapshotHub::new();
+    let mut player = hub.subscribe_player();
+    let mut paused = hub.subscribe_paused_playhead();
+    let coord = PlaybackCoordinator::spawn(
+        store.clone(),
+        Arc::new(MockGateway::new()),
+        backend.clone(),
+        hub.clone(),
+        CoordinatorConfig::default(),
+    );
+    coord.set_queue(vec![item.clone()], 0).await.unwrap();
+    let playing = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    let load = playing.load_id.unwrap();
+    backend.emit_playhead(1_500);
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 30_000)
+            .await
+            .unwrap()
+    );
+    let first = backend.last_seek_id();
+    assert!(
+        coord
+            .seek_for_selection(item.id.clone(), Some(load), 60_000)
+            .await
+            .unwrap()
+    );
+    let second = backend.last_seek_id();
+
+    backend.reject_seek(load, first);
+    backend.reject_seek(load + 1, second);
+    coord.pause().await.unwrap();
+    let same = wait_watch(&mut player, |s| s.state == PlaybackState::Paused).await;
+    assert_eq!(same.load_id, Some(load));
+    assert!(same.seekable && same.last_error.is_none());
+    coord.flush_persistence().await;
+    assert_eq!(
+        store.load_playback_session().unwrap().unwrap().position_ms,
+        60_000
+    );
+
+    let before = *paused.borrow_and_update();
+    backend.reject_seek(load, second);
+    wait_watch(&mut paused, |&version| version > before).await;
+    coord.flush_persistence().await;
+    assert_eq!(
+        store.load_playback_session().unwrap().unwrap().position_ms,
+        1_500
+    );
+    assert_eq!(
+        store.recent_progress(Universe::Music, 1).unwrap()[0]
+            .1
+            .position_ms,
+        1_500
+    );
+    assert_eq!(backend.playhead_tx.borrow().seek_id, 0);
+    assert!(
+        coord
+            .toggle_play_pause_for_selection(item.id, Some(load), false)
+            .await
+            .unwrap()
+    );
+    let resumed = wait_watch(&mut player, |s| s.state == PlaybackState::Playing).await;
+    assert_eq!(resumed.load_id, Some(load));
+    assert_eq!(*backend.load_count_tx.borrow(), 1);
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn suspend_overtaking_a_rejection_uses_the_observed_position() {
+    let (coord, backend, hub, item) = playing_with_deferred_seek().await;
+    let load = hub.player_snapshot().load_id.unwrap();
+    backend.emit_playhead(2_000);
+    assert!(
+        coord
+            .seek_for_selection(item.id, Some(load), 30_000)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::unconstrained(async {
+            backend.reject_seek(load, backend.last_seek_id());
+            coord.suspend().await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hub.player_snapshot().resume_position_ms, Some(2_000));
+    tokio::time::timeout(TEST_TIMEOUT, coord.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]

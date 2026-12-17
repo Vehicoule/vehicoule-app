@@ -45,12 +45,42 @@ struct PendingLoad {
     seeks: SeekQueue,
 }
 
+impl PendingLoad {
+    fn reject_seek(
+        &mut self,
+        events: &broadcast::Sender<BackendEvent>,
+        seek_id: u64,
+        error: CoreError,
+    ) {
+        self.seeks.rejected = Some(seek_id);
+        let _ = events.send(BackendEvent::SeekRejected {
+            load_id: self.load_id,
+            seek_id,
+            error,
+        });
+    }
+
+    fn submit_seek(
+        &mut self,
+        api: &MpvApi,
+        handle: SendMpvHandle,
+        events: &broadcast::Sender<BackendEvent>,
+        id: u64,
+        ms: u64,
+    ) {
+        if let Err(error) = self.seeks.request(api, handle, id, ms) {
+            self.reject_seek(events, id, error);
+        }
+    }
+}
+
 // mpv tags command replies, but not SEEK or PLAYBACK_RESTART. Only one
 // command may own those events. While busy, keep just the latest request.
 #[derive(Clone, Default)]
 struct SeekQueue {
     active: Option<(u64, SeekPhase)>,
     queued: Option<(u64, u64)>,
+    rejected: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -81,7 +111,7 @@ impl SeekQueue {
     fn reply(&mut self, id: u64, error: c_int) -> Result<(), CoreError> {
         if self.active == Some((id, SeekPhase::AwaitingReply)) {
             if error < MPV_ERROR_SUCCESS {
-                *self = Self::default();
+                self.active = None;
                 return Err(CoreError::Playback(format!(
                     "mpv seek failed with code {error}"
                 )));
@@ -491,8 +521,22 @@ impl PlaybackBackend for MpvPlaybackBackend {
         let Some(load) = current.as_mut().filter(|load| load.load_id == load_id) else {
             return Ok(());
         };
-        load.seeks
-            .request(&self.guard.api, self.guard.handle, seek_id, position_ms)
+        load.submit_seek(
+            &self.guard.api,
+            self.guard.handle,
+            &self.events_tx,
+            seek_id,
+            position_ms,
+        );
+        Ok(())
+    }
+
+    fn seek_was_rejected(&self, load_id: u64, seek_id: u64) -> bool {
+        self.playlist_load
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|load| load.load_id == load_id && load.seeks.rejected == Some(seek_id))
     }
 
     fn set_volume(&self, volume: f32) -> Result<(), CoreError> {
@@ -643,28 +687,32 @@ fn run_event_loop(
                 else {
                     continue;
                 };
-                let seeks = &mut load.seeks;
+                if load.outcome.terminal_error().is_some() {
+                    // END_FILE owns the terminal source error and its retry/resume policy.
+                    continue;
+                }
                 match evt.event_id {
                     MPV_EVENT_COMMAND_REPLY => {
-                        if let Err(err) = seeks.reply(evt.reply_userdata, evt.error) {
-                            let _ = events_tx.send(BackendEvent::Error(load.load_id, err));
-                        }
+                        let Err(error) = load.seeks.reply(evt.reply_userdata, evt.error) else {
+                            continue;
+                        };
+                        load.reject_seek(&events_tx, evt.reply_userdata, error);
                     }
-                    MPV_EVENT_SEEK => seeks.started(),
+                    MPV_EVENT_SEEK => {
+                        load.seeks.started();
+                        continue;
+                    }
                     _ => {
-                        if seeks.active.is_none() || load.outcome.terminal_error().is_some() {
+                        if load.seeks.active.is_none() {
                             continue;
                         }
-                        let Some(id) = seeks
+                        let Some(id) = load
+                            .seeks
                             .finish(read_flag_property(&api, handle, c"seeking").unwrap_or(false))
                         else {
                             continue;
                         };
-                        if let Some((next, ms)) = seeks.queued.take() {
-                            if let Err(err) = seeks.request(&api, handle, next, ms) {
-                                let _ = events_tx.send(BackendEvent::Error(load.load_id, err));
-                            }
-                        } else if let Some(secs) = read_double_property(&api, handle, c"time-pos")
+                        if let Some(secs) = read_double_property(&api, handle, c"time-pos")
                             && secs.is_finite()
                             && secs >= 0.0
                         {
@@ -673,12 +721,18 @@ fn run_event_loop(
                             playhead.updated_at_ms = now_epoch_ms();
                             playhead_tx.send_replace(playhead);
                         } else {
-                            let _ = events_tx.send(BackendEvent::Error(
-                                load.load_id,
+                            load.reject_seek(
+                                &events_tx,
+                                id,
                                 CoreError::Playback("missing position after seek".into()),
-                            ));
+                            );
                         }
                     }
+                }
+                // A failed request releases its slot just like a completed one. The newest
+                // queued seek belongs to a different request and must still be submitted.
+                if let Some((next, ms)) = load.seeks.queued.take() {
+                    load.submit_seek(&api, handle, &events_tx, next, ms);
                 }
             }
             MPV_EVENT_END_FILE => {
@@ -1679,6 +1733,7 @@ pub(crate) mod tests {
         let mut seeks = SeekQueue {
             active: Some((7, SeekPhase::AwaitingReply)),
             queued: Some((9, 3000)),
+            ..SeekQueue::default()
         };
         seeks.reply(6, MPV_ERROR_SUCCESS).unwrap();
         seeks.started();
@@ -1690,10 +1745,99 @@ pub(crate) mod tests {
         assert_eq!(seeks.finish(false), Some(7));
         assert_eq!(seeks.finish(false), None);
         assert_eq!(seeks.queued, Some((9, 3000)));
-        seeks.active = Some((9, SeekPhase::AwaitingReply));
-        assert!(seeks.reply(9, -1).is_err());
+        seeks.active = Some((8, SeekPhase::AwaitingReply));
+        assert!(seeks.reply(8, -1).is_err());
         assert!(seeks.active.is_none());
-        assert!(seeks.queued.is_none());
+        assert_eq!(seeks.queued, Some((9, 3000)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_libmpv_rejected_reply_does_not_end_the_load_or_drop_the_newer_seek() {
+        struct TestWav(std::path::PathBuf);
+        impl Drop for TestWav {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0.join("test.wav"));
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("vehicoule-seek-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let fixture = TestWav(dir);
+        let Some(backend) = init_live_mpv() else {
+            return;
+        };
+        let mut events = backend.subscribe_events();
+        let mut playhead = backend.playhead_watch();
+        let path = fixture.0.join("test.wav");
+        std::fs::write(&path, encode_pcm16_wav(&vec![0; 160_000], 8_000, 1)).unwrap();
+        backend
+            .load(
+                1,
+                PlaybackSource::LocalFile {
+                    path,
+                    allowed_root: Some(fixture.0.clone()),
+                },
+                false,
+                0,
+            )
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    BackendEvent::StateChanged(1, PlaybackState::Playing) => break,
+                    BackendEvent::Error(1, e) => panic!("unexpected local load error: {e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for local playback");
+        // Inject a tagged negative COMMAND_REPLY without failing the source. An unknown
+        // property produces a real asynchronous mpv error, not a naturally failed WAV seek.
+        {
+            let mut current = backend.playlist_load.lock().unwrap();
+            current.as_mut().unwrap().seeks.active = Some((1, SeekPhase::AwaitingReply));
+        }
+        backend.seek(1, 2, 8_000).unwrap();
+        run_command_async(
+            &backend.guard.api,
+            backend.guard.handle,
+            1,
+            &["set", "vehicoule-test-unknown-property", "0"],
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    BackendEvent::SeekRejected {
+                        load_id: 1,
+                        seek_id: 1,
+                        ..
+                    } => break,
+                    BackendEvent::StateChanged(1, _) => {}
+                    other => panic!("expected only a request rejection: {other:?}"),
+                }
+            }
+            assert!(backend.seek_was_rejected(1, 1));
+            assert!(!backend.seek_was_rejected(1, 2));
+            assert!(!backend.seek_was_rejected(2, 1));
+            let sample = *playhead.wait_for(|p| p.seek_id == 2).await.unwrap();
+            assert_eq!(sample.load_id, 1);
+            assert!(sample.confirmed && !sample.ended && sample.is_playing);
+            assert!(sample.position_ms.abs_diff(8_000) < 1_000);
+
+            backend.pause().unwrap();
+            loop {
+                match events.recv().await.unwrap() {
+                    BackendEvent::StateChanged(1, PlaybackState::Paused) => break,
+                    BackendEvent::StateChanged(1, _) => {}
+                    other => panic!("expected working transport on the same load: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for rejection, replacement seek or pause");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
