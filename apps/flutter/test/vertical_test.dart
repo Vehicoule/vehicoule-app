@@ -84,6 +84,9 @@ void main() {
     await settleSheet(t);
   }
 
+  Finder detailBody(bool words) =>
+      words ? find.byKey(const ValueKey('lyrics-scroll')) : find.byType(ListView).last;
+
   Future<void> queue(WidgetTester t) async {
     final list = find.byType(ListView).last;
     await t.tapAt(t.getCenter(find.descendant(of: list, matching: find.text(tracks[4].title))));
@@ -373,13 +376,14 @@ void main() {
       await open(t);
       final panel = top(t);
       if (words) {
+        progress.value = Position(positionMs: 0, durationMs: 45000, advancing: false);
         await lyrics(t);
       } else {
         await queue(t);
       }
       final detail = top(t);
       for (final cancel in [true, false]) {
-        final g = await t.startGesture(t.getCenter(find.byType(ListView).last));
+        final g = await t.startGesture(t.getCenter(detailBody(words)));
         for (var i = 1; i <= 10; i++) {
           await g.moveBy(const Offset(0, 23), timeStamp: slow * i);
           await t.pump(slow);
@@ -453,7 +457,12 @@ void main() {
   int selectedTab(WidgetTester t) =>
       t.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex;
 
-  Future<void> showDetail(WidgetTester t, bool words) => words ? lyrics(t) : queue(t);
+  Future<void> showDetail(WidgetTester t, bool words) {
+    // These handoff cases start at the leading edge, not at an auto-followed line.
+    if (!words) return queue(t);
+    progress.value = Position(positionMs: 0, durationMs: 45000, advancing: false);
+    return lyrics(t);
+  }
 
   Future<void> dragDown(WidgetTester t, TestGesture g, int steps) async {
     for (var i = 1; i <= steps; i++) {
@@ -471,7 +480,7 @@ void main() {
         final panel = top(t);
         await showDetail(t, words);
         final detail = top(t);
-        final listCenter = t.getCenter(find.byType(ListView).last);
+        final listCenter = t.getCenter(detailBody(words));
 
         // Case A: First finger rests on the list, second finger drags down past top.
         // The second finger must own the pull and settle cleanly on release without freezing.
@@ -521,7 +530,7 @@ void main() {
       final panel = top(t);
       await showDetail(t, words);
       final detail = top(t);
-      final g = await t.startGesture(t.getCenter(find.byType(ListView).last), pointer: 30);
+      final g = await t.startGesture(t.getCenter(detailBody(words)), pointer: 30);
       await dragDown(t, g, 5);
       expect(top(t), greaterThan(detail + 20));
 
@@ -551,7 +560,7 @@ void main() {
 
       // Fresh detail pull still works cleanly afterward.
       await showDetail(t, words);
-      final g2 = await t.startGesture(t.getCenter(find.byType(ListView).last), pointer: 32);
+      final g2 = await t.startGesture(t.getCenter(detailBody(words)), pointer: 32);
       await dragDown(t, g2, 10);
       expect(top(t), greaterThan(detail + 30));
       await g2.up(timeStamp: slow * 11);

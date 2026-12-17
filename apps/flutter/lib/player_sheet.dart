@@ -1089,7 +1089,7 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   final _scroll = ScrollController();
   late List<GlobalKey> _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
   Timer? _resumeFollowTimer;
-  bool _manualScroll = false;
+  bool _manualScroll = false, _followScheduled = false;
   late int _activeIndex = _computeActiveIndex();
   late bool _hasDuration = _durationMs > 0;
   int get _durationMs => widget.progress.value?.durationMs ?? 0;
@@ -1099,6 +1099,7 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
     super.initState();
     widget.clock.addListener(_syncActiveLine);
     widget.progress.addListener(_syncActiveLine);
+    _scheduleFollow();
   }
 
   @override
@@ -1112,11 +1113,18 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
       oldWidget.progress.removeListener(_syncActiveLine);
       widget.progress.addListener(_syncActiveLine);
     }
-    if (oldWidget.progress != widget.progress) _hasDuration = _durationMs > 0;
+
     if (oldWidget.lines.length != widget.lines.length) {
       _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
-      _activeIndex = _computeActiveIndex();
     }
+    if (oldWidget.clock != widget.clock ||
+        oldWidget.progress != widget.progress ||
+        oldWidget.lines != widget.lines) {
+      _activeIndex = _computeActiveIndex();
+      _hasDuration = _durationMs > 0;
+      _scheduleFollow();
+    }
+    if (widget.settled && !oldWidget.settled) _scheduleFollow();
   }
 
   @override
@@ -1143,17 +1151,26 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
       _activeIndex = next;
       _hasDuration = hasDuration;
     });
-    if (moved && !_manualScroll && widget.settled) {
-      _scheduleScrollTo(next);
-    }
+    if (moved) _scheduleFollow();
   }
 
-  void _scheduleScrollTo(int index) {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || _manualScroll || !widget.settled || !_scroll.hasClients) return;
-      if (index < 0 || index >= _lineKeys.length) return;
-      final lineContext = _lineKeys[index].currentContext;
-      if (lineContext == null) return;
+  void _scheduleFollow() {
+    if (_followScheduled || _manualScroll || !widget.settled) return;
+    _followScheduled = true;
+    final binding = WidgetsBinding.instance;
+    binding.addPostFrameCallback((_) {
+      _followScheduled = false;
+      if (!mounted || _manualScroll || !widget.settled || widget.dragging || !_scroll.hasClients) {
+        return;
+      }
+      if (_activeIndex < 0 || _activeIndex >= _lineKeys.length) return;
+      final lineContext = _lineKeys[_activeIndex].currentContext;
+      final render = lineContext?.findRenderObject();
+      final viewport = render == null ? null : RenderAbstractViewport.maybeOf(render);
+      if (lineContext == null || viewport == null || render == null) return;
+      final leading = viewport.getOffsetToReveal(render, 0).offset;
+      final trailing = viewport.getOffsetToReveal(render, 1).offset;
+      if (_scroll.offset >= trailing && _scroll.offset <= leading) return;
       Scrollable.ensureVisible(
         lineContext,
         alignment: 0.32,
@@ -1161,6 +1178,8 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
         curve: Curves.easeOutCubic,
       );
     });
+    // When the idle timer expires there may be no pending frame.
+    binding.ensureVisualUpdate();
   }
 
   void _seekToLine(int index) {
@@ -1173,11 +1192,17 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   }
 
   bool _onUserScroll(UserScrollNotification notification) {
+    if (notification.depth != 0) return false;
     if (notification.direction != ScrollDirection.idle) {
       _manualScroll = true;
       _resumeFollowTimer?.cancel();
+    } else if (_manualScroll) {
+      // idle is emitted after both the finger drag and ballistic scroll.
+      _resumeFollowTimer?.cancel();
       _resumeFollowTimer = Timer(const Duration(seconds: 4), () {
-        if (mounted) _manualScroll = false;
+        if (!mounted) return;
+        _manualScroll = false;
+        _scheduleFollow();
       });
     }
     return false;
@@ -1197,16 +1222,23 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
           stops: [0.0, 0.14, 0.84, 1.0],
         ).createShader(bounds),
         blendMode: BlendMode.dstIn,
-        child: ListView(
+        // The eight fixed demo lines can all be laid out so the active one
+        // is reachable even when it starts well outside a short viewport.
+        child: SingleChildScrollView(
+          key: const ValueKey('lyrics-scroll'),
           controller: _scroll,
           primary: false,
           physics: !widget.settled || widget.dragging
               ? const NeverScrollableScrollPhysics()
               : _detailPhysics,
           padding: const EdgeInsets.only(top: 28, bottom: 48),
-          children: [
-            for (final (i, line) in widget.lines.indexed) _buildLine(i, line, count, styleDuration),
-          ],
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (i, line) in widget.lines.indexed)
+                _buildLine(i, line, count, styleDuration),
+            ],
+          ),
         ),
       ),
     );

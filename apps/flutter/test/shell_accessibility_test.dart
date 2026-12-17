@@ -293,7 +293,7 @@ void main() {
     await t.pumpAndSettle();
     await t.tap(find.text('Lyrics'));
     await t.pumpAndSettle();
-    return t.widget<ListView>(find.byType(ListView).last).controller!;
+    return t.widget<SingleChildScrollView>(find.byKey(const ValueKey('lyrics-scroll'))).controller!;
   }
 
   testWidgets('Opening lyrics near the end follows the active line at the settled detent', (
@@ -318,7 +318,7 @@ void main() {
     t,
   ) async {
     final scroll = await openScrollableLyrics(t, positionMs: 2000);
-    final list = find.byType(ListView).last;
+    final list = find.byKey(const ValueKey('lyrics-scroll'));
     final finger = await t.startGesture(t.getCenter(list));
     await finger.moveBy(const Offset(0, -56));
     await t.pump(const Duration(milliseconds: 100));

@@ -510,7 +510,10 @@ void main() {
 
       expect(find.byType(ImageFiltered), findsOneWidget);
       final mask = t.widget<ShaderMask>(
-        find.ancestor(of: find.byType(ListView).last, matching: find.byType(ShaderMask)),
+        find.ancestor(
+          of: find.byKey(const ValueKey('lyrics-scroll')),
+          matching: find.byType(ShaderMask),
+        ),
       );
       expect(mask.blendMode, BlendMode.dstIn);
 
@@ -542,14 +545,14 @@ void main() {
       expect(lineStyle('When the evening falls').style.fontWeight, FontWeight.w800);
 
       // Manual scroll suspends auto-follow without crashing or fighting the user.
-      final list = find.byType(ListView).last;
+      final list = find.byKey(const ValueKey('lyrics-scroll'));
       await t.drag(list, const Offset(0, -80));
       await t.pump();
-      final manualOffset = t.widget<ListView>(list).controller!.offset;
+      final manualOffset = t.widget<SingleChildScrollView>(list).controller!.offset;
       progress.value = Position(positionMs: 42000, durationMs: 45000, advancing: false);
       await t.pumpAndSettle();
       expect(lineStyle('A little daylight stays').style.fontWeight, FontWeight.w800);
-      expect(t.widget<ListView>(list).controller!.offset, closeTo(manualOffset, 0.5));
+      expect(t.widget<SingleChildScrollView>(list).controller!.offset, closeTo(manualOffset, 0.5));
 
       // Closing lyrics unmounts blur and listeners cleanly.
       await t.tap(find.byTooltip('Close lyrics'));
