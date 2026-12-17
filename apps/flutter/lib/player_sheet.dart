@@ -742,6 +742,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           active: f.q == 1 && f.words == 1,
           child: _SyncedLyricsView(
             lines: s.previewLyrics,
+            seekEpoch: widget.seekEpoch,
             progress: widget.progress,
             clock: _clock,
             words: f.words,
@@ -1056,6 +1057,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 class _SyncedLyricsView extends StatefulWidget {
   const _SyncedLyricsView({
     required this.lines,
+    required this.seekEpoch,
     required this.progress,
     required this.clock,
     required this.words,
@@ -1068,6 +1070,7 @@ class _SyncedLyricsView extends StatefulWidget {
   });
 
   final List<String> lines;
+  final int seekEpoch;
   final ValueListenable<Position?> progress;
   final PlaybackClock clock;
   final double words;
@@ -1088,6 +1091,8 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   Timer? _resumeFollowTimer;
   bool _manualScroll = false;
   late int _activeIndex = _computeActiveIndex();
+  late bool _hasDuration = _durationMs > 0;
+  int get _durationMs => widget.progress.value?.durationMs ?? 0;
 
   @override
   void initState() {
@@ -1107,6 +1112,7 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
       oldWidget.progress.removeListener(_syncActiveLine);
       widget.progress.addListener(_syncActiveLine);
     }
+    if (oldWidget.progress != widget.progress) _hasDuration = _durationMs > 0;
     if (oldWidget.lines.length != widget.lines.length) {
       _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
       _activeIndex = _computeActiveIndex();
@@ -1123,17 +1129,21 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   }
 
   int _computeActiveIndex() {
-    final durationMs = widget.progress.value?.durationMs ?? 0;
-    if (durationMs <= 0 || widget.lines.isEmpty) return 0;
+    if (_durationMs <= 0 || widget.lines.isEmpty) return 0;
     final fraction = widget.clock.value.clamp(0.0, 1.0);
     return ((fraction * widget.lines.length) + 1e-6).floor().clamp(0, widget.lines.length - 1);
   }
 
   void _syncActiveLine() {
     final next = _computeActiveIndex();
-    if (next == _activeIndex) return;
-    setState(() => _activeIndex = next);
-    if (!_manualScroll && widget.settled) {
+    final moved = next != _activeIndex;
+    final hasDuration = _durationMs > 0;
+    if (!moved && hasDuration == _hasDuration) return;
+    setState(() {
+      _activeIndex = next;
+      _hasDuration = hasDuration;
+    });
+    if (moved && !_manualScroll && widget.settled) {
       _scheduleScrollTo(next);
     }
   }
@@ -1154,18 +1164,12 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   }
 
   void _seekToLine(int index) {
-    if (widget.lines.isEmpty) return;
-    final durationMs = widget.progress.value?.durationMs ?? 0;
-    if (durationMs > 0) {
-      final targetMs = ((index * durationMs) / widget.lines.length).ceil().clamp(0, durationMs);
-      widget.onSeek?.call(PlaybackSeek(widget.clock, targetMs));
-    }
-    _manualScroll = false;
-    _resumeFollowTimer?.cancel();
-    if (_activeIndex != index) {
-      setState(() => _activeIndex = index);
-    }
-    _scheduleScrollTo(index);
+    final durationMs = _durationMs;
+    if (durationMs <= 0 || widget.lines.isEmpty) return;
+    final targetMs = ((index * durationMs) / widget.lines.length).ceil().clamp(0, durationMs);
+    // The lines have demo timestamps. Only admission through the shell may
+    // change the shared clock, which in turn determines the active line.
+    widget.onSeek?.call(PlaybackSeek(widget.clock, targetMs));
   }
 
   bool _onUserScroll(UserScrollNotification notification) {
@@ -1209,6 +1213,7 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
   }
 
   Widget _buildLine(int i, String line, int count, Duration styleDuration) {
+    final canSeek = widget.settled && !widget.dragging && _hasDuration && widget.onSeek != null;
     final isActive = i == _activeIndex;
     final isPast = i < _activeIndex;
     final denom = math.max(1, count - 1);
@@ -1222,32 +1227,35 @@ class _SyncedLyricsViewState extends State<_SyncedLyricsView> {
     return KeyedSubtree(
       key: _lineKeys[i],
       child: Semantics(
-        button: true,
+        button: canSeek,
         selected: isActive,
         child: Material(
           type: MaterialType.transparency,
-          child: InkWell(
-            onTap: widget.settled ? () => _seekToLine(i) : null,
-            customBorder: g2Border(BorderRadius.circular(14)),
-            splashColor: Colors.white.withValues(alpha: .12),
-            highlightColor: Colors.white.withValues(alpha: .08),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
-              child: AnimatedScale(
-                alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
-                duration: styleDuration,
-                curve: Curves.easeOutCubic,
-                scale: scale,
-                child: AnimatedDefaultTextStyle(
+          child: PressGuard(
+            identity: (widget.seekEpoch, canSeek),
+            child: InkWell(
+              onTap: canSeek ? () => _seekToLine(i) : null,
+              customBorder: g2Border(BorderRadius.circular(14)),
+              splashColor: Colors.white.withValues(alpha: .12),
+              highlightColor: Colors.white.withValues(alpha: .08),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
+                child: AnimatedScale(
+                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
                   duration: styleDuration,
                   curve: Curves.easeOutCubic,
-                  style: widget.baseStyle.copyWith(
-                    height: 1.24,
-                    fontSize: widget.short ? 22 : 28,
-                    fontWeight: weight,
-                    color: Colors.white.withValues(alpha: alpha),
+                  scale: scale,
+                  child: AnimatedDefaultTextStyle(
+                    duration: styleDuration,
+                    curve: Curves.easeOutCubic,
+                    style: widget.baseStyle.copyWith(
+                      height: 1.24,
+                      fontSize: widget.short ? 22 : 28,
+                      fontWeight: weight,
+                      color: Colors.white.withValues(alpha: alpha),
+                    ),
+                    child: Text(line),
                   ),
-                  child: Text(line),
                 ),
               ),
             ),
