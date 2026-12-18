@@ -1,7 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/player/sheet_layout.dart';
-import 'package:vehicoule/player_sheet_layout.dart' as barrel;
 import 'package:vehicoule/theme.dart';
 
 final _textTheme = playerTheme(Brightness.light).textTheme;
@@ -22,32 +21,6 @@ SheetMetrics _metrics({
 );
 
 void main() {
-  group('barrel compatibility', () {
-    test('player_sheet_layout.dart re-exports SheetLayoutMode, SheetMetrics, and SheetFrame', () {
-      final m = barrel.SheetMetrics.compute(
-        media: const MediaQueryData(size: Size(400, 890)),
-        text: _textTheme,
-        showDetails: true,
-        remaining: 3,
-        firstRowHeight: 72,
-      );
-      expect(m, isA<SheetMetrics>());
-      expect(m.mode, barrel.SheetLayoutMode.portrait);
-      expect(m.mode, SheetLayoutMode.portrait);
-
-      final f = barrel.SheetFrame.evaluate(
-        m,
-        motion: 1,
-        entrance: 1,
-        lyricsBlend: 0,
-        dragging: false,
-        target: 1,
-      );
-      expect(f, isA<SheetFrame>());
-      expect(f.controlY, m.rest);
-    });
-  });
-
   group('SheetLayoutMode classification and text scaling', () {
     test('classifies standard portrait phone as portrait', () {
       final m = _metrics(size: const Size(400, 890));

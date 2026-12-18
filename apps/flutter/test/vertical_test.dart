@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
@@ -18,6 +18,7 @@ void main() {
     ValueNotifier<bool>? disableAnimations,
     ValueNotifier<Track?>? current,
     bool pushed = false,
+    VoidCallback? command,
   }) async {
     progress = ValueNotifier(Position(positionMs: 17400, durationMs: 45000, advancing: true));
     final reduced = disableAnimations ?? ValueNotifier(false);
@@ -39,11 +40,12 @@ void main() {
           tracks: tracks,
           current: activeTrack.value,
           playing: false,
-          play: (_) => () {},
+          play: (_) => command ?? () {},
           favorite: (_) => () {},
           progress: progress,
-          onToggle: () {},
-          onLike: () {},
+          onToggle: command ?? () {},
+          onLike: command ?? () {},
+          onSeek: (_) => command?.call(),
         ),
       ),
     );
@@ -568,6 +570,47 @@ void main() {
       expect(top(t), closeTo(panel, .01));
     });
   }
+
+  testWidgets('a concurrent sheet drag cancels held controls without cancelling its owner', (
+    t,
+  ) async {
+    var calls = 0;
+    await mount(t, command: () => calls++);
+    await open(t);
+    for (final control in [
+      find.byIcon(Icons.skip_next_rounded),
+      find.byType(PlayButton),
+      find.byTooltip('Add to favorites').last,
+      find.byType(Slider),
+    ]) {
+      final held = await t.startGesture(t.getCenter(control));
+      final drag = await t.startGesture(openPoint);
+      await drag.moveBy(const Offset(0, 30));
+      await t.pump();
+      final caught = top(t);
+      await held.up();
+      await drag.moveBy(const Offset(0, 60));
+      await t.pump();
+      expect(top(t), closeTo(caught + 60, .01));
+      await drag.cancel();
+      await settleSheet(t);
+      expect(calls, 0, reason: 'release of $control');
+    }
+    await t.tap(find.byType(PlayButton));
+    expect(calls, 1);
+  });
+
+  testWidgets('Back cancels a held transport action before the closing frame', (t) async {
+    var calls = 0;
+    await mount(t, command: () => calls++);
+    await open(t);
+    final held = await t.startGesture(t.getCenter(find.byTooltip('Next')));
+    await t.binding.handlePopRoute();
+    await held.up();
+    await settleSheet(t);
+    expect(calls, 0);
+    expect(find.bySemanticsLabel('Open player').hitTestable(), findsOneWidget);
+  });
 
   testWidgets('Cancelling a second finger on the same surface keeps the first drag', (t) async {
     await mount(t);

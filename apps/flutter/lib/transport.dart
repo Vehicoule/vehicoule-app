@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'button_press.dart';
+import 'ui/press.dart';
 
 /// Connected Previous / Next transport controls for the expanded player.
 class TransportGroup extends StatelessWidget {
@@ -90,7 +90,9 @@ class TransportGroup extends StatelessWidget {
                         onPressed: i == 0 ? previous : next,
                         size: Size(halfWidth(i), _buttonHeight),
                         radius: radius(i == 0, innerRadius(i)),
-                        icon: Icon(i == 0 ? Icons.skip_previous_rounded : Icons.skip_next_rounded),
+                        icon: i == 0
+                            ? const Icon(Icons.skip_previous_rounded)
+                            : const Icon(Icons.skip_next_rounded),
                         iconSize: 28,
                         background: surface,
                         foreground: colors.primary,

@@ -49,6 +49,190 @@ final class Strings {
   String get repeatOne => _fr ? 'Répéter le titre' : 'Repeat one';
   String get lyrics => _fr ? 'Paroles' : 'Lyrics';
   String get closeLyrics => _fr ? 'Fermer les paroles' : 'Close lyrics';
+
+  String get back => _fr ? 'Retour' : 'Back';
+  String get all => _fr ? 'Tout' : 'All';
+  String get following => _fr ? 'Abonnements' : 'Following';
+  String get newReleases => _fr ? 'Nouveautés' : 'New releases';
+  String get charts => _fr ? 'Classements' : 'Charts';
+  String get discover => _fr ? 'À découvrir' : 'Discover';
+  String get essentials => _fr ? 'Incontournables' : 'Essentials';
+  String get recentReleases => _fr ? 'Sorties récentes' : 'Recent releases';
+  String get artists => _fr ? 'Artistes' : 'Artists';
+  String get relatedGenres => _fr ? 'Genres proches' : 'Related genres';
+  String get newSingles => _fr ? 'Nouveaux singles' : 'New singles';
+  String get albumsAndEps => _fr ? 'Albums et EP' : 'Albums & EPs';
+  String get followedArtists => _fr ? 'Artistes suivis' : 'Followed artists';
+  String get france => 'France';
+  String get world => _fr ? 'Monde' : 'World';
+  String get region => _fr ? 'Région' : 'Region';
+  String get selectRegion => _fr ? 'Choisir la région' : 'Select region';
+  String get byCountry => _fr ? 'Par pays' : 'By country';
+  String get topTracks => _fr ? 'Top titres' : 'Top tracks';
+  String get topAlbums => _fr ? 'Top albums' : 'Top albums';
+  String get byGenre => _fr ? 'Par genre' : 'By genre';
+  String get shufflePlay => _fr ? 'Lecture aléatoire' : 'Shuffle play';
+  String get exploreEmpty => _fr ? 'Aucun élément à explorer' : 'Nothing to explore yet';
+
+  String get badgeEssential => _fr ? 'Essentiel' : 'Essential';
+  String get badgeNewRelease => _fr ? 'Nouveauté' : 'New';
+  String get badgeTrending => _fr ? 'Tendance' : 'Trending';
+  String get badgeClassic => _fr ? 'Classique' : 'Classic';
+  String get badgeDeepCut => _fr ? 'Pépite' : 'Deep cut';
+
+  String get kindAlbum => 'Album';
+  String get kindEp => 'EP';
+  String get kindSingle => 'Single';
+  String get kindLive => 'Live';
+  String get kindCompilation => 'Compilation';
+
+  String get genreRock => 'Rock';
+  String get genreReggae => 'Reggae';
+  String get genreHipHop => 'Hip-Hop';
+  String get genreElectro => _fr ? 'Électro' : 'Electronic';
+  String get genreJazzSoul => 'Jazz & Soul';
+  String get genreMetal => 'Metal';
+  String get genreIndie => 'Indie';
+  String get genrePop => 'Pop';
+  String get genreFunk => 'Funk';
+  String get genreAfrobeat => 'Afrobeat';
+  String get genreClassical => _fr ? 'Classique' : 'Classical';
+  String get genreSoundtracks => _fr ? 'Bandes orig.' : 'Soundtracks';
+
+  String genreName(String key) => switch (key) {
+    'rock' => genreRock,
+    'reggae' => genreReggae,
+    'hip_hop' || 'hipHop' || 'hip-hop' => genreHipHop,
+    'electro' || 'electronic' => genreElectro,
+    'jazz_soul' || 'jazzSoul' || 'jazz-soul' => genreJazzSoul,
+    'metal' => genreMetal,
+    'indie' => genreIndie,
+    'pop' => genrePop,
+    'funk' => genreFunk,
+    'afrobeat' => genreAfrobeat,
+    'classical' => genreClassical,
+    'soundtracks' || 'soundtrack' => genreSoundtracks,
+    _ => key,
+  };
+
+  String get moodsAndGenres => _fr ? 'Ambiances & genres' : 'Moods & genres';
+  String get moodsAndMoments => _fr ? 'Ambiances & moments' : 'Moods & moments';
+  String get genresHeading => 'Genres';
+  String get trending => _fr ? 'Tendances' : 'Trending';
+  String get newAlbumsAndSingles => _fr ? 'Nouveaux albums et singles' : 'New albums & singles';
+  String get seeAll => _fr ? 'Tout voir' : 'See all';
+  String get focusCard => _fr ? 'Mettre au premier plan' : 'Bring into focus';
+
+  String? tryCategoryLabel(String key) => switch (key) {
+    'focus' => 'Focus',
+    'chill' => _fr ? 'Détente' : 'Chill',
+    'workout' => _fr ? 'Sport' : 'Workout',
+    'commute' => _fr ? 'Trajet' : 'Commute',
+    'party' => _fr ? 'Soirée' : 'Party',
+    'energy' => _fr ? 'Énergie' : 'Energy',
+    'sleep' => _fr ? 'Sommeil' : 'Sleep',
+    'feelGood' => _fr ? 'Bonne humeur' : 'Feel good',
+    'hiphop' => genreHipHop,
+    'rnb' => 'R&B',
+    'afrobeat' => genreAfrobeat,
+    'folk' => 'Folk',
+    'latin' => _fr ? 'Latino' : 'Latin',
+    'soundtracks' => _fr ? 'Bandes originales' : 'Soundtracks',
+    'ambient' => 'Ambient',
+    'rock' => genreRock,
+    'reggae' => genreReggae,
+    'hip_hop' || 'hipHop' || 'hip-hop' => genreHipHop,
+    'electro' || 'electronic' => genreElectro,
+    'jazz_soul' || 'jazzSoul' || 'jazz-soul' => genreJazzSoul,
+    'metal' => genreMetal,
+    'indie' => genreIndie,
+    'pop' => genrePop,
+    'funk' => genreFunk,
+    'classical' => genreClassical,
+    'soundtrack' => genreSoundtracks,
+    _ => null,
+  };
+
+  String categoryLabel(String key) => tryCategoryLabel(key) ?? genreName(key);
+
+  String currentBadgeLabel(String badgeName) => switch (badgeName) {
+    'essential' => badgeEssential,
+    'newRelease' => badgeNewRelease,
+    'trending' => badgeTrending,
+    'curated' => _fr ? 'Sélection' : 'Curated',
+    'classic' => badgeClassic,
+    'deepCut' => badgeDeepCut,
+    _ => badgeName,
+  };
+
+  String albumKindLabel(String kindName) => switch (kindName) {
+    'album' => kindAlbum,
+    'ep' => kindEp,
+    'single' => kindSingle,
+    'live' => kindLive,
+    'compilation' => kindCompilation,
+    _ => kindName,
+  };
+
+  String artistMeta(String artist, String detail) => '$artist · $detail';
+
+  String rankLabel(int rank) => '#$rank';
+
+  String trackCount(int count) => _fr
+      ? (count == 1 ? '$count titre' : '$count titres')
+      : (count == 1 ? '$count track' : '$count tracks');
+
+  String regionLabel(String code) => switch (code.toUpperCase()) {
+    'WORLD' || 'GLOBAL' => world,
+    'FR' => france,
+    'US' => _fr ? 'États-Unis' : 'United States',
+    'GB' => _fr ? 'Royaume-Uni' : 'United Kingdom',
+    'JP' => _fr ? 'Japon' : 'Japan',
+    'KR' => _fr ? 'Corée du Sud' : 'South Korea',
+    'DE' => _fr ? 'Allemagne' : 'Germany',
+    'ES' => _fr ? 'Espagne' : 'Spain',
+    'IT' => _fr ? 'Italie' : 'Italy',
+    'BR' => _fr ? 'Brésil' : 'Brazil',
+    'CA' => 'Canada',
+    _ => code,
+  };
+
+  String _regionPhrase(String code, {String? label}) {
+    final upper = code.toUpperCase();
+    if (_fr) {
+      return switch (upper) {
+        'WORLD' || 'GLOBAL' => 'dans le monde',
+        'FR' => 'en France',
+        'US' => 'aux États-Unis',
+        'GB' => 'au Royaume-Uni',
+        'JP' => 'au Japon',
+        'KR' => 'en Corée du Sud',
+        'DE' => 'en Allemagne',
+        'ES' => 'en Espagne',
+        'IT' => 'en Italie',
+        'BR' => 'au Brésil',
+        'CA' => 'au Canada',
+        _ => '(${label != null && label.isNotEmpty ? label : regionLabel(code)})',
+      };
+    }
+    return switch (upper) {
+      'WORLD' || 'GLOBAL' => 'worldwide',
+      'US' => 'in the United States',
+      'GB' => 'in the United Kingdom',
+      _ => 'in ${label != null && label.isNotEmpty ? label : regionLabel(code)}',
+    };
+  }
+
+  String regionChartsSubtitle(String code, {String? label}) {
+    final prefix = _fr ? 'Tendances' : 'Trending';
+    return '$prefix ${_regionPhrase(code, label: label)}';
+  }
+
+  String regionReleasesSubtitle(String code, {String? label}) {
+    final prefix = _fr ? 'Sorties' : 'New';
+    return '$prefix ${_regionPhrase(code, label: label)}';
+  }
+
   List<String> get previewLyrics => _fr
       ? const [
           'Quand la nuit descend',

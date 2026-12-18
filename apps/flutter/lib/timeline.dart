@@ -1,19 +1,21 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart' show PointerCancelEvent, computeHitSlop;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'button_press.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'strings.dart';
+import 'ui/press.dart';
 
 class PlaybackTimeline extends StatefulWidget {
   const PlaybackTimeline({
     super.key,
     required this.clock,
     required this.sample,
+    this.progress,
     required this.onSeek,
     this.seekEpoch = 0,
     required this.transfer,
@@ -33,6 +35,8 @@ class PlaybackTimeline extends StatefulWidget {
   final PlaybackClock clock;
   final int seekEpoch;
   final Position? sample;
+  // The sheet keeps this widget stable when only the host position changes.
+  final ValueListenable<Position?>? progress;
   final ValueChanged<PlaybackSeek>? onSeek;
   final double transfer;
   final double labels;
@@ -43,40 +47,114 @@ class PlaybackTimeline extends StatefulWidget {
 }
 
 class _PlaybackTimelineState extends State<PlaybackTimeline> {
-  double? _preview;
-  int? _pointer;
+  final _preview = ValueNotifier<double?>(null);
+  final _pointers = <int>{};
+  final _focus = FocusNode();
+  late final _elapsed = ValueNotifier<int>(widget.clock.positionMs ~/ 1000);
+  // Keep the label subtree stable across the host's 4 Hz sample rebuilds.
+  late final _elapsedLabel = ValueListenableBuilder<int>(
+    valueListenable: _elapsed,
+    builder: (_, seconds, _) => Text(stamp(seconds * 1000)),
+  );
+  late Listenable _sliderChanges = Listenable.merge([_preview, widget.progress]);
+  final _wavePath = Path();
+  final _fill = Paint();
+  final _stroke = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round;
+  RenderBox? _track;
+  bool _cancelled = false;
   late Offset _origin;
   Axis? _axis;
   double _wavePhase = 0;
   int? _lastWaveFrameUs;
 
   int get duration => widget.sample?.durationMs ?? 0;
-  bool get dragging => _preview != null;
+  bool get dragging => _preview.value != null;
   bool get _available => duration > 0 && widget.onSeek != null;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.clock.addListener(_onClock);
+  }
 
   @override
   void didUpdateWidget(PlaybackTimeline oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget._interaction != widget._interaction) {
-      _preview = null;
-      _pointer = null;
-      _axis = null;
+    if (oldWidget.progress != widget.progress) {
+      _sliderChanges = Listenable.merge([_preview, widget.progress]);
     }
+    if (oldWidget.clock != widget.clock) {
+      oldWidget.clock.removeListener(_onClock);
+      widget.clock.addListener(_onClock);
+    }
+    if (oldWidget._interaction != widget._interaction) {
+      _track = null;
+      _pointers.clear();
+      _cancelled = true;
+      _axis = null;
+      _preview.value = null;
+      if (_available && _focus.hasFocus) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _available) _focus.requestFocus();
+        });
+      }
+    }
+    _elapsed.value = widget.clock.positionMs ~/ 1000;
+  }
+
+  @override
+  void dispose() {
+    widget.clock.removeListener(_onClock);
+    _track = null;
+    _focus.dispose();
+    _elapsed.dispose();
+    _preview.dispose();
+    super.dispose();
+  }
+
+  void _onClock() {
+    if (dragging) return;
+    // A paused seek can roll back without a new host sample. Resync the
+    // keyboard and accessibility value when there is no interpolation.
+    if (widget.sample?.advancing != true) setState(() {});
+    _elapsed.value = widget.clock.positionMs ~/ 1000;
+    // Material supplies the owning render box to the track shape at paint time.
+    // Invalidate only its repaint boundary on interpolated frames.
+    if (_track case final box? when box.attached) box.markNeedsPaint();
+  }
+
+  void _begin(double fraction) {
+    // Keyboard and accessibility actions have no pointer sequence.
+    if (_pointers.isEmpty) _cancelled = false;
+    _setPreview(fraction);
   }
 
   void _setPreview(double? fraction) {
-    if (!mounted || (fraction != null && (!_available || _axis == Axis.vertical))) return;
-    setState(() => _preview = fraction);
+    if (!mounted || (fraction != null && (!_available || _cancelled))) return;
+    final wasDragging = dragging;
+    _preview.value = fraction;
+    if (wasDragging != dragging) {
+      _elapsed.value = widget.clock.positionMs ~/ 1000;
+      setState(() {});
+    }
+  }
+
+  void _cancel() {
+    _cancelled = true;
+    _setPreview(null);
   }
 
   void _finish(double fraction) {
-    if (!mounted || !dragging || !_available) return;
+    if (!mounted || _cancelled || !dragging || !_available) return;
     // Material also ends an interaction when an ancestor wins the drag.
     final target = (fraction * duration).round();
     final samePosition =
-        target == widget.sample?.positionMs && target == widget.clock.positionMs.round();
+        target == (widget.progress?.value ?? widget.sample)?.positionMs &&
+        target == widget.clock.positionMs.round();
     _setPreview(null);
-    if (_pointer != null || samePosition) return;
+    if (_pointers.isNotEmpty || samePosition) return;
     widget.onSeek?.call(PlaybackSeek(widget.clock, target));
   }
 
@@ -123,12 +201,15 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
             child: PressGuard(
               identity: widget._interaction,
               onDown: (event) {
-                if (!_available || _pointer != null) return;
-                _pointer = event.pointer;
+                if (!_available) return;
+                _pointers.add(event.pointer);
+                if (_pointers.length > 1) return _cancel();
+                _cancelled = false;
+                _axis = null;
                 _origin = event.position;
               },
               onMove: (event) {
-                if (_pointer != event.pointer || _axis != null) return;
+                if (_cancelled || !_pointers.contains(event.pointer) || _axis != null) return;
                 // Both recognizers can cross slop in one event. The child
                 // Slider wins that tie even when the movement is vertical.
                 final delta = event.position - _origin;
@@ -136,13 +217,11 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                 final dy = delta.dy.abs();
                 if (math.max(dx, dy) <= computeHitSlop(event.kind, gestureSettings)) return;
                 _axis = dy > dx ? Axis.vertical : Axis.horizontal;
-                if (_axis == Axis.vertical && dragging) _setPreview(null);
+                if (_axis == Axis.vertical) _cancel();
               },
               onRelease: (event) {
-                if (_pointer != event.pointer) return;
-                _pointer = null;
-                _axis = null;
-                if (event is PointerCancelEvent && dragging) _setPreview(null);
+                if (!_pointers.remove(event.pointer)) return;
+                if (event is PointerCancelEvent) _cancel();
               },
               child: TweenAnimationBuilder<double>(
                 duration: reduced ? Duration.zero : const Duration(milliseconds: 220),
@@ -168,40 +247,42 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
                     return SizedBox(
                       height: 48,
                       child: RepaintBoundary(
-                        child: ListenableBuilder(
-                          listenable: widget.clock,
-                          builder: (context, _) {
-                            final phase = _advancePhase(wave);
-                            return SliderTheme(
-                              data: SliderTheme.of(context).copyWith(
-                                year2023: false,
-                                trackShape: _PlaybackTrackShape(
-                                  level: level * widget.transfer,
-                                  phase: phase,
-                                  inactiveHeight: inactiveHeight,
-                                ),
-                                padding: const EdgeInsets.symmetric(horizontal: 8),
-                                trackHeight: activeHeight,
-                                trackGap: 6,
-                                thumbSize: WidgetStatePropertyAll(thumbSize),
-                                activeTrackColor: activeColor,
-                                inactiveTrackColor: inactiveColor,
-                                disabledActiveTrackColor: activeColor,
-                                disabledInactiveTrackColor: inactiveColor,
-                                disabledThumbColor: activeColor,
-                                thumbColor: activeColor,
-                                showValueIndicator: ShowValueIndicator.never,
-                              ),
-                              child: Slider(
-                                label: Strings.of(context).progress,
-                                value: (_preview ?? widget.clock.value).clamp(0.0, 1.0),
-                                semanticFormatterCallback: (v) => stamp((duration * v).round()),
-                                onChangeStart: _available ? _setPreview : null,
-                                onChanged: _available ? _setPreview : null,
-                                onChangeEnd: _available ? _finish : null,
-                              ),
-                            );
-                          },
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            year2023: false,
+                            trackShape: _PlaybackTrackShape(
+                              level: level * widget.transfer,
+                              timeline: this,
+                              wave: wave,
+                              thumbSize: thumbSize,
+                              inactiveHeight: inactiveHeight,
+                            ),
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            trackHeight: activeHeight,
+                            trackGap: 6,
+                            thumbShape: SliderComponentShape.noThumb,
+                            thumbSize: WidgetStatePropertyAll(thumbSize),
+                            activeTrackColor: activeColor,
+                            inactiveTrackColor: inactiveColor,
+                            disabledActiveTrackColor: activeColor,
+                            disabledInactiveTrackColor: inactiveColor,
+                            disabledThumbColor: activeColor,
+                            thumbColor: activeColor,
+                            showValueIndicator: ShowValueIndicator.never,
+                          ),
+                          child: ListenableBuilder(
+                            listenable: _sliderChanges,
+                            builder: (context, _) => Slider(
+                              key: ValueKey(widget._interaction),
+                              focusNode: _focus,
+                              label: Strings.of(context).progress,
+                              value: (_preview.value ?? widget.clock.value).clamp(0.0, 1.0),
+                              semanticFormatterCallback: (v) => stamp((duration * v).round()),
+                              onChangeStart: _available ? _begin : null,
+                              onChanged: _available ? _setPreview : null,
+                              onChangeEnd: _available ? _finish : null,
+                            ),
+                          ),
                         ),
                       ),
                     );
@@ -213,32 +294,33 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              AnimatedScale(
-                alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
-                duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
-                scale: dragging && MediaQuery.textScalerOf(context).scale(13) < 19 ? 1.28 : 1,
-                child: _preview != null
-                    ? Text(
-                        stamp((_preview! * duration).round()),
-                        style: style.copyWith(
-                          fontWeight: FontWeight.w700,
-                          color: c.primary.withValues(alpha: labelAlpha),
-                        ),
-                      )
-                    : ValueListenableBuilder<double>(
-                        valueListenable: widget.clock,
-                        builder: (_, _, _) =>
-                            Text(stamp(widget.clock.positionMs.round()), style: elapsedStyle),
-                      ),
-              ),
-              Text(
-                stamp(duration),
-                style: style.copyWith(color: c.onSurfaceVariant.withValues(alpha: labelAlpha)),
-              ),
-            ],
+          child: RepaintBoundary(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                AnimatedScale(
+                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
+                  duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
+                  scale: dragging && MediaQuery.textScalerOf(context).scale(13) < 19 ? 1.28 : 1,
+                  child: dragging
+                      ? ValueListenableBuilder<double?>(
+                          valueListenable: _preview,
+                          builder: (_, preview, _) => Text(
+                            stamp(((preview ?? widget.clock.value) * duration).round()),
+                            style: style.copyWith(
+                              fontWeight: FontWeight.w700,
+                              color: c.primary.withValues(alpha: labelAlpha),
+                            ),
+                          ),
+                        )
+                      : DefaultTextStyle.merge(style: elapsedStyle, child: _elapsedLabel),
+                ),
+                Text(
+                  stamp(duration),
+                  style: style.copyWith(color: c.onSurfaceVariant.withValues(alpha: labelAlpha)),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -246,16 +328,24 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
   }
 }
 
-// Material retains the thumb, inactive track, stop marker and hit testing.
+// Material retains the inactive track, stop marker, gestures, focus and semantics.
 class _PlaybackTrackShape extends GappedSliderTrackShape {
-  const _PlaybackTrackShape({
+  _PlaybackTrackShape({
     required this.level,
-    required this.phase,
+    required this.timeline,
+    required this.wave,
+    required this.thumbSize,
     required this.inactiveHeight,
   });
 
   final double level;
-  final double phase;
+  final _PlaybackTimelineState timeline;
+  final bool wave;
+  final Size thumbSize;
+  late final _thumb = RRect.fromRectAndRadius(
+    Rect.fromCenter(center: Offset.zero, width: thumbSize.width, height: thumbSize.height),
+    Radius.circular(thumbSize.shortestSide / 2),
+  );
   final double inactiveHeight;
 
   static const _wavelength = 32.0;
@@ -267,11 +357,13 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
   bool operator ==(Object other) =>
       other is _PlaybackTrackShape &&
       other.level == level &&
-      other.phase == phase &&
+      other.timeline == timeline &&
+      other.wave == wave &&
+      other.thumbSize == thumbSize &&
       other.inactiveHeight == inactiveHeight;
 
   @override
-  int get hashCode => Object.hash(level, phase, inactiveHeight);
+  int get hashCode => Object.hash(level, timeline, wave, thumbSize, inactiveHeight);
 
   @override
   void paint(
@@ -298,6 +390,12 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     final dir = rtl ? -1.0 : 1.0;
     final start = rtl ? rect.right : rect.left;
     final width = rect.height;
+    timeline._track = parentBox;
+    final phase = timeline._advancePhase(wave);
+    final fraction = timeline._preview.value ?? timeline.widget.clock.value;
+    final inset = math.min(width, rect.width) / 2;
+    final distance = (fraction * rect.width).clamp(inset, rect.width - inset);
+    thumbCenter = Offset(start + dir * distance, rect.center.dy);
 
     context.canvas
       ..save()
@@ -323,30 +421,25 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     );
     context.canvas.restore();
 
-    final available = (thumbCenter.dx - start).abs() - sliderTheme.trackGap!;
+    final activeColor = sliderTheme.activeTrackColor!;
+    final fill = timeline._fill..color = activeColor;
+    context.canvas
+      ..save()
+      ..translate(thumbCenter.dx, thumbCenter.dy)
+      ..drawRRect(_thumb, fill)
+      ..restore();
+    final available = distance - sliderTheme.trackGap!;
     if (available <= 0) return;
-
-    final activeColor = Color.lerp(
-      sliderTheme.disabledActiveTrackColor,
-      sliderTheme.activeTrackColor,
-      enableAnimation.value,
-    )!;
     final span = available - width;
     if (span <= 0) {
       final r = math.min(width, available) / 2;
-      context.canvas.drawCircle(
-        Offset(start + dir * r, rect.center.dy),
-        r,
-        Paint()..color = activeColor,
-      );
+      context.canvas.drawCircle(Offset(start + dir * r, rect.center.dy), r, fill);
       return;
     }
 
-    final paint = Paint()
+    final paint = timeline._stroke
       ..color = activeColor
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = width
-      ..strokeCap = StrokeCap.round;
+      ..strokeWidth = width;
 
     final cy = rect.center.dy;
     final base = start + dir * (width / 2);
@@ -381,7 +474,7 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
 
     final count = math.max(1, (span / _step).ceil());
     final h = span / count;
-    final path = Path();
+    final path = timeline._wavePath..reset();
 
     var x0 = 0.0;
     var (y0, m0) = eval(0.0);

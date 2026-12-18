@@ -18,7 +18,23 @@ sys.path.insert(0, str(REPO / "apps/android"))
 import apk_evidence as evidence
 
 DEFAULT_MODE = "profile"
-PHASES = {"first", "warm1", "warm2", "fling", "selector", "open_close", "timeline", "paused"}
+DEFAULT_UI_GATE_MS = 1.0
+DEFAULT_IDLE_MAX_FRAMES = 2
+INTERACTIVE_PHASES = (
+    "first",
+    "warm1",
+    "warm2",
+    "fling",
+    "selector",
+    "tab_switch",
+    "explore_scroll",
+    "carousel_fling",
+    "open_close",
+    "timeline",
+    "paused",
+)
+IDLE_FRAME_PHASES = ("idle_paused",)
+PHASES = set(INTERACTIVE_PHASES) | set(IDLE_FRAME_PHASES)
 DEVICE_PROPS = (
     "ro.product.manufacturer",
     "ro.product.model",
@@ -168,6 +184,12 @@ def stage(root, *, source, run=subprocess.run, offline=False):
     return app, native
 
 
+def _mean_ms(sorted_us):
+    if not sorted_us:
+        return None
+    return (sum(sorted_us) / len(sorted_us)) / 1000
+
+
 def _percentile_ms(sorted_us, quantile):
     if not sorted_us:
         return None
@@ -176,6 +198,7 @@ def _percentile_ms(sorted_us, quantile):
 
 def _quantiles(sorted_us):
     return {
+        "mean": _mean_ms(sorted_us),
         "p50": _percentile_ms(sorted_us, 0.5),
         "p95": _percentile_ms(sorted_us, 0.95),
         "p99": _percentile_ms(sorted_us, 0.99),
@@ -187,16 +210,98 @@ def phase_metrics(frames, budget):
     raster = sorted(frame[2] for frame in frames)
     worst = sorted(max(frame[1], frame[2]) for frame in frames)
     span = sorted(frame[3] for frame in frames)
+    ui_stats = _quantiles(ui)
+    raster_stats = _quantiles(raster)
     return {
         "frames": len(frames),
-        "UI": {**_quantiles(ui), "misses": sum(t > budget for t in ui)},
-        "raster": {**_quantiles(raster), "misses": sum(t > budget for t in raster)},
+        "ui_mean_ms": ui_stats["mean"],
+        "ui_p95_ms": ui_stats["p95"],
+        "raster_mean_ms": raster_stats["mean"],
+        "raster_p95_ms": raster_stats["p95"],
+        "UI": {**ui_stats, "misses": sum(t > budget for t in ui)},
+        "raster": {**raster_stats, "misses": sum(t > budget for t in raster)},
         "frame": {
             **_quantiles(worst),
             "misses": sum(frame[1] > budget or frame[2] > budget for frame in frames),
         },
         "span": {**_quantiles(span), "over_refresh": sum(t > budget for t in span)},
     }
+
+
+def _phase_frames(data):
+    phases = {name: phase["frames"] for name, phase in data["phases"].items()}
+    if "warm1" in phases and "warm2" in phases:
+        phases["warm"] = phases["warm1"] + phases["warm2"]
+    return phases
+
+
+def evaluate_gates(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
+    if not math.isfinite(ui_gate_ms) or ui_gate_ms <= 0:
+        raise ValueError("ui_gate_ms must be a positive finite number")
+    if isinstance(idle_max_frames, bool) or not isinstance(idle_max_frames, int) or idle_max_frames < 0:
+        raise ValueError("idle_max_frames must be a non-negative integer")
+    budget = data["budget_us"]
+    results = {}
+    for name, frames in _phase_frames(data).items():
+        metrics = phase_metrics(frames, budget)
+        count = metrics["frames"]
+        if name in IDLE_FRAME_PHASES:
+            passed = count <= idle_max_frames
+            failures = [] if passed else [f"idle_frames>{idle_max_frames}"]
+            results[name] = {
+                "kind": "idle",
+                "frames": count,
+                "max_idle_frames": idle_max_frames,
+                "ui_mean_ms": metrics["ui_mean_ms"],
+                "ui_p95_ms": metrics["ui_p95_ms"],
+                "raster_mean_ms": metrics["raster_mean_ms"],
+                "raster_p95_ms": metrics["raster_p95_ms"],
+                "pass": passed,
+                "failures": failures,
+            }
+        else:
+            ui_mean = metrics["ui_mean_ms"]
+            ui_p95 = metrics["ui_p95_ms"]
+            failures = []
+            if count == 0:
+                failures.append("no_frames")
+            else:
+                if ui_mean > ui_gate_ms:
+                    failures.append("ui_mean_ms")
+                if ui_p95 > ui_gate_ms:
+                    failures.append("ui_p95_ms")
+            results[name] = {
+                "kind": "ui",
+                "frames": count,
+                "ui_mean_ms": ui_mean,
+                "ui_p95_ms": ui_p95,
+                "raster_mean_ms": metrics["raster_mean_ms"],
+                "raster_p95_ms": metrics["raster_p95_ms"],
+                "ui_gate_ms": ui_gate_ms,
+                "pass": not failures,
+                "failures": failures,
+            }
+    return {
+        "ui_gate_ms": ui_gate_ms,
+        "idle_max_frames": idle_max_frames,
+        "pass": bool(results) and all(row["pass"] for row in results.values()),
+        "phases": results,
+    }
+
+
+def summary_json(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
+    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
+    payload = {
+        "refresh_rate_hz": data["refresh_rate_hz"],
+        "budget_us": data["budget_us"],
+        "ui_gate_ms": gates["ui_gate_ms"],
+        "idle_max_frames": gates["idle_max_frames"],
+        "pass": gates["pass"],
+        "phases": gates["phases"],
+    }
+    if cpu := data.get("process_cpu_summary"):
+        payload["process_cpu_summary"] = cpu
+    return payload
 
 
 def format_metadata(data):
@@ -236,22 +341,20 @@ def format_metadata(data):
     return f"Run: {' '.join(parts)}" if parts else None
 
 
-def _fmt_ms(value):
-    return f"{'-':>6}" if value is None else f"{value:6.2f}"
+def _fmt_ms(value, width=6):
+    return f"{'-':>{width}}" if value is None else f"{value:{width}.2f}"
 
 
-def format_summary(data):
+def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
     budget = data["budget_us"]
-    phases = {name: phase["frames"] for name, phase in data["phases"].items()}
-    if "warm1" in phases and "warm2" in phases:
-        phases["warm"] = phases["warm1"] + phases["warm2"]
+    phases = _phase_frames(data)
     width = max(7, *(len(name) for name in phases)) if phases else 7
     lines = []
     if meta := format_metadata(data):
         lines.append(meta)
     lines.append(f"Flutter timings at {data['refresh_rate_hz']:.1f} Hz (reported; budget {budget / 1000:.2f} ms)")
     lines.append(
-        f"{'phase':{width}} {'stage':6} {'frames':>7} {'p50':>6} {'p95':>6} {'p99':>6} "
+        f"{'phase':{width}} {'stage':6} {'frames':>7} {'mean':>6} {'p50':>6} {'p95':>6} {'p99':>6} "
         f"{'misses':>7}  >1 refresh"
     )
     for phase, frames in phases.items():
@@ -261,25 +364,51 @@ def format_summary(data):
             row = metrics[stage_name]
             lines.append(
                 f"{phase:{width}} {stage_name:6} {count:7} "
-                f"{_fmt_ms(row['p50'])} {_fmt_ms(row['p95'])} {_fmt_ms(row['p99'])} "
+                f"{_fmt_ms(row['mean'])} {_fmt_ms(row['p50'])} {_fmt_ms(row['p95'])} {_fmt_ms(row['p99'])} "
                 f"{row['misses']:7}  {'-':>10}"
             )
         span = metrics["span"]
         lines.append(
             f"{phase:{width}} {'span':6} {count:7} "
-            f"{_fmt_ms(span['p50'])} {_fmt_ms(span['p95'])} {_fmt_ms(span['p99'])} "
+            f"{_fmt_ms(span['mean'])} {_fmt_ms(span['p50'])} {_fmt_ms(span['p95'])} {_fmt_ms(span['p99'])} "
             f"{'-':>7}  {span['over_refresh']:10}"
         )
     lines.append(
         "Note: misses count frames with UI or raster over budget; "
         "span >1 refresh can overlap without a miss."
     )
+    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
+    overall = "PASS" if gates["pass"] else "FAIL"
+    lines.append(
+        f"UI Gate (UI mean & p95 <= {ui_gate_ms:.2f} ms; idle_paused <= {idle_max_frames} frames): {overall}"
+    )
+    lines.append(
+        f"{'phase':{width}} {'frames':>7} {'ui_mean_ms':>10} {'ui_p95_ms':>9} "
+        f"{'raster_mean_ms':>14} {'raster_p95_ms':>13}  gate"
+    )
+    for phase, row in gates["phases"].items():
+        if row["kind"] == "idle":
+            limit = row["max_idle_frames"]
+            if row["pass"]:
+                status = f"PASS ({row['frames']}/{limit} idle frames)"
+            else:
+                status = f"FAIL ({row['frames']}/{limit} stray idle frames)"
+        elif row["pass"]:
+            status = "PASS"
+        else:
+            status = f"FAIL ({', '.join(row['failures'])})"
+        lines.append(
+            f"{phase:{width}} {row['frames']:7} "
+            f"{_fmt_ms(row['ui_mean_ms'], 10)} {_fmt_ms(row['ui_p95_ms'], 9)} "
+            f"{_fmt_ms(row['raster_mean_ms'], 14)} {_fmt_ms(row['raster_p95_ms'], 13)}  {status}"
+        )
     if cpu := data.get("process_cpu_summary"):
+        cpu_width = max(14, *(len(name) for name in cpu))
         lines.append("Process CPU (100% = one core; whole phase, not presentation):")
-        lines.append(f"{'phase':14} {'intervals':>9} {'mean %':>9} {'p95 %':>9} {'max gap ms':>11}")
+        lines.append(f"{'phase':{cpu_width}} {'intervals':>9} {'mean %':>9} {'p95 %':>9} {'max gap ms':>11}")
         for phase, row in cpu.items():
             p95 = "n/a" if row["p95_pct"] is None else f"{row['p95_pct']:.2f}"
-            lines.append(f"{phase:14} {row['intervals']:9} {row['mean_pct']:9.2f} "
+            lines.append(f"{phase:{cpu_width}} {row['intervals']:9} {row['mean_pct']:9.2f} "
                          f"{p95:>9} {row['max_gap_ms']:11.2f}")
         if any(row["p95_pct"] is None for row in cpu.values()):
             lines.append("CPU p95 unavailable: fewer than 5 intervals or a gap above 200 ms.")
@@ -288,8 +417,11 @@ def format_summary(data):
     return "\n".join(lines)
 
 
-def summarize(data):
-    print(format_summary(data))
+def summarize(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES, as_json=False):
+    if as_json:
+        print(json.dumps(summary_json(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames), indent=2))
+    else:
+        print(format_summary(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames))
 
 
 def process_metrics(rows):
@@ -315,7 +447,7 @@ def process_metrics(rows):
     }
 
 
-def validate_run(data):
+def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
     # The offline summarizer deliberately still accepts historical partial files.
     if data.get("schema") != 2 or data.get("mode") != DEFAULT_MODE:
         raise ValueError("Expected a schema 2 profile benchmark")
@@ -324,11 +456,35 @@ def validate_run(data):
             data.get("budget_us", 0), 1_000_000 / hz, abs_tol=.01):
         raise ValueError("Missing or inconsistent refresh rate")
     phases = data.get("phases", {})
-    if set(phases) != PHASES or any(not p.get("frames") for p in phases.values()):
+    if set(phases) != PHASES:
         raise ValueError("Incomplete benchmark phases")
+    for name, phase in phases.items():
+        frames = phase.get("frames")
+        if name in IDLE_FRAME_PHASES:
+            if not isinstance(frames, list):
+                raise ValueError("Incomplete benchmark phases")
+        elif not frames:
+            raise ValueError("Incomplete benchmark phases")
     if (phases["selector"].get("destinations") != [2, 1, 0, 1, 2, 0]
             or phases["selector"].get("legs") != 6):
         raise ValueError("Missing or incorrect selector route")
+    if (phases["tab_switch"].get("destinations") != [1, 0, 1, 0, 1, 0]
+            or phases["tab_switch"].get("legs") != 6):
+        raise ValueError("Missing or incorrect tab_switch route")
+    if phases["explore_scroll"].get("legs") != 4:
+        raise ValueError("Missing or incorrect explore_scroll legs")
+    if phases["carousel_fling"].get("legs") != 4:
+        raise ValueError("Missing or incorrect carousel_fling legs")
+    idle_paused = phases["idle_paused"]
+    idle_windows = idle_paused.get("windows_us", [])
+    if (idle_paused.get("legs") != 1
+            or not isinstance(idle_windows, list)
+            or len(idle_windows) != 1
+            or not isinstance(idle_windows[0], (list, tuple))
+            or len(idle_windows[0]) != 2
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in idle_windows[0])
+            or idle_windows[0][1] <= idle_windows[0][0]):
+        raise ValueError("Missing or invalid idle_paused frame window")
     timeline = phases["timeline"]
     jumps = timeline.get("seek_jumps", [])
     if timeline.get("legs") != 2 or [j.get("direction") for j in jumps] != [1, -1]:
@@ -370,6 +526,9 @@ def validate_run(data):
         if name.startswith("idle_") and rows[-1][0] - rows[0][0] < 2_900_000:
             raise ValueError(f"{name}: truncated idle phase")
     data["process_cpu_summary"] = summaries
+    data["gate_summary"] = evaluate_gates(
+        data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames
+    )
 
 
 def check_profile_sdk():
@@ -391,7 +550,16 @@ def check_profile_sdk():
         )
 
 
-def run_profile(device_id, root, run_dir, attempt, *, offline):
+def run_profile(
+    device_id,
+    root,
+    run_dir,
+    attempt,
+    *,
+    offline,
+    ui_gate_ms=DEFAULT_UI_GATE_MS,
+    idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+):
     check_profile_sdk()
     source = evidence.source_info()
     attempt["git"] = source
@@ -401,6 +569,7 @@ def run_profile(device_id, root, run_dir, attempt, *, offline):
     evidence.save_record(run_dir / "attempt.json", attempt)
     subprocess.run(
         ["flutter", "build", "apk", "--profile", "--no-pub", "--target-platform=android-arm64",
+         "--dart-define=VEHICOULE_LOCAL_EXPLORE=true",
          "--target=integration_test/scroll_test.dart"],
         cwd=app, check=True,
     )
@@ -425,7 +594,7 @@ def run_profile(device_id, root, run_dir, attempt, *, offline):
         cwd=app, check=True, env={**os.environ, "BENCH_OUTPUT_DIR": str(run_dir)},
     )
     raw = json.loads((run_dir / "scroll_raw.json").read_text())
-    validate_run(raw)
+    validate_run(raw, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
     result = enrich_report(raw, device=device, git_info=source, recorded_at=utc_now())
     result["apk"] = attempt["apk"]
     result["staged_lock_sha256"] = attempt["staged_lock_sha256"]
@@ -441,10 +610,25 @@ def main(argv=None):
     target.add_argument("--stage-check", action="store_true",
                         help="Assemble and analyze the integration sources without a device")
     parser.add_argument("--offline", action="store_true", help="Resolve staged pub dependencies offline")
+    parser.add_argument("--ui-gate-ms", type=float, default=DEFAULT_UI_GATE_MS,
+                        help=f"Strict per-phase UI mean/p95 gate in ms (default: {DEFAULT_UI_GATE_MS})")
+    parser.add_argument("--idle-max-frames", type=int, default=DEFAULT_IDLE_MAX_FRAMES,
+                        help=f"Maximum stray frames allowed during idle_paused (default: {DEFAULT_IDLE_MAX_FRAMES})")
+    parser.add_argument("--json", action="store_true",
+                        help="Emit per-phase metrics and gate results as JSON (with --summarize)")
+    parser.add_argument("--fail-on-gate", action="store_true",
+                        help="Exit with code 1 when any phase fails the UI or idle_paused gate")
     args = parser.parse_args(argv)
     if args.summarize is not None:
-        summarize(json.loads(args.summarize.read_text()))
-        return 0
+        data = json.loads(args.summarize.read_text())
+        gates = evaluate_gates(data, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames)
+        summarize(
+            data,
+            ui_gate_ms=args.ui_gate_ms,
+            idle_max_frames=args.idle_max_frames,
+            as_json=args.json,
+        )
+        return 1 if args.fail_on_gate and not gates["pass"] else 0
 
     with tempfile.TemporaryDirectory(prefix="vehicoule-scroll-") as tmp:
         if args.stage_check:
@@ -463,8 +647,18 @@ def main(argv=None):
         record = run_dir / "attempt.json"
         evidence.save_record(record, attempt)
         try:
-            result = run_profile(args.device, Path(tmp), run_dir, attempt, offline=args.offline)
-            summary = format_summary(result)
+            result = run_profile(
+                args.device,
+                Path(tmp),
+                run_dir,
+                attempt,
+                offline=args.offline,
+                ui_gate_ms=args.ui_gate_ms,
+                idle_max_frames=args.idle_max_frames,
+            )
+            summary = format_summary(
+                result, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames
+            )
             evidence.save_record(run_dir / "scroll_frames.json", result)
             attempt["status"] = "complete"
         except BaseException as error:
@@ -474,9 +668,21 @@ def main(argv=None):
         finally:
             attempt["finished_at"] = utc_now()
             evidence.save_record(record, attempt)
-    print(summary)
-    print(run_dir / "scroll_frames.json")
-    return 0
+    if args.json:
+        print(
+            json.dumps(
+                summary_json(
+                    result,
+                    ui_gate_ms=args.ui_gate_ms,
+                    idle_max_frames=args.idle_max_frames,
+                ),
+                indent=2,
+            )
+        )
+    else:
+        print(summary)
+        print(run_dir / "scroll_frames.json")
+    return 1 if args.fail_on_gate and not result["gate_summary"]["pass"] else 0
 
 
 if __name__ == "__main__":

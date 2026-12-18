@@ -254,6 +254,7 @@ void main() {
         await held.up();
         await t.pumpAndSettle();
         expect(t.getBottomLeft(queue).dy, 890);
+        expect(t.widget<ListView>(queue).childrenDelegate.estimatedChildCount, 4);
         expect(calls, isEmpty);
         await t.tap(control);
         expect(calls.single.mediaId, tracks[1].id);
@@ -283,7 +284,13 @@ void main() {
     final choices = sheetTracks();
     select(choices: choices);
     await t.pumpAndSettle();
-    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final feed = t
+        .widget<CustomScrollView>(
+          find.byWidgetPredicate(
+            (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
+          ),
+        )
+        .controller!;
     feed.jumpTo(feed.position.maxScrollExtent);
     await t.pumpAndSettle();
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));

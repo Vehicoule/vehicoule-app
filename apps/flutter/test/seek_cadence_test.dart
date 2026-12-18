@@ -7,6 +7,7 @@ import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
 import 'playback_clock_test_support.dart';
+import 'timeline_test.dart' show paintedFraction;
 
 void main() {
   const durationMs = 45000;
@@ -62,7 +63,7 @@ void main() {
     );
   }
 
-  double sliderMs(WidgetTester t) => t.widget<Slider>(slider).value * durationMs;
+  double sliderMs(WidgetTester t) => paintedFraction(t) * durationMs;
 
   testWidgets(
     'Stale 4 Hz post-seek sample handoff stays near real-time cadence instead of crawling via unbounded _offset decay',

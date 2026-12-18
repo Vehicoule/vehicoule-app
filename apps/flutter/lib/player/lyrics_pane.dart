@@ -8,8 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import '../playback.g.dart';
 import '../playback_clock.dart';
 import '../ui/press.dart';
-
-const detailScrollPhysics = ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+import 'sheet_layout.dart';
 
 /// Synced lyrics overlay mounted only while lyrics are open or opening.
 /// Tracks playback progress, supports tap-to-seek, soft alpha edge fades,
@@ -54,6 +53,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
 
   final _scroll = ScrollController();
   late List<GlobalKey> _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
+  final _held = <int>{};
   Timer? _resumeFollowTimer;
   bool _manualScroll = false, _followScheduled = false;
   late int _activeIndex = _computeActiveIndex();
@@ -121,12 +121,17 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   }
 
   void _scheduleFollow() {
-    if (_followScheduled || _manualScroll || !widget.settled) return;
+    if (_held.isNotEmpty || _followScheduled || _manualScroll || !widget.settled) return;
     _followScheduled = true;
     final binding = WidgetsBinding.instance;
     binding.addPostFrameCallback((_) {
       _followScheduled = false;
-      if (!mounted || _manualScroll || !widget.settled || widget.dragging || !_scroll.hasClients) {
+      if (!mounted ||
+          _held.isNotEmpty ||
+          _manualScroll ||
+          !widget.settled ||
+          widget.dragging ||
+          !_scroll.hasClients) {
         return;
       }
       if (_activeIndex < 0 || _activeIndex >= _lineKeys.length) return;
@@ -184,19 +189,34 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     _scheduleFollow();
   }
 
+  void _lift(PointerEvent event) {
+    if (!mounted || !_held.remove(event.pointer) || _held.isNotEmpty) return;
+    if (_manualScroll) {
+      _resumeAfterIdle();
+    } else {
+      _scheduleFollow();
+    }
+  }
+
+  void _resumeAfterIdle() {
+    _resumeFollowTimer?.cancel();
+    if (_held.isNotEmpty || !_scroll.hasClients || _scroll.position.isScrollingNotifier.value) {
+      return;
+    }
+    _resumeFollowTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted || _held.isNotEmpty) return;
+      _manualScroll = false;
+      _scheduleFollow();
+    });
+  }
+
   bool _onUserScroll(UserScrollNotification notification) {
     if (notification.depth != 0) return false;
     if (notification.direction != ScrollDirection.idle) {
       _manualScroll = true;
       _resumeFollowTimer?.cancel();
     } else if (_manualScroll) {
-      // idle is emitted after both the finger drag and ballistic scroll.
-      _resumeFollowTimer?.cancel();
-      _resumeFollowTimer = Timer(const Duration(seconds: 4), () {
-        if (!mounted) return;
-        _manualScroll = false;
-        _scheduleFollow();
-      });
+      _resumeAfterIdle();
     }
     return false;
   }
@@ -205,40 +225,49 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   Widget build(BuildContext context) {
     final styleDuration = widget.reduced ? Duration.zero : Durations.short4;
     final count = widget.lines.length;
-    return NotificationListener<UserScrollNotification>(
-      onNotification: _onUserScroll,
-      child: ShaderMask(
-        shaderCallback: (bounds) => const LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-          stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
-        ).createShader(bounds),
-        blendMode: BlendMode.dstIn,
-        // The eight fixed demo lines can all be laid out so the active one
-        // is reachable even when it starts well outside a short viewport.
-        child: LayoutBuilder(
-          builder: (_, constraints) {
-            final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-            final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
-            final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
-            return SingleChildScrollView(
-              key: const ValueKey('lyrics-scroll'),
-              controller: _scroll,
-              primary: false,
-              physics: !widget.settled || widget.dragging
-                  ? const NeverScrollableScrollPhysics()
-                  : detailScrollPhysics,
-              padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final (i, line) in widget.lines.indexed)
-                    _buildLine(i, line, count, styleDuration),
-                ],
-              ),
-            );
-          },
+    return Listener(
+      onPointerDown: (event) {
+        if (!mounted) return;
+        _held.add(event.pointer);
+        _resumeFollowTimer?.cancel();
+      },
+      onPointerUp: _lift,
+      onPointerCancel: _lift,
+      child: NotificationListener<UserScrollNotification>(
+        onNotification: _onUserScroll,
+        child: ShaderMask(
+          shaderCallback: (bounds) => const LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+            stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
+          ).createShader(bounds),
+          blendMode: BlendMode.dstIn,
+          // The eight fixed demo lines can all be laid out so the active one
+          // is reachable even when it starts well outside a short viewport.
+          child: LayoutBuilder(
+            builder: (_, constraints) {
+              final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
+              final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
+              final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
+              return SingleChildScrollView(
+                key: const ValueKey('lyrics-scroll'),
+                controller: _scroll,
+                primary: false,
+                physics: !widget.settled || widget.dragging
+                    ? const NeverScrollableScrollPhysics()
+                    : detailScrollPhysics,
+                padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    for (final (i, line) in widget.lines.indexed)
+                      _buildLine(i, line, count, styleDuration),
+                  ],
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
@@ -252,7 +281,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     final reveal = Curves.easeInOut.transform(
       ((widget.words - .22 - .28 * i / denom) / .34).clamp(0.0, 1.0),
     );
-    final alpha = (isActive ? 1.0 : (isPast ? 0.24 : 0.62)) * reveal;
+    final alpha = (isActive ? 1.0 : (isPast ? 0.62 : 0.89)) * reveal;
     final scale = isActive ? 1.0 : (isPast ? 0.92 : 0.96);
     final weight = isActive ? FontWeight.w800 : (isPast ? FontWeight.w500 : FontWeight.w600);
 

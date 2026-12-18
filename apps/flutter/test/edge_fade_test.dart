@@ -2,6 +2,9 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/home/edge_fade.dart';
+import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/connected_button_group.dart';
+import 'package:vehicoule/ui/text.dart';
 
 RenderEdgeTuck _edgeRenderObject(WidgetTester t, Finder descendant) {
   RenderObject? ro = t.renderObject(descendant);
@@ -495,4 +498,524 @@ void main() {
       semantics.dispose();
     }
   });
+
+  testWidgets(
+    'sibling sliver height shift reveals and unclips a RepaintBoundary EdgeTuck without scrolling',
+    (t) async {
+      const size = Size(400, 800);
+      const header = 100.0;
+      await t.binding.setSurfaceSize(size);
+      addTearDown(() => t.binding.setSurfaceSize(null));
+
+      final topSliverHeight = ValueNotifier<double>(785.0);
+      addTearDown(topSliverHeight.dispose);
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final semantics = t.ensureSemantics();
+      try {
+        await t.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: FeedViewport(
+                height: size.height,
+                scroll: controller,
+                header: header,
+                child: CustomScrollView(
+                  controller: controller,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: ValueListenableBuilder<double>(
+                        valueListenable: topSliverHeight,
+                        builder: (_, h, _) => SizedBox(height: h),
+                      ),
+                    ),
+                    SliverToBoxAdapter(
+                      child: RepaintBoundary(
+                        child: EdgeActions(
+                          kind: EdgeKind.row,
+                          child: SizedBox(
+                            height: 68,
+                            child: TextButton(onPressed: () {}, child: const Text('Shifted Row')),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SliverToBoxAdapter(child: SizedBox(height: 1200)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+
+        final rowFinder = find.text('Shifted Row');
+        final rowSpoken = find.semantics.byLabel('Shifted Row');
+
+        // At topSliverHeight = 785, visible height is 15 dp <= 16 dp cutoff -> hidden & blank.
+        expect(controller.offset, 0.0);
+        expect(rowSpoken, findsNothing);
+        expect(rowFinder.hitTestable(), findsNothing);
+        expect(Focus.of(t.element(rowFinder)).canRequestFocus, isFalse);
+
+        // Shrink the sibling sliver above without scrolling at all -> ScrollMetricsNotification
+        // must immediately invalidate the cached RepaintBoundary and reveal the row unclipped.
+        topSliverHeight.value = 240.0;
+        await t.pumpAndSettle();
+
+        expect(controller.offset, 0.0);
+        expect(rowSpoken, findsOneWidget);
+        expect(rowFinder.hitTestable(), findsOneWidget);
+        expect(Focus.of(t.element(rowFinder)).canRequestFocus, isTrue);
+        expect(
+          t.layers.whereType<OpacityLayer>().where(
+            (l) => (l.alpha ?? 255) > 0 && (l.alpha ?? 255) < 255,
+          ),
+          isEmpty,
+        );
+        expect(t.layers.whereType<ClipRSuperellipseLayer>(), isEmpty);
+
+        // Shift into the tucking band (765 -> 35 dp visible, inside 16..44 dp fade band),
+        // then back into the interior.
+        topSliverHeight.value = 765.0;
+        await t.pumpAndSettle();
+        expect(controller.offset, 0.0);
+        expect(
+          t.layers.whereType<OpacityLayer>().where(
+            (l) => (l.alpha ?? 255) > 0 && (l.alpha ?? 255) < 255,
+          ),
+          isNotEmpty,
+        );
+
+        topSliverHeight.value = 240.0;
+        await t.pumpAndSettle();
+        expect(controller.offset, 0.0);
+        expect(
+          t.layers.whereType<OpacityLayer>().where(
+            (l) => (l.alpha ?? 255) > 0 && (l.alpha ?? 255) < 255,
+          ),
+          isEmpty,
+        );
+        expect(t.layers.whereType<ClipRSuperellipseLayer>(), isEmpty);
+        expect(rowSpoken, findsOneWidget);
+      } finally {
+        semantics.dispose();
+      }
+    },
+  );
+
+  testWidgets('measureText cache returns consistent sizes and avoids redundant layout passes', (
+    t,
+  ) async {
+    clearMeasureTextCache();
+    addTearDown(clearMeasureTextCache);
+
+    late BuildContext captured;
+    Future<void> mount({double scale = 1.0, bool bold = false}) => t.pumpWidget(
+      MaterialApp(
+        theme: playerTheme(Brightness.light),
+        home: MediaQuery(
+          data: MediaQueryData(
+            size: const Size(400, 800),
+            textScaler: TextScaler.linear(scale),
+            boldText: bold,
+          ),
+          child: Builder(
+            builder: (context) {
+              captured = context;
+              return const SizedBox.shrink();
+            },
+          ),
+        ),
+      ),
+    );
+
+    await mount();
+    final style = Theme.of(captured).textTheme.titleMedium!;
+    final first = measureText(captured, 'Ag', style);
+    final second = measureText(captured, 'Ag', style);
+    expect(second, first);
+    expect(measureTextCacheMisses, 1);
+    expect(measureTextCacheLength, 1);
+
+    // Changing maxWidth creates a distinct cache entry.
+    final constrained = measureText(captured, 'Ag', style, maxWidth: 120);
+    expect(constrained.height, first.height);
+    expect(measureTextCacheMisses, 2);
+    expect(measureText(captured, 'Ag', style, maxWidth: 120), constrained);
+    expect(measureTextCacheMisses, 2);
+
+    // Changing textScaler invalidates/separates the key and returns scaled height.
+    await mount(scale: 1.5);
+    final scaled = measureText(captured, 'Ag', style);
+    expect(scaled.height, greaterThan(first.height));
+    expect(measureTextCacheMisses, 3);
+
+    // Changing boldText separates the cache key.
+    await mount(scale: 1.5, bold: true);
+    measureText(captured, 'Ag', style);
+    expect(measureTextCacheMisses, 4);
+
+    // Bounded LRU stays capped at 128 entries.
+    for (var i = 0; i < 140; i++) {
+      measureText(captured, 'Entry $i', style);
+    }
+    expect(measureTextCacheLength, 128);
+  });
+
+  testWidgets(
+    'ConnectedButtonGroup supports action mode, toggle mode, >=48 dp targets, and narrow/200% stacked fallback',
+    (t) async {
+      await t.binding.setSurfaceSize(const Size(400, 800));
+      addTearDown(() => t.binding.setSurfaceSize(null));
+
+      // 1. Action mode (selectedIndex == null) inside FeedViewport.
+      var releasesTapped = 0;
+      var chartsTapped = 0;
+      await t.pumpWidget(
+        MaterialApp(
+          theme: playerTheme(Brightness.light),
+          home: Scaffold(
+            body: FeedViewport(
+              height: 800,
+              header: 80,
+              child: CustomScrollView(
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 120)),
+                  SliverToBoxAdapter(
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      child: ConnectedButtonGroup(
+                        segments: [
+                          ConnectedButtonSegment(
+                            key: const ValueKey('seg-releases'),
+                            label: 'Nouveautés',
+                            icon: Icons.new_releases_rounded,
+                            onPressed: () => releasesTapped++,
+                          ),
+                          ConnectedButtonSegment(
+                            key: const ValueKey('seg-charts'),
+                            label: 'Classements',
+                            icon: Icons.trending_up_rounded,
+                            onPressed: () => chartsTapped++,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+
+      final seg0 = find.byKey(const ValueKey('seg-releases'));
+      final seg1 = find.byKey(const ValueKey('seg-charts'));
+      final rect0 = t.getRect(seg0);
+      final rect1 = t.getRect(seg1);
+      expect(rect0.height, greaterThanOrEqualTo(52));
+      expect(rect0.width, greaterThanOrEqualTo(48));
+      expect(rect1.height, greaterThanOrEqualTo(52));
+      expect(rect1.width, greaterThanOrEqualTo(48));
+      // Side by side horizontally with AppSpace.segmentGap (3 dp) between them.
+      expect(rect0.center.dy, closeTo(rect1.center.dy, 0.5));
+      expect(rect1.left - rect0.right, closeTo(AppSpace.segmentGap, 0.5));
+      expect(find.ancestor(of: seg0, matching: find.byType(EdgeActions)), findsOneWidget);
+
+      final theme = playerTheme(Brightness.light);
+      final btn0 = t.widget<FilledButton>(seg0);
+      final btn1 = t.widget<FilledButton>(seg1);
+      expect(btn0.style?.backgroundColor?.resolve(const {}), theme.colorScheme.surface);
+      expect(btn1.style?.backgroundColor?.resolve(const {}), theme.colorScheme.surface);
+      expect(btn0.style?.foregroundColor?.resolve(const {}), theme.colorScheme.onSurface);
+
+      await t.tap(seg0);
+      await t.tap(seg1);
+      await t.pumpAndSettle();
+      expect(releasesTapped, 1);
+      expect(chartsTapped, 1);
+
+      // 2. Toggle mode (selectedIndex != null): selected uses primary/onPrimary + AppRadius.pill.
+      var selected = 0;
+      await t.pumpWidget(
+        MaterialApp(
+          theme: playerTheme(Brightness.dark),
+          home: Scaffold(
+            body: StatefulBuilder(
+              builder: (context, setState) => Center(
+                child: SizedBox(
+                  width: 372,
+                  child: ConnectedButtonGroup(
+                    selectedIndex: selected,
+                    segments: [
+                      ConnectedButtonSegment(
+                        key: const ValueKey('toggle-tracks'),
+                        label: 'Top titres',
+                        onPressed: () => setState(() => selected = 0),
+                      ),
+                      ConnectedButtonSegment(
+                        key: const ValueKey('toggle-albums'),
+                        label: 'Top albums',
+                        onPressed: () => setState(() => selected = 1),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+
+      final darkColors = playerTheme(Brightness.dark).colorScheme;
+      final t0 = find.byKey(const ValueKey('toggle-tracks'));
+      final t1 = find.byKey(const ValueKey('toggle-albums'));
+      var w0 = t.widget<FilledButton>(t0);
+      var w1 = t.widget<FilledButton>(t1);
+      expect(w0.style?.backgroundColor?.resolve(const {}), darkColors.primary);
+      expect(w0.style?.foregroundColor?.resolve(const {}), darkColors.onPrimary);
+      expect(
+        (w0.style?.shape?.resolve(const {}) as RoundedSuperellipseBorder).borderRadius,
+        BorderRadius.circular(AppRadius.pill),
+      );
+      expect(w1.style?.backgroundColor?.resolve(const {}), darkColors.surface);
+      expect(w1.style?.foregroundColor?.resolve(const {}), darkColors.onSurface);
+      expect(
+        (w1.style?.shape?.resolve(const {}) as RoundedSuperellipseBorder).borderRadius,
+        const BorderRadiusDirectional.horizontal(
+          start: Radius.circular(AppRadius.groupInner),
+          end: Radius.circular(AppRadius.pill),
+        ),
+      );
+
+      await t.tap(t1);
+      await t.pumpAndSettle();
+      expect(selected, 1);
+      w1 = t.widget<FilledButton>(t1);
+      expect(w1.style?.backgroundColor?.resolve(const {}), darkColors.primary);
+
+      // 3. Narrow width (< 320 dp) stacks vertically with zero overflow.
+      await t.pumpWidget(
+        MaterialApp(
+          theme: playerTheme(Brightness.light),
+          home: Scaffold(
+            body: SizedBox(
+              width: 280,
+              child: ConnectedButtonGroup(
+                selectedIndex: 0,
+                segments: [
+                  ConnectedButtonSegment(
+                    key: const ValueKey('narrow-a'),
+                    label: 'Top titres',
+                    onPressed: () {},
+                  ),
+                  ConnectedButtonSegment(
+                    key: const ValueKey('narrow-b'),
+                    label: 'Top albums',
+                    onPressed: () {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      final narrowA = t.getRect(find.byKey(const ValueKey('narrow-a')));
+      final narrowB = t.getRect(find.byKey(const ValueKey('narrow-b')));
+      expect(narrowB.top, greaterThanOrEqualTo(narrowA.bottom));
+      expect(narrowA.height, greaterThanOrEqualTo(52));
+      expect(narrowB.height, greaterThanOrEqualTo(52));
+
+      // 4. 200% text scale (> 1.5x) stacks vertically with zero overflow.
+      await t.pumpWidget(
+        MaterialApp(
+          theme: playerTheme(Brightness.light),
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(400, 800), textScaler: TextScaler.linear(2.0)),
+            child: Scaffold(
+              body: SizedBox(
+                width: 372,
+                child: ConnectedButtonGroup(
+                  segments: [
+                    ConnectedButtonSegment(
+                      key: const ValueKey('scale-a'),
+                      label: 'Nouveautés',
+                      icon: Icons.new_releases_rounded,
+                      onPressed: () {},
+                    ),
+                    ConnectedButtonSegment(
+                      key: const ValueKey('scale-b'),
+                      label: 'Classements',
+                      icon: Icons.trending_up_rounded,
+                      onPressed: () {},
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(t.takeException(), isNull);
+      final scaleA = t.getRect(find.byKey(const ValueKey('scale-a')));
+      final scaleB = t.getRect(find.byKey(const ValueKey('scale-b')));
+      expect(scaleB.top, greaterThanOrEqualTo(scaleA.bottom));
+      expect(scaleA.height, greaterThanOrEqualTo(52));
+      expect(scaleB.height, greaterThanOrEqualTo(52));
+    },
+  );
+
+  testWidgets(
+    'EdgeTuck clips asymmetric per-corner BorderRadius on EdgeKind.card and EdgeKind.row',
+    (t) async {
+      const size = Size(400, 800);
+      const header = 100.0;
+      await t.binding.setSurfaceSize(size);
+      addTearDown(() => t.binding.setSurfaceSize(null));
+
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+
+      const cardBorderRadius = BorderRadius.only(
+        topLeft: Radius.circular(24),
+        topRight: Radius.circular(12),
+        bottomLeft: Radius.circular(18),
+        bottomRight: Radius.circular(6),
+      );
+      const leftColumnRowRadius = BorderRadius.horizontal(
+        left: Radius.circular(24),
+        right: Radius.circular(10),
+      );
+
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FeedViewport(
+              height: size.height,
+              scroll: controller,
+              header: header,
+              child: CustomScrollView(
+                controller: controller,
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 300)),
+                  SliverToBoxAdapter(
+                    child: EdgeTuck(
+                      kind: EdgeKind.card,
+                      borderRadius: cardBorderRadius,
+                      child: const RepaintBoundary(
+                        child: SizedBox(height: 120, child: ColoredBox(color: Colors.red)),
+                      ),
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: SizedBox(height: 400)),
+                  SliverToBoxAdapter(
+                    child: EdgeTuck(
+                      kind: EdgeKind.row,
+                      first: false,
+                      last: false,
+                      borderRadius: leftColumnRowRadius,
+                      child: const RepaintBoundary(
+                        child: SizedBox(height: 68, child: ColoredBox(color: Colors.blue)),
+                      ),
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: SizedBox(height: 1600)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+
+      // 1. Card crossing top edge (card at y = 300..420; at offset 230, y = 70..190, header = 100 -> windowTop = 30).
+      controller.jumpTo(230.0);
+      await t.pump();
+      final cardTopClips = t.layers.whereType<ClipRSuperellipseLayer>().toList();
+      expect(cardTopClips, hasLength(1));
+      final cardTopShape = cardTopClips.single.clipRSuperellipse!;
+      expect(cardTopShape.tlRadiusX, 24.0);
+      expect(cardTopShape.trRadiusX, 12.0);
+      expect(cardTopShape.blRadiusX, 0.0);
+      expect(cardTopShape.brRadiusX, 0.0);
+
+      // 2. Card crossing bottom edge: scroll back to offset 0, then verify bottom tuck using a dedicated card.
+      controller.jumpTo(0.0);
+      await t.pump();
+      // Row is at y = 820..888 (off bottom) at offset 0 -> move row into bottom edge at offset 60:
+      // card is at y = 240..360 (interior), row is at y = 760..828 (bottom clipped by vh = 800).
+      controller.jumpTo(60.0);
+      await t.pump();
+      final rowBottomClips = t.layers.whereType<ClipRSuperellipseLayer>().toList();
+      expect(rowBottomClips, hasLength(1));
+      final rowBottomShape = rowBottomClips.single.clipRSuperellipse!;
+      expect(rowBottomShape.blRadiusX, 24.0);
+      expect(rowBottomShape.brRadiusX, 10.0);
+
+      // 3. Row interior (offset = 400 -> card hidden above, row at y = 420..488 -> zero clips).
+      controller.jumpTo(400.0);
+      await t.pump();
+      expect(t.layers.whereType<ClipRSuperellipseLayer>(), isEmpty);
+
+      // 4. Row approaching top edge inside morph band (row at y = 820 - offset; at offset 700, y = 120, gap = 20 < 46).
+      controller.jumpTo(700.0);
+      await t.pump();
+      final rowMorphClips = t.layers.whereType<ClipRSuperellipseLayer>().toList();
+      expect(rowMorphClips, hasLength(1));
+      final rowMorphShape = rowMorphClips.single.clipRSuperellipse!;
+      expect(rowMorphShape.tlRadiusX, greaterThan(10.0));
+      expect(rowMorphShape.tlRadiusX, lessThan(24.0));
+      expect(rowMorphShape.trRadiusX, 10.0);
+
+      // 5. Row cut at top edge (at offset 740, y = 80, windowTop = 20 -> outer top corners 24 / 10).
+      controller.jumpTo(740.0);
+      await t.pump();
+      final rowCutClips = t.layers.whereType<ClipRSuperellipseLayer>().toList();
+      expect(rowCutClips, hasLength(1));
+      final rowCutShape = rowCutClips.single.clipRSuperellipse!;
+      expect(rowCutShape.tlRadiusX, 24.0);
+      expect(rowCutShape.trRadiusX, 10.0);
+
+      // 6. Card crossing bottom edge verifies bottomLeft=18 and bottomRight=6.
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: FeedViewport(
+              height: size.height,
+              header: header,
+              child: CustomScrollView(
+                slivers: [
+                  const SliverToBoxAdapter(child: SizedBox(height: 740)),
+                  SliverToBoxAdapter(
+                    child: EdgeTuck(
+                      kind: EdgeKind.card,
+                      borderRadius: cardBorderRadius,
+                      child: const RepaintBoundary(
+                        child: SizedBox(height: 120, child: ColoredBox(color: Colors.red)),
+                      ),
+                    ),
+                  ),
+                  const SliverToBoxAdapter(child: SizedBox(height: 400)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pump();
+      final cardBottomClips = t.layers.whereType<ClipRSuperellipseLayer>().toList();
+      expect(cardBottomClips, hasLength(1));
+      final cardBottomShape = cardBottomClips.single.clipRSuperellipse!;
+      expect(cardBottomShape.tlRadiusX, 0.0);
+      expect(cardBottomShape.trRadiusX, 0.0);
+      expect(cardBottomShape.blRadiusX, 18.0);
+      expect(cardBottomShape.brRadiusX, 6.0);
+    },
+  );
 }

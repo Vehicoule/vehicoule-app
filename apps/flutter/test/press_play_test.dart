@@ -1,4 +1,5 @@
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -198,6 +199,38 @@ void main() {
       await t.pumpAndSettle();
       expect(liveScale(t), closeTo(1.0, 0.001));
     });
+  });
+
+  testWidgets('collapsed ring batches subpixel ticks and unchanged semantic percentages', (
+    t,
+  ) async {
+    final progress = ValueNotifier<Position?>(
+      Position(positionMs: 15000, durationMs: 60000, advancing: true),
+    );
+    final clock = PlaybackClock(vsync: t, progress: progress);
+    addTearDown(progress.dispose);
+    addTearDown(clock.dispose);
+    await t.pumpWidget(harness(progress: progress, playing: true, onPressed: () {}, clock: clock));
+    await t.pump();
+    final ring = trackFinder();
+    final boundary = t.element(ring).findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+    Semantics semantics() => t.element(ring).findAncestorWidgetOfExactType<Semantics>()!;
+    final initial = semantics();
+    expect(initial.properties.value, '25%');
+    boundary.debugResetMetrics();
+    for (var i = 0; i < 10; i++) {
+      await t.pump(const Duration(milliseconds: 8));
+    }
+    expect(boundary.debugAsymmetricPaintCount, 0);
+    progress.value = Position(positionMs: 15250, durationMs: 60000, advancing: true);
+    await t.pump(const Duration(milliseconds: 200));
+    expect(semantics(), same(initial));
+    expect(boundary.debugAsymmetricPaintCount, 1);
+    progress.value = Position(positionMs: 30000, durationMs: 60000, advancing: true);
+    await t.pump();
+    expect(semantics().properties.value, '50%');
+    expect(boundary.debugAsymmetricPaintCount, 2);
+    await t.pumpWidget(const SizedBox());
   });
 
   group('PlayButton preserves progress tracking real shape and tap hitbox', () {

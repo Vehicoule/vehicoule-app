@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ChangeNotifier, ValueListenable;
+import 'package:flutter/foundation.dart' show ChangeNotifier, ValueListenable, VoidCallback;
 import 'package:flutter/scheduler.dart';
 
 import 'playback.g.dart';
@@ -98,6 +98,21 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   bool _sameLoad(Position s) =>
       _durationMs > 0 && s.loadId == _loadId && (s.loadId != null || s.durationMs == _durationMs);
 
+  @override
+  void addListener(VoidCallback listener) {
+    final resume = !hasListeners;
+    super.addListener(listener);
+    if (resume && _canAdvance && _phase != _Phase.stalled && (_sample?.advancing ?? false)) {
+      _coast();
+    }
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!_disposed && !hasListeners) _ticker.stop();
+  }
+
   void cancelPendingSeek() {
     _unconfirmed?.reject();
   }
@@ -145,6 +160,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }
 
   void _coast([double? targetMs]) {
+    if (!hasListeners) return;
     _fromMs = _playheadMs;
     _targetMs = targetMs ?? _playheadMs;
     if (_playheadMs >= _durationMs) return _ticker.stop();
@@ -234,13 +250,20 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
           (pos - target).abs() < _seekConfirmWindowMs ||
           (confirming && (pos - _playheadMs).abs() < _seekConfirmWindowMs);
       if (changed && near) {
-        _cancelSeek();
+        // A normal forward poll can overlap a short seek. Ease toward it,
+        // but only a discontinuity or stationary report fences a rejection.
+        final natural =
+            sample.advancing && pos > _lastSampleMs && pos - _lastSampleMs <= _seekConfirmWindowMs;
+        _pending?.timeout.cancel();
+        _pending = null;
+        if (!natural) _unconfirmed = null;
       } else if (confirming) {
         return _commit(_playheadMs, sample.durationMs);
       }
     }
 
     final advancing = _canAdvance && sample.advancing;
+    if (advancing && !hasListeners) return _anchor(sample);
     if (advancing && pos == _lastSampleMs) {
       if (_phase == _Phase.stalled) return _commit(_playheadMs, sample.durationMs);
       if (!confirming && _ticker.isActive) return _commit(_playheadMs, sample.durationMs);
@@ -287,7 +310,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     final ms = (_fromMs + ageMs + applied).clamp(0.0, _durationMs.toDouble());
     if (ms > _playheadMs) _phase = _Phase.coasted;
     _commit(ms);
-    if (rawAgeMs >= horizonMs || ms >= _durationMs) {
+    if (!hasListeners || rawAgeMs >= horizonMs || ms >= _durationMs) {
       if (!hasPendingSeek && rawAgeMs >= horizonMs && ms < _durationMs) {
         _phase = _Phase.stalled;
       }

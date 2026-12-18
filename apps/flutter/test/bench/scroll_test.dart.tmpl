@@ -8,7 +8,7 @@ import 'package:integration_test/integration_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart' as app;
 import 'package:vehicoule/play_button.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
 
 import 'scroll_cpu.dart';
@@ -301,14 +301,60 @@ void main() {
 
       Future<void> idle(bool playing) async {
         final phase = playing ? 'idle_playing' : 'idle_paused';
-        final start = position()!.positionMs;
-        await measure(phase, playing, () => Future<void>.delayed(const Duration(seconds: 3)));
         if (playing) {
+          final start = position()!.positionMs;
+          await measure(phase, true, () => Future<void>.delayed(const Duration(seconds: 3)));
           expectContinuity();
           expect(position()!.positionMs, greaterThan(start));
-        } else {
-          expect(position()!.positionMs, start);
+          return;
         }
+        // Sync currentSystemFrameTimeStamp to wall time before measuring zero-input idle frames.
+        await tester.pump();
+        final initialSample = position()!;
+        final initialTrack = sheet().current!;
+        final startPositionMs = initialSample.positionMs;
+        frames.clear();
+        final startUs = nowUs();
+        final watch = Stopwatch()..start();
+        await measure(phase, false, () => Future<void>.delayed(const Duration(seconds: 3)));
+        final elapsedUs = watch.elapsedMicroseconds;
+        final endUs = math.max(nowUs(), startUs + elapsedUs);
+        // Drain any in-flight FrameTiming callbacks for frames scheduled during the idle window.
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(position()!.positionMs, startPositionMs);
+        final samples = selectWindowSamples(
+          frames,
+          [(startUs, endUs)],
+          (f) => f.timestampInMicroseconds(FramePhase.vsyncStart),
+        )
+            .map(
+              (f) => [
+                f.timestampInMicroseconds(FramePhase.vsyncStart),
+                f.buildDuration.inMicroseconds,
+                f.rasterDuration.inMicroseconds,
+                f.totalSpan.inMicroseconds,
+              ],
+            )
+            .toList();
+        final durationMs = (elapsedUs / 1000).round();
+        phases[phase] = {
+          'legs': 1,
+          'load_id': initialSample.loadId,
+          'windows_us': [
+            [startUs, endUs],
+          ],
+          'playing': false,
+          'track': {'id': initialTrack.id, 'title': initialTrack.title},
+          'duration_ms': durationMs,
+          'max_idle_frames': 2,
+          'frames': samples,
+        };
+        // ignore: avoid_print
+        print(
+          'SCROLL $phase frames=${samples.length} '
+          'duration_ms=$durationMs '
+          'hz=${refreshHz.toStringAsFixed(1)}',
+        );
       }
 
       Future<void> runPhase(
@@ -379,8 +425,11 @@ void main() {
         phases[phase] = {
           'legs': legs,
           'load_id': loadId,
-          'windows_us': [for (final (start, end) in windows) [start, end]],
+          'windows_us': [
+            for (final (start, end) in windows) [start, end],
+          ],
           if (phase == 'selector') 'destinations': [for (final (_, to) in selectorLegs) to],
+          if (phase == 'tab_switch') 'destinations': [for (final (_, to) in tabSwitchLegs) to],
           if (phase == 'timeline') 'seek_jumps': seekJumps,
           'playing': sheet().playing,
           'track': {'id': initialTrack.id, 'title': initialTrack.title},
@@ -394,6 +443,40 @@ void main() {
           'progress=${initial.toStringAsFixed(4)}->${endProgress.toStringAsFixed(4)} '
           'hz=${refreshHz.toStringAsFixed(1)}',
         );
+      }
+
+      Future<int> flingAndSettle({
+        required Finder target,
+        required ScrollController scroller,
+        required Offset offset,
+        required double velocity,
+        required String phase,
+        required int startUs,
+      }) async {
+        int? scrollEndUs;
+        var flingDone = false;
+        final settled = Completer<void>();
+        void onScrollState() {
+          if (!scroller.position.isScrollingNotifier.value) {
+            scrollEndUs = nowUs();
+            if (flingDone && !settled.isCompleted) settled.complete();
+          }
+        }
+
+        scroller.position.isScrollingNotifier.addListener(onScrollState);
+        try {
+          await tester.fling(target, offset, velocity);
+          flingDone = true;
+          if (scroller.position.isScrollingNotifier.value) {
+            await settled.future.timeout(
+              const Duration(seconds: 5),
+              onTimeout: () => fail('Timed out waiting for $phase scroll settle'),
+            );
+          }
+        } finally {
+          scroller.position.isScrollingNotifier.removeListener(onScrollState);
+        }
+        return (scrollEndUs != null && scrollEndUs! > startUs) ? scrollEndUs! : nowUs();
       }
 
       for (final (phase, legs, fling) in <(String, int, bool)>[
@@ -415,34 +498,14 @@ void main() {
               final watch = Stopwatch()..start();
               late final int end;
               if (fling) {
-                int? scrollEndUs;
-                var flingDone = false;
-                final settled = Completer<void>();
-                void onScrollState() {
-                  if (!controller.position.isScrollingNotifier.value) {
-                    scrollEndUs = nowUs();
-                    if (flingDone && !settled.isCompleted) settled.complete();
-                  }
-                }
-
-                controller.position.isScrollingNotifier.addListener(onScrollState);
-                try {
-                  await tester.fling(
-                    homeScroller,
-                    Offset(0, i.isEven ? -180 : 180),
-                    4200,
-                  );
-                  flingDone = true;
-                  if (controller.position.isScrollingNotifier.value) {
-                    await settled.future.timeout(
-                      const Duration(seconds: 5),
-                      onTimeout: () => fail('Timed out waiting for $phase scroll settle'),
-                    );
-                  }
-                } finally {
-                  controller.position.isScrollingNotifier.removeListener(onScrollState);
-                }
-                end = (scrollEndUs != null && scrollEndUs! > start) ? scrollEndUs! : nowUs();
+                end = await flingAndSettle(
+                  target: homeScroller,
+                  scroller: controller,
+                  offset: Offset(0, i.isEven ? -180 : 180),
+                  velocity: 4200,
+                  phase: phase,
+                  startUs: start,
+                );
               } else {
                 await controller.animateTo(
                   target,
@@ -486,6 +549,146 @@ void main() {
           }
         },
       );
+
+      // Reload so tab switching and ExploreHub benchmarks have a full track ahead.
+      track = freshTrack();
+      reportData['track'] = {'id': track.id, 'title': track.title};
+      await loadFresh(track);
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      await ensureClosed();
+
+      final exploreScroller = exploreHubScroller();
+      await runPhase(
+        'tab_switch',
+        tabSwitchLegs.length,
+        active: true,
+        minFramesPerWindow: 2,
+        minPhaseFrames: 12,
+        body: (windows) async {
+          for (final (from, to) in tabSwitchLegs) {
+            expect(selectedTab(tester), from);
+            final start = nowUs();
+            await tapTab(tester, to);
+            await waitFor(
+              () =>
+                  selectedTab(tester) == to &&
+                  (to == 1
+                      ? exploreScroller.evaluate().isNotEmpty
+                      : homeScroller.evaluate().isNotEmpty),
+              what: 'tab switch $from to $to',
+              seconds: 3,
+            );
+            // Allow NavigationBar indicator and home fade transition frames to finish.
+            await Future<void>.delayed(const Duration(milliseconds: 350));
+            final end = nowUs();
+            windows.add((start, end));
+            expectContinuity();
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+          }
+        },
+      );
+
+      // Switch to ExploreHub for vertical feed and weighted carousel fling benchmarks.
+      await tapTab(tester, 1);
+      await waitFor(
+        () => selectedTab(tester) == 1 && exploreScroller.evaluate().isNotEmpty,
+        what: 'ExploreHub mount',
+        seconds: 3,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      final exploreController = tester.widget<CustomScrollView>(exploreScroller).controller!;
+      expect(exploreController.position.maxScrollExtent, greaterThan(200));
+      if (exploreController.offset != 0) {
+        exploreController.jumpTo(0);
+        await tester.pump();
+      }
+
+      await runPhase(
+        'explore_scroll',
+        4,
+        active: true,
+        minFramesPerWindow: 3,
+        minPhaseFrames: 12,
+        body: (windows) async {
+          for (var i = 0; i < 4; i++) {
+            final before = exploreController.offset;
+            final start = nowUs();
+            final end = await flingAndSettle(
+              target: exploreScroller,
+              scroller: exploreController,
+              offset: Offset(0, i.isEven ? -220 : 220),
+              velocity: 5000,
+              phase: 'explore_scroll',
+              startUs: start,
+            );
+            windows.add((start, end));
+            if (i.isEven) {
+              expect(exploreController.offset, greaterThan(before + 100));
+            } else {
+              expect(exploreController.offset, lessThan(before - 100));
+            }
+            expectContinuity();
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+          }
+        },
+      );
+
+      if (exploreController.offset != 0) {
+        exploreController.jumpTo(0);
+        await tester.pump();
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      final carousel = exploreDiscoverCarousel();
+      await waitFor(
+        () => carousel.evaluate().isNotEmpty,
+        what: 'Explore discover carousel',
+        seconds: 3,
+      );
+      final carouselController = tester.widget<Scrollable>(carousel).controller!;
+      expect(carouselController.position.maxScrollExtent, greaterThan(0));
+      if (carouselController.offset != 0) {
+        carouselController.jumpTo(0);
+        await tester.pump();
+      }
+
+      await runPhase(
+        'carousel_fling',
+        4,
+        active: true,
+        minFramesPerWindow: 3,
+        minPhaseFrames: 12,
+        body: (windows) async {
+          for (var i = 0; i < 4; i++) {
+            final before = carouselController.offset;
+            final start = nowUs();
+            final end = await flingAndSettle(
+              target: carousel,
+              scroller: carouselController,
+              offset: Offset(i.isEven ? -180 : 180, 0),
+              velocity: 2400,
+              phase: 'carousel_fling',
+              startUs: start,
+            );
+            windows.add((start, end));
+            if (i.isEven) {
+              expect(carouselController.offset, greaterThan(before));
+            } else {
+              expect(carouselController.offset, lessThan(before));
+            }
+            expectContinuity();
+            await Future<void>.delayed(const Duration(milliseconds: 200));
+          }
+        },
+      );
+
+      // Return to Music Home before player sheet, timeline, and paused phases.
+      await tapTab(tester, 0);
+      await waitFor(
+        () => selectedTab(tester) == 0 && homeScroller.evaluate().isNotEmpty,
+        what: 'return to Music Home',
+        seconds: 3,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 350));
 
       // Reload so both the sheet gestures and timeline drags have a full track ahead.
       track = freshTrack();

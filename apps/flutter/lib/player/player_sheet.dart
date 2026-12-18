@@ -1,13 +1,12 @@
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter, lerpDouble;
 
-import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode;
+import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode, kReleaseMode;
 import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/music_home.dart' show measureText;
 import '../play_button.dart';
 import '../playback.g.dart';
 import '../playback_clock.dart';
@@ -17,12 +16,13 @@ import '../theme.dart';
 import '../timeline.dart';
 import '../transport.dart';
 import '../ui/press.dart';
+import '../ui/text.dart';
 import 'lyrics_pane.dart';
 import 'queue_pane.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
 
-const _forceDetails = bool.fromEnvironment('VEHICOULE_SHOW_DETAILS');
+const _forceDetails = !kReleaseMode && bool.fromEnvironment('VEHICOULE_SHOW_DETAILS');
 const _quietTapStyle = ButtonStyle(
   splashFactory: NoSplash.splashFactory,
   overlayColor: WidgetStateProperty.fromMap({WidgetState.pressed: Colors.transparent}),
@@ -56,8 +56,8 @@ class PlayerSheet extends StatefulWidget {
     required this.onLike,
     this.message,
     this.onSeek,
-    this.showDetails = kDebugMode || _forceDetails,
-  });
+    bool showDetails = kDebugMode || _forceDetails,
+  }) : showDetails = !kReleaseMode && showDetails;
 
   final List<Track> tracks;
   final Track? current;
@@ -91,6 +91,23 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     trackId: widget.current?.id,
   );
 
+  // Position ticks go straight to PlaybackClock. Only timeline configuration
+  // changes need to rebuild the slider and its accessibility actions.
+  final _timeline = ValueNotifier<(int?, int, bool)?>(null);
+
+  void _syncTimeline() {
+    final sample = widget.progress.value;
+    _timeline.value = sample == null ? null : (sample.loadId, sample.durationMs, sample.advancing);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_syncTimeline);
+    _syncTimeline();
+  }
+
+  bool _sheetOwnsBack = false;
   ImageProvider? _upNext, _upNextPeek;
   _RepeatMode _repeat = _RepeatMode.off;
   bool _shuffle = false;
@@ -102,10 +119,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   @override
   void dispose() {
+    widget.progress.removeListener(_syncTimeline);
+    _timeline.dispose();
     _queueScroll.dispose();
     _controller.dispose();
     _clock.dispose();
     super.dispose();
+  }
+
+  void _seek(PlaybackSeek seek) {
+    if (_controller.canInteract) widget.onSeek?.call(seek);
   }
 
   void _prepareNextCover() {
@@ -147,17 +170,27 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   @override
   void didUpdateWidget(PlayerSheet old) {
     super.didUpdateWidget(old);
+    if (old.progress != widget.progress) {
+      old.progress.removeListener(_syncTimeline);
+      widget.progress.addListener(_syncTimeline);
+      _syncTimeline();
+    }
     if (widget.seekEpoch != old.seekEpoch) _clock.cancelPendingSeek();
     _prepareNextCover();
     if (old.current == null && widget.current != null) _controller.playEntrance();
-    if (widget.current == null) _controller.handleTrackCleared();
+    if (old.current != null && widget.current == null) _controller.handleTrackCleared();
     _syncClock();
   }
 
   @override
   Widget build(BuildContext context) {
     final track = widget.current;
-    final media = MediaQuery.of(context);
+    final media = MediaQueryData(
+      size: MediaQuery.sizeOf(context),
+      padding: MediaQuery.paddingOf(context),
+      textScaler: MediaQuery.textScalerOf(context),
+      disableAnimations: MediaQuery.disableAnimationsOf(context),
+    );
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final canvas = theme.scaffoldBackgroundColor;
@@ -166,11 +199,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
     final host = CompactShell(
       key: _homeKey,
-      onPlayerBack: () {
-        if (!_controller.isOpen) return false;
-        _controller.handleBack();
-        return true;
-      },
+      // Both PopScopes are notified for the same Back. Keep the shell gated
+      // for that dispatch even if reduced motion closes the sheet immediately.
+      onPlayerBack: () => track != null && (_sheetOwnsBack || _controller.isOpen),
       tracks: widget.tracks,
       playbackIdentity: _selection,
       current: track,
@@ -180,13 +211,21 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       message: track == null ? widget.message : null,
       miniPlayer: track == null ? null : SizedBox(height: bar + 9),
     );
-    if (track == null) return host;
+    if (track == null) {
+      // A held shell tap may span the arrival and opening of the first track.
+      return Listener(
+        onPointerDown: _controller.onPointerDown,
+        onPointerCancel: _controller.endBodyPull,
+        onPointerUp: _controller.endBodyPull,
+        child: host,
+      );
+    }
 
     final s = Strings.of(context);
     final dark = theme.brightness == Brightness.dark;
     final reduced = media.disableAnimations;
     final surface = dark ? colors.surfaceContainerHigh : colors.surface;
-    final headerBg = colors.primary.withValues(alpha: .77);
+    final chrome = shellChromeColors(colors);
     final rows = widget.tracks;
     final index = _currentIndex;
     final remaining = index < 0 ? 0 : rows.length - 1;
@@ -206,7 +245,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             )
           : 72,
     );
-    _controller.updateMetrics(hasTrack: true, distance: m.distance, range: m.range);
+    _controller.updateMetrics(
+      hasTrack: true,
+      distance: m.distance,
+      range: m.range,
+      maxDetent: m.maxDetent,
+      canShowLyrics: m.showDetails && m.canShowLyrics,
+      hasQueue: remaining > 0,
+    );
 
     Widget trackChange(Widget child) => AnimatedSwitcher(
       duration: reduced ? Duration.zero : Durations.medium2,
@@ -224,12 +270,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       final active = set.contains(track.id);
       return ExpressiveIconButton(
         tooltip: tip,
+        itemScope: track.id,
         actionIdentity: (_selection, active),
         selected: active,
-        onPressed: () => setState(() => set.remove(track.id) ? null : set.add(track.id)),
-        background: active ? colors.onPrimary.withValues(alpha: .22) : Colors.transparent,
-        foreground: colors.onPrimary,
-        restingRadius: 24,
+        onPressed: _controller.admit(
+          () => setState(() => set.remove(track.id) ? null : set.add(track.id)),
+        ),
+        background: active ? chrome.capsuleInk.withValues(alpha: .22) : Colors.transparent,
+        foreground: chrome.capsuleInk,
+        iconSize: 22,
+        restingRadius: AppRadius.pillCompact,
         selectedRadius: 15,
         pressedRadius: 11,
         icon: Icon(off),
@@ -243,26 +293,38 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       SizedBox.expand(
         child: track.artworkAsset == null
             ? ColoredBox(color: colors.outline)
-            : Image.asset(
-                track.artworkAsset!,
+            : Image(
+                image: Cover.thumbnail(context, track.artworkAsset!, math.max(m.width, m.height)),
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 excludeFromSemantics: true,
               ),
       ),
     );
-    final headerCollapse = ExpressiveIconButton(
-      tooltip: s.collapse,
-      onPressed: _controller.handleBack,
-      background: headerBg,
-      foreground: colors.onPrimary,
-      icon: const Icon(Icons.keyboard_arrow_down_rounded),
+    final headerCollapse = DecoratedBox(
+      decoration: ShapeDecoration(
+        color: chrome.capsuleOverHero,
+        shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(3),
+        child: ExpressiveIconButton(
+          tooltip: s.collapse,
+          onPressed: _controller.admit(_controller.handleBack),
+          background: Colors.transparent,
+          foreground: chrome.capsuleInk,
+          iconSize: 22,
+          restingRadius: AppRadius.pillCompact,
+          pressedRadius: AppRadius.pressed,
+          icon: const Icon(Icons.keyboard_arrow_down_rounded),
+        ),
+      ),
     );
     final headerToggles = m.showDetails
         ? DecoratedBox(
             decoration: ShapeDecoration(
-              color: headerBg,
-              shape: g2Border(BorderRadius.circular(27)),
+              color: chrome.capsuleOverHero,
+              shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
             ),
             child: Padding(
               padding: const EdgeInsets.all(3),
@@ -291,13 +353,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       child: TransportGroup(
         previousIdentity: remaining == 0 ? null : (_selection, rel(-1).id),
         nextIdentity: remaining == 0 ? null : (_selection, rel(1).id),
-        previous: remaining == 0 ? null : widget.play(rel(-1)),
-        next: remaining == 0 ? null : widget.play(rel(1)),
+        previous: remaining == 0 ? null : _controller.admit(widget.play(rel(-1))),
+        next: remaining == 0 ? null : _controller.admit(widget.play(rel(1))),
         previousLabel: s.previous,
         nextLabel: s.next,
       ),
     );
-    Widget queueRow(int i, double gap) => buildQueueRow(
+    Widget queueRow(int i, bool rowsReady) => buildQueueRow(
+      interactive: rowsReady,
       track: rel(i + 1),
       index: i,
       count: remaining,
@@ -307,7 +370,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       favorite: widget.favorite,
       theme: theme,
       strings: s,
-      bottomGap: gap,
     );
     final nextPreview = m.peek
         ? ExcludeSemantics(
@@ -326,6 +388,15 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ),
           )
         : null;
+    final queueList = queueListBuilder(
+      m: m,
+      controller: _controller,
+      strings: s,
+      surface: colors.surface,
+      remaining: remaining,
+      nextPreview: nextPreview,
+      queueRow: queueRow,
+    );
     final repeatTooltip = switch (_repeat) {
       _RepeatMode.off => s.repeatMode,
       _RepeatMode.all => s.repeatAll,
@@ -338,11 +409,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               ExpressiveIconButton(
                 tooltip: s.shuffle,
                 selected: _shuffle,
-                onPressed: () => setState(() => _shuffle = !_shuffle),
+                onPressed: _controller.admit(() => setState(() => _shuffle = !_shuffle)),
                 background: _shuffle ? colors.primary : surface,
                 foreground: _shuffle ? colors.onPrimary : colors.primary,
                 restingRadius: 24,
-                selectedRadius: 13,
+                selectedRadius: 14,
                 pressedRadius: 11,
                 icon: const Icon(Icons.shuffle_rounded),
               ),
@@ -351,12 +422,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 tooltip: repeatTooltip,
                 selected: _repeat != _RepeatMode.off,
                 popKey: _repeat,
-                onPressed: () => setState(() => _repeat = _repeat.next),
+                onPressed: _controller.admit(() => setState(() => _repeat = _repeat.next)),
                 background: _repeat != _RepeatMode.off ? colors.primary : surface,
                 foreground: _repeat != _RepeatMode.off ? colors.onPrimary : colors.primary,
-                restingRadius: 14,
-                selectedRadius: 24,
-                pressedRadius: _repeat == _RepeatMode.off ? 24 : 14,
+                restingRadius: 24,
+                selectedRadius: 14,
+                pressedRadius: 11,
                 icon: Icon(
                   _repeat == _RepeatMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
                 ),
@@ -367,11 +438,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
     return AnimatedBuilder(
       animation: _controller.animation,
-      child: RepaintBoundary(child: host),
+      child: host,
       builder: (_, home) {
         final f = SheetFrame.evaluate(
           m,
-          motion: _controller.motion.value,
+          motion: math.min(_controller.motion.value, _controller.maxDetent.toDouble()),
           entrance: _controller.entrance.value,
           lyricsBlend: m.canShowLyrics ? _controller.lyricsBlend : 0,
           dragging: _controller.dragging,
@@ -382,13 +453,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             .subtract(BorderRadius.circular(6 * (1 - f.spread)))
             .resolve(TextDirection.ltr);
 
+        _controller.syncInteractionFrame();
+        _sheetOwnsBack = _controller.isOpen;
         return PopScope(
-          canPop: !_controller.isOpen,
+          canPop: !_sheetOwnsBack,
+          onPopInvokedWithResult: (popped, _) {
+            if (!popped && _controller.isOpen) _controller.handleBack();
+          },
           child: Material(
             color: canvas,
             child: AbsorbPointer(
               absorbing: _controller.dragging,
               child: Listener(
+                onPointerDown: _controller.onPointerDown,
                 onPointerMove: _controller.onBodyPointerMove,
                 onPointerCancel: _controller.endBodyPull,
                 onPointerUp: _controller.endBodyPull,
@@ -428,8 +505,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                       dark: dark,
                       reduced: reduced,
                       remaining: remaining,
-                      nextPreview: nextPreview,
-                      queueRow: queueRow,
+                      queueList: queueList,
                       modeActions: modeActions,
                     ),
                   ],
@@ -454,9 +530,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           minHeight: m.height,
           maxHeight: m.height,
           child: ExcludeSemantics(
-            excluding: f.p != 0,
+            excluding: _controller.isOpen,
             child: IgnorePointer(
-              ignoring: f.p != 0,
+              ignoring: _controller.isOpen,
               child: TickerMode(
                 enabled: f.p < .95,
                 child: ExcludeFocus(
@@ -524,17 +600,15 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         child: Stack(
           fit: StackFit.expand,
           children: [
-            if (f.words > .02)
-              ImageFiltered(
-                imageFilter: ImageFilter.blur(
-                  sigmaX: 12 * f.words,
-                  sigmaY: 12 * f.words,
-                  tileMode: TileMode.clamp,
-                ),
-                child: coverChild,
-              )
-            else
-              coverChild,
+            ImageFiltered(
+              enabled: f.words > .02,
+              imageFilter: ImageFilter.blur(
+                sigmaX: 12 * f.words,
+                sigmaY: 12 * f.words,
+                tileMode: TileMode.clamp,
+              ),
+              child: coverChild,
+            ),
             if (f.p > 0)
               DecoratedBox(
                 decoration: BoxDecoration(
@@ -542,14 +616,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: [
-                      Colors.black.withValues(alpha: .32 * f.phase(.46, 1) + f.words * .34),
+                      Colors.black.withValues(alpha: .56 * f.phase(.46, 1) + f.words * .18),
                       Colors.black.withValues(
                         alpha:
                             .59 * f.phase(0, .045) * (1 - f.phase(.26, .65)) +
                             .57 * f.q +
-                            f.words * .10,
+                            f.words * .17,
                       ),
-                      Colors.black.withValues(alpha: (.65 + .06 * f.q) * f.phase(0, .05)),
+                      Colors.black.withValues(
+                        alpha: (.65 + .06 * f.q + .03 * f.words) * f.phase(0, .05),
+                      ),
                       Colors.black.withValues(alpha: .78 * f.phase(0, .05)),
                     ],
                     stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
@@ -594,7 +670,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 child: TextButton(
                   focusNode: _controller.openFocus,
                   style: _quietTapStyle,
-                  onPressed: () => _controller.settle(1),
+                  onPressed: _controller.admit(() => _controller.settle(1)),
                   child: Semantics(label: s.openPlayer),
                 ),
               )
@@ -610,8 +686,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         child: ExpressiveIconButton(
           tooltip: track.liked ? s.removeFavorite : s.addFavorite,
           selected: track.liked,
-          actionIdentity: (_selection, track.liked),
-          onPressed: widget.onLike,
+          itemScope: track.id,
+          actionIdentity: (_selection, track.liked, _controller.interactionGeneration),
+          onPressed: _controller.admit(widget.onLike),
           background: colors.surface.withValues(alpha: f.phase(.07, .15)),
           foreground: colors.primary,
           icon: const Icon(Icons.favorite_border_rounded),
@@ -628,7 +705,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         child: GestureDetector(
           excludeFromSemantics: true,
           behavior: HitTestBehavior.opaque,
-          onTap: _controller.handleBack,
+          onTap: _controller.admit(_controller.handleBack),
         ),
       ),
   ];
@@ -645,11 +722,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     Positioned(
       key: const ValueKey('sheet-header'),
       left: m.start + 14,
-      top: f.panelTop,
+      top: f.panelTop - 3,
       child: sheetGate(opacity: f.topActions, interactive: f.enabled, child: headerCollapse),
     ),
     if (m.showDetails && f.words < .45)
       Positioned(
+        key: const ValueKey('header-toggles'),
         right: m.artPadding + 14,
         top: f.panelTop - 3,
         child: sheetGate(
@@ -667,6 +745,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         left: m.width / 2 - 18,
         child: IgnorePointer(
           child: Container(
+            key: const ValueKey('sheet-handle'),
             width: 36,
             height: 4,
             decoration: ShapeDecoration(
@@ -676,7 +755,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         ),
       ),
-    if (m.showDetails && f.words > .05 && f.titleY >= f.panelTop + m.lyricsClearance)
+    // Keep the fixture getter unreachable to the release compiler.
+    if (!kReleaseMode &&
+        m.showDetails &&
+        f.words > .05 &&
+        f.titleY >= f.panelTop + m.lyricsClearance)
       Positioned(
         key: const ValueKey('lyrics-layer'),
         top: f.panelTop + m.lyricsTopPadding,
@@ -690,6 +773,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             child: _controller.wrapDetailBody(
               active: f.q == 1 && f.words == 1,
               child: SyncedLyricsView(
+                key: ValueKey(widget.current!.id),
                 lines: s.previewLyrics,
                 seekEpoch: widget.seekEpoch,
                 progress: widget.progress,
@@ -700,7 +784,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 short: m.short,
                 reduced: reduced,
                 baseStyle: text.headlineSmall!,
-                onSeek: widget.onSeek,
+                onSeek: widget.onSeek == null ? null : _seek,
               ),
             ),
           ),
@@ -738,12 +822,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           owner: .play,
           child: PlayButton(
             clock: _clock,
-            identity: _selection,
+            identity: (_selection, _controller.interactionGeneration),
             diameter: f.playSize,
             transfer: f.transfer,
             playing: widget.playing,
             progress: widget.progress,
-            onPressed: widget.onToggle,
+            onPressed: _controller.admit(widget.onToggle),
           ),
         ),
       ),
@@ -761,14 +845,15 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             owner: .timeline,
             child: f.transfer <= 0 || f.queueLift >= .3
                 ? const SizedBox.shrink()
-                : ValueListenableBuilder<Position?>(
-                    valueListenable: widget.progress,
-                    builder: (_, sample, _) => PlaybackTimeline(
+                : ValueListenableBuilder<(int?, int, bool)?>(
+                    valueListenable: _timeline,
+                    builder: (_, _, _) => PlaybackTimeline(
                       seekEpoch: widget.seekEpoch,
                       key: ValueKey(track.id),
-                      sample: sample,
+                      sample: widget.progress.value,
+                      progress: widget.progress,
                       clock: _clock,
-                      onSeek: widget.onSeek,
+                      onSeek: widget.onSeek == null ? null : _seek,
                       transfer: f.transfer * (1 - f.queueLift / .3),
                       labels: f.controls * (1 - f.queueLift / .3),
                       origin: f.playX - (m.width + f.controlLeft - 14 - m.trailing) / 2,
@@ -789,8 +874,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     required bool dark,
     required bool reduced,
     required int remaining,
-    required Widget? nextPreview,
-    required Widget Function(int, double) queueRow,
+    required Widget Function(SheetFrame) queueList,
     required Widget? modeActions,
   }) {
     final lyricsOpen = f.words >= .5;
@@ -806,7 +890,10 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final lyricsMoving = (f.q > 0 && f.q < 1) || (f.words > 0 && f.words < 1);
 
     return [
-      if (m.showDetails && (f.p > .32 || _controller.dragging) && f.words < .35)
+      if (m.showDetails &&
+          remaining > 0 &&
+          (f.p > .32 || _controller.draggingQueue) &&
+          f.words < .35)
         Positioned(
           key: const ValueKey('queue-layer'),
           left: f.controlLeft,
@@ -821,12 +908,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             text: text,
             canvas: canvas,
             remaining: remaining,
-            nextPreview: nextPreview,
-            queueRow: queueRow,
+            queueList: queueList,
           ),
         ),
       if (m.showDetails)
         Positioned(
+          key: const ValueKey('mode-actions'),
           right: m.trailing + 14,
           top: f.actionTop,
           child: sheetGate(
@@ -848,6 +935,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
       if (m.showDetails && f.controls > 0 && (lyrics || m.hideQueueHeading || f.q < .25))
         Positioned(
+          key: const ValueKey('lyrics-toggle'),
           left: f.lyricsLeft,
           top: f.lyricsTop,
           child: sheetGate(
@@ -856,29 +944,34 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             absorb: true,
             child: Transform.scale(
               scale: reduced ? 1.0 : 1.0 - .04 * math.sin(math.pi * lyricsFlight),
-              child: Tooltip(
-                message: lyricsOpen ? s.closeLyrics : (m.short ? s.lyrics : ''),
-                child: ExpressivePillButton(
-                  onPressed: !m.canShowLyrics
-                      ? null
-                      : () => _controller.lyricsDocked
+              child: ExpressivePillButton(
+                onPressed: !m.canShowLyrics
+                    ? null
+                    : _controller.admit(
+                        () => _controller.lyricsDocked
                             ? _controller.settle(1)
                             : _controller.openDetail(true),
-                  size: Size(m.short ? 48 : 120, 48),
-                  background: Color.lerp(
-                    colors.primary,
-                    colors.surface.withValues(alpha: .94),
-                    lyricsFlight,
-                  ),
-                  foreground: Color.lerp(colors.onPrimary, colors.primary, lyricsFlight),
-                  restingRadius: lerpDouble(24, 16, lyricsFlight)!,
-                  pressedRadius: 12,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(lyricsOpen ? Icons.lyrics_rounded : Icons.lyrics_outlined),
-                      if (!m.short) ...[const SizedBox(width: 8), Text(s.lyrics)],
-                    ],
+                      ),
+                size: Size(m.short ? 48 : 120, 48),
+                // Swap both roles with the icon so the two never blend to grey.
+                background: lyricsOpen ? colors.surface.withValues(alpha: .94) : colors.primary,
+                foreground: lyricsOpen ? colors.primary : colors.onPrimary,
+                restingRadius: lerpDouble(24, 16, lyricsFlight)!,
+                pressedRadius: 12,
+                child: Semantics(
+                  label: lyricsOpen ? s.closeLyrics : s.lyrics,
+                  excludeSemantics: true,
+                  child: Tooltip(
+                    message: lyricsOpen ? s.closeLyrics : (m.short ? s.lyrics : ''),
+                    child: SizedBox.expand(
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(lyricsOpen ? Icons.lyrics_rounded : Icons.lyrics_outlined),
+                          if (!m.short) ...[const SizedBox(width: 8), Text(s.lyrics)],
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
@@ -936,7 +1029,7 @@ class _SheetMetadata extends StatelessWidget {
   final ColorScheme colors;
 
   Widget _scaledLine(String data, TextStyle style, double scale, double maxWidth) {
-    if ((scale - 1.0).abs() < 1e-3) return singleLineText(data, style);
+    if ((scale - 1.0).abs() < 1e-3) return ellipsizedText(data, style);
     final unscaledWidth = maxWidth / scale;
     return SizedBox(
       width: maxWidth,
@@ -951,7 +1044,7 @@ class _SheetMetadata extends StatelessWidget {
             fit: OverflowBoxFit.deferToChild,
             minWidth: 0,
             maxWidth: unscaledWidth,
-            child: singleLineText(data, style),
+            child: ellipsizedText(data, style),
           ),
         ),
       ),

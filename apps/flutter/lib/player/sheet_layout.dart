@@ -3,6 +3,43 @@ import 'dart:ui' show lerpDouble;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../ui/tokens.dart';
+
+// Shared anchors in logical pixels. The fit checks and the interpolated
+// frame must agree at the expanded and detail detents.
+const _targetSize = 48.0;
+const _queueControlY = 202.0;
+const _compactStrip = 58.0;
+const _queueSeparation = 6.0;
+const _titleLift = (short: 88.0, regular: 106.0);
+const _titleNudge = (short: 7.0, regular: 14.0);
+const _miniArt = (left: 20.0, side: 56.0);
+const _miniPlaySize = 68.0;
+
+const detailScrollPhysics = ClampingScrollPhysics(parent: AlwaysScrollableScrollPhysics());
+
+Widget sheetGate({
+  required double opacity,
+  required bool interactive,
+  bool absorb = false,
+  required Widget child,
+}) => FadeTransition(
+  opacity: opacity >= .999
+      ? kAlwaysCompleteAnimation
+      : opacity <= 0
+      ? kAlwaysDismissedAnimation
+      : AlwaysStoppedAnimation(opacity),
+  child: ExcludeSemantics(
+    excluding: !interactive,
+    child: ExcludeFocus(
+      excluding: !interactive,
+      child: absorb
+          ? AbsorbPointer(absorbing: !interactive, child: child)
+          : IgnorePointer(ignoring: !interactive, child: child),
+    ),
+  ),
+);
+
 /// High-level viewport layout classification for [SheetMetrics].
 enum SheetLayoutMode {
   /// Standard vertical stack: artwork above transport controls, queue/lyrics below.
@@ -27,11 +64,38 @@ enum SheetLayoutMode {
 ///   ([showDetails]) and how they fit ([peek], [hideQueueHeading], [inlineHeading],
 ///   [compactQueue], [canShowLyrics]).
 class SheetMetrics {
+  // Breakpoints use the safe viewport, before reserving playback chrome.
+  static const _splitBreakpoint = 520.0;
+  static const _splitArtworkShare = .48;
+  static const _minimumTransportWidth = 282.0;
+  static const _shortHeight = 690.0;
+  static const _largeTextScale = 1.45;
+  static const _maximumTitleScale = 1.22;
+  static const _navigationHeight = 56.0;
+  static const _maximumInset = 76.0;
+  static const _minimumSheetHeight = 600.0;
+
+  // Distances below the transport center, including space for elapsed time.
+  static const _slider = (short: 38.0, regular: 51.0, min: 20.0, max: 32.0);
+  static const _actions = (short: 117.0, regular: 128.0, compact: 104.0);
+  static const _heading = (split: 50.0, short: 58.0, regular: 56.0);
+  static const _stampGap = (regular: 8.0, compact: 4.0);
+  static const _compactActionReserve = 54.0;
+  static const _bottomMargin = 10.0;
+  static const _previewInset = 12.0;
+  static const _previewRow = 72.0;
+  static const _peekReserve = 56.0;
+  static const _stackClearance = 72.0;
+  static const _compactClearance = 80.0;
+  static const _splitClearance = 40.0;
+  static const _minimumQueueHeight = 140.0;
+  static const _minimumPullRange = 180.0;
+
   static const rowOffset = 54.0;
   static const restingQueueOffset = 60.0;
 
   static double barHeight(MediaQueryData media) =>
-      math.max(68.0, 12 + 29 * 1.16 * (media.textScaler.scale(16) / 16) + 2);
+      math.max(_miniPlaySize, 12 + 29 * 1.16 * (media.textScaler.scale(16) / 16) + 2);
 
   // --- Viewport & typography metrics ---
   late final double width, height, start, trailing, bottomPadding, large, factor, bar, safe, end;
@@ -54,6 +118,7 @@ class SheetMetrics {
   /// When `false`, [peek], [inlineHeading], [compactQueue], and [hideQueueHeading]
   /// all remain `false`.
   late final bool showDetails;
+  late final int maxDetent;
 
   /// Whether a resting queue preview peeks from the bottom edge.
   late final bool peek;
@@ -76,6 +141,8 @@ class SheetMetrics {
       ? SheetLayoutMode.compact
       : SheetLayoutMode.portrait;
 
+  double get expandedTitleLift => (short ? _titleLift.short : _titleLift.regular) * factor;
+  double get detailTitleNudge => short ? _titleNudge.short : _titleNudge.regular;
   double get splitTitleY => end - 62 * factor;
   double get lyricsControlY => end - (short ? 126 : 144);
   double get lyricsTopPadding => split ? 56 : 64;
@@ -83,14 +150,14 @@ class SheetMetrics {
 
   /// Minimum vertical span required for a usable lyrics pane: top and bottom edge
   /// fade padding plus at least a 48 dp clear reading band.
-  double get lyricsClearance => lyricsTopPadding + lyricsBottomPadding + 48;
+  double get lyricsClearance => lyricsTopPadding + lyricsBottomPadding + _targetSize;
 
   /// Whether the lyrics pane has at least a 48 dp clear band above the settled
   /// title. Always `false` on [SheetLayoutMode.compact] or unusably short viewports.
   bool get canShowLyrics {
     final settledTitle = split
         ? splitTitleY
-        : lyricsControlY - (short ? 88 : 106) * factor + (short ? 7 : 14);
+        : lyricsControlY - expandedTitleLift + detailTitleNudge;
     return !compactStack && settledTitle >= safe + lyricsClearance;
   }
 
@@ -109,53 +176,66 @@ class SheetMetrics {
     trailing = t;
     bottomPadding = bp;
     large = media.textScaler.scale(16) / 16;
-    factor = math.min(large, 1.22);
+    factor = math.min(large, _maximumTitleScale);
     bar = barHeight(media);
-    safe = topInset + 6;
+    safe = topInset + AppSpace.topChromeOffset;
     end = h - bp;
-    restingTop = end - 56 - bar;
+    restingTop = end - _navigationHeight - bar;
 
     final available = w - s - t;
     // Keep artwork and transport side by side when stacking would obscure the queue.
-    split = available >= 520 && h - media.padding.vertical < 520;
-    divide = split ? s + math.min(available * .48, available - 282) : s;
+    split = available >= _splitBreakpoint && h - media.padding.vertical < _splitBreakpoint;
+    divide = split
+        ? s + math.min(available * _splitArtworkShare, available - _minimumTransportWidth)
+        : s;
     artEnd = split ? divide : w;
     artPadding = split ? w - divide : t;
-    short = h - media.padding.vertical < 690 || large > 1.45;
-    inset = split ? 0.0 : math.min(safe + 76, math.max(0.0, end - 600));
+    short = h - media.padding.vertical < _shortHeight || large > _largeTextScale;
+    inset = split ? 0.0 : math.min(safe + _maximumInset, math.max(0.0, end - _minimumSheetHeight));
 
     final stamp = text.bodyMedium!;
     final stampH = (media.textScaler.scale(stamp.fontSize!) * stamp.height!).ceil();
-    final baseSlider = short ? 38.0 : 51.0;
+    final baseSlider = short ? _slider.short : _slider.regular;
     // Preserve the gap below the 48 dp Material slider at large text sizes.
-    final baseAction = math.max(short ? 117.0 : 128.0, baseSlider + 48 + stampH + 8);
-    headingOffset = split ? 50.0 : (short ? 58.0 : 56.0);
+    final baseAction = math.max(
+      short ? _actions.short : _actions.regular,
+      baseSlider + _targetSize + stampH + _stampGap.regular,
+    );
+    headingOffset = split ? _heading.split : (short ? _heading.short : _heading.regular);
     peek = showDetails && !short && remaining > 1;
-    previewBottom = peek ? end : end - 12;
+    previewBottom = peek ? end : end - _previewInset;
 
     // Keep the accessible 48 dp "Up next" opener visible when exactly one track remains.
     final canHideQueueHeading = showDetails && !split && !short && remaining != 1;
-    // Reserve the first row, its real 8 dp resting gap, and 48 dp for the peeking opener.
-    final previewHeight = peek ? firstRowHeight.ceilToDouble() + 56 : 72.0;
+    // Keep the original preview depth, including the row gap and at least one full tap target.
+    final previewHeight = peek ? firstRowHeight.ceilToDouble() + _peekReserve : _previewRow;
     final stackedRest = !showDetails
-        ? end - baseAction - 10
+        ? end - baseAction - _bottomMargin
         : previewBottom -
               baseAction -
               (canHideQueueHeading
                   ? restingQueueOffset + previewHeight
-                  : headingOffset + (short ? 48 : rowOffset + previewHeight));
+                  : headingOffset + (short ? _targetSize : rowOffset + previewHeight));
     // Compact vertical layout when stacking cannot separate artwork, controls and queue.
-    compactStack = !split && stackedRest < safe + 72 + 88 * factor;
-    final compactMin = safe + 80.0;
+    compactStack = !split && stackedRest < safe + _stackClearance + _titleLift.short * factor;
+    final compactMin = safe + _compactClearance;
     sliderOffset = compactStack
-        ? math.max(20.0, math.min(32.0, end - compactMin - 48 - stampH - 54))
+        ? math.max(
+            _slider.min,
+            math.min(_slider.max, end - compactMin - _targetSize - stampH - _compactActionReserve),
+          )
         : baseSlider;
-    actionOffset = compactStack ? math.max(104.0, sliderOffset + 48 + stampH + 4) : baseAction;
+    actionOffset = compactStack
+        ? math.max(_actions.compact, sliderOffset + _targetSize + stampH + _stampGap.compact)
+        : baseAction;
     final splitRest = !showDetails
         ? (safe + end - actionOffset) / 2
-        : math.max(safe + 40, (safe + end - actionOffset - headingOffset - 10) / 2);
+        : math.max(
+            safe + _splitClearance,
+            (safe + end - actionOffset - headingOffset - _bottomMargin) / 2,
+          );
     // Only the detail layout needs an extra row below the timeline.
-    final compactMax = end - actionOffset - (showDetails ? 50 : 0);
+    final compactMax = end - actionOffset - (showDetails ? _heading.split : 0);
     rest = split
         ? splitRest
         : compactStack
@@ -165,23 +245,63 @@ class SheetMetrics {
         : stackedRest;
 
     inlineHeading =
-        showDetails && (compactStack || (split && rest + actionOffset + headingOffset + 48 > end));
+        showDetails &&
+        (compactStack || (split && rest + actionOffset + headingOffset + _targetSize > end));
     hideQueueHeading = canHideQueueHeading && !inlineHeading;
     final normalQueueTop =
         safe +
-        202 +
+        _queueControlY +
         actionOffset +
         (hideQueueHeading
             ? restingQueueOffset
-            : (short ? headingOffset : 0) + rowOffset + (short ? 0 : 6));
-    compactQueue = !split && showDetails && (compactStack || end - normalQueueTop < 140);
+            : (short ? headingOffset : 0) + rowOffset + (short ? 0 : _queueSeparation));
+    compactQueue =
+        !split && showDetails && (compactStack || end - normalQueueTop < _minimumQueueHeight);
     distance = math.max(1.0, restingTop - inset);
-    range = math.max(180.0, rest - safe - 202);
+    range = math.max(_minimumPullRange, rest - safe - _queueControlY);
+    maxDetent = showDetails && (remaining > 0 || canShowLyrics) ? 2 : 1;
   }
 }
 
 /// Interpolated per-frame geometry and opacities for the player sheet.
 class SheetFrame {
+  // Normalized windows on the collapsed → expanded leg. The ring hands off
+  // to the timeline before the header actions finish appearing.
+  static const _spreadEnd = .27;
+  static const _transfer = (.12, .36);
+  static const _controls = (.29, .55);
+  static const _topActions = (.52, .92);
+  static const _artExpansionEnd = .24;
+  static const _squareTopStart = .82;
+  static const _titleHorizontal = (.08, .38);
+  static const _titleVertical = (.19, .52);
+  static const _titleGrowth = (.26, .94);
+  static const _favoriteTravel = (.085, .35);
+  static const _playGrowth = (.25, .94);
+  static const _playTravel = (.29, .80);
+
+  // Pixel offsets from the leading/trailing safe edges at each stop.
+  static const _entranceSlide = 12.0;
+  static const _miniTrailing = 92.0;
+  static const _panelInset = 18.0;
+  static const _expandedRadius = (top: 38.0, bottom: 36.0);
+  static const _titleStart = (mini: 86.0, expanded: 22.0, header: 70.0);
+  static const _titleSize = (expanded: 42.0, detail: 30.0, header: 22.0);
+  static const _initialTitleLift = 65.0;
+  static const _favoriteEnd = (mini: 125.0, expanded: 42.0, compact: 138.0, queue: 102.0);
+  static const _favoriteClearance = 32.0;
+  static const _playEnd = (mini: 48.0, expanded: 64.0, queue: 43.0);
+  static const _playDiameter = (compact: 64.0, short: 84.0, regular: 98.0);
+  static const _playShrink = (compact: 6.0, queue: 26.0, lyrics: 14.0);
+  static const _lyricsChipWidth = 120.0;
+  static const _liftedHeading = (compact: 60.0, regular: 46.0);
+  static const _liftedRowOffset = 50.0;
+  static const _headingFade = (split: 6.0, short: 12.0, regular: 24.0);
+  static const _inlineFadeStart = .45;
+  static const _settledTolerance = .5;
+
+  double _window((double, double) bounds) => phase(bounds.$1, bounds.$2);
+
   late final double p, q, spread, transfer, controls, topActions, words, lyricsFlight;
   late final double compactQueueLift, queueLift, headerMeta;
   late final double top, bottom, left, right, controlLeft, controlY, panelTop, radius;
@@ -206,12 +326,12 @@ class SheetFrame {
   }) {
     p = motion.clamp(0.0, 1.0);
     q = (motion - 1).clamp(0.0, 1.0);
-    spread = phase(0, .27);
-    transfer = phase(.12, .36);
-    controls = phase(.29, .55);
-    topActions = phase(.52, .92);
+    spread = phase(0, _spreadEnd);
+    transfer = _window(_transfer);
+    controls = _window(_controls);
+    topActions = _window(_topActions);
 
-    final origin = m.restingTop + 12 * (1 - Curves.easeOutCubic.transform(entrance));
+    final origin = m.restingTop + _entranceSlide * (1 - Curves.easeOutCubic.transform(entrance));
     top = mix(origin, m.inset) - m.inset * q;
     words = q * lyricsBlend;
     lyricsFlight = Curves.easeInOutCubic.transform(words);
@@ -220,96 +340,129 @@ class SheetFrame {
     headerMeta = m.compactStack ? 1.0 : compactQueueLift;
 
     final restingControlY = mix(origin + m.bar / 2, m.rest);
-    final queueControlY = m.compactQueue ? m.safe + 29 : m.safe + 202;
+    final queueControlY = m.compactQueue ? m.safe + _compactStrip / 2 : m.safe + _queueControlY;
     final lyricsControlY = m.compactStack ? m.rest : m.lyricsControlY;
     controlY = mix(
       restingControlY,
       m.split ? m.rest : mix(queueControlY, lyricsControlY, lyricsBlend),
       q,
     );
-    right = mix(m.width - m.trailing - 92, m.artEnd, spread);
-    left = mix(m.start + 14, 0, spread);
-    controlLeft = mix(m.start, m.divide, spread) + 14;
+    right = mix(m.width - m.trailing - _miniTrailing, m.artEnd, spread);
+    left = mix(m.start + AppSpace.gutterMax, 0, spread);
+    controlLeft = mix(m.start, m.divide, spread) + AppSpace.gutterMax;
     bottom =
         (m.split
             ? mix(origin + m.bar / 2, m.height)
-            : mix(controlY, m.safe + 58, compactQueueLift)) +
+            : mix(controlY, m.safe + _compactStrip, compactQueueLift)) +
         m.bar / 2 * (1 - spread);
-    panelTop = top + mix(m.inset > 0 ? 18 : m.safe, m.safe, q);
-    radius = mix(24, 38, spread) * (1 - (m.inset > 0 ? q : phase(.82, 1)));
+    panelTop = top + mix(m.inset > 0 ? _panelInset : m.safe, m.safe, q);
+    radius =
+        mix(AppRadius.card, _expandedRadius.top, spread) *
+        (1 - (m.inset > 0 ? q : phase(_squareTopStart, 1)));
     art = Rect.fromLTRB(
-      mix(m.start + 20, 0, spread),
-      top + (m.bar - 56) / 2 * (1 - spread),
-      mix(m.start + 76, right, phase(0, .24)),
-      bottom - (m.bar - 56) / 2 * (1 - spread),
+      mix(m.start + _miniArt.left, 0, spread),
+      top + (m.bar - _miniArt.side) / 2 * (1 - spread),
+      mix(m.start + (_miniArt.left + _miniArt.side), right, phase(0, _artExpansionEnd)),
+      bottom - (m.bar - _miniArt.side) / 2 * (1 - spread),
     );
-    titleX = m.start + mix(86, mix(22, 70, headerMeta), phase(.08, .38));
+    titleX =
+        m.start +
+        mix(
+          _titleStart.mini,
+          mix(_titleStart.expanded, _titleStart.header, headerMeta),
+          _window(_titleHorizontal),
+        );
     titleY = mix(
       (top + bottom) / 2,
       m.split
           ? m.splitTitleY
           : mix(
               controlY -
-                  mix(65, (m.short ? 88 : 106) * m.factor, phase(.26, .94)) +
-                  q * (m.short ? 7 : 14),
-              m.safe + 24,
+                  mix(_initialTitleLift, m.expandedTitleLift, _window(_titleGrowth)) +
+                  q * m.detailTitleNudge,
+              m.safe + _targetSize / 2,
               headerMeta,
             ),
-      phase(.19, .52),
+      _window(_titleVertical),
     );
 
     final compactFav = m.showDetails
-        ? mix(m.width - m.trailing - 138, m.width - m.trailing - 102, compactQueueLift)
-        : m.width - m.trailing - 42;
+        ? mix(
+            m.width - m.trailing - _favoriteEnd.compact,
+            m.width - m.trailing - _favoriteEnd.queue,
+            compactQueueLift,
+          )
+        : m.width - m.trailing - _favoriteEnd.expanded;
     favoriteX = mix(
-      m.width - m.trailing - 125,
-      mix(m.width - m.artPadding - 42, compactFav, headerMeta),
-      phase(.085, .35),
+      m.width - m.trailing - _favoriteEnd.mini,
+      mix(m.width - m.artPadding - _favoriteEnd.expanded, compactFav, headerMeta),
+      _window(_favoriteTravel),
     );
     playSize =
-        mix(68, m.compactStack ? 64 : (m.short ? 84 : 98), phase(.25, .94)) -
+        mix(
+          _miniPlaySize,
+          m.compactStack
+              ? _playDiameter.compact
+              : (m.short ? _playDiameter.short : _playDiameter.regular),
+          _window(_playGrowth),
+        ) -
         (m.compactQueue
-            ? (m.compactStack ? 6 : 26) * compactQueueLift +
-                  q * lyricsBlend * (m.compactStack ? 6 : 14)
-            : q * (m.compactStack ? 6 : 14));
+            ? (m.compactStack ? _playShrink.compact : _playShrink.queue) * compactQueueLift +
+                  q * lyricsBlend * (m.compactStack ? _playShrink.compact : _playShrink.lyrics)
+            : q * (m.compactStack ? _playShrink.compact : _playShrink.lyrics));
     playX = mix(
-      m.width - m.trailing - 48,
-      mix(m.width - m.trailing - 64, m.width - m.trailing - 43, compactQueueLift),
-      phase(.29, .80),
+      m.width - m.trailing - _playEnd.mini,
+      mix(
+        m.width - m.trailing - _playEnd.expanded,
+        m.width - m.trailing - _playEnd.queue,
+        compactQueueLift,
+      ),
+      _window(_playTravel),
     );
-    titleSize = mix(mix(42, 30, q), 22, headerMeta);
+    titleSize = mix(mix(_titleSize.expanded, _titleSize.detail, q), _titleSize.header, headerMeta);
     frame = BorderRadius.vertical(
       top: Radius.circular(radius),
-      bottom: Radius.circular(mix(24, 36, spread)),
+      bottom: Radius.circular(mix(AppRadius.card, _expandedRadius.bottom, spread)),
     );
-    enabled = !dragging && (p == 1 || (target == 1 && top - m.inset < .5));
+    enabled = !dragging && (p == 1 || (target == 1 && top - m.inset < _settledTolerance));
     actionTop = controlY + m.actionOffset;
-    final lyricsWidth = m.short ? 48.0 : 120.0;
+    final lyricsWidth = m.short ? _targetSize : _lyricsChipWidth;
     final lyricsOriginTop =
         mix(restingControlY, m.split ? m.rest : queueControlY, q) + m.actionOffset;
-    lyricsLeft = mix(controlLeft, m.width - m.artPadding - 14 - lyricsWidth, lyricsFlight);
+    lyricsLeft = mix(
+      controlLeft,
+      m.width - m.artPadding - AppSpace.gutterMax - lyricsWidth,
+      lyricsFlight,
+    );
     lyricsTop = mix(lyricsOriginTop, panelTop, lyricsFlight);
 
     final lift = m.short ? 0.0 : Curves.easeInOut.transform(q) * (1 - lyricsBlend);
     final restingHeadingTop =
         actionTop + (m.inlineHeading || m.hideQueueHeading ? 0.0 : m.headingOffset * (1 - lift));
-    final liftedHeadingTop = m.compactQueue ? m.safe + 60.0 : controlY + 46.0;
+    final liftedHeadingTop = m.compactQueue
+        ? m.safe + _liftedHeading.compact
+        : controlY + _liftedHeading.regular;
     headingTop = mix(restingHeadingTop, liftedHeadingTop, queueLift);
     queueTop = m.hideQueueHeading
-        ? headingTop + mix(SheetMetrics.restingQueueOffset, 50.0, compactQueueLift)
-        : headingTop + mix(SheetMetrics.rowOffset, 50.0, compactQueueLift) + 6 * lift;
+        ? headingTop + mix(SheetMetrics.restingQueueOffset, _liftedRowOffset, compactQueueLift)
+        : headingTop +
+              mix(SheetMetrics.rowOffset, _liftedRowOffset, compactQueueLift) +
+              _queueSeparation * lift;
     final headingRamp = m.inlineHeading
-        ? math.min(6.0, math.max(1.0, m.end - m.rest - m.actionOffset - 48))
-        : (m.split ? 6.0 : (m.short ? 12.0 : 24.0));
-    final revealAnchor = m.hideQueueHeading ? queueTop : headingTop + 48;
+        ? math.min(_headingFade.split, math.max(1.0, m.end - m.rest - m.actionOffset - _targetSize))
+        : (m.split ? _headingFade.split : (m.short ? _headingFade.short : _headingFade.regular));
+    final revealAnchor = m.hideQueueHeading ? queueTop : headingTop + _targetSize;
     headingVisibility = Curves.easeInOut.transform(
       ((m.end - revealAnchor) / headingRamp).clamp(0, 1),
     );
     inlineClear = m.inlineHeading
-        ? 1 - Curves.easeOut.transform(((queueLift - .45) / .55).clamp(0, 1))
+        ? 1 -
+              Curves.easeOut.transform(
+                ((queueLift - _inlineFadeStart) / (1 - _inlineFadeStart)).clamp(0, 1),
+              )
         : 0.0;
-    titleWidth = math.max(1.0, favoriteX - 32 - titleX);
+    titleWidth = math.max(1.0, favoriteX - _favoriteClearance - titleX);
     artEdge = ((art.right - titleX) / titleWidth).clamp(0.0, 1.0);
-    backdropHeight = p < .27 ? m.height : top + radius;
+    backdropHeight = p < _spreadEnd ? m.height : top + radius;
   }
 }

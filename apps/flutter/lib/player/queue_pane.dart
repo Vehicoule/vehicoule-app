@@ -3,33 +3,14 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
+import '../home/edge_fade.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/press.dart';
-import 'lyrics_pane.dart' show detailScrollPhysics;
+import '../ui/text.dart';
+import '../ui/tokens.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
-
-Widget singleLineText(String data, TextStyle? style) =>
-    Text(data, maxLines: 1, overflow: TextOverflow.ellipsis, style: style);
-
-Widget sheetGate({
-  required double opacity,
-  required bool interactive,
-  bool absorb = false,
-  required Widget child,
-}) => Opacity(
-  opacity: opacity,
-  child: ExcludeSemantics(
-    excluding: !interactive,
-    child: ExcludeFocus(
-      excluding: !interactive,
-      child: absorb
-          ? AbsorbPointer(absorbing: !interactive, child: child)
-          : IgnorePointer(ignoring: !interactive, child: child),
-    ),
-  ),
-);
 
 Widget buildQueueRowContent({
   required Track track,
@@ -42,6 +23,9 @@ Widget buildQueueRowContent({
   bool favoriteEnabled = true,
 }) {
   final first = index == 0;
+  final last = index == count - 1;
+  const outer = Radius.circular(AppRadius.card - 8);
+  const inner = Radius.circular(AppRadius.thumbInner);
   final text = theme.textTheme;
   final colors = theme.colorScheme;
   final favoriteColor = track.liked ? colors.primary : colors.onSurfaceVariant;
@@ -50,19 +34,24 @@ Widget buildQueueRowContent({
     child: Row(
       spacing: 12,
       children: [
-        ClipRSuperellipse(
-          borderRadius: BorderRadius.vertical(
-            top: Radius.circular(first ? 20 : (index == 1 ? 16 : 10)),
-            bottom: Radius.circular(first ? 20 : (index == count - 1 ? 16 : 10)),
+        if (!first && !last)
+          Cover(asset: track.artworkAsset, size: 50, radius: AppRadius.thumbInner)
+        else
+          ClipRSuperellipse(
+            borderRadius: BorderRadius.only(
+              topLeft: first ? outer : inner,
+              bottomLeft: last ? outer : inner,
+              topRight: inner,
+              bottomRight: inner,
+            ),
+            child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
           ),
-          child: Cover(asset: track.artworkAsset, size: first ? 56 : 50),
-        ),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              singleLineText(track.title, first ? text.titleLarge : text.titleMedium),
-              singleLineText(track.artist, text.bodyMedium),
+              ellipsizedText(track.title, first ? text.titleLarge : text.titleMedium),
+              ellipsizedText(track.artist, text.bodyMedium),
             ],
           ),
         ),
@@ -70,6 +59,7 @@ Widget buildQueueRowContent({
           ExpressiveIconButton(
             tooltip: track.liked ? strings.removeFavorite : strings.addFavorite,
             selected: track.liked,
+            itemScope: track.id,
             onPressed: onFavorite,
             background: Colors.transparent,
             foreground: favoriteColor,
@@ -93,6 +83,7 @@ Widget buildQueueRowContent({
 }
 
 Widget buildQueueRow({
+  bool interactive = true,
   required Track track,
   required int index,
   required int count,
@@ -102,31 +93,36 @@ Widget buildQueueRow({
   required VoidCallback? Function(Track) favorite,
   required ThemeData theme,
   required Strings strings,
-  required double bottomGap,
 }) {
   // A heading tap can move the detent before the next build gates the rows.
   final detent = controller.target;
+  final generation = controller.interactionGeneration;
   VoidCallback? whenSettled(VoidCallback? command) => command == null
       ? null
       : () {
-          if (controller.rowsSettled && controller.target == detent) command();
+          if (controller.rowsSettled &&
+              controller.target == detent &&
+              controller.interactionGeneration == generation) {
+            command();
+          }
         };
 
   final first = index == 0;
-  final colors = theme.colorScheme;
-  return Padding(
-    padding: EdgeInsets.only(bottom: bottomGap),
-    child: Material(
-      color: colors.surface,
-      shape: g2Border(
-        BorderRadius.vertical(
-          top: Radius.circular(first ? 28 : (index == 1 ? 24 : 7)),
-          bottom: Radius.circular(first ? 28 : (index == count - 1 ? 24 : 7)),
-        ),
+  final last = index == count - 1;
+  final card = Material(
+    color: theme.colorScheme.surface,
+    shape: g2Border(
+      BorderRadius.vertical(
+        top: Radius.circular(first ? AppRadius.card : AppRadius.groupInner),
+        bottom: Radius.circular(last ? AppRadius.card : AppRadius.groupInner),
       ),
-      clipBehavior: Clip.antiAlias,
-      child: PressGuard(
-        identity: (selection, track.id, track.liked, detent),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: PressGuard(
+      identity: (selection, track.id, track.liked, detent, generation),
+      child: Semantics(
+        container: true,
+        button: true,
         child: InkWell(
           onTap: whenSettled(play(track)),
           child: buildQueueRowContent(
@@ -141,6 +137,93 @@ Widget buildQueueRow({
       ),
     ),
   );
+  // Keep the gate's repaint boundary inside the tuck so only the clip and
+  // fade change as the card crosses the viewport edge.
+  final gated = sheetGate(opacity: 1, interactive: interactive, child: card);
+  final tucked = EdgeActions(
+    header: 0,
+    kind: EdgeKind.row,
+    first: first,
+    last: last,
+    radius: AppRadius.card,
+    child: gated,
+  );
+  return Padding(
+    padding: last ? EdgeInsets.zero : const EdgeInsets.only(bottom: AppSpace.groupGap),
+    child: Builder(builder: (context) => FeedViewport.maybeOf(context) == null ? gated : tucked),
+  );
+}
+
+/// One cache per PlayerSheet build. Layout still follows every frame, but
+/// changing the viewport alone must not replace the sliver's row delegate.
+Widget Function(SheetFrame) queueListBuilder({
+  required SheetMetrics m,
+  required PlayerSheetController controller,
+  required Strings strings,
+  required Color surface,
+  required int remaining,
+  required Widget? nextPreview,
+  required Widget Function(int index, bool rowsReady) queueRow,
+}) {
+  (int, bool, bool, bool, int)? previous;
+  late ListView list;
+  return (f) {
+    final rowsReady = f.enabled && controller.rowsSettled && f.words == 0;
+    final scrollable = f.q == 1 && f.words == 0 && !controller.dragging;
+    final count = f.q > 0 ? remaining : math.min(remaining, m.short ? 0 : 2);
+    final preview = f.q < 1 && nextPreview != null;
+    final inputs = (count, preview, rowsReady, scrollable, controller.interactionGeneration);
+    if (previous == inputs) return list;
+    previous = inputs;
+    return list = ListView.builder(
+      controller: controller.queueScroll,
+      primary: false,
+      physics: !scrollable ? const NeverScrollableScrollPhysics() : detailScrollPhysics,
+      padding: EdgeInsets.only(bottom: m.bottomPadding + 24),
+      itemCount: count,
+      itemBuilder: (_, i) {
+        if (i == 1 && preview) {
+          void openQueue() => controller.openDetail(false);
+          final exposeOpener = rowsReady && m.hideQueueHeading;
+          final openerShape = g2Border(
+            BorderRadius.vertical(
+              top: const Radius.circular(AppRadius.groupInner),
+              bottom: Radius.circular(remaining == 2 ? AppRadius.card : AppRadius.groupInner),
+            ),
+          );
+          return Padding(
+            padding: remaining == 2
+                ? EdgeInsets.zero
+                : const EdgeInsets.only(bottom: AppSpace.groupGap),
+            child: ExcludeSemantics(
+              excluding: !exposeOpener,
+              child: ExcludeFocus(
+                excluding: !exposeOpener,
+                child: Semantics(
+                  container: exposeOpener,
+                  button: exposeOpener,
+                  label: exposeOpener ? strings.coming : null,
+                  child: Material(
+                    color: surface,
+                    shape: openerShape,
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      canRequestFocus: exposeOpener,
+                      customBorder: openerShape,
+                      onTap: controller.admit(openQueue),
+                      child: nextPreview,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+        // Bind the current detent here, not in the static animation child.
+        return queueRow(i, rowsReady);
+      },
+    );
+  };
 }
 
 class QueuePane extends StatelessWidget {
@@ -153,8 +236,7 @@ class QueuePane extends StatelessWidget {
     required this.text,
     required this.canvas,
     required this.remaining,
-    required this.nextPreview,
-    required this.queueRow,
+    required this.queueList,
   });
 
   final SheetMetrics m;
@@ -164,16 +246,14 @@ class QueuePane extends StatelessWidget {
   final TextTheme text;
   final Color canvas;
   final int remaining;
-  final Widget? nextPreview;
-  final Widget Function(int index, double bottomGap) queueRow;
+  final Widget Function(SheetFrame) queueList;
 
   @override
   Widget build(BuildContext context) {
-    final rowsReady = f.enabled && controller.rowsSettled && f.words == 0;
+    final queueHeight = math.max(0.0, f.mix(m.previewBottom, m.height, f.q) - f.queueTop);
     final showQueueHeading = remaining > 0 && !m.hideQueueHeading;
     final queueHeadingInteractive =
         showQueueHeading && f.enabled && f.words <= 0 && f.headingVisibility > 0;
-    final surface = Theme.of(context).colorScheme.surface;
 
     return sheetGate(
       opacity: (f.headingVisibility * (1 - f.words / .35)).clamp(0.0, 1.0),
@@ -196,13 +276,15 @@ class QueuePane extends StatelessWidget {
                     button: true,
                     expanded: f.q > .5,
                     child: InkWell(
-                      onTap: () => f.q > .5 ? controller.settle(1) : controller.openDetail(false),
+                      onTap: controller.admit(
+                        () => f.q > .5 ? controller.settle(1) : controller.openDetail(false),
+                      ),
                       customBorder: g2Border(BorderRadius.circular(24)),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 8),
                         child: Row(
                           children: [
-                            Flexible(child: singleLineText(strings.coming, text.headlineSmall)),
+                            Flexible(child: ellipsizedText(strings.coming, text.headlineSmall)),
                             const SizedBox(width: 6),
                             Transform.scale(
                               scaleY: math.cos(math.pi * f.q),
@@ -217,59 +299,16 @@ class QueuePane extends StatelessWidget {
               ),
             Positioned(
               top: f.queueTop - f.headingTop,
-              height: math.max(0, f.mix(m.previewBottom, m.height, f.q) - f.queueTop),
+              height: queueHeight,
               left: 0,
               right: 0,
               child: controller.wrapDetailBody(
                 active: f.q == 1 && f.words == 0,
-                child: ListView.builder(
-                  controller: controller.queueScroll,
-                  primary: false,
-                  physics: f.q < 1 || f.words > 0 || controller.dragging
-                      ? const NeverScrollableScrollPhysics()
-                      : detailScrollPhysics,
-                  padding: EdgeInsets.only(bottom: m.bottomPadding + 24),
-                  itemCount: f.q > 0 ? remaining : math.min(remaining, m.short ? 0 : 2),
-                  itemBuilder: (_, i) {
-                    if (i == 1 && f.q < 1 && nextPreview != null) {
-                      void openQueue() => controller.openDetail(false);
-                      final exposeOpener = rowsReady && m.hideQueueHeading;
-                      final openerShape = g2Border(
-                        BorderRadius.vertical(
-                          top: const Radius.circular(24),
-                          bottom: Radius.circular(remaining == 2 ? 24 : 7),
-                        ),
-                      );
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 3),
-                        child: ExcludeSemantics(
-                          excluding: !exposeOpener,
-                          child: ExcludeFocus(
-                            excluding: !exposeOpener,
-                            child: Semantics(
-                              container: exposeOpener,
-                              button: exposeOpener,
-                              label: exposeOpener ? strings.coming : null,
-                              child: Material(
-                                color: surface,
-                                shape: openerShape,
-                                clipBehavior: Clip.antiAlias,
-                                child: InkWell(
-                                  canRequestFocus: exposeOpener,
-                                  customBorder: openerShape,
-                                  onTap: openQueue,
-                                  child: nextPreview,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    }
-                    // Bind the current detent here, not in the static animation child.
-                    final gap = i == 0 ? 8.0 : 3.0;
-                    return sheetGate(opacity: 1, interactive: rowsReady, child: queueRow(i, gap));
-                  },
+                child: FeedViewport(
+                  height: queueHeight,
+                  scroll: controller.queueScroll,
+                  header: 0,
+                  child: queueList(f),
                 ),
               ),
             ),
