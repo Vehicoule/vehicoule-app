@@ -20,6 +20,7 @@ Future<ExploreRegion?> showRegionPickerSheet(
   return showModalBottomSheet<ExploreRegion>(
     context: context,
     useSafeArea: true,
+    useRootNavigator: true,
     isScrollControlled: true,
     backgroundColor: Theme.of(context).scaffoldBackgroundColor,
     shape: g2Border(const BorderRadius.vertical(top: Radius.circular(AppRadius.hero))),

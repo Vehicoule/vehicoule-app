@@ -4,7 +4,6 @@ import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/press.dart';
-import '../ui/retained_page.dart';
 import '../ui/top_bar.dart';
 import 'charts_page.dart';
 import 'explore_hub.dart';
@@ -14,101 +13,67 @@ import 'genre_ranker.dart';
 import 'moods_genres_page.dart';
 import 'releases_page.dart';
 
-/// Controls the nested navigation stack inside [ExploreFlow].
-class ExploreFlowController extends ChangeNotifier {
-  ExploreFlowState? _state;
-  bool _disposed = false;
-
-  /// Whether a sub-page is currently pushed above [ExploreHub].
-  bool get canPop => _state?._canPop ?? false;
-
-  /// Alias for [canPop] used by the shell to toggle the compact header.
-  bool get isSubpage => canPop;
-
-  /// Identity key of the active top route entry in [ExploreFlow].
-  Key? get topRouteKey => _state?._entries.last.key;
-
-  /// Builds the pinned floating top-bar descriptor for the active sub-page, or
-  /// `null` when [ExploreHub] is at the top of the stack.
-  TopBarOverride? buildTopBar(
-    BuildContext context, {
-    required Track? current,
-    required bool playing,
-    required Object? playbackIdentity,
-    required VoidCallback? Function(Track) play,
-  }) => _state?._buildTopBar(
-    context,
-    current: current,
-    playing: playing,
-    playbackIdentity: playbackIdentity,
-    play: play,
-  );
-
-  /// Cancel held gestures immediately, before the next shell build.
-  void cancelPointers() => _state?._cancelPointers();
-
-  /// Pops the top sub-page if one is active; returns `false` at [ExploreHub].
-  bool pop() => _state?._pop() ?? false;
-
-  /// Pops all sub-pages back to [ExploreHub], or scrolls the hub to the top.
-  void popToRootOrScrollTop() => _state?._popToRootOrScrollTop();
-
-  void _attach(ExploreFlowState state) {
-    _state = state;
-  }
-
-  void _detach(ExploreFlowState state) {
-    if (identical(_state, state)) _state = null;
-  }
-
-  void _notify() {
-    if (!_disposed) notifyListeners();
-  }
-
-  @override
-  void dispose() {
-    _disposed = true;
-    _state = null;
-    super.dispose();
-  }
-}
-
 enum _RouteKind { hub, category, moodsGenres, releases, charts }
 
-typedef _ExploreRoute = (_RouteKind kind, String? categoryId);
+typedef _Destination = (_RouteKind kind, String? categoryId);
 
-const _ExploreRoute _hubRoute = (_RouteKind.hub, null);
-const _ExploreRoute _moodsGenresRoute = (_RouteKind.moodsGenres, null);
-const _ExploreRoute _releasesRoute = (_RouteKind.releases, null);
-const _ExploreRoute _chartsRoute = (_RouteKind.charts, null);
+const _Destination _hubRoute = (_RouteKind.hub, null);
+const _Destination _moodsGenresRoute = (_RouteKind.moodsGenres, null);
+const _Destination _releasesRoute = (_RouteKind.releases, null);
+const _Destination _chartsRoute = (_RouteKind.charts, null);
 
-final class _RouteEntry {
-  _RouteEntry(this.route)
-    : key = UniqueKey(),
-      scroll = ScrollController(),
-      pointers = PagePointers();
+/// Page identity lasts until removal, even when a destination is revisited later.
+final class _ExploreRoute extends Page<void> {
+  _ExploreRoute(this.destination) : super(key: UniqueKey());
 
-  final _ExploreRoute route;
-  final Key key;
-  final ScrollController scroll;
-  final PagePointers pointers;
-  ChartKind chartKind = ChartKind.tracks;
-  ReleaseFilter releaseFilter = const ReleaseFilter.all();
+  final _Destination destination;
 
-  void dispose() {
-    pointers.cancel();
-    scroll.dispose();
-  }
+  @override
+  Route<void> createRoute(BuildContext context) => PageRouteBuilder<void>(
+    settings: this,
+    // Preserve the instant canvas change for both motion preferences.
+    transitionDuration: Duration.zero,
+    reverseTransitionDuration: Duration.zero,
+    pageBuilder: (context, _, _) {
+      final view = InheritedModel.inheritFrom<_ExploreView>(context, aspect: this)!;
+      final page = view.buildPage(this, PrimaryScrollController.of(context));
+      // Excluding the covered controls alone leaves Tab in their empty route
+      // scope. Give pushed pages a traversal target, but keep the initial
+      // focus on the shell when Explore first mounts.
+      return Builder(
+        builder: (context) => ExcludeFocus(
+          excluding: ModalRoute.isCurrentOf(context) != true,
+          child: FocusScope(autofocus: destination != _hubRoute, child: page),
+        ),
+      );
+    },
+  );
+}
+
+/// Only the visible route consumes catalog and playback updates. Navigator
+/// retains the other routes, including their primary controllers and offsets.
+class _ExploreView extends InheritedModel<_ExploreRoute> {
+  const _ExploreView({required this.active, required this.buildPage, required super.child});
+
+  final _ExploreRoute? active;
+  final Widget Function(_ExploreRoute, ScrollController) buildPage;
+
+  @override
+  bool updateShouldNotify(_ExploreView oldWidget) => active != null;
+
+  @override
+  bool updateShouldNotifyDependent(_ExploreView oldWidget, Set<_ExploreRoute> dependencies) =>
+      dependencies.contains(active);
 }
 
 /// Hosts the Music Explore hub and its nested calm-canvas sub-pages.
 class ExploreFlow extends StatefulWidget {
   const ExploreFlow({
     super.key,
-    this.controller,
+    required this.builder,
     this.catalogSource,
     required this.header,
-    required this.active,
+    required this.isActive,
     required this.tracks,
     required this.current,
     this.playbackIdentity,
@@ -117,10 +82,12 @@ class ExploreFlow extends StatefulWidget {
     required this.favorite,
   });
 
-  final ExploreFlowController? controller;
+  final Widget Function(Widget navigator, TopBarSpec? bar) builder;
   final ExploreCatalogSource? catalogSource;
   final double header;
-  final bool active;
+
+  /// Read synchronously so a tab change invalidates actions before the next frame.
+  final bool Function() isActive;
   final List<Track> tracks;
   final Track? current;
   final Object? playbackIdentity;
@@ -135,21 +102,25 @@ class ExploreFlowState extends State<ExploreFlow> {
   static const _maxStackDepth = 8;
 
   late CachedExploreRepository _repository = CachedExploreRepository(source: widget.catalogSource);
-  final _entries = <_RouteEntry>[_RouteEntry(_hubRoute)];
+  final _navigator = GlobalKey<NavigatorState>();
+  final _hub = GlobalKey();
+  final _routes = [_ExploreRoute(_hubRoute)];
+  final _pointers = PagePointers();
+  ChartKind _chartKind = ChartKind.tracks;
+  ReleaseFilter _releaseFilter = const ReleaseFilter.all();
+  Object _generation = Object();
 
   late ExploreCatalog _catalog;
   late GenreRanker _ranker;
   late List<Track> _syncedTracks;
   late int _syncedTrackCount;
   ExploreRegion _region = ExploreRegion.france;
-  int _likedRevision = 0;
-  int _catalogRevision = 0;
   bool _displayed = false;
-  bool _disableAnimations = false;
+  late bool _wasActive;
 
   ExploreRegion get _effectiveRegion => _catalog.resolveRegion(_region);
-  bool get _canPop => _entries.length > 1;
-  bool get _isHubDisplayed => widget.active && !_canPop && _catalog.tracks.isNotEmpty;
+  bool get _canPop => _routes.length > 1;
+  bool get _isHubDisplayed => widget.isActive() && !_canPop && _catalog.tracks.isNotEmpty;
 
   @visibleForTesting
   List<String> get rankedGenres => _ranker.ranked;
@@ -159,32 +130,28 @@ class ExploreFlowState extends State<ExploreFlow> {
     _ranker.setDisplayed(displayed);
   }
 
-  void _cancelPointers() {
-    for (final entry in _entries) {
-      entry.pointers.cancel();
-    }
-  }
+  void cancelPointers() => _pointers.cancel();
 
-  bool _syncCatalogAndFavorites({required bool frozen}) {
+  void _syncCatalogAndFavorites({required bool frozen}) {
     final result = _repository.syncCatalog(widget.tracks);
     _syncedTracks = widget.tracks;
     _syncedTrackCount = widget.tracks.length;
     if (result.catalogChanged) {
-      _catalogRevision++;
+      _generation = Object();
+      cancelPointers();
       _catalog = result.catalog;
       _region = _catalog.resolveRegion(_region);
       _ranker.syncCatalogOrder(_catalog.genreIds, frozen: frozen);
     }
     if (result.catalogChanged || result.likedChanged) {
-      _likedRevision++;
       _syncFavorites(frozen: frozen);
     }
-    return result.catalogChanged;
   }
 
   @override
   void initState() {
     super.initState();
+    _wasActive = widget.isActive();
     _catalog = _repository.getCatalog(widget.tracks);
     _region = _catalog.defaultRegion;
     _syncedTracks = widget.tracks;
@@ -194,33 +161,24 @@ class ExploreFlowState extends State<ExploreFlow> {
     _observePlayback();
     _ranker.commitPending();
     _setHubDisplayed(_isHubDisplayed);
-    widget.controller?._attach(this);
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _disableAnimations = MediaQuery.maybeDisableAnimationsOf(context) ?? false;
   }
 
   @override
   void didUpdateWidget(covariant ExploreFlow oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller?._detach(this);
-      widget.controller?._attach(this);
-    }
     if (oldWidget.catalogSource != widget.catalogSource) {
       _repository = CachedExploreRepository(source: widget.catalogSource);
     }
-
-    if (oldWidget.active && !widget.active) _cancelPointers();
 
     final wasDisplayed = _displayed;
     final tracksListChanged =
         !identical(widget.tracks, _syncedTracks) || widget.tracks.length != _syncedTrackCount;
 
-    if (!widget.active) {
+    // Both widgets can read the same live shell state through isActive.
+    final active = widget.isActive();
+    if (_wasActive && !active) cancelPointers();
+    _wasActive = active;
+    if (!active) {
       // Keep playback ranking accurate if a newly added track starts playing
       // while Explore is hidden, without scanning unchanged catalogs.
       if (tracksListChanged &&
@@ -236,7 +194,7 @@ class ExploreFlowState extends State<ExploreFlow> {
 
     // Always synchronize cached catalog & in-place Track.liked mutations while
     // active, even if playback or chrome changed in the same host rebuild.
-    final catalogChanged = _syncCatalogAndFavorites(frozen: wasDisplayed);
+    _syncCatalogAndFavorites(frozen: wasDisplayed);
     _observePlayback();
 
     final nextDisplayed = _isHubDisplayed;
@@ -244,17 +202,6 @@ class ExploreFlowState extends State<ExploreFlow> {
       _ranker.commitPending();
     }
     _setHubDisplayed(nextDisplayed);
-
-    final topKind = _entries.last.route.$1;
-    if (catalogChanged &&
-        _canPop &&
-        (topKind == _RouteKind.category ||
-            topKind == _RouteKind.releases ||
-            topKind == _RouteKind.charts)) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) widget.controller?._notify();
-      });
-    }
   }
 
   void _syncFavorites({required bool frozen}) {
@@ -272,141 +219,78 @@ class ExploreFlowState extends State<ExploreFlow> {
     );
   }
 
-  @override
-  void dispose() {
-    widget.controller?._detach(this);
-    for (final entry in _entries) {
-      entry.dispose();
+  void _change(VoidCallback update) {
+    cancelPointers();
+    _generation = Object();
+    setState(update);
+  }
+
+  void _popTo(int length) {
+    _change(() => _routes.length = length);
+    if (length == 1) {
+      // Include playback delivered during this frame before freezing the hub.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _setHubDisplayed(_isHubDisplayed);
+      });
     }
-    super.dispose();
   }
 
-  bool _isCurrent(_RouteEntry entry) => mounted && widget.active && identical(_entries.last, entry);
-
-  VoidCallback? _guardAction(_RouteEntry entry, VoidCallback? action) {
-    if (action == null) return null;
-    final revision = _catalogRevision;
-    return () {
-      if (_isCurrent(entry) && _catalogRevision == revision) action();
-    };
-  }
-
-  VoidCallback? Function(Track) _playFor(_RouteEntry entry) =>
-      (track) => _guardAction(entry, widget.play(track));
-
-  VoidCallback? Function(Track) _favoriteFor(_RouteEntry entry) =>
-      (track) => _guardAction(entry, widget.favorite(track));
-
-  void _back(_RouteEntry entry) {
-    if (_isCurrent(entry)) _pop();
-  }
-
-  void _setRegion(_RouteEntry entry, ExploreRegion next) {
-    final resolved = _catalog.resolveRegion(next);
-    if (!_isCurrent(entry) || _effectiveRegion == resolved) return;
-    setState(() => _region = resolved);
-    widget.controller?._notify();
-  }
-
-  void _setChartsKind(_RouteEntry entry, ChartKind next) {
-    if (!_isCurrent(entry) || entry.chartKind == next) return;
-    setState(() => entry.chartKind = next);
-    widget.controller?._notify();
-  }
-
-  void _setReleaseFilter(_RouteEntry entry, ReleaseFilter next) {
-    if (!_isCurrent(entry) || entry.releaseFilter == next) return;
-    setState(() => entry.releaseFilter = next);
-    widget.controller?._notify();
-  }
-
-  ReleaseFilter _resolveReleaseFilter(ReleaseFilter filter) =>
-      _catalog.resolveFilter(filter, _effectiveRegion);
-
-  TopBarOverride? _buildTopBar(
-    BuildContext context, {
-    required Track? current,
-    required bool playing,
-    required Object? playbackIdentity,
-    required VoidCallback? Function(Track) play,
-  }) {
-    if (!_canPop) return null;
-    final entry = _entries.last;
+  TopBarSpec? _buildTopBar(BuildContext context, _Guard guard) {
+    final entry = _routes.last;
     final region = _effectiveRegion;
     final s = Strings.of(context);
-    return switch (entry.route.$1) {
+    return switch (entry.destination.$1) {
       _RouteKind.hub => null,
-      _RouteKind.moodsGenres => TopBarOverride(onBack: () => _back(entry)),
+      _RouteKind.moodsGenres => TopBarSpec(onBack: guard.bind(pop)),
       _RouteKind.category => _playableTopBar(
-        entry,
+        guard,
         s,
-        scope: ('category', entry.route.$2, region),
-        pool: _catalog.categoryFor(entry.route.$2!, region: region)?.tracks ?? const <Track>[],
-        current: current,
-        playing: playing,
-        playbackIdentity: playbackIdentity,
-        play: play,
+        scope: ('category', entry.destination.$2, region),
+        pool:
+            _catalog.categoryFor(entry.destination.$2!, region: region)?.tracks ?? const <Track>[],
       ),
       _RouteKind.releases => () {
-        final filter = _resolveReleaseFilter(entry.releaseFilter);
+        final filter = _catalog.resolveFilter(_releaseFilter, region);
         final singles = _catalog.filteredSingles(filter, region: region);
         final pool = singles.isNotEmpty
             ? singles
             : <Track>[
                 for (final a in _catalog.filteredAlbums(filter, region: region)) ?a.leadTrack,
               ];
-        return _playableTopBar(
-          entry,
-          s,
-          scope: ('releases', filter, region),
-          pool: pool,
-          current: current,
-          playing: playing,
-          playbackIdentity: playbackIdentity,
-          play: play,
-        );
+        return _playableTopBar(guard, s, scope: ('releases', filter, region), pool: pool);
       }(),
       _RouteKind.charts => () {
-        final List<Track> pool = entry.chartKind == ChartKind.tracks
+        final List<Track> pool = _chartKind == ChartKind.tracks
             ? <Track>[for (final e in _catalog.topTracksFor(region)) e.track]
             : <Track>[for (final a in _catalog.topAlbumsFor(region)) ?a.leadTrack];
-        return _playableTopBar(
-          entry,
-          s,
-          scope: ('charts', region, entry.chartKind),
-          pool: pool,
-          current: current,
-          playing: playing,
-          playbackIdentity: playbackIdentity,
-          play: play,
-        );
+        return _playableTopBar(guard, s, scope: ('charts', region, _chartKind), pool: pool);
       }(),
     };
   }
 
-  TopBarOverride _playableTopBar(
-    _RouteEntry entry,
+  TopBarSpec _playableTopBar(
+    _Guard guard,
     Strings s, {
     required Object scope,
     required List<Track> pool,
-    required Track? current,
-    required bool playing,
-    required Object? playbackIdentity,
-    required VoidCallback? Function(Track) play,
   }) {
+    final current = widget.current;
+    final playing = widget.playing;
+    final playbackIdentity = widget.playbackIdentity;
+    final play = widget.play;
     final lead = pool.firstOrNull;
-    final leadPlay = lead != null ? _guardAction(entry, play(lead)) : null;
+    final leadPlay = lead != null ? guard.playback(play(lead)) : null;
     final leadActive = lead != null && playing && current?.id == lead.id;
     final excludedId = playing ? current?.id : null;
     final canShuffle = leadPlay != null && pool.any((t) => t.id != excludedId);
     final shuffleAction = !canShuffle
         ? null
-        : _guardAction(entry, () {
+        : guard.playback(() {
             final pick = _catalog.shuffleFrom(pool, excludingTrackId: excludedId);
             if (pick != null) play(pick)?.call();
           });
-    return TopBarOverride(
-      onBack: () => _back(entry),
+    return TopBarSpec(
+      onBack: guard.bind(pop),
       trailingActions: [
         TopBarIconAction(
           key: const ValueKey('top-bar-play'),
@@ -428,151 +312,120 @@ class ExploreFlowState extends State<ExploreFlow> {
     );
   }
 
-  void _disposeLater(List<_RouteEntry> removed) {
-    if (removed.isEmpty) return;
-    // Scrollables detach during frame finalization, after this state change.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      for (final entry in removed) {
-        entry.dispose();
-      }
+  void _open(_Destination destination, ScrollController scroll) {
+    if (_routes.last.destination == destination) {
+      _scrollToTop(scroll);
+      return;
+    }
+    final index = _routes.indexWhere((page) => page.destination == destination);
+    if (index >= 0) {
+      _popTo(index + 1);
+      return;
+    }
+    _change(() {
+      if (_routes.length == _maxStackDepth) _routes.removeAt(1);
+      if (destination == _chartsRoute) _chartKind = ChartKind.tracks;
+      if (destination == _releasesRoute) _releaseFilter = const ReleaseFilter.all();
+      _routes.add(_ExploreRoute(destination));
+      _setHubDisplayed(false);
     });
   }
 
-  void _push(_RouteEntry entry, _ExploreRoute route) {
-    if (!_isCurrent(entry)) return;
-    if (_entries.last.route == route) {
-      _scrollEntryToTop(_entries.last);
-      return;
-    }
-    final existing = _entries.indexWhere((e) => e.route == route);
-    if (existing >= 0) {
-      _popToLength(existing + 1);
-      return;
-    }
-    _cancelPointers();
-    final evicted = <_RouteEntry>[];
-    setState(() {
-      if (_entries.length >= _maxStackDepth) {
-        evicted.add(_entries.removeAt(1));
-      }
-      _entries.add(_RouteEntry(route));
-    });
-    _setHubDisplayed(false);
-    _disposeLater(evicted);
-    widget.controller?._notify();
-  }
-
-  bool _pop() {
+  bool pop() {
     if (!_canPop) return false;
-    _popToLength(_entries.length - 1);
+    _popTo(_routes.length - 1);
     return true;
   }
 
-  void _popToRootOrScrollTop() {
+  void popToRootOrScrollTop() {
     if (_canPop) {
-      _popToLength(1);
-    } else {
-      _scrollEntryToTop(_entries.first);
+      _popTo(1);
+    } else if (_hub.currentContext case final context?) {
+      _scrollToTop(PrimaryScrollController.of(context));
     }
   }
 
-  void _popToLength(int length) {
-    _cancelPointers();
-    final removed = _entries.sublist(length);
-    setState(() {
-      _entries.length = length;
-    });
-    if (!_canPop) {
-      _ranker.commitPending();
-      // Wait for frame finalization before re-freezing so playback updates
-      // delivered in the same frame as returning to the hub are included.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _setHubDisplayed(_isHubDisplayed);
-      });
-    }
-    _disposeLater(removed);
-    widget.controller?._notify();
-  }
-
-  void _scrollEntryToTop(_RouteEntry entry) {
-    _cancelPointers();
-    final scroll = entry.scroll;
+  void _scrollToTop(ScrollController scroll) {
+    cancelPointers();
     if (!scroll.hasClients || scroll.offset == 0) return;
-    if (_disableAnimations) {
+    if (MediaQuery.disableAnimationsOf(context)) {
       scroll.jumpTo(0);
     } else {
       scroll.animateTo(0, duration: Durations.medium2, curve: Easing.standard);
     }
   }
 
-  Object _pageInputs(_RouteEntry entry, List<String> rankedGenres) {
-    final base = (widget.header, _effectiveRegion, _catalog);
-    if (entry.route.$1 == _RouteKind.moodsGenres) return (base, rankedGenres);
-    final playback = (
-      _likedRevision,
-      widget.current?.id,
-      widget.current?.liked,
-      widget.playbackIdentity,
-      widget.playing,
-      widget.play,
-      widget.favorite,
-    );
-    final detail = switch (entry.route) {
-      (_RouteKind.category, final id) => id,
-      (_RouteKind.releases, _) => (rankedGenres, _resolveReleaseFilter(entry.releaseFilter)),
-      (_RouteKind.charts, _) => (rankedGenres, entry.chartKind),
-      _ => rankedGenres,
-    };
-    return (base, playback, detail);
-  }
-
   @override
   Widget build(BuildContext context) {
-    final rankedGenres = _ranker.ranked;
-    final topIndex = _entries.length - 1;
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        for (var i = 0; i < _entries.length; i++)
-          _RetainedRouteLayer(
-            key: _entries[i].key,
-            visible: i == topIndex,
-            interactive: widget.active && i == topIndex,
-            pointers: _entries[i].pointers,
-            inputs: _pageInputs(_entries[i], rankedGenres),
-            buildPage: () => _page(_entries[i], rankedGenres),
-          ),
-      ],
+    final top = _routes.last;
+    final generation = _generation;
+    final playback = (widget.playbackIdentity, widget.current?.id, widget.playing);
+    _Guard guardFor(_ExploreRoute route) => _Guard(
+      () =>
+          mounted &&
+          widget.isActive() &&
+          route == _routes.last &&
+          identical(generation, _generation),
+      () => playback == (widget.playbackIdentity, widget.current?.id, widget.playing),
+    );
+
+    final navigator = _ExploreView(
+      active: widget.isActive() ? top : null,
+      buildPage: (route, scroll) => _page(route, scroll, guardFor(route)),
+      child: Navigator(
+        key: _navigator,
+        // Keep keyboard focus on the destination that opened Explore.
+        requestFocus: false,
+        pages: List.of(_routes),
+        onDidRemovePage: (page) {
+          if (page == _routes.last) pop();
+        },
+      ),
+    );
+    return _pointers.listen(
+      widget.builder(
+        navigator,
+        widget.isActive() && _canPop ? _buildTopBar(context, guardFor(top)) : null,
+      ),
     );
   }
 
-  Widget _page(_RouteEntry entry, List<String> rankedGenres) {
+  Widget _page(_ExploreRoute entry, ScrollController scroll, _Guard guard) {
     final region = _effectiveRegion;
-    void openCategory(String id) => _push(entry, (_RouteKind.category, id));
-    void changeRegion(ExploreRegion next) => _setRegion(entry, next);
+    final rankedGenres = _ranker.ranked;
+    void open(_Destination destination) {
+      if (guard.valid()) _open(destination, scroll);
+    }
+
+    void openCategory(String id) => open((_RouteKind.category, id));
+    void changeRegion(ExploreRegion next) {
+      if (guard.valid() && region != next) _change(() => _region = _catalog.resolveRegion(next));
+    }
+
     late final actions = TrackActions(
       current: widget.current,
       playbackIdentity: widget.playbackIdentity,
       playing: widget.playing,
-      play: _playFor(entry),
-      favorite: _favoriteFor(entry),
+      play: (track) => guard.playback(widget.play(track)),
+      favorite: (track) => guard.playback(widget.favorite(track)),
     );
-    return switch (entry.route) {
+    return switch (entry.destination) {
       (_RouteKind.hub, _) => ExploreHub.actions(
-        scroll: entry.scroll,
+        key: _hub,
+        scroll: scroll,
         header: widget.header,
         catalog: _catalog,
         rankedGenres: rankedGenres,
         actions: actions,
         onOpenCategory: openCategory,
-        onOpenMoodsGenres: () => _push(entry, _moodsGenresRoute),
-        onOpenReleases: () => _push(entry, _releasesRoute),
-        onOpenCharts: () => _push(entry, _chartsRoute),
+        onOpenMoodsGenres: () => open(_moodsGenresRoute),
+        onOpenReleases: () => open(_releasesRoute),
+        onOpenCharts: () => open(_chartsRoute),
         region: region,
         onRegionChanged: changeRegion,
       ),
       (_RouteKind.moodsGenres, _) => MoodsGenresPage(
-        scroll: entry.scroll,
+        scroll: scroll,
         header: widget.header,
         catalog: _catalog,
         rankedGenreIds: rankedGenres,
@@ -581,7 +434,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         onRegionChanged: changeRegion,
       ),
       (_RouteKind.category, final categoryId) => GenrePage.actions(
-        scroll: entry.scroll,
+        scroll: scroll,
         header: widget.header,
         catalog: _catalog,
         categoryId: categoryId!,
@@ -591,84 +444,49 @@ class ExploreFlowState extends State<ExploreFlow> {
         onRegionChanged: changeRegion,
       ),
       (_RouteKind.releases, _) => ReleasesPage.actions(
-        scroll: entry.scroll,
+        scroll: scroll,
         header: widget.header,
         catalog: _catalog,
         rankedGenres: rankedGenres,
         actions: actions,
-        filter: _resolveReleaseFilter(entry.releaseFilter),
-        onFilterChanged: (next) => _setReleaseFilter(entry, next),
+        filter: _catalog.resolveFilter(_releaseFilter, region),
+        onFilterChanged: (next) {
+          if (guard.valid() && _releaseFilter != next) _change(() => _releaseFilter = next);
+        },
         region: region,
         onRegionChanged: changeRegion,
       ),
       (_RouteKind.charts, _) => ChartsPage.actions(
-        scroll: entry.scroll,
+        scroll: scroll,
         header: widget.header,
         catalog: _catalog,
         rankedGenres: rankedGenres,
         actions: actions,
         onOpenCategory: openCategory,
         region: region,
-        kind: entry.chartKind,
+        kind: _chartKind,
         onRegionChanged: changeRegion,
-        onKindChanged: (next) => _setChartsKind(entry, next),
+        onKindChanged: (next) {
+          if (guard.valid() && _chartKind != next) _change(() => _chartKind = next);
+        },
       ),
     };
   }
 }
 
-/// Retains a mounted route subtree while deferring its initial build until
-/// interactive and skipping offstage or unchanged-input rebuilds without
-/// mutating state in `build`.
-class _RetainedRouteLayer extends StatefulWidget {
-  const _RetainedRouteLayer({
-    super.key,
-    required this.visible,
-    required this.interactive,
-    required this.pointers,
-    required this.inputs,
-    required this.buildPage,
-  });
+/// Bind at render time so even a deferred action factory keeps its original generation.
+final class _Guard {
+  const _Guard(this.valid, this._samePlayback);
 
-  final bool visible;
-  final bool interactive;
-  final PagePointers pointers;
-  final Object inputs;
-  final Widget Function() buildPage;
+  final bool Function() valid, _samePlayback;
 
-  @override
-  State<_RetainedRouteLayer> createState() => _RetainedRouteLayerState();
-}
+  VoidCallback bind(VoidCallback action) => () {
+    if (valid()) action();
+  };
 
-class _RetainedRouteLayerState extends State<_RetainedRouteLayer> {
-  Widget? _page;
-  Object? _builtInputs;
-
-  @override
-  void initState() {
-    super.initState();
-    if (widget.interactive) {
-      _page = widget.buildPage();
-      _builtInputs = widget.inputs;
-    }
-  }
-
-  @override
-  void didUpdateWidget(_RetainedRouteLayer oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.interactive && !widget.interactive) {
-      oldWidget.pointers.cancel();
-    }
-    if (widget.interactive && (_page == null || _builtInputs != widget.inputs)) {
-      _page = widget.buildPage();
-      _builtInputs = widget.inputs;
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => RetainedPage(
-    visible: widget.visible,
-    interactive: widget.interactive,
-    child: widget.pointers.listen(_page ?? const SizedBox.shrink()),
-  );
+  VoidCallback? playback(VoidCallback? action) => action == null
+      ? null
+      : () {
+          if (valid() && _samePlayback()) action();
+        };
 }

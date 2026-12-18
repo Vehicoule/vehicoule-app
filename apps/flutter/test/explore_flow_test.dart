@@ -1,4 +1,5 @@
 import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/explore/charts_page.dart';
@@ -389,6 +390,44 @@ void main() {
     });
   }
 
+  testWidgets('keyboard activation and Tab leave the covered Explore hub', (tester) async {
+    final host = _Host(tracks: _fixture());
+    addTearDown(host.dispose);
+    await _mount(tester, host);
+    await _openExplore(tester);
+
+    final shortcut = find.byKey(const ValueKey('explore-open-charts'));
+    final icon = find.descendant(of: shortcut, matching: find.byIcon(Icons.trending_up_rounded));
+    final focus = Focus.of(tester.element(icon));
+    focus.requestFocus();
+    await tester.pump();
+    expect(focus.hasPrimaryFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(ChartsPage), findsOneWidget);
+    expect(find.byType(ExploreHub, skipOffstage: false), findsOneWidget);
+    void expectOutsideHub() {
+      final current = FocusManager.instance.primaryFocus;
+      expect(current, isNot(same(focus)));
+      expect(current?.context?.findAncestorWidgetOfExactType<ExploreHub>(), isNull);
+    }
+
+    expectOutsideHub();
+    final visited = <FocusNode>{};
+    for (var i = 0; i < 6; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      expectOutsideHub();
+      visited.add(FocusManager.instance.primaryFocus!);
+    }
+    expect(visited.length, greaterThan(1));
+    expect(
+      visited.any((node) => node.context?.findAncestorWidgetOfExactType<ChartsPage>() != null),
+      isTrue,
+    );
+  });
+
   testWidgets('scroll-to-top on ExploreHub cancels held pointers without firing tap', (
     tester,
   ) async {
@@ -472,6 +511,28 @@ void main() {
     expect(find.byType(ExploreHub), findsOneWidget);
   });
 
+  testWidgets('reopening the current category scrolls up and a Navigator pop restores the hub', (
+    tester,
+  ) async {
+    final host = _Host(tracks: _fixture());
+    addTearDown(host.dispose);
+    await _mount(tester, host);
+    expect(find.byType(ExploreFlow, skipOffstage: false), findsNothing);
+    await _openExplore(tester);
+    await _openShortcut(tester, 'explore-category-genre-electro');
+    final page = tester.widget<GenrePage>(find.byType(GenrePage));
+    await _scrollToBottom(tester);
+    expect(page.scroll.offset, greaterThan(0));
+    page.onOpenCategory(page.categoryId);
+    await tester.pumpAndSettle();
+    expect(page.scroll.offset, 0);
+    Navigator.of(tester.element(find.byType(GenrePage))).pop();
+    await tester.pumpAndSettle();
+    expect(find.byType(ExploreHub), findsOneWidget);
+    expect(find.byType(UniverseSelector), findsOneWidget);
+    expect(find.byType(GenrePage, skipOffstage: false), findsNothing);
+  });
+
   testWidgets('hub return includes playback observed in the same frame', (tester) async {
     final host = _Host(tracks: _fixture(count: 24));
     addTearDown(host.dispose);
@@ -485,7 +546,7 @@ void main() {
     );
     final targetGenreId = catalog.primaryGenreIdForTrack(track.id)!;
     host.setCurrent(track, playing: true);
-    expect(tester.widget<ExploreFlow>(find.byType(ExploreFlow)).controller!.pop(), isTrue);
+    expect(tester.state<ExploreFlowState>(find.byType(ExploreFlow)).pop(), isTrue);
     await tester.pump();
     expect(
       tester.state<ExploreFlowState>(find.byType(ExploreFlow)).rankedGenres.first,
@@ -1970,9 +2031,18 @@ void main() {
     expect(chartsPlay, isNotNull);
     expect(chartsFavorite, isNotNull);
 
-    await _tapHome(tester);
+    final barPlay = tester
+        .widget<TopBarIconButton>(find.byKey(const ValueKey('top-bar-play')))
+        .onPressed!;
+    await tester.tap(find.byIcon(Icons.home_outlined));
+    // The destination has changed, but Explore has not rebuilt yet.
+    barPlay();
     chartsPlay!();
     chartsFavorite!();
+    await tester.pumpAndSettle();
+    barPlay();
+    chartsPlay();
+    chartsFavorite();
     expect(host.played, isEmpty);
     expect(host.favorited, isEmpty);
 
@@ -2654,8 +2724,14 @@ void main() {
           .track
           .id;
 
-      // Replace the entire track catalog with distinct IDs, and pump only ONCE
-      // (before the post-frame top-bar refresh runs).
+      final oldCharts = tester.widget<ChartsPage>(find.byType(ChartsPage));
+      final oldPlay = tester
+          .widget<TopBarIconButton>(find.byKey(const ValueKey('top-bar-play')))
+          .onPressed!;
+      final oldShuffle = tester
+          .widget<TopBarIconButton>(find.byKey(const ValueKey('top-bar-shuffle')))
+          .onPressed!;
+      // Replace the catalog and update playback in the same frame.
       final replacement = [
         for (var i = 0; i < 6; i++)
           Track(
@@ -2667,14 +2743,28 @@ void main() {
           ),
       ];
       host.setTracks(replacement);
+      host.setCurrent(replacement.last, playing: true);
       await tester.pump();
 
-      // Tapping the stale 1-frame top-bar Play button must NOT dispatch the evicted track.
+      oldPlay();
+      oldShuffle();
+      oldCharts.actions.play(initialTracks.first)!();
+      oldCharts.actions.favorite(initialTracks.first)!();
+      oldCharts.onOpenCategory('genre-rock');
+      oldCharts.onKindChanged!(ChartKind.albums);
+      expect(host.played, isEmpty);
+      expect(host.favorited, isEmpty);
+      expect(tester.widget<ChartsPage>(find.byType(ChartsPage)).kind, ChartKind.tracks);
+
+      // The visible action already belongs to the replacement catalog.
       await tester.tap(find.byKey(const ValueKey('top-bar-play')));
       await tester.pump();
       expect(host.played, isNot(contains(oldLeadId)));
 
-      // Once the post-frame refresh settles, Play targets the replacement catalog cleanly.
+      expect(
+        host.played.single,
+        ExploreCatalog.fromTracks(replacement).topTracksFor(ExploreRegion.france).first.track.id,
+      );
       await tester.pumpAndSettle();
       await _tapListen(tester);
       final newLeadId = ExploreCatalog.fromTracks(replacement)
@@ -2786,9 +2876,8 @@ void main() {
       );
 
       final source = ValueNotifier<ExploreCatalogSource>(customSource);
-      final controller = ExploreFlowController();
+      TopBarSpec? topBar;
       addTearDown(source.dispose);
-      addTearDown(controller.dispose);
 
       await tester.binding.setSurfaceSize(const Size(412, 890));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -2806,8 +2895,11 @@ void main() {
               valueListenable: source,
               builder: (context, activeSource, _) => Scaffold(
                 body: ExploreFlow(
-                  active: true,
-                  controller: controller,
+                  isActive: () => true,
+                  builder: (navigator, spec) {
+                    topBar = spec;
+                    return navigator;
+                  },
                   catalogSource: activeSource,
                   header: 68,
                   tracks: tracks,
@@ -2847,13 +2939,6 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Nothing to explore yet'), findsOneWidget);
       expect(find.byKey(const ValueKey('genre-region-toggle')), findsNothing);
-      final topBar = controller.buildTopBar(
-        tester.element(find.byType(GenrePage)),
-        current: null,
-        playing: false,
-        playbackIdentity: null,
-        play: (_) => () {},
-      );
       expect(topBar?.trailingActions?.every((a) => a.onPressed == null), isTrue);
       _expectClean(tester, 'empty source swap and custom regional metadata');
     },

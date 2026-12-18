@@ -10,7 +10,6 @@ import '../playback.g.dart';
 import '../strings.dart';
 import '../theme.dart';
 import '../ui/press.dart';
-import '../ui/retained_page.dart';
 import '../ui/text.dart';
 import '../ui/top_bar.dart';
 import 'universe_selector.dart';
@@ -52,18 +51,17 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
-  final _exploreController = ExploreFlowController();
+  final _explore = GlobalKey<ExploreFlowState>();
+  bool _visitedExplore = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
   // Refresh both indicators on touch; keep keyboard focus on the new item.
   final _destinationKeys = List<Key>.generate(3, (_) => UniqueKey());
 
-  bool _exploreSubpage = false;
-  Key? _exploreRouteKey;
-  Object? _bannerKey, _extraKey, _homeKey, _exploreKey;
+  Object? _bannerKey, _extraKey, _homeKey;
   double _cachedBannerHeight = 0, _cachedExtra = 0;
-  Widget? _cachedHome, _cachedExplore;
+  Widget? _cachedHome;
   bool _reduced = false;
   double _fadeTarget = 1;
 
@@ -71,17 +69,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool get _isExplore => _world == 0 && _tab == 1;
 
   @override
-  void initState() {
-    super.initState();
-    _exploreController.addListener(_syncExploreSubpage);
-  }
-
-  @override
   void didUpdateWidget(CompactShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     // Parent updates may pass new playback state or mutate Track.liked in place.
     _cachedHome = null;
-    _cachedExplore = null;
   }
 
   @override
@@ -103,9 +94,6 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   @override
   void dispose() {
-    _exploreController
-      ..removeListener(_syncExploreSubpage)
-      ..dispose();
     _banner.dispose();
     _scroll.dispose();
     _homeCurve.dispose();
@@ -113,29 +101,17 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     super.dispose();
   }
 
-  void _syncExploreSubpage() {
-    final nextSubpage = _exploreController.isSubpage;
-    final nextRouteKey = _exploreController.topRouteKey;
-    if (_isExplore && (_exploreSubpage != nextSubpage || _exploreRouteKey != nextRouteKey)) {
-      _headerPointers.cancel();
-    }
-    setState(() {
-      _exploreSubpage = nextSubpage;
-      _exploreRouteKey = nextRouteKey;
-    });
-  }
-
   void _cancelPagePointers() {
+    _headerPointers.cancel();
     _homePointers.cancel();
-    _exploreController.cancelPointers();
+    _explore.currentState?.cancelPointers();
   }
 
   void _navigate(int index) {
     if (index == _tab) {
-      if (_isExplore) _exploreController.popToRootOrScrollTop();
+      if (_isExplore) _explore.currentState?.popToRootOrScrollTop();
       return;
     }
-    final wasSubpageBar = _isExplore && _exploreSubpage;
     _cancelPagePointers();
     setState(() {
       _destinationKeys[_tab] = UniqueKey();
@@ -143,8 +119,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         _destinationKeys[index] = UniqueKey();
       }
       _tab = index;
+      _visitedExplore |= _isExplore;
     });
-    if (wasSubpageBar != (_isExplore && _exploreSubpage)) _headerPointers.cancel();
     _syncHomeFade();
   }
 
@@ -232,24 +208,59 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       );
     }
 
-    final exploreKey = (header, _isExplore, canvas);
-    if (_cachedExplore == null || _exploreKey != exploreKey) {
-      _exploreKey = exploreKey;
-      _cachedExplore = ColoredBox(
-        color: canvas,
-        child: ExploreFlow(
-          controller: _exploreController,
-          header: header,
-          active: _isExplore,
-          tracks: widget.tracks,
-          playbackIdentity: widget.playbackIdentity,
-          current: widget.current,
-          playing: widget.playing,
-          play: widget.play,
-          favorite: widget.favorite,
+    Widget overlay(Widget navigator, TopBarSpec? spec) => Stack(
+      fit: StackFit.expand,
+      children: [
+        _Destination(
+          visible: _isExplore,
+          interactive: _isExplore,
+          child: ColoredBox(color: canvas, child: navigator),
         ),
-      );
-    }
+        ValueListenableBuilder<({bool darkIcons, bool shield})>(
+          valueListenable: _banner.flags,
+          builder: (_, flags, _) {
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value:
+                  (dark || !flags.darkIcons
+                          ? SystemUiOverlayStyle.light
+                          : SystemUiOverlayStyle.dark)
+                      .copyWith(
+                        statusBarColor: Colors.transparent,
+                        systemNavigationBarColor: Colors.transparent,
+                        systemNavigationBarIconBrightness: dark
+                            ? Brightness.light
+                            : Brightness.dark,
+                      ),
+              child: flags.shield
+                  ? Align(
+                      alignment: Alignment.topCenter,
+                      child: SizedBox(
+                        height: header,
+                        width: double.infinity,
+                        child: const AbsorbPointer(child: SizedBox.expand()),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            );
+          },
+        ),
+        Positioned(
+          top: top,
+          left: gutter,
+          right: gutter,
+          child: _headerPointers.listen(
+            _headerRow(
+              context,
+              s,
+              colors,
+              extra,
+              spec: spec,
+              showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+            ),
+          ),
+        ),
+      ],
+    );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     return PopScope(
@@ -257,7 +268,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
-        if (_isExplore && _exploreController.pop()) return;
+        if (_isExplore && _explore.currentState?.pop() == true) return;
         _navigate(0);
       },
       child: Scaffold(
@@ -276,7 +287,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   return Stack(
                     fit: StackFit.expand,
                     children: [
-                      RetainedPage(visible: amount > 0, interactive: _isHome, child: homeChild!),
+                      _Destination(visible: amount > 0, interactive: _isHome, child: homeChild!),
                       if (amount > 0 && amount < 1)
                         IgnorePointer(
                           child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
@@ -296,49 +307,21 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   );
                 },
               ),
-              RetainedPage(visible: _isExplore, interactive: _isExplore, child: _cachedExplore!),
-              ValueListenableBuilder<({bool darkIcons, bool shield})>(
-                valueListenable: _banner.flags,
-                builder: (_, flags, _) {
-                  return AnnotatedRegion<SystemUiOverlayStyle>(
-                    value:
-                        (dark || !flags.darkIcons
-                                ? SystemUiOverlayStyle.light
-                                : SystemUiOverlayStyle.dark)
-                            .copyWith(
-                              statusBarColor: Colors.transparent,
-                              systemNavigationBarColor: Colors.transparent,
-                              systemNavigationBarIconBrightness: dark
-                                  ? Brightness.light
-                                  : Brightness.dark,
-                            ),
-                    child: flags.shield
-                        ? Align(
-                            alignment: Alignment.topCenter,
-                            child: SizedBox(
-                              height: header,
-                              width: double.infinity,
-                              child: const AbsorbPointer(child: SizedBox.expand()),
-                            ),
-                          )
-                        : const SizedBox.shrink(),
-                  );
-                },
-              ),
-              Positioned(
-                top: top,
-                left: gutter,
-                right: gutter,
-                child: _headerPointers.listen(
-                  _headerRow(
-                    context,
-                    s,
-                    colors,
-                    extra,
-                    showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
-                  ),
-                ),
-              ),
+              if (_visitedExplore)
+                ExploreFlow(
+                  key: _explore,
+                  builder: overlay,
+                  header: header,
+                  isActive: () => _isExplore,
+                  tracks: widget.tracks,
+                  playbackIdentity: widget.playbackIdentity,
+                  current: widget.current,
+                  playing: widget.playing,
+                  play: widget.play,
+                  favorite: widget.favorite,
+                )
+              else
+                overlay(const SizedBox.shrink(), null),
             ],
           ),
         ),
@@ -394,6 +377,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     Strings s,
     ColorScheme colors,
     double extra, {
+    required TopBarSpec? spec,
     required bool showUtilities,
   }) {
     final chrome = shellChromeColors(colors);
@@ -424,47 +408,38 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       ),
     );
 
-    if (_isExplore && _exploreSubpage) {
-      final override = _exploreController.buildTopBar(
-        context,
-        current: widget.current,
-        playing: widget.playing,
-        playbackIdentity: widget.playbackIdentity,
-        play: widget.play,
+    if (spec != null) {
+      final trailing = switch (spec.trailingActions) {
+        final actions? when actions.isNotEmpty => capsule(
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final a in actions)
+                TopBarIconButton(
+                  key: a.key,
+                  chrome: chrome,
+                  tooltip: a.tooltip,
+                  icon: a.icon,
+                  actionIdentity: a.actionIdentity,
+                  onPressed: a.onPressed,
+                ),
+            ],
+          ),
+        ),
+        _ => utilitiesCapsule(),
+      };
+      return FloatingTopBar(
+        leading: capsule(
+          TopBarIconButton(
+            chrome: chrome,
+            tooltip: s.back,
+            icon: Icons.arrow_back_rounded,
+            actionIdentity: 'shell-back',
+            onPressed: spec.onBack,
+          ),
+        ),
+        trailing: trailing,
       );
-      if (override != null) {
-        final trailing = switch (override.trailingActions) {
-          final actions? when actions.isNotEmpty => capsule(
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final a in actions)
-                  TopBarIconButton(
-                    key: a.key,
-                    chrome: chrome,
-                    tooltip: a.tooltip,
-                    icon: a.icon,
-                    actionIdentity: a.actionIdentity,
-                    onPressed: a.onPressed,
-                  ),
-              ],
-            ),
-          ),
-          _ => utilitiesCapsule(),
-        };
-        return FloatingTopBar(
-          leading: capsule(
-            TopBarIconButton(
-              chrome: chrome,
-              tooltip: s.back,
-              icon: Icons.arrow_back_rounded,
-              actionIdentity: 'shell-back',
-              onPressed: override.onBack,
-            ),
-          ),
-          trailing: trailing,
-        );
-      }
     }
 
     return FloatingTopBar(
@@ -476,14 +451,37 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         selected: _world,
         onSelected: (index) {
           if (index == _world) return;
-          final wasSubpageBar = _isExplore && _exploreSubpage;
           _cancelPagePointers();
-          setState(() => _world = index);
-          if (wasSubpageBar != (_isExplore && _exploreSubpage)) _headerPointers.cancel();
+          setState(() {
+            _world = index;
+            _visitedExplore |= _isExplore;
+          });
           _syncHomeFade();
         },
       ),
       trailing: showUtilities ? utilitiesCapsule() : null,
     );
   }
+}
+
+class _Destination extends StatelessWidget {
+  const _Destination({required this.visible, required this.interactive, required this.child});
+
+  final bool visible, interactive;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Offstage(
+    offstage: !visible,
+    child: TickerMode(
+      enabled: interactive,
+      child: ExcludeFocus(
+        excluding: !interactive,
+        child: ExcludeSemantics(
+          excluding: !interactive,
+          child: IgnorePointer(ignoring: !interactive, child: child),
+        ),
+      ),
+    ),
+  );
 }

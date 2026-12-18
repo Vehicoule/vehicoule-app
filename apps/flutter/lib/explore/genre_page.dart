@@ -110,6 +110,7 @@ class GenrePage extends StatelessWidget {
           ),
           if (tracks.length >= 6)
             SliverToBoxAdapter(
+              key: PageStorageKey(('essential', region)),
               child: TrackColumnsCarousel.actions(
                 listKey: ValueKey(('category-essential', categoryId, region)),
                 tracks: tracks,
@@ -129,6 +130,7 @@ class GenrePage extends StatelessWidget {
         if (artists.isNotEmpty) ...[
           SliverFeedHeading(title: s.artists, top: AppSpace.sectionGap),
           SliverToBoxAdapter(
+            key: const PageStorageKey('artists'),
             child: ArtworkShelf(
               artistCards: true,
               items: [

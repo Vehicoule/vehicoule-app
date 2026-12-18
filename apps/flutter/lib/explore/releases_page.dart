@@ -160,6 +160,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
           : null,
       slivers: (_) => [
         SliverToBoxAdapter(
+          key: const PageStorageKey('filters'),
           child: MoodChipRail(listKey: const ValueKey('releases-filter-rail'), items: chipItems),
         ),
         if (showFeatured) ...[
@@ -187,6 +188,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
           SliverFeedHeading(title: s.newSingles, top: AppSpace.sectionGap),
           if (singles.length >= 6)
             SliverToBoxAdapter(
+              key: PageStorageKey(('singles', region, filter)),
               child: TrackColumnsCarousel.actions(
                 listKey: ValueKey(('releases-singles', region, filter)),
                 tracks: singles,
@@ -225,6 +227,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
             top: hasFilteredContent ? AppSpace.sectionGap : 8,
           ),
           SliverToBoxAdapter(
+            key: const PageStorageKey('artists'),
             child: ArtworkShelf(
               artistCards: true,
               items: [

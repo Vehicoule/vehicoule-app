@@ -160,6 +160,7 @@ class ExploreHub extends StatelessWidget {
               actionKey: const ValueKey('explore-open-moods-genres'),
             ),
             SliverToBoxAdapter(
+              key: const PageStorageKey('moods'),
               child: MoodChipRail(
                 listKey: const ValueKey('explore-mood-rail'),
                 items: [
@@ -183,6 +184,7 @@ class ExploreHub extends StatelessWidget {
               actionKey: const ValueKey('explore-see-all-releases'),
             ),
             SliverToBoxAdapter(
+              key: const PageStorageKey('releases'),
               child: ArtworkShelf(
                 listKey: const ValueKey('explore-new-releases-shelf'),
                 items: [
@@ -208,6 +210,7 @@ class ExploreHub extends StatelessWidget {
             ),
             if (trendingTracks.length >= 6)
               SliverToBoxAdapter(
+                key: const PageStorageKey('trending'),
                 child: TrackColumnsCarousel.actions(
                   listKey: const ValueKey('explore-trending-carousel'),
                   tracks: trendingTracks,

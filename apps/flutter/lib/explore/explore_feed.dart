@@ -47,6 +47,7 @@ class ExploreFeed extends StatelessWidget {
           )
         : null;
     return Feed(
+      key: PageStorageKey(('music', 'explore', scope, categoryId, 'feed')),
       scroll: scroll,
       header: header,
       top: header + 4,

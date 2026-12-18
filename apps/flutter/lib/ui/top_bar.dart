@@ -96,8 +96,8 @@ final class TopBarIconAction {
 
 /// Sub-page override for the shared pinned [FloatingTopBar].
 @immutable
-final class TopBarOverride {
-  const TopBarOverride({required this.onBack, this.trailingActions});
+final class TopBarSpec {
+  const TopBarSpec({required this.onBack, this.trailingActions});
 
   final VoidCallback onBack;
   final List<TopBarIconAction>? trailingActions;
