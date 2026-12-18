@@ -1,9 +1,9 @@
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/home/edge_fade.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/ui/connected_button_group.dart';
+import 'package:vehicoule/ui/edge_tuck.dart';
 import 'package:vehicoule/ui/text.dart';
 
 RenderEdgeTuck _edgeRenderObject(WidgetTester t, Finder descendant) {

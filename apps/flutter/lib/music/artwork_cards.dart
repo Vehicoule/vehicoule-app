@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/edge_fade.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
@@ -20,7 +20,6 @@ class ArtworkCard extends StatelessWidget {
     super.key,
     required this.item,
     required this.size,
-    this.header,
     this.hasSubtitle = false,
     this.fallbackIcon = Icons.album_rounded,
     this.showBadge = false,
@@ -28,7 +27,6 @@ class ArtworkCard extends StatelessWidget {
 
   final MediaCardItem item;
   final double size;
-  final double? header;
   final bool hasSubtitle;
   final IconData fallbackIcon;
   final bool showBadge;
@@ -36,7 +34,6 @@ class ArtworkCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
     final badge = showBadge ? item.badge : null;
     final subtitle = item.subtitle;
     final hasSub = hasSubtitle && subtitle != null && subtitle.isNotEmpty;
@@ -44,7 +41,6 @@ class ArtworkCard extends StatelessWidget {
     final cover = SizedBox.square(
       dimension: size,
       child: EdgeTuck(
-        header: effectiveHeader,
         kind: EdgeKind.card,
         radius: AppRadius.cover,
         child: clipArtwork(
@@ -59,7 +55,7 @@ class ArtworkCard extends StatelessWidget {
                 size: size,
                 fallbackIcon: fallbackIcon,
               ),
-              if (item.active) ActiveEqualizer(card: true, centered: true, header: effectiveHeader),
+              if (item.active) ActiveEqualizer(card: true, centered: true),
               if (badge != null && badge.isNotEmpty)
                 PositionedDirectional(
                   top: 10,
@@ -94,7 +90,6 @@ class ArtworkCard extends StatelessWidget {
     );
 
     final caption = EdgeTuck(
-      header: effectiveHeader,
       kind: EdgeKind.label,
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -107,7 +102,6 @@ class ArtworkCard extends StatelessWidget {
     );
 
     return EdgeActions(
-      header: effectiveHeader,
       kind: EdgeKind.card,
       paintEffects: false,
       child: MediaCardSemantics(
@@ -137,17 +131,10 @@ class ArtworkCard extends StatelessWidget {
 /// Tonal G2 portrait card for artists with concentric circular artwork, subtle
 /// inner hairline, and centered label inside a borderless surface container.
 class ArtistCard extends StatelessWidget {
-  const ArtistCard({
-    super.key,
-    required this.item,
-    required this.width,
-    this.header,
-    this.hasSubtitle = false,
-  });
+  const ArtistCard({super.key, required this.item, required this.width, this.hasSubtitle = false});
 
   final MediaCardItem item;
   final double width;
-  final double? header;
   final bool hasSubtitle;
 
   @override
@@ -156,7 +143,6 @@ class ArtistCard extends StatelessWidget {
     final text = theme.textTheme;
     final colors = theme.colorScheme;
     final dark = colors.brightness == Brightness.dark;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
     final diameter = math.max(32.0, width - 20.0);
     final subtitle = item.subtitle;
     final hasSub = hasSubtitle && subtitle != null && subtitle.isNotEmpty;
@@ -178,8 +164,7 @@ class ArtistCard extends StatelessWidget {
                   fallbackIcon: Icons.person_rounded,
                   fallbackIconSize: 32,
                 ),
-                if (item.active)
-                  ActiveEqualizer(card: true, centered: true, header: effectiveHeader),
+                if (item.active) ActiveEqualizer(card: true, centered: true),
                 if (item.onTap == null) const ColoredBox(color: Colors.black38),
               ],
             ),
@@ -202,7 +187,6 @@ class ArtistCard extends StatelessWidget {
     final cardShape = g2Border(BorderRadius.circular(AppRadius.card));
 
     return EdgeActions(
-      header: effectiveHeader,
       kind: EdgeKind.card,
       radius: AppRadius.card,
       child: MediaCardSemantics(
@@ -248,19 +232,9 @@ class ArtistCard extends StatelessWidget {
 /// Horizontal scrolling artwork shelf supporting unframed square G2 [ArtworkCard]s
 /// (`artistCards: false`) and tonal G2 [ArtistCard]s (`artistCards: true`).
 class ArtworkShelf extends StatelessWidget {
-  const ArtworkShelf({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-    this.artistCards = false,
-    this.listKey,
-  });
+  const ArtworkShelf({super.key, required this.items, this.artistCards = false, this.listKey});
 
   final List<MediaCardItem> items;
-  final double? header, gutter;
-  final double maxWidth;
   final bool artistCards;
   final Key? listKey;
 
@@ -268,8 +242,9 @@ class ArtworkShelf extends StatelessWidget {
   Widget build(BuildContext context) {
     if (items.isEmpty) return const SizedBox.shrink();
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
     final hasSubtitle = items.any((item) => item.subtitle != null && item.subtitle!.isNotEmpty);
     final titleH = measureText(context, 'Ag', text.titleSmall!, maxLines: 1).height;
     final subtitleH = hasSubtitle
@@ -295,22 +270,12 @@ class ArtworkShelf extends StatelessWidget {
       child: ListView.separated(
         key: listKey,
         scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+        padding: EdgeInsets.symmetric(horizontal: gutter),
         itemCount: items.length,
         separatorBuilder: (_, _) => SizedBox(width: gap),
         itemBuilder: (_, i) => artistCards
-            ? ArtistCard(
-                item: items[i],
-                width: itemSize,
-                header: effectiveHeader,
-                hasSubtitle: hasSubtitle,
-              )
-            : ArtworkCard(
-                item: items[i],
-                size: itemSize,
-                header: effectiveHeader,
-                hasSubtitle: hasSubtitle,
-              ),
+            ? ArtistCard(item: items[i], width: itemSize, hasSubtitle: hasSubtitle)
+            : ArtworkCard(item: items[i], size: itemSize, hasSubtitle: hasSubtitle),
       ),
     );
   }
@@ -319,33 +284,23 @@ class ArtworkShelf extends StatelessWidget {
 /// Responsive 2-column 1:1 G2 artwork grid sliver backed by [ArtworkCard]
 /// (collapses to 1 column when `maxWidth < 320 || scale > 1.6`).
 class SliverCoverGrid extends StatelessWidget {
-  const SliverCoverGrid({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-    this.top = 0,
-  });
+  const SliverCoverGrid({super.key, required this.items, this.top = 0});
 
   final List<MediaCardItem> items;
-  final double? header, gutter;
-  final double maxWidth, top;
+  final double top;
 
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
 
     final columns = (maxWidth < 320 || scale > 1.6) ? 1 : 2;
     const gap = AppSpace.shelfCoverGap;
-    final tileWidth = math.max(
-      48.0,
-      (maxWidth - 2 * effectiveGutter - (columns - 1) * gap) / columns,
-    );
+    final tileWidth = math.max(48.0, (feed.contentWidth - (columns - 1) * gap) / columns);
     final hasSubtitle = items.any((i) => i.subtitle != null && i.subtitle!.isNotEmpty);
     final titleH = measureText(context, 'Ag', text.titleSmall!, maxLines: 1).height;
     final subtitleH = hasSubtitle
@@ -354,7 +309,7 @@ class SliverCoverGrid extends StatelessWidget {
     final mainAxisExtent = (tileWidth + 8.0 + titleH + subtitleH).ceilToDouble();
 
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(effectiveGutter, top, effectiveGutter, 0),
+      padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
@@ -366,7 +321,6 @@ class SliverCoverGrid extends StatelessWidget {
         itemBuilder: (_, index) => ArtworkCard(
           item: items[index],
           size: tileWidth,
-          header: effectiveHeader,
           hasSubtitle: hasSubtitle,
           showBadge: true,
         ),
@@ -378,26 +332,19 @@ class SliverCoverGrid extends StatelessWidget {
 /// Charts bento podium (`#1` hero over `#2 | #3` side-by-side) with graceful
 /// 0–3 item support and stacked fallback for narrow widths or large text scales.
 class BentoPodium extends StatelessWidget {
-  const BentoPodium({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-  });
+  const BentoPodium({super.key, required this.items});
 
   final List<MediaCardItem> items;
-  final double? header, gutter;
-  final double maxWidth;
 
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) return const SizedBox.shrink();
     final visible = items.length > 3 ? items.sublist(0, 3) : items;
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
-    final width = math.max(48.0, maxWidth - 2 * effectiveGutter);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
+    final width = math.max(48.0, feed.contentWidth);
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
     final stacked = maxWidth < 340 || scale > 1.35;
 
@@ -461,13 +408,7 @@ class BentoPodium extends StatelessWidget {
       required bool isHero,
       required double decodeWidth,
       required BorderRadius radius,
-    }) => _BentoCard(
-      item: item,
-      isHero: isHero,
-      header: effectiveHeader,
-      decodeWidth: decodeWidth,
-      radius: radius,
-    );
+    }) => _BentoCard(item: item, isHero: isHero, decodeWidth: decodeWidth, radius: radius);
 
     final single = visible.length == 1;
     final heroCard = SizedBox(
@@ -559,7 +500,7 @@ class BentoPodium extends StatelessWidget {
     }
 
     return Padding(
-      padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+      padding: EdgeInsets.symmetric(horizontal: gutter),
       child: body,
     );
   }
@@ -569,14 +510,12 @@ class _BentoCard extends StatelessWidget {
   const _BentoCard({
     required this.item,
     required this.isHero,
-    required this.header,
     required this.decodeWidth,
     required this.radius,
   });
 
   final MediaCardItem item;
   final bool isHero;
-  final double header;
   final double decodeWidth;
   final BorderRadius radius;
 
@@ -605,7 +544,6 @@ class _BentoCard extends StatelessWidget {
     final subStyle = text.bodyMedium!.copyWith(color: Colors.white);
 
     return EdgeActions(
-      header: header,
       kind: EdgeKind.card,
       borderRadius: radius,
       child: MediaCardSemantics(
@@ -618,7 +556,7 @@ class _BentoCard extends StatelessWidget {
               RepaintBoundary(
                 child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: decodeWidth),
               ),
-              if (item.active) ActiveEqualizer(card: true, header: header),
+              if (item.active) ActiveEqualizer(card: true),
               if (badge != null && badge.isNotEmpty)
                 PositionedDirectional(
                   top: badgeInset,

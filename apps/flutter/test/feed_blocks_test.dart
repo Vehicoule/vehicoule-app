@@ -2,7 +2,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/cover.dart';
-import 'package:vehicoule/home/edge_fade.dart';
 import 'package:vehicoule/music/artwork_cards.dart';
 import 'package:vehicoule/music/category_blocks.dart';
 import 'package:vehicoule/music/track_actions.dart';
@@ -11,6 +10,7 @@ import 'package:vehicoule/music/weighted_card_carousel.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/ui/connected_button_group.dart';
+import 'package:vehicoule/ui/edge_tuck.dart';
 import 'package:vehicoule/ui/press.dart';
 import 'package:vehicoule/ui/text.dart';
 import 'package:vehicoule/ui/top_bar.dart';
@@ -22,6 +22,8 @@ Future<void> _mountFeed(
   required List<Widget> slivers,
   ScrollController? controller,
   bool bindViewportScroll = false,
+  double header = 0,
+  double? gutter,
   Size size = const Size(400, 890),
   double textScale = 1.0,
   bool spacing = false,
@@ -53,11 +55,16 @@ Future<void> _mountFeed(
         child: DefaultAssetBundle(
           bundle: ArtworkBundle(),
           child: Scaffold(
-            body: FeedViewport(
-              height: size.height,
-              scroll: bindViewportScroll ? controller : null,
-              child: ScrollNotificationObserver(
-                child: CustomScrollView(controller: controller, slivers: slivers),
+            body: LayoutBuilder(
+              builder: (_, bounds) => FeedViewport(
+                header: header,
+                width: bounds.maxWidth,
+                gutter: gutter ?? compactGutter(bounds.maxWidth),
+                height: bounds.maxHeight,
+                scroll: bindViewportScroll ? controller : null,
+                child: ScrollNotificationObserver(
+                  child: CustomScrollView(controller: controller, slivers: slivers),
+                ),
               ),
             ),
           ),
@@ -161,9 +168,7 @@ void main() {
         disableAnimations: false,
         size: const Size(400, 500),
         slivers: const [
-          SliverToBoxAdapter(
-            child: SizedBox(height: 60, child: ActiveEqualizer(card: true, header: 0)),
-          ),
+          SliverToBoxAdapter(child: SizedBox(height: 60, child: ActiveEqualizer(card: true))),
           SliverToBoxAdapter(child: SizedBox(height: 1200)),
         ],
       );
@@ -203,8 +208,6 @@ void main() {
             SliverTrackRowGroup.actions(
               tracks: tracks,
               actions: actions,
-              header: 0,
-              gutter: 14,
               startRank: 4,
               rankDeltas: const [2, 0, -1],
             ),
@@ -298,9 +301,7 @@ void main() {
         // Unranked rows give concentric 15 dp outer G2 corners on first/last thumbnails.
         await _mountFeed(
           tester,
-          slivers: [
-            SliverTrackRowGroup.actions(tracks: tracks, actions: actions, header: 0, gutter: 14),
-          ],
+          slivers: [SliverTrackRowGroup.actions(tracks: tracks, actions: actions)],
         );
         expect(
           find.descendant(of: find.byType(TrackRowCard), matching: find.byType(ClipRRect)),
@@ -353,7 +354,6 @@ void main() {
               valueListenable: identity,
               builder: (_, id, _) => TrackRowCard(
                 track: track,
-                header: 0,
                 first: true,
                 last: true,
                 selected: false,
@@ -387,22 +387,18 @@ void main() {
       final tracks = playerTracks();
       await _mountFeed(
         tester,
+        gutter: 14,
         slivers: [
           SliverToBoxAdapter(
-            child: LayoutBuilder(
-              builder: (_, bounds) => TrackColumnsCarousel(
-                listKey: key,
-                tracks: tracks,
-                rowsPerColumn: 1,
-                header: 0,
-                gutter: 14,
-                maxWidth: bounds.maxWidth,
-                currentId: null,
-                activeId: null,
-                playIdentity: (t) => t.id,
-                play: (_) => () {},
-                favorite: (_) => () {},
-              ),
+            child: TrackColumnsCarousel(
+              listKey: key,
+              tracks: tracks,
+              rowsPerColumn: 1,
+              currentId: null,
+              activeId: null,
+              playIdentity: (t) => t.id,
+              play: (_) => () {},
+              favorite: (_) => () {},
             ),
           ),
         ],
@@ -437,9 +433,6 @@ void main() {
             child: TrackColumnsCarousel(
               listKey: listKey,
               tracks: tracks,
-              header: 0,
-              gutter: 14,
-              maxWidth: 400,
               currentId: null,
               activeId: null,
               playIdentity: (t) => t.id,
@@ -489,9 +482,6 @@ void main() {
             child: TrackColumnsCarousel(
               listKey: const ValueKey('narrow-columns'),
               tracks: tracks,
-              header: 0,
-              gutter: compactGutter(280),
-              maxWidth: 280,
               currentId: null,
               activeId: null,
               playIdentity: (t) => t.id,
@@ -543,9 +533,6 @@ void main() {
                 builder: (_, v, _) => WeightedCardCarousel(
                   carouselKey: carouselKey,
                   items: makeItems(tracks, onTap: tapped.add, identityVersion: v),
-                  header: 0,
-                  gutter: 14,
-                  maxWidth: 400,
                 ),
               ),
             ),
@@ -687,9 +674,6 @@ void main() {
               child: WeightedCardCarousel(
                 carouselKey: carouselKey,
                 items: makeItems(tracks, onTap: tapped.add),
-                header: 0,
-                gutter: 14,
-                maxWidth: 400,
               ),
             ),
           ],
@@ -777,12 +761,7 @@ void main() {
         textScale: 2.0,
         slivers: [
           SliverToBoxAdapter(
-            child: WeightedCardCarousel(
-              items: makeItems(tracks, onTap: tapped.add),
-              header: 0,
-              gutter: compactGutter(280),
-              maxWidth: 280,
-            ),
+            child: WeightedCardCarousel(items: makeItems(tracks, onTap: tapped.add)),
           ),
         ],
       );
@@ -827,13 +806,7 @@ void main() {
             size: const Size(400, 890),
             slivers: [
               SliverToBoxAdapter(
-                child: ArtworkShelf(
-                  items: items(),
-                  header: 0,
-                  gutter: 14,
-                  maxWidth: 400,
-                  artistCards: artistCards,
-                ),
+                child: ArtworkShelf(items: items(), artistCards: artistCards),
               ),
             ],
           );
@@ -888,13 +861,7 @@ void main() {
             textScale: 2.0,
             slivers: [
               SliverToBoxAdapter(
-                child: ArtworkShelf(
-                  items: items(),
-                  header: 0,
-                  gutter: compactGutter(280),
-                  maxWidth: 280,
-                  artistCards: artistCards,
-                ),
+                child: ArtworkShelf(items: items(), artistCards: artistCards),
               ),
             ],
           );
@@ -926,7 +893,7 @@ void main() {
       await _mountFeed(
         tester,
         size: const Size(400, 890),
-        slivers: [SliverCoverGrid(items: items(), header: 0, gutter: 14, maxWidth: 400)],
+        slivers: [SliverCoverGrid(items: items())],
       );
 
       expect(tester.takeException(), isNull);
@@ -946,9 +913,7 @@ void main() {
         tester,
         size: const Size(280, 890),
         textScale: 2.0,
-        slivers: [
-          SliverCoverGrid(items: items(), header: 0, gutter: compactGutter(280), maxWidth: 280),
-        ],
+        slivers: [SliverCoverGrid(items: items())],
       );
 
       expect(tester.takeException(), isNull);
@@ -979,11 +944,7 @@ void main() {
       await _mountFeed(
         tester,
         size: const Size(400, 890),
-        slivers: [
-          SliverToBoxAdapter(
-            child: BentoPodium(items: make(3), header: 0, gutter: 14, maxWidth: 400),
-          ),
-        ],
+        slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(3)))],
       );
 
       expect(tester.takeException(), isNull);
@@ -1010,11 +971,7 @@ void main() {
         await _mountFeed(
           tester,
           size: const Size(400, 890),
-          slivers: [
-            SliverToBoxAdapter(
-              child: BentoPodium(items: make(count), header: 0, gutter: 14, maxWidth: 400),
-            ),
-          ],
+          slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(count)))],
         );
         expect(tester.takeException(), isNull);
         expect(
@@ -1029,16 +986,7 @@ void main() {
         size: const Size(280, 890),
         textScale: 2.0,
         spacing: true,
-        slivers: [
-          SliverToBoxAdapter(
-            child: BentoPodium(
-              items: make(3),
-              header: 0,
-              gutter: compactGutter(280),
-              maxWidth: 280,
-            ),
-          ),
-        ],
+        slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(3)))],
       );
       expect(tester.takeException(), isNull);
       expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
@@ -1087,12 +1035,7 @@ void main() {
           size: const Size(400, 890),
           slivers: [
             SliverToBoxAdapter(
-              child: MoodChipRail(
-                listKey: const ValueKey('mood-chip-rail'),
-                items: chips(),
-                header: 0,
-                gutter: 14,
-              ),
+              child: MoodChipRail(listKey: const ValueKey('mood-chip-rail'), items: chips()),
             ),
           ],
         );
@@ -1124,11 +1067,7 @@ void main() {
           size: const Size(280, 640),
           textScale: 2.0,
           spacing: true,
-          slivers: [
-            SliverToBoxAdapter(
-              child: MoodChipRail(items: chips(), header: 0, gutter: compactGutter(280)),
-            ),
-          ],
+          slivers: [SliverToBoxAdapter(child: MoodChipRail(items: chips()))],
         );
         expect(tester.takeException(), isNull);
         expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
@@ -1152,7 +1091,7 @@ void main() {
         await _mountFeed(
           tester,
           size: const Size(400, 890),
-          slivers: [MoodIconGrid(items: items(), header: 0, gutter: 14, maxWidth: 400)],
+          slivers: [MoodIconGrid(items: items())],
         );
 
         expect(tester.takeException(), isNull);
@@ -1174,9 +1113,7 @@ void main() {
           size: const Size(280, 640),
           textScale: 2.0,
           spacing: true,
-          slivers: [
-            MoodIconGrid(items: items(), header: 0, gutter: compactGutter(280), maxWidth: 280),
-          ],
+          slivers: [MoodIconGrid(items: items())],
         );
         expect(tester.takeException(), isNull);
         expect(
@@ -1205,7 +1142,7 @@ void main() {
           await _mountFeed(
             tester,
             size: const Size(400, 890),
-            slivers: [SliverGroupedTileGrid(items: items(), header: 0, gutter: 14, maxWidth: 400)],
+            slivers: [SliverGroupedTileGrid(items: items())],
           );
 
           expect(tester.takeException(), isNull);
@@ -1276,14 +1213,7 @@ void main() {
             size: const Size(280, 640),
             textScale: 2.0,
             spacing: true,
-            slivers: [
-              SliverGroupedTileGrid(
-                items: items(),
-                header: 0,
-                gutter: compactGutter(280),
-                maxWidth: 280,
-              ),
-            ],
+            slivers: [SliverGroupedTileGrid(items: items())],
           );
 
           expect(tester.takeException(), isNull);
@@ -1315,11 +1245,9 @@ void main() {
             tester,
             size: const Size(400, 890),
             slivers: [
-              const SliverFeedHeading(title: 'Défaut', header: 0, gutter: 14),
+              const SliverFeedHeading(title: 'Défaut'),
               SliverFeedHeading(
                 title: 'Nouvelles sorties',
-                header: 0,
-                gutter: 14,
                 top: 18,
                 actionLabel: 'Voir tout',
                 actionKey: actionKey,
@@ -1357,8 +1285,6 @@ void main() {
             slivers: [
               SliverFeedHeading(
                 title: 'Ambiances et genres musicaux',
-                header: 0,
-                gutter: compactGutter(280),
                 top: 18,
                 actionLabel: 'Voir tout',
                 actionKey: actionKey,
@@ -1417,6 +1343,7 @@ void main() {
 
           await _mountFeed(
             tester,
+            header: 115,
             brightness: brightness,
             locale: locale,
             slivers: [
@@ -1426,8 +1353,6 @@ void main() {
                   builder: (context) => SubpageHeaderBar(
                     title: isFr ? 'Classements' : 'Charts',
                     subtitle: isFr ? 'Tendances en France' : 'Trending in France',
-                    header: 115,
-                    gutter: 14,
                     trailing: buildTrailing(context),
                   ),
                 ),
@@ -1442,7 +1367,7 @@ void main() {
           final headingTuck = find.ancestor(of: titleFinder, matching: find.byType(EdgeTuck));
           expect(headingTuck, findsOneWidget);
           expect(tester.widget<EdgeTuck>(headingTuck).kind, EdgeKind.label);
-          expect(tester.widget<EdgeTuck>(headingTuck).header, 115);
+          expect(tester.renderObject<RenderEdgeTuck>(headingTuck).header, 115);
 
           final chipFinder = find.text(isFr ? 'France' : 'World');
           final actionEdge = find.ancestor(of: chipFinder, matching: find.byType(EdgeActions));
@@ -1462,6 +1387,7 @@ void main() {
 
           await _mountFeed(
             tester,
+            header: 115,
             size: const Size(280, 640),
             textScale: 2.0,
             brightness: brightness,
@@ -1473,8 +1399,6 @@ void main() {
                   builder: (context) => SubpageHeaderBar(
                     title: isFr ? 'Classements' : 'Charts',
                     subtitle: isFr ? 'Tendances en France' : 'Trending in France',
-                    header: 115,
-                    gutter: compactGutter(280),
                     trailing: buildTrailing(context),
                   ),
                 ),
@@ -1625,9 +1549,6 @@ void main() {
                       onTap: () {},
                     ),
                 ],
-                header: 0,
-                gutter: 14,
-                maxWidth: 400,
               ),
             ),
             SliverCoverGrid(
@@ -1641,9 +1562,6 @@ void main() {
                     onTap: () {},
                   ),
               ],
-              header: 0,
-              gutter: 14,
-              maxWidth: 400,
             ),
             SliverGroupedTileGrid(
               items: [
@@ -1656,9 +1574,6 @@ void main() {
                     onTap: () {},
                   ),
               ],
-              header: 0,
-              gutter: 14,
-              maxWidth: 400,
             ),
           ],
         );
@@ -1692,15 +1607,13 @@ void main() {
             tester,
             controller: vertical,
             bindViewportScroll: bindViewportScroll,
+            header: 80,
             size: const Size(400, 800),
             slivers: [
               const SliverToBoxAdapter(child: SizedBox(height: 120)),
               SliverToBoxAdapter(
                 child: TrackColumnsCarousel(
                   tracks: tracks,
-                  header: 80,
-                  gutter: 14,
-                  maxWidth: 400,
                   currentId: null,
                   activeId: null,
                   playIdentity: (t) => t.id,
@@ -1721,9 +1634,6 @@ void main() {
                         onTap: () {},
                       ),
                   ],
-                  header: 80,
-                  gutter: 14,
-                  maxWidth: 400,
                 ),
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
@@ -1739,9 +1649,6 @@ void main() {
                         onTap: () {},
                       ),
                   ],
-                  header: 80,
-                  gutter: 14,
-                  maxWidth: 400,
                 ),
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
@@ -1756,8 +1663,6 @@ void main() {
                         onTap: () {},
                       ),
                   ],
-                  header: 80,
-                  gutter: 14,
                 ),
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 1200)),
@@ -1802,24 +1707,19 @@ void main() {
           size: const Size(400, 890),
           slivers: [
             SliverToBoxAdapter(
-              child: LayoutBuilder(
-                builder: (_, bounds) => WeightedCardCarousel(
-                  carouselKey: const ValueKey('resize-weighted'),
-                  items: [
-                    for (final (i, track) in tracks.indexed)
-                      MediaCardItem(
-                        title: track.title,
-                        subtitle: track.artist,
-                        artworkAsset: track.artworkAsset,
-                        pressIdentity: track.id,
-                        onTap: () => tapped.add(track.id),
-                        badge: '#${i + 1}',
-                      ),
-                  ],
-                  header: 0,
-                  gutter: compactGutter(bounds.maxWidth),
-                  maxWidth: bounds.maxWidth,
-                ),
+              child: WeightedCardCarousel(
+                carouselKey: const ValueKey('resize-weighted'),
+                items: [
+                  for (final (i, track) in tracks.indexed)
+                    MediaCardItem(
+                      title: track.title,
+                      subtitle: track.artist,
+                      artworkAsset: track.artworkAsset,
+                      pressIdentity: track.id,
+                      onTap: () => tapped.add(track.id),
+                      badge: '#${i + 1}',
+                    ),
+                ],
               ),
             ),
           ],
@@ -1893,8 +1793,6 @@ void main() {
                     onTap: () {},
                   ),
                 ],
-                header: 0,
-                gutter: 14,
               ),
             ),
           ],

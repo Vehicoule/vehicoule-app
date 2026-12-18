@@ -3,9 +3,9 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/edge_fade.dart';
 import '../playback.g.dart';
 import '../strings.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
@@ -17,7 +17,6 @@ class TrackRowCard extends StatelessWidget {
   const TrackRowCard({
     super.key,
     required this.track,
-    this.header,
     required this.first,
     required this.last,
     required this.selected,
@@ -30,7 +29,6 @@ class TrackRowCard extends StatelessWidget {
   });
 
   final Track track;
-  final double? header;
   final bool first, last;
   final bool selected, active;
   final Object playIdentity;
@@ -44,7 +42,6 @@ class TrackRowCard extends StatelessWidget {
     final theme = Theme.of(context);
     final text = theme.textTheme;
     final colors = theme.colorScheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
 
     final outerThumb = rank == null && (first || last);
     final outerCorner = Radius.circular(AppRadius.concentric(AppRadius.card, 9));
@@ -59,7 +56,7 @@ class TrackRowCard extends StatelessWidget {
                   Cover(asset: track.artworkAsset, size: 50)
                 else
                   ColoredBox(color: colors.surfaceContainerHigh),
-                ActiveEqualizer(header: effectiveHeader),
+                ActiveEqualizer(),
               ],
             ),
           )
@@ -166,7 +163,6 @@ class TrackRowCard extends StatelessWidget {
     );
 
     return EdgeActions(
-      header: effectiveHeader,
       kind: EdgeKind.row,
       first: first,
       last: last,
@@ -181,8 +177,6 @@ class TrackRowCard extends StatelessWidget {
 abstract class _TrackPlaybackWidget extends StatelessWidget {
   const _TrackPlaybackWidget({
     super.key,
-    this.header,
-    this.gutter,
     required this.currentId,
     required this.activeId,
     required this.playIdentity,
@@ -190,33 +184,25 @@ abstract class _TrackPlaybackWidget extends StatelessWidget {
     required this.favorite,
   });
 
-  _TrackPlaybackWidget.actions({
-    super.key,
-    required TrackActions actions,
-    Object? scope,
-    this.header,
-    this.gutter,
-  }) : currentId = actions.currentId,
-       activeId = actions.activeId,
-       playIdentity = ((Track t) => actions.playIdentity(t, scope)),
-       play = actions.play,
-       favorite = actions.favorite;
+  _TrackPlaybackWidget.actions({super.key, required TrackActions actions, Object? scope})
+    : currentId = actions.currentId,
+      activeId = actions.activeId,
+      playIdentity = ((Track t) => actions.playIdentity(t, scope)),
+      play = actions.play,
+      favorite = actions.favorite;
 
-  final double? header, gutter;
   final String? currentId, activeId;
   final Object Function(Track) playIdentity;
   final VoidCallback? Function(Track) play, favorite;
 
   Widget _row({
     required Track track,
-    required double header,
     required int index,
     required int count,
     int? rank,
     int? rankDelta,
   }) => TrackRowCard(
     track: track,
-    header: header,
     first: index == 0,
     last: index == count - 1,
     selected: track.id == currentId,
@@ -234,8 +220,6 @@ class SliverTrackRowGroup extends _TrackPlaybackWidget {
   const SliverTrackRowGroup({
     super.key,
     required this.tracks,
-    super.header,
-    super.gutter,
     required super.currentId,
     required super.activeId,
     required super.playIdentity,
@@ -253,8 +237,6 @@ class SliverTrackRowGroup extends _TrackPlaybackWidget {
     required this.tracks,
     required super.actions,
     super.scope,
-    super.header,
-    super.gutter,
     this.startRank,
     this.rankDeltas,
     this.top = 0,
@@ -268,15 +250,9 @@ class SliverTrackRowGroup extends _TrackPlaybackWidget {
 
   @override
   Widget build(BuildContext context) {
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? AppSpace.gutterMax;
+    final gutter = FeedScope.of(context).gutter;
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(
-        effectiveGutter,
-        top,
-        effectiveGutter,
-        math.max(0.0, bottom - AppSpace.groupGap),
-      ),
+      padding: EdgeInsets.fromLTRB(gutter, top, gutter, math.max(0.0, bottom - AppSpace.groupGap)),
       sliver: SliverList.builder(
         itemCount: tracks.length,
         itemBuilder: (_, i) {
@@ -286,7 +262,6 @@ class SliverTrackRowGroup extends _TrackPlaybackWidget {
             padding: const EdgeInsets.only(bottom: AppSpace.groupGap),
             child: _row(
               track: track,
-              header: effectiveHeader,
               index: i,
               count: tracks.length,
               rank: startRank != null ? startRank! + i : null,
@@ -305,9 +280,6 @@ class TrackColumnsCarousel extends _TrackPlaybackWidget {
   const TrackColumnsCarousel({
     super.key,
     required this.tracks,
-    super.header,
-    super.gutter,
-    required this.maxWidth,
     required super.currentId,
     required super.activeId,
     required super.playIdentity,
@@ -323,23 +295,19 @@ class TrackColumnsCarousel extends _TrackPlaybackWidget {
     required this.tracks,
     required super.actions,
     super.scope,
-    super.header,
-    super.gutter,
-    required this.maxWidth,
     this.rowsPerColumn = 3,
     this.listKey,
   }) : super.actions();
 
   final List<Track> tracks;
-  final double maxWidth;
   final int rowsPerColumn;
   final Key? listKey;
 
   @override
   Widget build(BuildContext context) {
     if (tracks.isEmpty) return const SizedBox.shrink();
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
+    final feed = FeedScope.of(context);
+    final gutter = feed.gutter;
     final stepSize = math.max(1, rowsPerColumn);
     final columns = <List<Track>>[
       for (var i = 0; i < tracks.length; i += stepSize)
@@ -349,12 +317,12 @@ class TrackColumnsCarousel extends _TrackPlaybackWidget {
     Widget row(List<Track> column, int i) => Padding(
       key: ValueKey(column[i].id),
       padding: EdgeInsets.only(bottom: i == column.length - 1 ? 0 : AppSpace.groupGap),
-      child: _row(track: column[i], header: effectiveHeader, index: i, count: column.length),
+      child: _row(track: column[i], index: i, count: column.length),
     );
 
     if (columns.length == 1) {
       return Padding(
-        padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+        padding: EdgeInsets.symmetric(horizontal: gutter),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [for (var i = 0; i < columns.first.length; i++) row(columns.first, i)],
@@ -369,7 +337,7 @@ class TrackColumnsCarousel extends _TrackPlaybackWidget {
     final maxRows = columns.first.length;
     final carouselHeight = maxRows * rowHeight + (maxRows - 1) * AppSpace.groupGap;
 
-    final available = math.max(0.0, maxWidth - 2 * effectiveGutter);
+    final available = math.max(0.0, feed.contentWidth);
     final columnWidth = math.min(available, math.max(200.0, available * 0.88));
     const gap = 10.0;
 
@@ -379,7 +347,7 @@ class TrackColumnsCarousel extends _TrackPlaybackWidget {
         key: listKey,
         scrollDirection: Axis.horizontal,
         physics: StepSnapPhysics(step: columnWidth + gap),
-        padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+        padding: EdgeInsets.symmetric(horizontal: gutter),
         itemCount: columns.length,
         separatorBuilder: (_, _) => const SizedBox(width: gap),
         itemBuilder: (_, colIndex) {

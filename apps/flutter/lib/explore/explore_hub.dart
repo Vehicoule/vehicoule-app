@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../music/artwork_cards.dart';
@@ -10,6 +8,7 @@ import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/connected_button_group.dart';
+import '../ui/feed.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
 import 'mood_icons.dart';
@@ -98,12 +97,10 @@ class ExploreHub extends StatelessWidget {
       region: region,
       onRegionChanged: onRegionChanged,
       scope: 'explore',
-      slivers: (width, gutter, regionChip) => [
-        SliverToBoxAdapter(
-          child: Padding(
-            padding: EdgeInsets.symmetric(horizontal: gutter),
+      slivers: (regionChip) => [
+        FeedInset(
+          sliver: SliverToBoxAdapter(
             child: ConnectedButtonGroup(
-              maxWidth: math.max(0.0, width - 2 * gutter),
               segments: [
                 ConnectedButtonSegment(
                   key: const ValueKey('explore-open-releases'),
@@ -131,7 +128,6 @@ class ExploreHub extends StatelessWidget {
             SliverToBoxAdapter(
               child: WeightedCardCarousel(
                 carouselKey: const ValueKey('explore-discover-carousel'),
-                maxWidth: width,
                 items: [
                   for (final item in discoverItems)
                     playableMediaCard(
@@ -150,8 +146,8 @@ class ExploreHub extends StatelessWidget {
               ),
             ),
           ] else if (regionChip != null)
-            SliverPadding(
-              padding: EdgeInsets.fromLTRB(gutter, 16, gutter, 0),
+            FeedInset(
+              top: 16,
               sliver: SliverToBoxAdapter(
                 child: Align(alignment: AlignmentDirectional.centerStart, child: regionChip),
               ),
@@ -189,7 +185,6 @@ class ExploreHub extends StatelessWidget {
             SliverToBoxAdapter(
               child: ArtworkShelf(
                 listKey: const ValueKey('explore-new-releases-shelf'),
-                maxWidth: width,
                 items: [
                   for (final album in releaseAlbums)
                     playableMediaCard(
@@ -218,7 +213,6 @@ class ExploreHub extends StatelessWidget {
                   tracks: trendingTracks,
                   actions: actions,
                   scope: ('explore-trending', region),
-                  maxWidth: width,
                   rowsPerColumn: 3,
                 ),
               )
@@ -238,7 +232,6 @@ class ExploreHub extends StatelessWidget {
               actionKey: const ValueKey('explore-see-all-moods-genres'),
             ),
             SliverGroupedTileGrid(
-              maxWidth: width,
               items: [
                 for (final cat in topGenres)
                   GroupedTileItem(

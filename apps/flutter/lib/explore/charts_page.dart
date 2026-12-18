@@ -8,6 +8,7 @@ import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/connected_button_group.dart';
+import '../ui/feed.dart';
 import '../ui/tokens.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
@@ -128,12 +129,12 @@ class ChartsPage extends StatelessWidget {
       title: s.charts,
       subtitle: s.regionChartsSubtitle(region.code, label: region.label),
       bottomSpace: !isEmpty,
-      slivers: (width, gutter, _) => [
+      slivers: (_) => [
         if (isEmpty)
           SliverEmptyState(message: s.exploreEmpty)
         else ...[
-          SliverPadding(
-            padding: EdgeInsets.fromLTRB(gutter, 0, gutter, 16),
+          FeedInset(
+            bottom: 16,
             sliver: SliverToBoxAdapter(
               child: ConnectedButtonGroup(
                 selectedIndex: kind == ChartKind.tracks ? 0 : 1,
@@ -159,7 +160,6 @@ class ChartsPage extends StatelessWidget {
               child: BentoPodium(
                 key: ValueKey(('charts-podium', region, kind)),
                 items: podiumItems,
-                maxWidth: width,
               ),
             ),
           if (kind == ChartKind.tracks && tailTracks.isNotEmpty)
@@ -174,12 +174,11 @@ class ChartsPage extends StatelessWidget {
           else if (kind == ChartKind.albums && tailAlbums.isNotEmpty)
             SliverCoverGrid(
               items: [for (final (i, album) in tailAlbums.indexed) rankedAlbum(album, i + 4)],
-              maxWidth: width,
               top: 12,
             ),
           if (genreItems.isNotEmpty) ...[
             SliverFeedHeading(title: s.byGenre, top: AppSpace.sectionGap),
-            SliverGroupedTileGrid(items: genreItems, maxWidth: width),
+            SliverGroupedTileGrid(items: genreItems),
           ],
         ],
       ],

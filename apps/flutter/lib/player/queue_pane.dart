@@ -3,7 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/edge_fade.dart';
+import '../ui/edge_tuck.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/press.dart';

@@ -3,8 +3,8 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/edge_fade.dart';
 import '../strings.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
@@ -35,10 +35,9 @@ final class MoodChipItem {
 /// Single-row horizontal rail of borderless G2 squircle chips supporting both
 /// action chips (leading icon) and selectable filter chips (`selected: true`).
 class MoodChipRail extends StatelessWidget {
-  const MoodChipRail({super.key, required this.items, this.header, this.gutter, this.listKey});
+  const MoodChipRail({super.key, required this.items, this.listKey});
 
   final List<MoodChipItem> items;
-  final double? header, gutter;
   final Key? listKey;
 
   @override
@@ -47,8 +46,7 @@ class MoodChipRail extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final text = theme.textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? AppSpace.gutterMax;
+    final gutter = FeedScope.of(context).gutter;
     final labelStyle = text.labelLarge!;
     final labelH = measureText(context, 'Ag', labelStyle, maxLines: 1).height;
     final railHeight = math.max(48.0, (labelH + 24.0).ceilToDouble());
@@ -58,7 +56,7 @@ class MoodChipRail extends StatelessWidget {
       child: ListView.separated(
         key: listKey,
         scrollDirection: Axis.horizontal,
-        padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+        padding: EdgeInsets.symmetric(horizontal: gutter),
         itemCount: items.length,
         separatorBuilder: (_, _) => const SizedBox(width: AppSpace.chipGap),
         itemBuilder: (_, index) {
@@ -68,7 +66,6 @@ class MoodChipRail extends StatelessWidget {
           final iconColor = item.selected ? colors.onPrimary : colors.onSurfaceVariant;
           return Center(
             child: EdgeActions(
-              header: effectiveHeader,
               kind: EdgeKind.card,
               radius: AppRadius.chip,
               child: MergeSemantics(
@@ -115,18 +112,10 @@ class MoodChipRail extends StatelessWidget {
 /// Lazy 2-column sliver grid of borderless tonal mood tiles with concentric
 /// 40 × 40 icon badges (collapses to 1 column when `maxWidth < 320 || scale > 1.5`).
 class MoodIconGrid extends StatelessWidget {
-  const MoodIconGrid({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-    this.top = 0,
-  });
+  const MoodIconGrid({super.key, required this.items, this.top = 0});
 
   final List<MoodChipItem> items;
-  final double? header, gutter;
-  final double maxWidth, top;
+  final double top;
 
   @override
   Widget build(BuildContext context) {
@@ -134,16 +123,14 @@ class MoodIconGrid extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final text = theme.textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
 
     final columns = (maxWidth < 320 || scale > 1.5) ? 1 : 2;
     const spacing = AppSpace.chipGap;
-    final tileWidth = math.max(
-      48.0,
-      (maxWidth - 2 * effectiveGutter - (columns - 1) * spacing) / columns,
-    );
+    final tileWidth = math.max(48.0, (feed.contentWidth - (columns - 1) * spacing) / columns);
     final textWidth = math.max(24.0, tileWidth - 8.0 - 40.0 - 12.0 - 8.0);
     final titleStyle = text.titleSmall!;
     var maxTextH = measureText(context, 'Ag', titleStyle, maxLines: 1).height;
@@ -167,7 +154,7 @@ class MoodIconGrid extends StatelessWidget {
     );
 
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(effectiveGutter, top, effectiveGutter, 0),
+      padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
@@ -179,7 +166,6 @@ class MoodIconGrid extends StatelessWidget {
         itemBuilder: (_, index) {
           final item = items[index];
           return EdgeActions(
-            header: effectiveHeader,
             kind: EdgeKind.card,
             radius: 18,
             child: Semantics(
@@ -260,18 +246,10 @@ final class GroupedTileItem {
 /// concentric 46 × 46 real artwork thumbnails). Collapses to 1 column when
 /// `maxWidth < 320 || scale > 1.6`.
 class SliverGroupedTileGrid extends StatelessWidget {
-  const SliverGroupedTileGrid({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-    this.top = 0,
-  });
+  const SliverGroupedTileGrid({super.key, required this.items, this.top = 0});
 
   final List<GroupedTileItem> items;
-  final double? header, gutter;
-  final double maxWidth, top;
+  final double top;
 
   @override
   Widget build(BuildContext context) {
@@ -279,8 +257,9 @@ class SliverGroupedTileGrid extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final text = theme.textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(maxWidth);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
 
     final columns = (maxWidth < 320 || scale > 1.6) ? 1 : 2;
@@ -346,7 +325,6 @@ class SliverGroupedTileGrid extends StatelessWidget {
       final cardShape = g2Border(cardRadius);
 
       return EdgeActions(
-        header: effectiveHeader,
         kind: EdgeKind.row,
         first: isFirst,
         last: isLast,
@@ -404,7 +382,7 @@ class SliverGroupedTileGrid extends StatelessWidget {
     final rowCount = columns == 1 ? items.length : (items.length / 2).ceil();
 
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(effectiveGutter, top, effectiveGutter, 0),
+      padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverList.builder(
         itemCount: rowCount,
         itemBuilder: (_, rowIndex) {
@@ -455,18 +433,15 @@ class SliverGroupedTileGrid extends StatelessWidget {
 
 /// Section heading box wrapped in [EdgeTuck] for smooth header fade.
 class FeedHeadingBox extends StatelessWidget {
-  const FeedHeadingBox({super.key, required this.title, this.header, this.maxLines});
+  const FeedHeadingBox({super.key, required this.title, this.maxLines});
 
   final String title;
-  final double? header;
   final int? maxLines;
 
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
     return EdgeTuck(
-      header: effectiveHeader,
       kind: EdgeKind.label,
       child: Text(
         title,
@@ -485,8 +460,6 @@ class SliverFeedHeading extends StatelessWidget {
   const SliverFeedHeading({
     super.key,
     required this.title,
-    this.header,
-    this.gutter,
     this.top = AppSpace.sectionGap,
     this.bottom = AppSpace.headingBottom,
     this.actionLabel,
@@ -496,7 +469,6 @@ class SliverFeedHeading extends StatelessWidget {
   });
 
   final String title;
-  final double? header, gutter;
   final double top, bottom;
   final String? actionLabel;
   final VoidCallback? onAction;
@@ -505,22 +477,21 @@ class SliverFeedHeading extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? AppSpace.gutterMax;
+    final gutter = FeedScope.of(context).gutter;
     final EdgeInsets padding;
     final Widget child;
     if (trailing != null) {
       final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
       padding = EdgeInsets.fromLTRB(
-        effectiveGutter + 6,
+        gutter + 6,
         math.max(0.0, top - 8),
-        effectiveGutter,
+        gutter,
         math.max(0.0, bottom - 4),
       );
       child = LayoutBuilder(
         builder: (context, bounds) {
           final stackTrailing = scale > 1.3 || bounds.maxWidth < 320;
-          final heading = FeedHeadingBox(title: title, header: effectiveHeader, maxLines: 2);
+          final heading = FeedHeadingBox(title: title, maxLines: 2);
           if (stackTrailing) {
             return Column(
               mainAxisSize: MainAxisSize.min,
@@ -539,27 +510,24 @@ class SliverFeedHeading extends StatelessWidget {
         },
       );
     } else if (onAction == null) {
-      padding = EdgeInsets.fromLTRB(effectiveGutter + 6, top, effectiveGutter + 6, bottom);
-      child = FeedHeadingBox(title: title, header: effectiveHeader);
+      padding = EdgeInsets.fromLTRB(gutter + 6, top, gutter + 6, bottom);
+      child = FeedHeadingBox(title: title);
     } else {
       final s = Strings.of(context);
       final colors = Theme.of(context).colorScheme;
       final tooltip = (actionLabel != null && actionLabel!.isNotEmpty) ? actionLabel! : s.seeAll;
       padding = EdgeInsets.fromLTRB(
-        effectiveGutter + 6,
+        gutter + 6,
         math.max(0.0, top - 10),
-        math.max(0.0, effectiveGutter - 6),
+        math.max(0.0, gutter - 6),
         math.max(0.0, bottom - 10),
       );
       child = Row(
         crossAxisAlignment: CrossAxisAlignment.center,
         children: [
-          Expanded(
-            child: FeedHeadingBox(title: title, header: effectiveHeader, maxLines: 2),
-          ),
+          Expanded(child: FeedHeadingBox(title: title, maxLines: 2)),
           const SizedBox(width: 4),
           EdgeActions(
-            header: effectiveHeader,
             kind: EdgeKind.label,
             child: ExpressiveIconButton(
               key: actionKey,
@@ -584,21 +552,18 @@ class SliverFeedHeading extends StatelessWidget {
 
 /// Calm centered empty-state sliver wrapped in [EdgeTuck].
 class SliverEmptyState extends StatelessWidget {
-  const SliverEmptyState({super.key, required this.message, this.header, this.gutter});
+  const SliverEmptyState({super.key, required this.message});
 
   final String message;
-  final double? header, gutter;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final effectiveHeader = header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter = gutter ?? FeedViewport.gutterOf(context) ?? AppSpace.gutterMax;
+    final gutter = FeedScope.of(context).gutter;
     return SliverPadding(
-      padding: EdgeInsets.fromLTRB(effectiveGutter + 6, 24, effectiveGutter + 6, 24),
+      padding: EdgeInsets.fromLTRB(gutter + 6, 24, gutter + 6, 24),
       sliver: SliverToBoxAdapter(
         child: EdgeTuck(
-          header: effectiveHeader,
           kind: EdgeKind.label,
           child: Center(
             child: Text(
@@ -617,17 +582,9 @@ class SliverEmptyState extends StatelessWidget {
 
 /// Calm-canvas scrolling heading and optional trailing control for Explore sub-pages.
 class SubpageHeaderBar extends StatelessWidget {
-  const SubpageHeaderBar({
-    super.key,
-    required this.title,
-    required this.header,
-    required this.gutter,
-    this.subtitle,
-    this.trailing,
-  });
+  const SubpageHeaderBar({super.key, required this.title, this.subtitle, this.trailing});
 
   final String title;
-  final double header, gutter;
   final String? subtitle;
   final Widget? trailing;
 
@@ -639,9 +596,9 @@ class SubpageHeaderBar extends StatelessWidget {
 
     return LayoutBuilder(
       builder: (context, bounds) {
+        final gutter = FeedScope.of(context).gutter;
         final stackTrailing = scale > 1.3 || bounds.maxWidth < 340;
         final heading = EdgeTuck(
-          header: header,
           kind: EdgeKind.label,
           child: Column(
             mainAxisSize: MainAxisSize.min,

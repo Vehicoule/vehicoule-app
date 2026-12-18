@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../explore/explore_flow.dart';
+import '../home/banner_progress.dart';
 import '../home/music_home.dart' show MusicHome;
 import '../playback.g.dart';
 import '../strings.dart';
@@ -48,11 +49,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   int _tab = 0, _world = 0;
   final _scroll = ScrollController();
-  late final _solid = ValueNotifier<double>(widget.tracks.length >= 5 ? 0 : 1);
-  late final _chromeFlags = ValueNotifier((
-    darkIcons: _solid.value >= .35,
-    shield: _solid.value >= .95,
-  ));
+  late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
   final _exploreController = ExploreFlowController();
@@ -62,9 +59,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   // Refresh both indicators on touch; keep keyboard focus on the new item.
   final _destinationKeys = List<Key>.generate(3, (_) => UniqueKey());
 
-  bool _featured = false, _exploreSubpage = false;
+  bool _exploreSubpage = false;
   Key? _exploreRouteKey;
-  double _header = 0, _bannerHeight = 0;
   Object? _bannerKey, _extraKey, _homeKey, _exploreKey;
   double _cachedBannerHeight = 0, _cachedExtra = 0;
   Widget? _cachedHome, _cachedExplore;
@@ -77,8 +73,6 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   @override
   void initState() {
     super.initState();
-    _scroll.addListener(_syncSolid);
-    _homeFade.addListener(_syncSolid);
     _exploreController.addListener(_syncExploreSubpage);
   }
 
@@ -112,15 +106,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _exploreController
       ..removeListener(_syncExploreSubpage)
       ..dispose();
-    _scroll
-      ..removeListener(_syncSolid)
-      ..dispose();
+    _banner.dispose();
+    _scroll.dispose();
     _homeCurve.dispose();
-    _homeFade
-      ..removeListener(_syncSolid)
-      ..dispose();
-    _solid.dispose();
-    _chromeFlags.dispose();
+    _homeFade.dispose();
     super.dispose();
   }
 
@@ -134,18 +123,6 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       _exploreSubpage = nextSubpage;
       _exploreRouteKey = nextRouteKey;
     });
-  }
-
-  double _computeSolid() {
-    if (!_featured) return 1;
-    final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-    return 1 - _homeCurve.value * MusicHome.bannerOpacity(_bannerHeight - _header - offset);
-  }
-
-  void _syncSolid() {
-    final next = _computeSolid();
-    _solid.value = next;
-    _chromeFlags.value = (darkIcons: next >= .35, shield: next >= .95);
   }
 
   void _cancelPagePointers() {
@@ -218,15 +195,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final colors = theme.colorScheme;
     final canvas = theme.scaffoldBackgroundColor;
 
-    if (_featured != featured || _header != header || _bannerHeight != bannerHeight) {
-      _featured = featured;
-      _header = header;
-      _bannerHeight = bannerHeight;
-      // Layout may change the banner extent. Publish after layout, never during it.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _syncSolid();
-      });
-    }
+    _banner.resize(featured ? bannerHeight - header : 0);
 
     final extraKey = (bodyWidth, gutter, textEnv, theme.textTheme.labelLarge);
     if (_extraKey != extraKey) {
@@ -248,24 +217,17 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (_cachedHome == null || _homeKey != homeKey) {
       _homeKey = homeKey;
       _cachedHome = _homePointers.listen(
-        NotificationListener<ScrollMetricsNotification>(
-          onNotification: (notification) {
-            if (notification.depth == 0 && notification.metrics.axis == Axis.vertical) {
-              _syncSolid();
-            }
-            return false;
-          },
-          child: MusicHome(
-            scroll: _scroll,
-            header: header,
-            bannerHeight: bannerHeight,
-            tracks: widget.tracks,
-            playbackIdentity: widget.playbackIdentity,
-            current: widget.current,
-            playing: widget.playing,
-            play: widget.play,
-            favorite: widget.favorite,
-          ),
+        MusicHome(
+          progress: _banner,
+          scroll: _scroll,
+          header: header,
+          bannerHeight: bannerHeight,
+          tracks: widget.tracks,
+          playbackIdentity: widget.playbackIdentity,
+          current: widget.current,
+          playing: widget.playing,
+          play: widget.play,
+          favorite: widget.favorite,
         ),
       );
     }
@@ -336,7 +298,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
               ),
               RetainedPage(visible: _isExplore, interactive: _isExplore, child: _cachedExplore!),
               ValueListenableBuilder<({bool darkIcons, bool shield})>(
-                valueListenable: _chromeFlags,
+                valueListenable: _banner.flags,
                 builder: (_, flags, _) {
                   return AnnotatedRegion<SystemUiOverlayStyle>(
                     value:
@@ -438,7 +400,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     Widget capsule(Widget child) => TopBarCapsule(
       materialKey: const ValueKey('shell-capsule'),
       chrome: chrome,
-      solid: _solid,
+      solid: _banner.solid,
       child: child,
     );
 

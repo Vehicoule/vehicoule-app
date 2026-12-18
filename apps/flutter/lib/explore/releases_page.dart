@@ -158,7 +158,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
       subtitle: widget.catalog.regions.length > 1
           ? s.regionReleasesSubtitle(region.code, label: region.label)
           : null,
-      slivers: (width, _, _) => [
+      slivers: (_) => [
         SliverToBoxAdapter(
           child: MoodChipRail(listKey: const ValueKey('releases-filter-rail'), items: chipItems),
         ),
@@ -168,7 +168,6 @@ class _ReleasesPageState extends State<ReleasesPage> {
             child: WeightedCardCarousel(
               key: ValueKey(('releases-featured-scope', region, filter)),
               carouselKey: ValueKey(('releases-featured', region, filter)),
-              maxWidth: width,
               items: [
                 for (final item in featured)
                   playableMediaCard(
@@ -193,7 +192,6 @@ class _ReleasesPageState extends State<ReleasesPage> {
                 tracks: singles,
                 actions: actions,
                 scope: ('releases-single', region, filter),
-                maxWidth: width,
                 rowsPerColumn: 3,
               ),
             )
@@ -207,7 +205,6 @@ class _ReleasesPageState extends State<ReleasesPage> {
         if (albums.isNotEmpty) ...[
           SliverFeedHeading(title: s.albumsAndEps, top: AppSpace.sectionGap),
           SliverCoverGrid(
-            maxWidth: width,
             items: [
               for (final album in albums)
                 playableMediaCard(
@@ -229,7 +226,6 @@ class _ReleasesPageState extends State<ReleasesPage> {
           ),
           SliverToBoxAdapter(
             child: ArtworkShelf(
-              maxWidth: width,
               artistCards: true,
               items: [
                 for (final artist in followedArtists)

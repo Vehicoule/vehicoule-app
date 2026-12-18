@@ -4,9 +4,9 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../home/edge_fade.dart';
 import '../playback.g.dart';
 import '../strings.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/tokens.dart';
 
@@ -140,12 +140,11 @@ class FavoriteButton extends StatelessWidget {
 /// Viewport-aware playing equalizer overlay throttled to ~30 Hz that stops its
 /// ticker immediately when scrolled past the viewport edge cutoff or hidden.
 class ActiveEqualizer extends StatefulWidget {
-  const ActiveEqualizer({super.key, this.card = false, bool? centered, this.header})
+  const ActiveEqualizer({super.key, this.card = false, bool? centered})
     : centered = centered ?? !card;
 
   final bool card;
   final bool centered;
-  final double? header;
 
   @override
   State<ActiveEqualizer> createState() => _ActiveEqualizerState();
@@ -159,7 +158,8 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
   late final Ticker _ticker = createTicker(_onTick);
   final _phase = ValueNotifier<double>(0);
   ScrollNotificationObserverState? _scroll;
-  double? _viewportHeader;
+  Listenable? _layout;
+  double _header = 0;
   bool _reduced = false;
   bool _syncScheduled = false;
   bool _checked = false;
@@ -180,8 +180,10 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final feed = FeedViewport.maybeOf(context);
-    _viewportHeader = feed?.header;
+    _layout?.removeListener(_scheduleSync);
+    final feed = FeedScope.maybeOf(context);
+    _header = feed?.header ?? 0;
+    _layout = feed?.metrics.layout?..addListener(_scheduleSync);
     if (feed == null) {
       MediaQuery.sizeOf(context);
     }
@@ -195,7 +197,7 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
   @override
   void didUpdateWidget(ActiveEqualizer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.header != widget.header || oldWidget.card != widget.card) {
+    if (oldWidget.card != widget.card) {
       _checked = false;
       _scheduleSync();
     }
@@ -279,9 +281,8 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
     if (!top.isFinite) return (visible: false, vMargin: 0, hMargin: 0);
     final bottom = top + render.size.height;
     final inset = widget.card ? 0.0 : 9.0;
-    final effectiveHeader = widget.header ?? _viewportHeader ?? 0.0;
     final vpHeight = viewport.paintBounds.height;
-    final visibleTop = math.max(top - inset, effectiveHeader);
+    final visibleTop = math.max(top - inset, _header);
     final visibleBottom = math.min(bottom + inset, vpHeight);
     final kind = widget.card ? EdgeKind.card : EdgeKind.row;
     final minVisible = edgeCutoff(kind, bottom - top + 2 * inset);
@@ -291,7 +292,7 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
       final vMargin = math.max(0.0, (minVisible - visibleHeight) - _marginPad);
       return (visible: false, vMargin: vMargin, hMargin: double.infinity);
     }
-    final topClearance = (bottom + inset) - (effectiveHeader + minVisible);
+    final topClearance = (bottom + inset) - (_header + minVisible);
     final bottomClearance = (vpHeight - minVisible) - (top - inset);
     final vMargin = math.max(0.0, math.min(topClearance, bottomClearance) - _marginPad);
     return (visible: hVisible, vMargin: vMargin, hMargin: hMargin);
@@ -318,6 +319,7 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
   @override
   void dispose() {
     _scroll?.removeListener(_onScroll);
+    _layout?.removeListener(_scheduleSync);
     _ticker.dispose();
     _phase.dispose();
     super.dispose();

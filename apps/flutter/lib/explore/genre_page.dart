@@ -83,13 +83,12 @@ class GenrePage extends StatelessWidget {
       categoryId: categoryId,
       title: title,
       subtitle: tracks.isNotEmpty ? s.trackCount(tracks.length) : null,
-      slivers: (width, _, _) => [
+      slivers: (_) => [
         if (highlights.isNotEmpty)
           SliverToBoxAdapter(
             child: WeightedCardCarousel(
               key: ValueKey(('genre-featured-scope', categoryId, region)),
               carouselKey: ValueKey(('genre-featured', categoryId, region)),
-              maxWidth: width,
               items: [
                 for (final item in highlights)
                   playableMediaCard(
@@ -116,7 +115,6 @@ class GenrePage extends StatelessWidget {
                 tracks: tracks,
                 actions: actions,
                 scope: ('category-essential', categoryId, region),
-                maxWidth: width,
                 rowsPerColumn: 3,
               ),
             )
@@ -132,7 +130,6 @@ class GenrePage extends StatelessWidget {
           SliverFeedHeading(title: s.artists, top: AppSpace.sectionGap),
           SliverToBoxAdapter(
             child: ArtworkShelf(
-              maxWidth: width,
               artistCards: true,
               items: [
                 for (final artist in artists)
@@ -152,7 +149,6 @@ class GenrePage extends StatelessWidget {
         if (albums.isNotEmpty) ...[
           SliverFeedHeading(title: s.recentReleases, top: AppSpace.sectionGap),
           SliverCoverGrid(
-            maxWidth: width,
             items: [
               for (final album in albums)
                 playableMediaCard(
@@ -172,7 +168,6 @@ class GenrePage extends StatelessWidget {
             top: tracks.isNotEmpty ? AppSpace.sectionGap : 8,
           ),
           SliverGroupedTileGrid(
-            maxWidth: width,
             items: [
               for (final rel in related)
                 GroupedTileItem(

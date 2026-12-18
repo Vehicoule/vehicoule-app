@@ -2,11 +2,11 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/cover.dart';
-import 'package:vehicoule/home/edge_fade.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/player/queue_pane.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/edge_tuck.dart';
 import 'package:vehicoule/ui/press.dart';
 
 import 'player_test_support.dart';

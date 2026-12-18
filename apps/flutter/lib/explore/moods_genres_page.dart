@@ -50,14 +50,13 @@ class MoodsGenresPage extends StatelessWidget {
       onRegionChanged: onRegionChanged,
       scope: 'moods-genres',
       title: s.moodsAndGenres,
-      slivers: (width, _, _) => [
+      slivers: (_) => [
         if (catalog.moods.isEmpty && orderedGenres.isEmpty)
           SliverEmptyState(message: s.exploreEmpty)
         else ...[
           if (catalog.moods.isNotEmpty) ...[
             SliverFeedHeading(title: s.moodsAndMoments, top: 6),
             MoodIconGrid(
-              maxWidth: width,
               items: [
                 for (final cat in catalog.moodsFor(region))
                   MoodChipItem(
@@ -76,7 +75,6 @@ class MoodsGenresPage extends StatelessWidget {
               top: catalog.moods.isNotEmpty ? AppSpace.sectionGap : 6,
             ),
             SliverGroupedTileGrid(
-              maxWidth: width,
               items: [
                 for (final cat in orderedGenres)
                   GroupedTileItem(

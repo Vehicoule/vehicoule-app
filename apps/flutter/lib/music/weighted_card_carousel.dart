@@ -5,8 +5,8 @@ import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../home/edge_fade.dart';
 import '../strings.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
@@ -20,19 +20,9 @@ export 'media_card.dart' show MediaCardItem;
 /// continuous lockstep G2 pill+dots indicator, per-card G2 edge tucking, and
 /// single-column fallback for narrow/large-text layouts.
 class WeightedCardCarousel extends StatefulWidget {
-  const WeightedCardCarousel({
-    super.key,
-    required this.items,
-    this.header,
-    this.gutter,
-    required this.maxWidth,
-    this.flexWeights,
-    this.carouselKey,
-  });
+  const WeightedCardCarousel({super.key, required this.items, this.flexWeights, this.carouselKey});
 
   final List<MediaCardItem> items;
-  final double? header, gutter;
-  final double maxWidth;
   final List<int>? flexWeights;
   final Key? carouselKey;
 
@@ -168,11 +158,11 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
     }
 
     final text = Theme.of(context).textTheme;
-    final effectiveHeader = widget.header ?? FeedViewport.headerOf(context) ?? 0.0;
-    final effectiveGutter =
-        widget.gutter ?? FeedViewport.gutterOf(context) ?? compactGutter(widget.maxWidth);
+    final feed = FeedScope.of(context);
+    final maxWidth = feed.width;
+    final gutter = feed.gutter;
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-    final compact = widget.maxWidth < 360 || scale > 1.35;
+    final compact = maxWidth < 360 || scale > 1.35;
 
     final titleStyle = text.titleLarge!.copyWith(color: Colors.white, fontWeight: FontWeight.w600);
     final subtitleStyle = text.bodyMedium!.copyWith(color: Colors.white);
@@ -186,28 +176,22 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
         measureText(context, 'Ag', titleStyle, maxLines: 1).height +
         measureText(context, 'Ag', subtitleStyle, maxLines: 1).height +
         16.0;
-    final baseHeight = (widget.maxWidth * 0.48).clamp(184.0, 224.0);
+    final baseHeight = (maxWidth * 0.48).clamp(184.0, 224.0);
     final effectiveHeight = math.max(baseHeight, contentMinHeight.ceilToDouble());
 
     if (items.length == 1 || compact) {
       _releaseCarousel();
-      final cardWidth = math.max(48.0, widget.maxWidth - 2 * effectiveGutter);
+      final cardWidth = math.max(48.0, feed.contentWidth);
       Widget staticCard(MediaCardItem item) => SizedBox(
         height: effectiveHeight,
         child: EdgeActions(
-          header: effectiveHeader,
           kind: EdgeKind.card,
           radius: AppRadius.hero,
-          child: _WeightedCard(
-            item: item,
-            header: effectiveHeader,
-            heroWidth: cardWidth,
-            useReveal: false,
-          ),
+          child: _WeightedCard(item: item, heroWidth: cardWidth, useReveal: false),
         ),
       );
       return Padding(
-        padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+        padding: EdgeInsets.symmetric(horizontal: gutter),
         child: items.length == 1
             ? staticCard(items.first)
             : Column(spacing: 10, children: [for (final item in items) staticCard(item)]),
@@ -218,7 +202,7 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
     final totalWeight = effectiveWeights.fold<int>(0, (sum, w) => sum + w);
     final maxWeight = effectiveWeights.reduce(math.max);
     final heroShare = totalWeight > 0 ? (maxWeight / totalWeight).clamp(0.5, 0.9) : 0.7;
-    final availableCarouselWidth = math.max(160.0, widget.maxWidth - 2 * effectiveGutter);
+    final availableCarouselWidth = math.max(160.0, feed.contentWidth);
     final usable = math.max(80.0, availableCarouselWidth - _gap);
     final heroWidth = usable * heroShare;
     final step = heroWidth + _gap;
@@ -234,7 +218,7 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
       mainAxisSize: MainAxisSize.min,
       children: [
         Padding(
-          padding: EdgeInsets.symmetric(horizontal: effectiveGutter),
+          padding: EdgeInsets.symmetric(horizontal: gutter),
           child: SizedBox(
             height: effectiveHeight,
             child: Scrollable(
@@ -251,12 +235,10 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
                 children: [
                   for (var i = 0; i < items.length; i++)
                     EdgeActions(
-                      header: effectiveHeader,
                       kind: EdgeKind.card,
                       radius: AppRadius.hero,
                       child: _WeightedCard(
                         item: items[i],
-                        header: effectiveHeader,
                         heroWidth: heroWidth,
                         focused: _focused,
                         index: i,
@@ -271,7 +253,6 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
           ),
         ),
         EdgeTuck(
-          header: effectiveHeader,
           kind: EdgeKind.label,
           child: Padding(
             padding: const EdgeInsets.only(top: 10),
@@ -605,7 +586,6 @@ class _RenderWeightedCarouselViewport extends RenderBox
 class _WeightedCard extends StatelessWidget {
   const _WeightedCard({
     required this.item,
-    required this.header,
     required this.heroWidth,
     required this.useReveal,
     this.focused,
@@ -615,7 +595,6 @@ class _WeightedCard extends StatelessWidget {
   });
 
   final MediaCardItem item;
-  final double header;
   final double heroWidth;
   final bool useReveal;
   final ValueListenable<int>? focused;
@@ -689,7 +668,7 @@ class _WeightedCard extends StatelessWidget {
           RepaintBoundary(
             child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
           ),
-          if (item.active) ActiveEqualizer(card: true, header: header),
+          if (item.active) ActiveEqualizer(card: true),
           if (useReveal)
             _WidthRevealOpacity(
               heroWidth: heroWidth,

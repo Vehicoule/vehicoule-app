@@ -2,8 +2,8 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../home/edge_fade.dart';
 import '../strings.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
@@ -188,7 +188,6 @@ class RegionPickerChip extends StatelessWidget {
   const RegionPickerChip({
     super.key,
     required this.toggleKey,
-    required this.header,
     required this.region,
     required this.regions,
     required this.onSelected,
@@ -196,7 +195,6 @@ class RegionPickerChip extends StatelessWidget {
   });
 
   final Key toggleKey;
-  final double header;
   final ExploreRegion region;
   final List<ExploreRegion> regions;
   final ValueChanged<ExploreRegion> onSelected;
@@ -218,7 +216,6 @@ class RegionPickerChip extends StatelessWidget {
     final regionLabel = region.displayName(s.regionLabel);
 
     return EdgeActions(
-      header: header,
       kind: EdgeKind.card,
       radius: AppRadius.chip,
       child: ExpressivePillButton(

@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
-import '../home/edge_fade.dart';
+import 'edge_tuck.dart';
 import 'press.dart';
 import 'text.dart';
 import 'tokens.dart';
@@ -39,47 +39,24 @@ class ConnectedButtonGroup extends StatelessWidget {
     super.key,
     required this.segments,
     this.selectedIndex,
-    this.header,
     this.height = 52.0,
-    this.maxWidth,
   }) : assert(segments.length >= 2),
        assert(selectedIndex == null || (selectedIndex >= 0 && selectedIndex < segments.length));
 
   final List<ConnectedButtonSegment> segments;
   final int? selectedIndex;
 
-  /// Optional top viewport header inset for [EdgeActions]. Falls back to
-  /// [FeedViewport.headerOf] when omitted; if no [FeedViewport] ancestor is
-  /// present, renders without an enclosing [EdgeActions].
-  final double? header;
-
   /// Minimum segment height (clamped to >= 52 dp).
   final double height;
-
-  /// Optional available width override; otherwise measured via [LayoutBuilder].
-  final double? maxWidth;
 
   static const _flexBias = 5.0;
 
   @override
-  Widget build(BuildContext context) {
-    final feed = FeedViewport.maybeOf(context);
-    final edgeHeader = feed != null ? (header ?? feed.header ?? 0.0) : null;
-    final fixedWidth = maxWidth;
-    if (fixedWidth != null) {
-      return _buildForWidth(context, fixedWidth, edgeHeader: edgeHeader);
-    }
-    return LayoutBuilder(
-      builder: (context, bounds) =>
-          _buildForWidth(context, bounds.maxWidth, edgeHeader: edgeHeader),
-    );
-  }
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, bounds) => _buildForWidth(context, bounds.maxWidth));
 
-  Widget _buildForWidth(
-    BuildContext context,
-    double availableWidth, {
-    required double? edgeHeader,
-  }) {
+  Widget _buildForWidth(BuildContext context, double availableWidth) {
+    final inFeed = FeedScope.maybeOf(context) != null;
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final labelStyle = theme.textTheme.labelLarge!;
@@ -186,9 +163,8 @@ class ConnectedButtonGroup extends StatelessWidget {
         ),
       );
       final Widget sized = stacked ? SizedBox(width: double.infinity, child: button) : button;
-      if (edgeHeader == null) return sized;
+      if (!inFeed) return sized;
       return EdgeActions(
-        header: edgeHeader,
         kind: EdgeKind.card,
         borderRadius: radius.resolve(textDirection),
         child: sized,

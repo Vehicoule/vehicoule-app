@@ -1,11 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../home/edge_fade.dart';
 import '../music/category_blocks.dart';
 import '../music/track_actions.dart';
 import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
-import '../ui/text.dart';
+import '../ui/feed.dart';
 import '../ui/tokens.dart';
 import 'explore_model.dart';
 import 'region_picker.dart';
@@ -34,51 +33,31 @@ class ExploreFeed extends StatelessWidget {
   final String scope;
   final String? categoryId, title, subtitle;
   final bool bottomSpace;
-  final List<Widget> Function(double width, double gutter, Widget? regionChip) slivers;
+  final List<Widget> Function(Widget? regionChip) slivers;
 
   @override
   Widget build(BuildContext context) {
     final chip = catalog.regions.length > 1
         ? RegionPickerChip(
             toggleKey: ValueKey('$scope-region-toggle'),
-            header: header,
             region: region,
             regions: catalog.regions,
             onSelected: onRegionChanged ?? (_) {},
             actionScope: categoryId == null ? '$scope-region' : ('$scope-region', categoryId!),
           )
         : null;
-    return LayoutBuilder(
-      builder: (context, bounds) {
-        final gutter = compactGutter(bounds.maxWidth);
-        return FeedViewport(
-          height: bounds.maxHeight,
-          scroll: scroll,
-          header: header,
-          gutter: gutter,
-          child: ScrollNotificationObserver(
-            child: CustomScrollView(
-              controller: scroll,
-              slivers: [
-                SliverToBoxAdapter(child: SizedBox(height: header + 4)),
-                if (title != null)
-                  SliverToBoxAdapter(
-                    child: SubpageHeaderBar(
-                      title: title!,
-                      subtitle: subtitle,
-                      header: header,
-                      gutter: gutter,
-                      trailing: chip,
-                    ),
-                  ),
-                ...slivers(bounds.maxWidth, gutter, chip),
-                if (bottomSpace)
-                  const SliverToBoxAdapter(child: SizedBox(height: AppSpace.feedBottom)),
-              ],
-            ),
+    return Feed(
+      scroll: scroll,
+      header: header,
+      top: header + 4,
+      bottom: bottomSpace ? AppSpace.feedBottom : 0,
+      slivers: [
+        if (title != null)
+          SliverToBoxAdapter(
+            child: SubpageHeaderBar(title: title!, subtitle: subtitle, trailing: chip),
           ),
-        );
-      },
+        ...slivers(chip),
+      ],
     );
   }
 }
