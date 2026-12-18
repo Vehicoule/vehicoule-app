@@ -33,125 +33,68 @@ class WeightedCardCarousel extends StatefulWidget {
 class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
   static const _gap = 8.0;
 
-  ScrollController? _controller;
-  final _page = ValueNotifier<double>(0.0);
-  final _focused = ValueNotifier<int>(0);
-  bool _usesCarousel = false;
-  bool _resettingCarousel = false;
-  double _step = 0.0;
-  int _itemCount = 0;
-
-  int _clampedFocused(int itemCount) => itemCount <= 0 ? 0 : _focused.value.clamp(0, itemCount - 1);
-
-  void _disposeController(ScrollController? controller) {
-    if (controller == null) return;
-    controller.removeListener(_onScroll);
-    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
-  }
-
-  ScrollController _acquireController(int initialItem, double step) {
-    final existing = _controller;
-    if (_usesCarousel && existing != null) return existing;
-    _usesCarousel = true;
-    final start = _resettingCarousel ? 0 : initialItem;
-    _resettingCarousel = false;
-    final next = ScrollController(initialScrollOffset: start * step)..addListener(_onScroll);
-    _controller = next;
-    _disposeController(existing);
-    if (_page.value != start.toDouble() || _focused.value != start) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !identical(_controller, next)) return;
-        _syncFromScroll(fallbackPage: start.toDouble());
-      });
-    }
-    return next;
-  }
-
-  void _releaseCarousel() {
-    _usesCarousel = false;
-  }
+  _CarouselController? _controller;
+  int _focused = 0;
+  List<ValueNotifier<bool>> _heroes = [];
 
   void _onScroll() {
-    _syncFromScroll();
-  }
-
-  void _syncFromScroll({double? fallbackPage}) {
-    final count = _itemCount;
-    if (count <= 1) return;
-    final maxPage = (count - 1).toDouble();
-    final controller = _controller;
-    final double page;
-    if (controller != null &&
-        controller.hasClients &&
-        controller.position.hasPixels &&
-        _step > 0.0) {
-      page = (controller.position.pixels / _step).clamp(0.0, maxPage);
-    } else if (fallbackPage != null) {
-      page = fallbackPage.clamp(0.0, maxPage);
-    } else {
-      return;
-    }
-    if (_page.value != page) _page.value = page;
-    final nextFocused = page.round().clamp(0, count - 1);
-    if (_focused.value != nextFocused) _focused.value = nextFocused;
+    final position = _controller!.position as _CarouselPosition;
+    final next = (position.pixels / position.step).round().clamp(0, _heroes.length - 1);
+    if (next == _focused) return;
+    _heroes[_focused].value = false;
+    _heroes[next].value = true;
+    _focused = next;
   }
 
   @override
   void didUpdateWidget(WeightedCardCarousel oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.carouselKey != oldWidget.carouselKey) {
-      _usesCarousel = false;
-      _resettingCarousel = true;
-      if (_focused.value != 0 || _page.value != 0.0) {
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          if (_page.value != 0.0) _page.value = 0.0;
-          if (_focused.value != 0) _focused.value = 0;
-        });
-      }
-      return;
+      _releaseCarousel();
+      _focused = 0;
     }
-    final maxPage = math.max(0, widget.items.length - 1).toDouble();
-    final clamped = _clampedFocused(widget.items.length);
-    if (clamped != _focused.value || _page.value > maxPage) {
-      // Avoid notifying listeners during build; descendants clamp immediately.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        final nextMax = math.max(0, widget.items.length - 1).toDouble();
-        final clampedPage = _page.value.clamp(0.0, nextMax);
-        if (_page.value != clampedPage) _page.value = clampedPage;
-        final next = _clampedFocused(widget.items.length);
-        if (next != _focused.value) _focused.value = next;
-      });
+    _focused = _focused.clamp(0, math.max(0, widget.items.length - 1));
+  }
+
+  void _releaseCarousel() {
+    final controller = _controller;
+    if (controller == null) return;
+    controller.removeListener(_onScroll);
+    _controller = null;
+    // The old keyed Scrollable detaches during tree finalization.
+    WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
+    _disposeHeroes();
+  }
+
+  void _disposeHeroes() {
+    for (final hero in _heroes) {
+      hero.dispose();
     }
+    _heroes = [];
   }
 
   @override
   void dispose() {
-    _controller?.removeListener(_onScroll);
     _controller?.dispose();
-    _controller = null;
-    _page.dispose();
-    _focused.dispose();
+    _disposeHeroes();
     super.dispose();
   }
 
-  void _focusItem(int index, double step) {
+  void _focusItem(int index) {
     final controller = _controller;
-    if (controller == null || !controller.hasClients || step <= 0.0) return;
-    final pos = controller.position;
-    final target = (index * step).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    if (controller == null || !controller.hasClients) return;
+    final position = controller.position as _CarouselPosition;
+    final target = index * position.step;
     if (AppMotion.isReduced(context)) {
       controller.jumpTo(target);
-      return;
+    } else {
+      controller.animateTo(target, duration: Durations.medium2, curve: Curves.easeOutCubic);
     }
-    controller.animateTo(target, duration: Durations.medium2, curve: Curves.easeOutCubic);
   }
 
   @override
   Widget build(BuildContext context) {
     final items = widget.items;
-    _itemCount = items.length;
     if (items.isEmpty) {
       _releaseCarousel();
       return const SizedBox.shrink();
@@ -206,9 +149,12 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
     final usable = math.max(80.0, availableCarouselWidth - _gap);
     final heroWidth = usable * heroShare;
     final step = heroWidth + _gap;
-    _step = step;
-
-    final controller = _acquireController(_clampedFocused(items.length), step);
+    final controller = _controller ??= _CarouselController(_focused * step, step)
+      ..addListener(_onScroll);
+    if (_heroes.length != items.length) {
+      _disposeHeroes();
+      _heroes = List.generate(items.length, (i) => ValueNotifier(i == _focused));
+    }
     final textDirection = Directionality.of(context);
     final axisDirection = textDirection == TextDirection.rtl
         ? AxisDirection.left
@@ -226,25 +172,31 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
               axisDirection: axisDirection,
               controller: controller,
               physics: StepSnapPhysics(step: step),
-              viewportBuilder: (context, offset) => _WeightedCarouselViewport(
-                offset: offset,
-                heroShare: heroShare,
-                gap: _gap,
-                step: step,
-                textDirection: textDirection,
+              viewportBuilder: (context, offset) => CustomMultiChildLayout(
+                delegate: _WeightedCarouselLayout(
+                  position: offset as _CarouselPosition,
+                  heroShare: heroShare,
+                  gap: _gap,
+                  step: step,
+                  textDirection: textDirection,
+                  count: items.length,
+                ),
                 children: [
                   for (var i = 0; i < items.length; i++)
-                    EdgeActions(
-                      kind: EdgeKind.card,
-                      radius: AppRadius.hero,
-                      child: _WeightedCard(
-                        item: items[i],
-                        heroWidth: heroWidth,
-                        focused: _focused,
-                        index: i,
-                        itemCount: items.length,
-                        onFocus: () => _focusItem(i, step),
-                        useReveal: true,
+                    LayoutId(
+                      id: i,
+                      child: _CarouselSlot(
+                        child: EdgeActions(
+                          kind: EdgeKind.card,
+                          radius: AppRadius.hero,
+                          child: _WeightedCard(
+                            item: items[i],
+                            heroWidth: heroWidth,
+                            hero: _heroes[i],
+                            onFocus: () => _focusItem(i),
+                            useReveal: true,
+                          ),
+                        ),
                       ),
                     ),
                 ],
@@ -257,7 +209,7 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
           child: Padding(
             padding: const EdgeInsets.only(top: 10),
             child: ExcludeSemantics(
-              child: _CarouselIndicator(page: _page, count: items.length),
+              child: _CarouselIndicator(controller: controller, count: items.length, step: step),
             ),
           ),
         ),
@@ -266,247 +218,124 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
   }
 }
 
-class _CarouselIndicator extends StatelessWidget {
-  const _CarouselIndicator({required this.page, required this.count});
+class _CarouselController extends ScrollController {
+  _CarouselController(double initialOffset, this.initialStep)
+    : super(initialScrollOffset: initialOffset, keepScrollOffset: false);
 
-  final ValueListenable<double> page;
-  final int count;
+  final double initialStep;
 
   @override
-  Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
-    return ValueListenableBuilder<double>(
-      valueListenable: page,
-      builder: (_, rawValue, _) {
-        final clamped = rawValue.clamp(0.0, (count - 1).toDouble());
-        final nearest = clamped.roundToDouble();
-        final current = (clamped - nearest).abs() < 0.01 ? nearest : clamped;
-        return Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          spacing: 6,
-          children: [for (var i = 0; i < count; i++) _dot(i, current, colors)],
-        );
-      },
-    );
+  ScrollPosition createScrollPosition(
+    ScrollPhysics physics,
+    ScrollContext context,
+    ScrollPosition? oldPosition,
+  ) => _CarouselPosition(
+    physics: physics,
+    context: context,
+    initialPixels: initialScrollOffset,
+    oldPosition: oldPosition as _CarouselPosition?,
+    initialStep: initialStep,
+  );
+}
+
+class _CarouselPosition extends ScrollPositionWithSingleContext {
+  _CarouselPosition({
+    required super.physics,
+    required super.context,
+    required super.initialPixels,
+    required _CarouselPosition? oldPosition,
+    required double initialStep,
+  }) : step = oldPosition?.step ?? initialStep,
+       _targetPage = oldPosition?._targetPage,
+       super(oldPosition: oldPosition, keepScrollOffset: false);
+
+  double step;
+  double? _targetPage;
+
+  @override
+  Future<void> animateTo(double to, {required Duration duration, required Curve curve}) {
+    _targetPage = to / step;
+    return super.animateTo(to, duration: duration, curve: curve);
   }
 
-  Widget _dot(int i, double current, ColorScheme colors) {
-    final t = (1.0 - (current - i).abs()).clamp(0.0, 1.0);
-    return SizedBox(
-      key: ValueKey('carousel-indicator-$i'),
-      width: 6.0 + 14.0 * t,
-      height: 6,
-      child: DecoratedBox(
-        decoration: ShapeDecoration(
-          color: Color.lerp(colors.outline, colors.primary, t)!,
-          shape: g2Border(BorderRadius.circular(3)),
-        ),
-      ),
-    );
+  void applyGeometry(double width, double newStep, int count) {
+    final maxExtent = (count - 1) * newStep;
+    final resized = step != newStep;
+    final shrunk = hasContentDimensions && maxExtent < maxScrollExtent;
+    applyViewportDimension(width);
+    if (resized || shrunk) {
+      final corrected = (pixels / step * newStep).clamp(0.0, maxExtent);
+      step = newStep;
+      if (corrected != pixels) correctBy(corrected - pixels);
+    }
+    // A correction can require another pass before activities see the new metrics.
+    for (var pass = 0; pass < 3; pass++) {
+      if (applyContentDimensions(0, maxExtent)) break;
+    }
+
+    // DrivenScrollActivity keeps its original pixel target across resizes.
+    if ((resized || shrunk) && activity is DrivenScrollActivity && _targetPage != null) {
+      final target = (_targetPage! * step).clamp(0.0, maxExtent);
+      if ((target - pixels).abs() <= physics.toleranceFor(this).distance) {
+        goBallistic(0);
+      } else {
+        animateTo(target, duration: Durations.medium2, curve: Curves.easeOutCubic);
+      }
+    }
   }
 }
 
-class _WeightedCarouselViewport extends MultiChildRenderObjectWidget {
-  const _WeightedCarouselViewport({
-    required this.offset,
+class _WeightedCarouselLayout extends MultiChildLayoutDelegate {
+  _WeightedCarouselLayout({
+    required this.position,
     required this.heroShare,
     required this.gap,
     required this.step,
     required this.textDirection,
-    required super.children,
-  });
+    required this.count,
+  }) : super(relayout: position);
 
-  final ViewportOffset offset;
+  final _CarouselPosition position;
   final double heroShare;
   final double gap;
   final double step;
   final TextDirection textDirection;
+  final int count;
 
   @override
-  MultiChildRenderObjectElement createElement() => _WeightedCarouselViewportElement(this);
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderWeightedCarouselViewport(offset, heroShare, gap, step, textDirection);
-
-  @override
-  void updateRenderObject(
-    BuildContext context,
-    covariant _RenderWeightedCarouselViewport renderObject,
-  ) {
-    renderObject
-      ..offset = offset
-      ..heroShare = heroShare
-      ..gap = gap
-      ..step = step
-      ..textDirection = textDirection;
-  }
-}
-
-class _WeightedCarouselViewportElement extends MultiChildRenderObjectElement {
-  _WeightedCarouselViewportElement(_WeightedCarouselViewport super.widget);
-
-  @override
-  void debugVisitOnstageChildren(ElementVisitor visitor) {
-    final viewport = renderObject as _RenderWeightedCarouselViewport;
-    for (final child in children) {
-      final childBox = child.renderObject;
-      if (childBox is RenderBox && !viewport.paintsChild(childBox)) continue;
-      visitor(child);
-    }
-  }
-}
-
-class _WeightedCarouselParentData extends ContainerBoxParentData<RenderBox> {
-  bool visible = false;
-}
-
-class _RenderWeightedCarouselViewport extends RenderBox
-    with
-        ContainerRenderObjectMixin<RenderBox, _WeightedCarouselParentData>,
-        RenderBoxContainerDefaultsMixin<RenderBox, _WeightedCarouselParentData> {
-  _RenderWeightedCarouselViewport(
-    this._offset,
-    this._heroShare,
-    this._gap,
-    this._step,
-    this._textDirection,
-  );
-
-  ViewportOffset _offset;
-  double _heroShare;
-  double _gap;
-  double _step;
-  double _lastStep = 0.0;
-  TextDirection _textDirection;
-
-  set offset(ViewportOffset value) {
-    if (identical(_offset, value)) return;
-    if (attached) _offset.removeListener(_onOffsetChanged);
-    _offset = value;
-    if (attached) _offset.addListener(_onOffsetChanged);
-    markNeedsLayout();
-  }
-
-  set heroShare(double value) {
-    if (_heroShare == value) return;
-    _heroShare = value;
-    markNeedsLayout();
-  }
-
-  set gap(double value) {
-    if (_gap == value) return;
-    _gap = value;
-    markNeedsLayout();
-  }
-
-  set step(double value) {
-    if (_step == value) return;
-    _step = value;
-    markNeedsLayout();
-  }
-
-  set textDirection(TextDirection value) {
-    if (_textDirection == value) return;
-    _textDirection = value;
-    markNeedsLayout();
-  }
-
-  void _onOffsetChanged() => markNeedsLayout();
-
-  @override
-  void attach(PipelineOwner owner) {
-    super.attach(owner);
-    _offset.addListener(_onOffsetChanged);
-  }
-
-  @override
-  void detach() {
-    _offset.removeListener(_onOffsetChanged);
-    super.detach();
-  }
-
-  @override
-  void setupParentData(RenderBox child) {
-    if (child.parentData is! _WeightedCarouselParentData) {
-      child.parentData = _WeightedCarouselParentData();
-    }
-  }
-
-  @override
-  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
-
-  @override
-  void performLayout() {
-    size = constraints.biggest;
-    final count = childCount;
+  void performLayout(Size size) {
     final viewportWidth = size.width;
     final viewportHeight = size.height;
-    final maxExtent = count > 1 ? (count - 1) * _step : 0.0;
+    position.applyGeometry(viewportWidth, step, count);
 
-    _offset.applyViewportDimension(viewportWidth);
-    if (_lastStep > 0.0 && _lastStep != _step && _offset.hasPixels && count > 1) {
-      final prevPage = (_offset.pixels / _lastStep).clamp(0.0, (count - 1).toDouble());
-      final targetPixels = (prevPage * _step).clamp(0.0, maxExtent);
-      final delta = targetPixels - _offset.pixels;
-      if (delta != 0.0) _offset.correctBy(delta);
-    }
-    _lastStep = _step;
-    _offset.applyContentDimensions(0.0, maxExtent);
-
-    if (count == 0) return;
-
-    final usable = math.max(0.0, viewportWidth - _gap);
-    final heroW = usable * _heroShare;
+    final usable = math.max(0.0, viewportWidth - gap);
+    final heroW = usable * heroShare;
     final peekW = usable - heroW;
-    final pixels = _offset.hasPixels ? _offset.pixels : 0.0;
-    final page = _step > 0.0 ? (pixels / _step).clamp(0.0, (count - 1).toDouble()) : 0.0;
-    final isRtl = _textDirection == TextDirection.rtl;
-
-    var semanticsChanged = false;
-    final hiddenConstraints = BoxConstraints.tightFor(width: 0.0, height: viewportHeight);
-
-    if (count == 1) {
-      final child = firstChild!;
-      final pd = child.parentData! as _WeightedCarouselParentData;
-      child.layout(BoxConstraints.tightFor(width: viewportWidth, height: viewportHeight));
-      pd.offset = Offset.zero;
-      final nextVisible = viewportWidth >= 1.0;
-      if (pd.visible != nextVisible) {
-        pd.visible = nextVisible;
-        semanticsChanged = true;
-      }
-      if (semanticsChanged) markNeedsSemanticsUpdate();
-      return;
-    }
+    final page = (position.pixels / step).clamp(0.0, (count - 1).toDouble());
+    final isRtl = textDirection == TextDirection.rtl;
 
     final k = page.floor().clamp(0, count - 2);
     final u = (page - k).clamp(0.0, 1.0);
     final isFinal = k == count - 2;
 
-    double w0, x1, w1;
+    final w1 = peekW + (heroW - peekW) * u;
+    double w0, x1;
     var x2 = viewportWidth;
     var w2 = 0.0;
     if (isFinal) {
       w0 = heroW - (heroW - peekW) * u;
-      x1 = w0 + _gap;
-      w1 = peekW + (heroW - peekW) * u;
+      x1 = w0 + gap;
     } else {
       w0 = heroW * (1.0 - u);
-      x1 = w0 + _gap * (1.0 - u);
-      w1 = peekW + (heroW - peekW) * u;
-      x2 = x1 + w1 + _gap * u;
+      x1 = w0 + gap * (1.0 - u);
+      x2 = x1 + w1 + gap * u;
       w2 = peekW * u;
     }
 
-    var child = firstChild;
-    var index = 0;
-    while (child != null) {
-      final pd = child.parentData! as _WeightedCarouselParentData;
+    for (var index = 0; index < count; index++) {
       double x = 0.0;
       double w = 0.0;
       if (index == k) {
-        x = 0.0;
         w = w0;
       } else if (index == k + 1) {
         x = x1;
@@ -515,71 +344,229 @@ class _RenderWeightedCarouselViewport extends RenderBox
         x = x2;
         w = w2;
       }
-
-      final visible = w >= 1.0;
-      if (visible) {
-        child.layout(BoxConstraints.tightFor(width: w, height: viewportHeight));
-        pd.offset = Offset(isRtl ? viewportWidth - x - w : x, 0.0);
+      if (w >= 1.0) {
+        layoutChild(index, BoxConstraints.tightFor(width: w, height: viewportHeight));
+        positionChild(index, Offset(isRtl ? viewportWidth - x - w : x, 0.0));
       } else {
-        child.layout(hiddenConstraints);
-        pd.offset = Offset.zero;
+        layoutChild(index, BoxConstraints.tightFor(width: 0.0, height: viewportHeight));
+        positionChild(index, Offset.zero);
       }
-      if (pd.visible != visible) {
-        pd.visible = visible;
-        semanticsChanged = true;
-      }
-      child = pd.nextSibling;
-      index++;
     }
-
-    if (semanticsChanged) markNeedsSemanticsUpdate();
   }
 
   @override
-  bool paintsChild(RenderBox child) {
-    final pd = child.parentData! as _WeightedCarouselParentData;
-    return pd.visible;
+  bool shouldRelayout(_WeightedCarouselLayout oldDelegate) =>
+      position != oldDelegate.position ||
+      heroShare != oldDelegate.heroShare ||
+      gap != oldDelegate.gap ||
+      step != oldDelegate.step ||
+      textDirection != oldDelegate.textDirection ||
+      count != oldDelegate.count;
+}
+
+double _indicatorPage(ScrollController controller, double step, int count) {
+  if (!controller.hasClients) return 0.0;
+  final position = controller.position;
+  if (!position.hasPixels) return 0.0;
+  final raw = (position.pixels / step).clamp(0.0, (count - 1).toDouble());
+  final nearest = raw.roundToDouble();
+  return (raw - nearest).abs() < 0.01 ? nearest : raw;
+}
+
+class _CarouselIndicator extends StatelessWidget {
+  const _CarouselIndicator({required this.controller, required this.count, required this.step});
+
+  final ScrollController controller;
+  final int count;
+  final double step;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final painter = _CarouselDotPainter(outline: colors.outline, primary: colors.primary);
+    return SizedBox(
+      height: 6,
+      child: CustomMultiChildLayout(
+        delegate: _IndicatorLayoutDelegate(controller: controller, count: count, step: step),
+        children: [
+          for (var i = 0; i < count; i++)
+            LayoutId(
+              id: i,
+              child: CustomPaint(key: ValueKey('carousel-indicator-$i'), painter: painter),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _IndicatorLayoutDelegate extends MultiChildLayoutDelegate {
+  _IndicatorLayoutDelegate({required this.controller, required this.count, required this.step})
+    : super(relayout: controller);
+
+  static const _dotHeight = 6.0;
+  static const _dotGap = 6.0;
+  static const _dotMinWidth = 6.0;
+  static const _dotActiveExtra = 14.0;
+
+  final ScrollController controller;
+  final int count;
+  final double step;
+
+  static const _inactive = BoxConstraints.tightFor(width: _dotMinWidth, height: _dotHeight);
+  static const _active = BoxConstraints.tightFor(
+    width: _dotMinWidth + _dotActiveExtra,
+    height: _dotHeight,
+  );
+
+  static BoxConstraints _dotConstraints(int index, double page) {
+    final t = (1.0 - (page - index).abs()).clamp(0.0, 1.0);
+    if (t == 0) return _inactive;
+    if (t == 1) return _active;
+    return BoxConstraints.tightFor(width: _dotMinWidth + _dotActiveExtra * t, height: _dotHeight);
+  }
+
+  @override
+  void performLayout(Size size) {
+    final page = _indicatorPage(controller, step, count);
+    // The active extra is shared between adjacent dots, so total width is constant.
+    final total = count * _dotMinWidth + (count - 1) * _dotGap + _dotActiveExtra;
+    var x = (size.width - total) / 2.0;
+    for (var i = 0; i < count; i++) {
+      final width = layoutChild(i, _dotConstraints(i, page)).width;
+      positionChild(i, Offset(x, 0.0));
+      x += width + _dotGap;
+    }
+  }
+
+  @override
+  bool shouldRelayout(_IndicatorLayoutDelegate oldDelegate) =>
+      controller != oldDelegate.controller ||
+      count != oldDelegate.count ||
+      step != oldDelegate.step;
+}
+
+class _CarouselDotPainter extends CustomPainter {
+  _CarouselDotPainter({required this.outline, required this.primary});
+
+  final Color outline;
+  final Color primary;
+  static final _shape = g2Border(BorderRadius.circular(3));
+  final _paint = Paint();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final t =
+        (size.width - _IndicatorLayoutDelegate._dotMinWidth) /
+        _IndicatorLayoutDelegate._dotActiveExtra;
+    _paint.color = Color.lerp(outline, primary, t)!;
+    _shape.paintInterior(canvas, Offset.zero & size, _paint);
+  }
+
+  @override
+  bool shouldRepaint(_CarouselDotPainter oldDelegate) =>
+      outline != oldDelegate.outline || primary != oldDelegate.primary;
+}
+
+/// Gates a carousel card's paint, hit test, semantics and focus traversal on
+/// whether the layout delegate currently gives it a visible column.
+class _CarouselSlot extends StatefulWidget {
+  const _CarouselSlot({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_CarouselSlot> createState() => _CarouselSlotState();
+}
+
+class _CarouselSlotState extends State<_CarouselSlot> {
+  final _focus = FocusNode(canRequestFocus: false, descendantsAreFocusable: false);
+  bool _visible = false;
+  bool _pending = false;
+
+  void _onVisibilityChanged(bool visible) {
+    if (visible == _visible) return;
+    _visible = visible;
+    if (_pending) return;
+    _pending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pending = false;
+      if (mounted) _focus.descendantsAreFocusable = _visible;
+    });
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Focus.withExternalFocusNode(
+    focusNode: _focus,
+    includeSemantics: false,
+    child: _CarouselSlotVisibility(onVisibilityChanged: _onVisibilityChanged, child: widget.child),
+  );
+}
+
+class _CarouselSlotVisibility extends SingleChildRenderObjectWidget {
+  const _CarouselSlotVisibility({required this.onVisibilityChanged, required super.child});
+
+  final ValueChanged<bool> onVisibilityChanged;
+
+  @override
+  _CarouselSlotElement createElement() => _CarouselSlotElement(this);
+
+  @override
+  _RenderCarouselSlot createRenderObject(BuildContext context) =>
+      _RenderCarouselSlot(onVisibilityChanged);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderCarouselSlot renderObject) {
+    renderObject.onVisibilityChanged = onVisibilityChanged;
+  }
+}
+
+class _CarouselSlotElement extends SingleChildRenderObjectElement {
+  _CarouselSlotElement(_CarouselSlotVisibility super.widget);
+
+  @override
+  void debugVisitOnstageChildren(ElementVisitor visitor) {
+    if ((renderObject as _RenderCarouselSlot).visible) super.debugVisitOnstageChildren(visitor);
+  }
+}
+
+class _RenderCarouselSlot extends RenderProxyBox {
+  _RenderCarouselSlot(this.onVisibilityChanged);
+
+  ValueChanged<bool> onVisibilityChanged;
+  bool _visible = false;
+
+  bool get visible => _visible;
+
+  @override
+  void performLayout() {
+    super.performLayout();
+    final next = size.width >= 1.0;
+    if (next == _visible) return;
+    _visible = next;
+    markNeedsPaint();
+    markNeedsSemanticsUpdate();
+    onVisibilityChanged(next);
   }
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    var child = firstChild;
-    while (child != null) {
-      final pd = child.parentData! as _WeightedCarouselParentData;
-      if (pd.visible) {
-        context.paintChild(child, offset + pd.offset);
-      }
-      child = pd.nextSibling;
-    }
+    if (_visible) super.paint(context, offset);
   }
 
   @override
-  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
-    var child = lastChild;
-    while (child != null) {
-      final pd = child.parentData! as _WeightedCarouselParentData;
-      if (pd.visible) {
-        final isHit = result.addWithPaintOffset(
-          offset: pd.offset,
-          position: position,
-          hitTest: (BoxHitTestResult result, Offset transformed) =>
-              child!.hitTest(result, position: transformed),
-        );
-        if (isHit) return true;
-      }
-      child = pd.previousSibling;
-    }
-    return false;
-  }
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      _visible && super.hitTest(result, position: position);
 
   @override
   void visitChildrenForSemantics(RenderObjectVisitor visitor) {
-    var child = firstChild;
-    while (child != null) {
-      final pd = child.parentData! as _WeightedCarouselParentData;
-      if (pd.visible) visitor(child);
-      child = pd.nextSibling;
-    }
+    if (_visible) super.visitChildrenForSemantics(visitor);
   }
 }
 
@@ -588,18 +575,14 @@ class _WeightedCard extends StatelessWidget {
     required this.item,
     required this.heroWidth,
     required this.useReveal,
-    this.focused,
-    this.index = 0,
-    this.itemCount = 1,
+    this.hero,
     this.onFocus,
   });
 
   final MediaCardItem item;
   final double heroWidth;
   final bool useReveal;
-  final ValueListenable<int>? focused;
-  final int index;
-  final int itemCount;
+  final ValueListenable<bool>? hero;
   final VoidCallback? onFocus;
 
   @override
@@ -654,127 +637,61 @@ class _WeightedCard extends StatelessWidget {
       ],
     );
 
-    Widget buildTapLayer(bool isHero) => PressGuard(
-      identity: (item.pressIdentity, isHero),
-      child: InkWell(onTap: isHero ? item.onTap : onFocus),
+    final visuals = Stack(
+      fit: StackFit.expand,
+      children: [
+        RepaintBoundary(
+          child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
+        ),
+        if (item.active) ActiveEqualizer(card: true),
+        if (useReveal)
+          _WidthRevealOpacity(
+            heroWidth: heroWidth,
+            child: OverflowBox(
+              minWidth: heroWidth,
+              maxWidth: heroWidth,
+              alignment: AlignmentDirectional.topStart,
+              child: overlay,
+            ),
+          )
+        else
+          overlay,
+        if (item.onTap == null) const ColoredBox(color: Colors.black38),
+      ],
     );
 
-    final focusListenable = focused;
-    final card = ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(AppRadius.hero),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          RepaintBoundary(
-            child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
-          ),
-          if (item.active) ActiveEqualizer(card: true),
-          if (useReveal)
-            _WidthRevealOpacity(
-              heroWidth: heroWidth,
-              child: OverflowBox(
-                minWidth: heroWidth,
-                maxWidth: heroWidth,
-                alignment: AlignmentDirectional.topStart,
-                child: overlay,
+    Widget buildCard(bool isHero, Widget? child) {
+      return MediaCardSemantics(
+        item: item,
+        onTap: isHero ? item.onTap : onFocus,
+        onTapHint: isHero ? null : s.focusCard,
+        child: ClipRSuperellipse(
+          borderRadius: BorderRadius.circular(AppRadius.hero),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              child!,
+              Material(
+                type: MaterialType.transparency,
+                child: PressGuard(
+                  identity: (item.pressIdentity, isHero),
+                  child: InkWell(onTap: isHero ? item.onTap : onFocus),
+                ),
               ),
-            )
-          else
-            overlay,
-          if (item.onTap == null) const ColoredBox(color: Colors.black38),
-          Material(
-            type: MaterialType.transparency,
-            child: focusListenable == null
-                ? buildTapLayer(true)
-                : _HeroFlagBuilder(
-                    focused: focusListenable,
-                    index: index,
-                    itemCount: itemCount,
-                    builder: (_, isHero, _) => buildTapLayer(isHero),
-                  ),
+            ],
           ),
-        ],
-      ),
-    );
-
-    Widget buildSemantics(bool isHero, Widget? child) => MediaCardSemantics(
-      item: item,
-      onTap: isHero ? item.onTap : onFocus,
-      onTapHint: isHero ? null : s.focusCard,
-      child: child,
-    );
-
-    if (focusListenable == null) return buildSemantics(true, card);
-    return _HeroFlagBuilder(
-      focused: focusListenable,
-      index: index,
-      itemCount: itemCount,
-      child: card,
-      builder: (_, isHero, child) => buildSemantics(isHero, child),
-    );
-  }
-}
-
-/// Rebuilds only when `focused.value.clamp(0, itemCount - 1) == index` flips,
-/// leaving [child] and unrelated carousel cards untouched on snap.
-class _HeroFlagBuilder extends StatefulWidget {
-  const _HeroFlagBuilder({
-    required this.focused,
-    required this.index,
-    required this.itemCount,
-    required this.builder,
-    this.child,
-  });
-
-  final ValueListenable<int> focused;
-  final int index;
-  final int itemCount;
-  final Widget Function(BuildContext context, bool isHero, Widget? child) builder;
-  final Widget? child;
-
-  @override
-  State<_HeroFlagBuilder> createState() => _HeroFlagBuilderState();
-}
-
-class _HeroFlagBuilderState extends State<_HeroFlagBuilder> {
-  bool _compute() {
-    final maxIndex = math.max(0, widget.itemCount - 1);
-    final raw = widget.focused.value;
-    final clamped = raw < 0 ? 0 : (raw > maxIndex ? maxIndex : raw);
-    return clamped == widget.index;
-  }
-
-  late bool _isHero = _compute();
-
-  void _sync() {
-    final next = _compute();
-    if (next != _isHero) setState(() => _isHero = next);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    widget.focused.addListener(_sync);
-  }
-
-  @override
-  void didUpdateWidget(_HeroFlagBuilder oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.focused != widget.focused) {
-      oldWidget.focused.removeListener(_sync);
-      widget.focused.addListener(_sync);
+        ),
+      );
     }
-    _isHero = _compute();
-  }
 
-  @override
-  void dispose() {
-    widget.focused.removeListener(_sync);
-    super.dispose();
+    final listenable = hero;
+    if (listenable == null) return buildCard(true, visuals);
+    return ValueListenableBuilder<bool>(
+      valueListenable: listenable,
+      child: visuals,
+      builder: (_, isHero, child) => buildCard(isHero, child),
+    );
   }
-
-  @override
-  Widget build(BuildContext context) => widget.builder(context, _isHero, widget.child);
 }
 
 /// Paint-time width-driven reveal that avoids per-frame widget rebuilds during
@@ -807,7 +724,7 @@ class _RenderWidthRevealOpacity extends RenderProxyBox {
   }
 
   @override
-  bool get alwaysNeedsCompositing => false;
+  bool get alwaysNeedsCompositing => child != null;
 
   @override
   void dispose() {

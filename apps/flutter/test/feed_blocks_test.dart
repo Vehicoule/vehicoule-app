@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -750,6 +751,296 @@ void main() {
         );
       },
     );
+
+    testWidgets(
+      'keeps exact 70/30 geometry at 0%, 25%, 50%, 75%, 100% across normal and final transitions',
+      (tester) async {
+        final tracks = playerTracks().take(6).toList();
+        const carouselKey = ValueKey('geometry-carousel');
+
+        await _mountFeed(
+          tester,
+          size: const Size(400, 890),
+          slivers: [
+            SliverToBoxAdapter(
+              child: WeightedCardCarousel(
+                carouselKey: carouselKey,
+                items: makeItems(tracks, onTap: (_) {}),
+              ),
+            ),
+          ],
+        );
+
+        expect(tester.takeException(), isNull);
+        final scrollableFinder = find.byKey(carouselKey);
+        final controller = tester.widget<Scrollable>(scrollableFinder).controller!;
+        final carouselRect = tester.getRect(scrollableFinder);
+        const gap = 8.0;
+        final usable = carouselRect.width - gap;
+        final hero = usable * 0.7;
+        final peek = usable * 0.3;
+        final step = hero + gap;
+        expect(carouselRect.width, closeTo(372.0, 0.5));
+
+        Finder cardFinder(int index) => find.ancestor(
+          of: find.text(tracks[index].title),
+          matching: find.byType(ClipRSuperellipse),
+        );
+        void expectCard(int index, {required double left, required double width}) {
+          final finder = cardFinder(index);
+          expect(finder, findsOneWidget);
+          final rect = tester.getRect(finder);
+          expect(rect.left - carouselRect.left, closeTo(left, 0.1));
+          expect(rect.width, closeTo(width, 0.1));
+        }
+
+        // Normal transition from k=0 through its 3-slot 70/30 geometry.
+        for (final u in [0.0, 0.25, 0.5, 0.75, 1.0]) {
+          controller.jumpTo(u * step);
+          await tester.pump();
+          expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+
+          final w0 = hero * (1.0 - u);
+          final gap01 = gap * (1.0 - u);
+          final w1 = peek + (hero - peek) * u;
+          final gap12 = gap * u;
+          final w2 = peek * u;
+          final x1 = w0 + gap01;
+          final x2 = x1 + w1 + gap12;
+
+          if (w0 >= 1.0) {
+            expectCard(0, left: 0, width: w0);
+          } else {
+            expect(cardFinder(0), findsNothing);
+          }
+          expectCard(1, left: x1, width: w1);
+          if (w2 >= 1.0) {
+            expectCard(2, left: x2, width: w2);
+          } else {
+            expect(cardFinder(2), findsNothing);
+          }
+          expect(x2 + w2, closeTo(carouselRect.width, 0.1));
+          for (final index in [3, 4, 5]) {
+            expect(cardFinder(index), findsNothing);
+          }
+        }
+
+        // Final transition (k=4, the last two cards) fills 100% of the width:
+        // 30% left, 8dp gap, 70% right at u=1.
+        for (final u in [0.0, 0.25, 0.5, 0.75, 1.0]) {
+          controller.jumpTo((4 + u) * step);
+          await tester.pump();
+          expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+
+          final w0 = hero - (hero - peek) * u;
+          final w1 = peek + (hero - peek) * u;
+          expectCard(4, left: 0, width: w0);
+          expectCard(5, left: w0 + gap, width: w1);
+          expect(w0 + gap + w1, closeTo(carouselRect.width, 0.1));
+          for (final index in [0, 1, 2, 3]) {
+            expect(cardFinder(index), findsNothing);
+          }
+        }
+      },
+    );
+
+    const key = ValueKey('regression-carousel');
+    ScrollController controllerFor(WidgetTester tester, [Key carouselKey = key]) =>
+        tester.widget<Scrollable>(find.byKey(carouselKey)).controller!;
+
+    Future<void> mountCarousel(WidgetTester tester, {Key carouselKey = key, int count = 6}) =>
+        _mountFeed(
+          tester,
+          disableAnimations: false,
+          slivers: [
+            SliverToBoxAdapter(
+              child: WeightedCardCarousel(
+                carouselKey: carouselKey,
+                items: makeItems(playerTracks().take(count).toList(), onTap: (_) {}),
+              ),
+            ),
+          ],
+        );
+
+    testWidgets('only cards switching hero roles rebuild their press guards', (tester) async {
+      await mountCarousel(tester);
+      final guards = find.descendant(
+        of: find.byKey(key),
+        matching: find.byType(PressGuard, skipOffstage: false),
+        skipOffstage: false,
+      );
+      final before = tester.widgetList<PressGuard>(guards).toList();
+      expect(before, hasLength(6));
+      final pill = find.byKey(const ValueKey('carousel-indicator-0'));
+      final indicator = tester.widget(pill);
+      final controller = controllerFor(tester);
+      controller.jumpTo(controller.position.maxScrollExtent / 5);
+      await tester.pumpAndSettle();
+      expect(tester.widget(pill), same(indicator));
+      final after = tester.widgetList<PressGuard>(guards).toList();
+      expect(after[0], isNot(same(before[0])));
+      expect(after[1], isNot(same(before[1])));
+      for (var i = 2; i < before.length; i++) {
+        expect(after[i], same(before[i]));
+      }
+    });
+
+    testWidgets('swapping carouselKey isolates the position and resets the hero', (tester) async {
+      await mountCarousel(tester);
+      final original = controllerFor(tester);
+      original.jumpTo(original.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byKey(const ValueKey('carousel-indicator-5'))), const Size(20, 6));
+
+      const replacement = ValueKey('replacement-carousel');
+      await mountCarousel(tester, carouselKey: replacement);
+      final current = controllerFor(tester, replacement);
+      expect(current, isNot(same(original)));
+      expect(current.keepScrollOffset, isFalse);
+      expect(current.offset, 0);
+      expect(tester.getSize(find.byKey(const ValueKey('carousel-indicator-0'))), const Size(20, 6));
+      expect(find.text(playerTracks().first.title), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('shrinking the list at the end clamps the position and active pill', (
+      tester,
+    ) async {
+      await mountCarousel(tester);
+      final controller = controllerFor(tester);
+      final end = controller.position.maxScrollExtent;
+      controller.jumpTo(end);
+      await tester.pumpAndSettle();
+      await mountCarousel(tester, count: 3);
+      expect(controller.position.maxScrollExtent, closeTo(end * 2 / 5, 0.001));
+      expect(controller.offset, controller.position.maxScrollExtent);
+      expect(controller.position.outOfRange, isFalse);
+      expect(tester.getSize(find.byKey(const ValueKey('carousel-indicator-2'))), const Size(20, 6));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('Tab traversal skips all off-window cards', (tester) async {
+      await mountCarousel(tester);
+      final cards = find.descendant(
+        of: find.byKey(key),
+        matching: find.byType(EdgeActions, skipOffstage: false),
+        skipOffstage: false,
+      );
+      expect(cards, findsNWidgets(6));
+      FocusNode slot(int i) => Focus.of(tester.element(cards.at(i)));
+      Future<void> tab() async {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
+
+      await tab();
+      expect(slot(0).hasFocus, isTrue);
+      await tab();
+      expect(slot(1).hasFocus, isTrue);
+      await tab();
+      for (var i = 2; i < 6; i++) {
+        expect(slot(i).descendantsAreFocusable, isFalse);
+        expect(slot(i).hasFocus, isFalse);
+      }
+      final controller = controllerFor(tester);
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      await tab();
+      expect(slot(4).hasFocus || slot(5).hasFocus, isTrue);
+      for (var i = 0; i < 4; i++) {
+        expect(slot(i).descendantsAreFocusable, isFalse);
+      }
+    });
+
+    testWidgets('resize retargets a running animation to the same logical page', (tester) async {
+      await mountCarousel(tester);
+      final controller = controllerFor(tester);
+      final oldEnd = controller.position.maxScrollExtent;
+      final animation = controller.animateTo(
+        oldEnd,
+        duration: const Duration(seconds: 1),
+        curve: Curves.linear,
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(controller.offset, closeTo(oldEnd / 4, 0.01));
+      await tester.binding.setSurfaceSize(const Size(700, 890));
+      await tester.pump();
+      expect(controller.position.maxScrollExtent, greaterThan(oldEnd));
+      await tester.pumpAndSettle();
+      await animation;
+      expect(controller.offset, closeTo(controller.position.maxScrollExtent, 0.01));
+      expect(tester.getSize(find.byKey(const ValueKey('carousel-indicator-5'))), const Size(20, 6));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('preserves fractional page position when carousel width changes', (tester) async {
+      final tracks = playerTracks().take(5).toList();
+      const carouselKey = ValueKey('fractional-resize-carousel');
+
+      await _mountFeed(
+        tester,
+        size: const Size(400, 890),
+        slivers: [
+          SliverToBoxAdapter(
+            child: WeightedCardCarousel(
+              carouselKey: carouselKey,
+              items: makeItems(tracks, onTap: (_) {}),
+            ),
+          ),
+        ],
+      );
+
+      final scrollableFinder = find.byKey(carouselKey);
+      final controller = tester.widget<Scrollable>(scrollableFinder).controller!;
+      double stepFor(double width) => ((width - 8.0) * 0.7) + 8.0;
+
+      final oldStep = stepFor(tester.getRect(scrollableFinder).width);
+      // Hold a drag at a fractional page, then resize mid-drag.
+      final gesture = await tester.startGesture(tester.getCenter(scrollableFinder));
+      await gesture.moveBy(const Offset(-24, 0));
+      await tester.pump();
+      await gesture.moveBy(Offset(-oldStep * 1.25, 0));
+      await tester.pump();
+      final oldPage = controller.offset / oldStep;
+      expect(oldPage, closeTo(1.25, 0.1));
+      expect((oldPage - oldPage.round()).abs(), greaterThan(0.05));
+
+      await tester.binding.setSurfaceSize(const Size(500, 890));
+      await tester.pump();
+
+      final rect = tester.getRect(find.byKey(carouselKey));
+      final step = stepFor(rect.width);
+      expect(rect.width, closeTo(472.0, 0.5));
+      expect(controller.offset / step, closeTo(oldPage, 0.001));
+
+      // The fractional page is preserved on the wider layout.
+      final u = oldPage - 1.0;
+      final usable = rect.width - 8.0;
+      final hero = usable * 0.7;
+      final peek = usable * 0.3;
+      final w0 = hero * (1.0 - u);
+      final gap01 = 8.0 * (1.0 - u);
+      final w1 = peek + (hero - peek) * u;
+      final gap12 = 8.0 * u;
+      final w2 = peek * u;
+      Finder cardFinder(int index) => find.ancestor(
+        of: find.text(tracks[index].title),
+        matching: find.byType(ClipRSuperellipse),
+      );
+      final card1 = tester.getRect(cardFinder(1));
+      final card2 = tester.getRect(cardFinder(2));
+      final card3 = tester.getRect(cardFinder(3));
+      expect(card1.left - rect.left, closeTo(0, 0.1));
+      expect(card1.width, closeTo(w0, 0.1));
+      expect(card2.left - rect.left, closeTo(w0 + gap01, 0.1));
+      expect(card2.width, closeTo(w1, 0.1));
+      expect(card3.left - rect.left, closeTo(w0 + gap01 + w1 + gap12, 0.1));
+      expect(card3.width, closeTo(w2, 0.1));
+
+      await gesture.up();
+      await tester.pumpAndSettle();
+    });
 
     testWidgets('renders responsive fallback cleanly at 280 dp + 2.0x textScale', (tester) async {
       final tracks = playerTracks().take(3).toList();
