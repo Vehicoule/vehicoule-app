@@ -8,6 +8,7 @@ import '../ui/top_bar.dart';
 import 'charts_page.dart';
 import 'explore_hub.dart';
 import 'explore_model.dart';
+import 'explore_repository.dart';
 import 'genre_page.dart';
 import 'genre_ranker.dart';
 import 'moods_genres_page.dart';
@@ -238,6 +239,7 @@ class ExploreFlowState extends State<ExploreFlow> {
   TopBarSpec? _buildTopBar(BuildContext context, _Guard guard) {
     final entry = _routes.last;
     final region = _effectiveRegion;
+    final view = _catalog.forRegion(region);
     final s = Strings.of(context);
     return switch (entry.destination.$1) {
       _RouteKind.hub => null,
@@ -246,23 +248,20 @@ class ExploreFlowState extends State<ExploreFlow> {
         guard,
         s,
         scope: ('category', entry.destination.$2, region),
-        pool:
-            _catalog.categoryFor(entry.destination.$2!, region: region)?.tracks ?? const <Track>[],
+        pool: view.categoriesById[entry.destination.$2!]?.tracks ?? const <Track>[],
       ),
       _RouteKind.releases => () {
-        final filter = _catalog.resolveFilter(_releaseFilter, region);
-        final singles = _catalog.filteredSingles(filter, region: region);
+        final filter = view.resolveFilter(_releaseFilter);
+        final singles = view.filteredSingles(filter);
         final pool = singles.isNotEmpty
             ? singles
-            : <Track>[
-                for (final a in _catalog.filteredAlbums(filter, region: region)) ?a.leadTrack,
-              ];
+            : <Track>[for (final a in view.filteredAlbums(filter)) ?a.leadTrack];
         return _playableTopBar(guard, s, scope: ('releases', filter, region), pool: pool);
       }(),
       _RouteKind.charts => () {
         final List<Track> pool = _chartKind == ChartKind.tracks
-            ? <Track>[for (final e in _catalog.topTracksFor(region)) e.track]
-            : <Track>[for (final a in _catalog.topAlbumsFor(region)) ?a.leadTrack];
+            ? <Track>[for (final e in view.topTracks) e.track]
+            : <Track>[for (final a in view.topAlbums) ?a.leadTrack];
         return _playableTopBar(guard, s, scope: ('charts', region, _chartKind), pool: pool);
       }(),
     };
@@ -449,7 +448,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         catalog: _catalog,
         rankedGenres: rankedGenres,
         actions: actions,
-        filter: _catalog.resolveFilter(_releaseFilter, region),
+        filter: _catalog.forRegion(region).resolveFilter(_releaseFilter),
         onFilterChanged: (next) {
           if (guard.valid() && _releaseFilter != next) _change(() => _releaseFilter = next);
         },

@@ -10,6 +10,7 @@ import '../ui/feed.dart';
 import '../ui/tokens.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
+import 'explore_sections.dart';
 
 class ChartsPage extends StatelessWidget {
   ChartsPage({
@@ -64,11 +65,12 @@ class ChartsPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
-    final region = catalog.resolveRegion(this.region);
+    final view = catalog.forRegion(this.region);
+    final region = view.region;
     final kind = this.kind ?? ChartKind.tracks;
 
-    final trackEntries = catalog.topTracksFor(region);
-    final albumEntries = catalog.topAlbumsFor(region);
+    final trackEntries = view.topTracks;
+    final albumEntries = view.topAlbums;
     final isEmpty = catalog.tracks.isEmpty;
 
     MediaCardItem rankedAlbum(ExploreAlbum album, int rank, {bool podium = false}) =>
@@ -105,17 +107,13 @@ class ChartsPage extends StatelessWidget {
     ];
     final tailTracks = trackEntries.skip(3);
     final tailAlbums = albumEntries.skip(3);
-    final genreItems = [
-      for (final id in rankedGenres.take(6))
-        if (catalog.categoryFor(id, region: region) case final cat?)
-          MediaCardItem(
-            key: ValueKey('charts-category-${cat.id}'),
-            title: cat.displayTitle(s.categoryLabel),
-            artworkAsset: cat.artworkAsset,
-            pressIdentity: ('charts-category', region, cat.id),
-            onTap: () => onOpenCategory(cat.id),
-          ),
-    ];
+    final genreItems = categoryCards(
+      [for (final id in rankedGenres.take(6)) ?view.categoriesById[id]],
+      s,
+      region,
+      'charts-category',
+      onOpenCategory,
+    );
 
     return ExploreFeed(
       scroll: scroll,
@@ -135,20 +133,15 @@ class ChartsPage extends StatelessWidget {
             bottom: 16,
             sliver: SliverToBoxAdapter(
               child: ConnectedButtonGroup(
-                selectedIndex: kind == ChartKind.tracks ? 0 : 1,
+                selectedIndex: kind.index,
                 segments: [
-                  ConnectedButtonSegment(
-                    key: const ValueKey('charts-kind-tracks'),
-                    label: s.topTracks,
-                    actionIdentity: ('charts-kind', ChartKind.tracks, kind),
-                    onPressed: () => onKindChanged?.call(ChartKind.tracks),
-                  ),
-                  ConnectedButtonSegment(
-                    key: const ValueKey('charts-kind-albums'),
-                    label: s.topAlbums,
-                    actionIdentity: ('charts-kind', ChartKind.albums, kind),
-                    onPressed: () => onKindChanged?.call(ChartKind.albums),
-                  ),
+                  for (final option in ChartKind.values)
+                    ConnectedButtonSegment(
+                      key: ValueKey('charts-kind-${option.name}'),
+                      label: option == ChartKind.tracks ? s.topTracks : s.topAlbums,
+                      actionIdentity: ('charts-kind', option, kind),
+                      onPressed: () => onKindChanged?.call(option),
+                    ),
                 ],
               ),
             ),

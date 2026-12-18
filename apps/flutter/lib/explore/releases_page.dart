@@ -1,13 +1,14 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../music/media_card.dart';
 import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/tokens.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
+import 'explore_sections.dart';
 
 /// Calm-canvas Explore sub-page for browsing new releases with live filters.
 class ReleasesPage extends StatefulWidget {
@@ -88,7 +89,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
   void didUpdateWidget(ReleasesPage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (widget.filter == null) {
-      _localFilter = widget.catalog.resolveFilter(_localFilter, _region);
+      _localFilter = widget.catalog.forRegion(_region).resolveFilter(_localFilter);
     }
   }
 
@@ -104,32 +105,25 @@ class _ReleasesPageState extends State<ReleasesPage> {
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final region = _region;
+    final view = widget.catalog.forRegion(region);
     final actions = widget.actions;
 
-    final filter = widget.catalog.resolveFilter(widget.filter ?? _localFilter, region);
-    final singles = widget.catalog.filteredSingles(filter, region: region);
-    final albums = widget.catalog.filteredAlbums(filter, region: region);
+    final filter = view.resolveFilter(widget.filter ?? _localFilter);
+    final singles = view.filteredSingles(filter);
+    final albums = view.filteredAlbums(filter);
 
     final featured = switch (filter.kind) {
-      ReleaseFilterKind.all => widget.catalog.discoverCarouselFor(region),
+      ReleaseFilterKind.all => view.discover,
       ReleaseFilterKind.subscriptions => [
         for (final album in albums.take(5)) ExploreCurrent.fromAlbum(album),
       ],
-      ReleaseFilterKind.category =>
-        widget.catalog.categoryFor(filter.categoryId!, region: region)!.highlights,
+      ReleaseFilterKind.category => view.categoriesById[filter.categoryId!]!.highlights,
     };
     final showFeatured = featured.isNotEmpty && !_sameLeadTracks(featured, singles);
-    final followedArtists = widget.catalog.followedArtistsFor(region);
+    final followedArtists = view.followedArtists;
     final hasFilteredContent = showFeatured || singles.isNotEmpty || albums.isNotEmpty;
 
-    final visibleGenreIds = <String>[
-      for (final id in widget.rankedGenres.take(6))
-        if (widget.catalog.categoryFor(id, region: region) != null) id,
-    ];
-    if (filter.kind == ReleaseFilterKind.category &&
-        !visibleGenreIds.contains(filter.categoryId!)) {
-      visibleGenreIds.add(filter.categoryId!);
-    }
+    final visibleGenreIds = {...widget.rankedGenres.take(6), ?filter.categoryId};
 
     MediaCardItem chip(String id, String label, ReleaseFilter value) => MediaCardItem(
       key: ValueKey('releases-filter-$id'),
@@ -142,7 +136,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
       chip('all', s.all, const ReleaseFilter.all()),
       chip('subscriptions', s.following, const ReleaseFilter.subscriptions()),
       for (final id in visibleGenreIds)
-        if (widget.catalog.categoryFor(id, region: region) case final cat?)
+        if (view.categoriesById[id] case final cat?)
           chip(cat.id, cat.displayTitle(s.categoryLabel), ReleaseFilter.category(cat.id)),
     ];
     return ExploreFeed(
@@ -166,60 +160,28 @@ class _ReleasesPageState extends State<ReleasesPage> {
         ),
         if (showFeatured) ...[
           const SliverToBoxAdapter(child: SizedBox(height: 14)),
-          SliverToBoxAdapter(
-            child: WeightedCardCarousel(
-              key: ValueKey(('releases-featured-scope', region, filter)),
-              carouselKey: ValueKey(('releases-featured', region, filter)),
-              items: [
-                for (final item in featured)
-                  playableMediaCard(
-                    actions,
-                    item.leadTrack,
-                    scope: ('releases-featured', region, filter, item.id),
-                    title: item.title,
-                    subtitle: item.subtitle,
-                    artworkAsset: item.artworkAsset,
-                    badge: s.currentBadgeLabel(item.badge.name),
-                  ),
-              ],
-            ),
+          exploreHighlights(
+            featured,
+            actions,
+            s,
+            key: ValueKey(('releases-featured-scope', region, filter)),
+            carouselKey: ValueKey(('releases-featured', region, filter)),
+            scope: (id) => ('releases-featured', region, filter, id),
           ),
         ],
         if (singles.isNotEmpty) ...[
           MediaCollection.heading(title: s.newSingles, top: AppSpace.sectionGap),
-          if (singles.length >= 6)
-            SliverToBoxAdapter(
-              key: PageStorageKey(('singles', region, filter)),
-              child: MediaCollection.columns(
-                listKey: ValueKey(('releases-singles', region, filter)),
-                tracks: singles,
-                actions: actions,
-                scope: ('releases-single', region, filter),
-                rowsPerColumn: 3,
-              ),
-            )
-          else
-            MediaCollection.rows(
-              tracks: singles,
-              actions: actions,
-              scope: ('releases-single', region, filter),
-            ),
+          exploreTracks(
+            singles,
+            actions,
+            storageKey: PageStorageKey(('singles', region, filter)),
+            listKey: ValueKey(('releases-singles', region, filter)),
+            scope: ('releases-single', region, filter),
+          ),
         ],
         if (albums.isNotEmpty) ...[
           MediaCollection.heading(title: s.albumsAndEps, top: AppSpace.sectionGap),
-          MediaCollection.grid(
-            items: [
-              for (final album in albums)
-                playableMediaCard(
-                  actions,
-                  album.leadTrack,
-                  scope: ('releases-album', region, filter, album.id),
-                  title: album.title,
-                  subtitle: s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
-                  artworkAsset: album.artworkAsset,
-                ),
-            ],
-          ),
+          exploreAlbums(albums, actions, s, (id) => ('releases-album', region, filter, id)),
         ],
         if (!hasFilteredContent) MediaCollection.empty(message: s.exploreEmpty),
         if (followedArtists.isNotEmpty) ...[
@@ -227,24 +189,7 @@ class _ReleasesPageState extends State<ReleasesPage> {
             title: s.followedArtists,
             top: hasFilteredContent ? AppSpace.sectionGap : 8,
           ),
-          SliverToBoxAdapter(
-            key: const PageStorageKey('artists'),
-            child: MediaCollection.shelf(
-              artistCards: true,
-              items: [
-                for (final artist in followedArtists)
-                  playableMediaCard(
-                    actions,
-                    artist.leadTrack,
-                    scope: ('releases-artist', artist.id),
-                    title: artist.name,
-                    artworkAsset: artist.artworkAsset,
-
-                    semanticLabel: artist.name,
-                  ),
-              ],
-            ),
-          ),
+          exploreArtists(followedArtists, actions, (id) => ('releases-artist', id)),
         ],
       ],
     );

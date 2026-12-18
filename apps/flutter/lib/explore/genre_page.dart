@@ -2,12 +2,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/tokens.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
+import 'explore_sections.dart';
 
 /// Calm-canvas Explore sub-page for a single dynamic category (mood or genre).
 class GenrePage extends StatelessWidget {
@@ -57,9 +57,10 @@ class GenrePage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
-    final region = catalog.resolveRegion(this.region);
+    final view = catalog.forRegion(this.region);
+    final region = view.region;
 
-    final category = catalog.categoryFor(categoryId, region: region);
+    final category = view.categoriesById[categoryId];
     final title =
         category?.displayTitle(s.categoryLabel) ?? s.tryCategoryLabel(categoryId) ?? s.explore;
     final tracks = category?.tracks ?? const <Track>[];
@@ -68,7 +69,7 @@ class GenrePage extends StatelessWidget {
     final artists = category?.artists ?? const <ExploreArtist>[];
     final related = <ExploreCategory>[
       if (category != null)
-        for (final id in category.relatedCategoryIds) ?catalog.categoryFor(id, region: region),
+        for (final id in category.relatedCategoryIds) ?view.categoriesById[id],
     ];
 
     return ExploreFeed(
@@ -83,84 +84,35 @@ class GenrePage extends StatelessWidget {
       subtitle: tracks.isNotEmpty ? s.trackCount(tracks.length) : null,
       slivers: (_) => [
         if (highlights.isNotEmpty)
-          SliverToBoxAdapter(
-            child: WeightedCardCarousel(
-              key: ValueKey(('genre-featured-scope', categoryId, region)),
-              carouselKey: ValueKey(('genre-featured', categoryId, region)),
-              items: [
-                for (final item in highlights)
-                  playableMediaCard(
-                    actions,
-                    item.leadTrack,
-                    scope: ('category-highlight', categoryId, region, item.id),
-                    title: item.title,
-                    subtitle: item.subtitle,
-                    artworkAsset: item.artworkAsset,
-                    badge: s.currentBadgeLabel(item.badge.name),
-                  ),
-              ],
-            ),
+          exploreHighlights(
+            highlights,
+            actions,
+            s,
+            key: ValueKey(('genre-featured-scope', categoryId, region)),
+            carouselKey: ValueKey(('genre-featured', categoryId, region)),
+            scope: (id) => ('category-highlight', categoryId, region, id),
           ),
         if (tracks.isNotEmpty) ...[
           MediaCollection.heading(
             title: s.essentials,
             top: highlights.isNotEmpty ? AppSpace.sectionGap : 4,
           ),
-          if (tracks.length >= 6)
-            SliverToBoxAdapter(
-              key: PageStorageKey(('essential', region)),
-              child: MediaCollection.columns(
-                listKey: ValueKey(('category-essential', categoryId, region)),
-                tracks: tracks,
-                actions: actions,
-                scope: ('category-essential', categoryId, region),
-                rowsPerColumn: 3,
-              ),
-            )
-          else
-            MediaCollection.rows(
-              tracks: tracks,
-              actions: actions,
-              scope: ('category-essential', categoryId, region),
-            ),
+          exploreTracks(
+            tracks,
+            actions,
+            storageKey: PageStorageKey(('essential', region)),
+            listKey: ValueKey(('category-essential', categoryId, region)),
+            scope: ('category-essential', categoryId, region),
+          ),
         ] else
           MediaCollection.empty(message: s.exploreEmpty),
         if (artists.isNotEmpty) ...[
           MediaCollection.heading(title: s.artists, top: AppSpace.sectionGap),
-          SliverToBoxAdapter(
-            key: const PageStorageKey('artists'),
-            child: MediaCollection.shelf(
-              artistCards: true,
-              items: [
-                for (final artist in artists)
-                  playableMediaCard(
-                    actions,
-                    artist.leadTrack,
-                    scope: ('category-artist', categoryId, region, artist.id),
-                    title: artist.name,
-                    artworkAsset: artist.artworkAsset,
-
-                    semanticLabel: artist.name,
-                  ),
-              ],
-            ),
-          ),
+          exploreArtists(artists, actions, (id) => ('category-artist', categoryId, region, id)),
         ],
         if (albums.isNotEmpty) ...[
           MediaCollection.heading(title: s.recentReleases, top: AppSpace.sectionGap),
-          MediaCollection.grid(
-            items: [
-              for (final album in albums)
-                playableMediaCard(
-                  actions,
-                  album.leadTrack,
-                  scope: ('category-album', categoryId, region, album.id),
-                  title: album.title,
-                  subtitle: s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
-                  artworkAsset: album.artworkAsset,
-                ),
-            ],
-          ),
+          exploreAlbums(albums, actions, s, (id) => ('category-album', categoryId, region, id)),
         ],
         if (related.isNotEmpty) ...[
           MediaCollection.heading(
@@ -168,16 +120,14 @@ class GenrePage extends StatelessWidget {
             top: tracks.isNotEmpty ? AppSpace.sectionGap : 8,
           ),
           MediaCollection.tiles(
-            items: [
-              for (final rel in related)
-                MediaCardItem(
-                  key: ValueKey('genre-related-${rel.id}'),
-                  title: rel.displayTitle(s.categoryLabel),
-                  artworkAsset: rel.artworkAsset,
-                  pressIdentity: ('genre-related', categoryId, region, rel.id),
-                  onTap: () => onOpenCategory(rel.id),
-                ),
-            ],
+            items: categoryCards(
+              related,
+              s,
+              region,
+              'genre-related',
+              onOpenCategory,
+              parentId: categoryId,
+            ),
           ),
         ],
       ],

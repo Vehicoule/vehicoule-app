@@ -6,6 +6,7 @@ import 'package:vehicoule/explore/charts_page.dart';
 import 'package:vehicoule/explore/explore_flow.dart';
 import 'package:vehicoule/explore/explore_hub.dart';
 import 'package:vehicoule/explore/explore_model.dart';
+import 'package:vehicoule/explore/explore_repository.dart';
 import 'package:vehicoule/explore/genre_page.dart';
 import 'package:vehicoule/explore/moods_genres_page.dart';
 import 'package:vehicoule/explore/releases_page.dart';
@@ -542,7 +543,7 @@ void main() {
     await _mount(tester, host);
     await _openExplore(tester);
     await _openShortcut(tester, 'explore-category-genre-electro');
-    final catalog = ExploreCatalog.fromTracks(host.tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(host.tracks);
     final initialTop6 = catalog.genreIds.take(6).toSet();
     final track = host.tracks.firstWhere(
       (t) => !initialTop6.contains(catalog.primaryGenreIdForTrack(t.id)),
@@ -600,7 +601,7 @@ void main() {
       final host = _Host(tracks: tracks);
       addTearDown(host.dispose);
       await _mount(tester, host);
-      final catalog = ExploreCatalog.fromTracks(tracks);
+      final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
       await _openExplore(tester);
 
@@ -656,7 +657,7 @@ void main() {
       final trending = tester.widget<MediaColumns>(find.byType(MediaColumns));
       expect(
         trending.tracks.map((t) => t.id),
-        catalog.topTracksFor(ExploreRegion.france).take(9).map((e) => e.track.id),
+        catalog.forRegion(ExploreRegion.france).topTracks.take(9).map((e) => e.track.id),
       );
 
       // Genres grouped artwork tile grid
@@ -696,7 +697,7 @@ void main() {
     final host = _Host(tracks: tracks);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
     await _openExplore(tester);
     await _openShortcut(tester, 'explore-open-moods-genres');
@@ -769,7 +770,7 @@ void main() {
       final host = _Host(tracks: tracks);
       addTearDown(host.dispose);
       await _mount(tester, host);
-      final catalog = ExploreCatalog.fromTracks(tracks);
+      final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
       await _openExplore(tester);
       await _openShortcut(tester, 'explore-category-genre-electro');
@@ -777,7 +778,7 @@ void main() {
       expect(find.byType(GenrePage), findsOneWidget);
       expect(find.byType(UniverseSelector), findsNothing);
       _expectBackButtonTopStart(tester);
-      final electro = catalog.categoryFor('genre-electro')!;
+      final electro = catalog.forRegion(null).categoriesById['genre-electro']!;
       expect(electro.tracks.length, greaterThanOrEqualTo(6));
       expect(
         find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Electronic')),
@@ -1008,7 +1009,7 @@ void main() {
       final host = _Host(tracks: tracks);
       addTearDown(host.dispose);
       await _mount(tester, host);
-      final catalog = ExploreCatalog.fromTracks(tracks);
+      final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
       await _openExplore(tester);
       await _openShortcut(tester, 'explore-open-releases');
@@ -1019,8 +1020,8 @@ void main() {
 
       Future<void> expectFilter(ReleaseFilter filter) async {
         await _jumpTo(tester, 0);
-        final singles = catalog.filteredSingles(filter);
-        final albums = catalog.filteredAlbums(filter);
+        final singles = catalog.forRegion(null).filteredSingles(filter);
+        final albums = catalog.forRegion(null).filteredAlbums(filter);
         final carousel = _findCarousel(tester, ValueKey(('releases-featured', filter)));
         if (carousel != null) {
           expect(carousel.flexWeights, isNull);
@@ -1037,7 +1038,7 @@ void main() {
       expect(_isReleaseChipSelected(tester, 'releases-filter-all'), isTrue);
       expect(_isReleaseChipSelected(tester, 'releases-filter-subscriptions'), isFalse);
       await expectFilter(all);
-      final allSingles = catalog.filteredSingles(all);
+      final allSingles = catalog.forRegion(null).filteredSingles(all);
       expect(allSingles, isNotEmpty);
       await _tapListen(tester);
       expect(host.played, [allSingles.first.id]);
@@ -1061,7 +1062,7 @@ void main() {
       expect(_isReleaseChipSelected(tester, 'releases-filter-subscriptions'), isTrue);
       expect(_isReleaseChipSelected(tester, 'releases-filter-all'), isFalse);
       await expectFilter(subs);
-      final subsSingles = catalog.filteredSingles(subs);
+      final subsSingles = catalog.forRegion(null).filteredSingles(subs);
       expect(subsSingles, isNotEmpty);
       expect(subsSingles.length, lessThan(allSingles.length));
       await _tapListen(tester);
@@ -1073,7 +1074,7 @@ void main() {
       const categoryFilter = ReleaseFilter.category(categoryId);
       expect(_isReleaseChipSelected(tester, 'releases-filter-$categoryId'), isTrue);
       await expectFilter(categoryFilter);
-      final categorySingles = catalog.filteredSingles(categoryFilter);
+      final categorySingles = catalog.forRegion(null).filteredSingles(categoryFilter);
       expect(categorySingles, isNotEmpty);
       await _tapListen(tester);
       expect(host.played.last, categorySingles.first.id);
@@ -1121,7 +1122,7 @@ void main() {
     tester,
   ) async {
     final tracks = _fixture(count: 16);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
     final initialRanked = catalog.genreIds.toList();
     final activeGenre = initialRanked[5]; // 6th genre, inside initial top 6.
     final rotatedRanked = [...initialRanked.skip(6), ...initialRanked.take(6)];
@@ -1186,7 +1187,7 @@ void main() {
       final host = _Host(tracks: tracks);
       addTearDown(host.dispose);
       await _mount(tester, host);
-      final catalog = ExploreCatalog.fromTracks(tracks);
+      final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
       await _openExplore(tester);
       await _openShortcut(tester, 'explore-open-charts');
@@ -1195,8 +1196,8 @@ void main() {
       expect(find.byType(SegmentedButton<ChartKind>), findsNothing);
       expect(find.byType(ConnectedButtonGroup), findsOneWidget);
 
-      final franceTracks = catalog.topTracksFor(ExploreRegion.france);
-      final worldTracks = catalog.topTracksFor(ExploreRegion.world);
+      final franceTracks = catalog.forRegion(ExploreRegion.france).topTracks;
+      final worldTracks = catalog.forRegion(ExploreRegion.world).topTracks;
       expect(worldTracks.first.track.id, isNot(franceTracks.first.track.id));
 
       MediaPodium podium(ExploreRegion region, ChartKind kind) {
@@ -1263,7 +1264,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('charts-kind-albums')));
       await tester.pumpAndSettle();
       expect(find.byType(MediaRows), findsNothing);
-      final worldAlbums = catalog.topAlbumsFor(ExploreRegion.world);
+      final worldAlbums = catalog.forRegion(ExploreRegion.world).topAlbums;
       expect(podium(ExploreRegion.world, ChartKind.albums).items.map((item) => item.title), [
         for (final album in worldAlbums.take(3)) album.title,
       ]);
@@ -1325,8 +1326,8 @@ void main() {
     final host = _Host(tracks: tracks);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
-    final category = catalog.categoryFor('genre-electro')!;
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
+    final category = catalog.forRegion(null).categoriesById['genre-electro']!;
     final lead = category.tracks.first;
     final members = category.tracks;
     expect(members.length, greaterThan(1));
@@ -1376,7 +1377,7 @@ void main() {
     final host = _Host(tracks: tracks);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
     final initialTop6 = catalog.genreIds.take(6).toList();
     final target = catalog.genreIds
         .skip(6)
@@ -1428,7 +1429,7 @@ void main() {
     final host = _Host(tracks: tracks);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
     final initialTop6 = catalog.genreIds.take(6).toList();
     final target = catalog.genreIds
         .skip(6)
@@ -1462,7 +1463,7 @@ void main() {
     tester,
   ) async {
     final full = _fixture(count: 24);
-    final catalog = ExploreCatalog.fromTracks(full);
+    final catalog = ExploreCatalogSource.defaultSource.build(full);
     final target = catalog.genreIds
         .skip(6)
         .firstWhere((id) => full.any((t) => catalog.primaryGenreIdForTrack(t.id) == id));
@@ -1493,7 +1494,7 @@ void main() {
     final host = _Host(tracks: tracks);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
     final initialTop6 = catalog.genreIds.take(6).toList();
     final target = catalog.genreIds
         .skip(6)
@@ -1892,7 +1893,7 @@ void main() {
     final host = _Host(tracks: tracks, current: tracks[1]);
     addTearDown(host.dispose);
     await _mount(tester, host);
-    final catalog = ExploreCatalog.fromTracks(tracks);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
 
     await _openExplore(tester);
     expect(find.byType(ExploreHub), findsOneWidget);
@@ -1909,7 +1910,7 @@ void main() {
     expect(find.text('Nothing to explore yet'), findsNothing);
     expect(find.byType(MediaColumns), findsNothing);
     expect(find.byType(MediaRows), findsOneWidget);
-    final electro = catalog.categoryFor('genre-electro')!;
+    final electro = catalog.forRegion(null).categoriesById['genre-electro']!;
     expect(electro.tracks, isNotEmpty);
     final lead = electro.tracks.first;
     await _tapListen(tester);
@@ -1938,11 +1939,14 @@ void main() {
     // Hero duplicates singles when library has only 2 tracks -> hero suppressed.
     expect(_findCarousel(tester, const ValueKey(('releases-featured', all))), isNull);
     expect(find.byType(MediaColumns), findsNothing);
-    expect(_releaseSingles(tester).map((t) => t.id), catalog.filteredSingles(all).map((t) => t.id));
+    expect(
+      _releaseSingles(tester).map((t) => t.id),
+      catalog.forRegion(null).filteredSingles(all).map((t) => t.id),
+    );
     await _scrollToFind(tester, find.byType(MediaGrid));
     expect(
       _releaseAlbums(tester).map((i) => i.title),
-      catalog.filteredAlbums(all).map((a) => a.title),
+      catalog.forRegion(null).filteredAlbums(all).map((a) => a.title),
     );
     await _jumpTo(tester, 0);
     await tester.tap(find.byKey(const ValueKey('releases-filter-subscriptions')));
@@ -1950,9 +1954,9 @@ void main() {
     const subs = ReleaseFilter.subscriptions();
     expect(
       _releaseSingles(tester).map((t) => t.id),
-      catalog.filteredSingles(subs).map((t) => t.id),
+      catalog.forRegion(null).filteredSingles(subs).map((t) => t.id),
     );
-    final subsSingles = catalog.filteredSingles(subs);
+    final subsSingles = catalog.forRegion(null).filteredSingles(subs);
     if (subsSingles.isNotEmpty) {
       await _tapListen(tester);
       expect(host.played.last, subsSingles.first.id);
@@ -1965,7 +1969,7 @@ void main() {
     await _openShortcut(tester, 'explore-open-charts');
     expect(find.byType(ChartsPage), findsOneWidget);
     expect(find.text('Nothing to explore yet'), findsNothing);
-    final france = catalog.topTracksFor(ExploreRegion.france);
+    final france = catalog.forRegion(ExploreRegion.france).topTracks;
     final podium = tester.widget<MediaPodium>(
       find.byKey(const ValueKey(('charts-podium', ExploreRegion.france, ChartKind.tracks))),
     );
@@ -1985,7 +1989,7 @@ void main() {
       hasLength(2),
     );
     await _selectChartsRegion(tester, ExploreRegion.world);
-    final world = catalog.topTracksFor(ExploreRegion.world);
+    final world = catalog.forRegion(ExploreRegion.world).topTracks;
     await _tapListen(tester);
     expect(host.played.last, world.first.track.id);
     _expectClean(tester, 'tiny charts');
@@ -2236,7 +2240,7 @@ void main() {
         const size = Size(412, 720);
         const expectedTrailingWidth = 102.0;
         final tracks = _fixture(count: 24);
-        final catalog = ExploreCatalog.fromTracks(tracks);
+        final catalog = ExploreCatalogSource.defaultSource.build(tracks);
         final host = _Host(tracks: tracks);
         addTearDown(host.dispose);
         await _mount(tester, host, size: size, brightness: brightness);
@@ -2344,7 +2348,7 @@ void main() {
         await tester.pump();
         expect(host.played, isEmpty);
 
-        final electroTracks = catalog.categoryFor('genre-electro')!.tracks;
+        final electroTracks = catalog.forRegion(null).categoriesById['genre-electro']!.tracks;
         await _tapListen(tester);
         expect(host.played, [electroTracks.first.id]);
         await tester.tap(find.byKey(const ValueKey('top-bar-shuffle')));
@@ -2372,7 +2376,7 @@ void main() {
         await tester.pump();
         expect(host.played, isEmpty);
 
-        final allSingles = catalog.filteredSingles(const ReleaseFilter.all());
+        final allSingles = catalog.forRegion(null).filteredSingles(const ReleaseFilter.all());
         await _tapListen(tester);
         expect(host.played, [allSingles.first.id]);
         await tester.tap(find.byKey(const ValueKey('top-bar-shuffle')));
@@ -2381,7 +2385,9 @@ void main() {
         host.played.clear();
 
         await _tapReleaseChip(tester, 'releases-filter-subscriptions');
-        final subsSingles = catalog.filteredSingles(const ReleaseFilter.subscriptions());
+        final subsSingles = catalog
+            .forRegion(null)
+            .filteredSingles(const ReleaseFilter.subscriptions());
         await _jumpTo(tester, 420);
         await _tapListen(tester);
         expect(host.played, [subsSingles.first.id]);
@@ -2409,7 +2415,7 @@ void main() {
         await tester.pump();
         expect(host.played, isEmpty);
 
-        final franceTracks = catalog.topTracksFor(ExploreRegion.france);
+        final franceTracks = catalog.forRegion(ExploreRegion.france).topTracks;
         await _tapListen(tester);
         expect(host.played, [franceTracks.first.track.id]);
         await tester.tap(find.byKey(const ValueKey('top-bar-shuffle')));
@@ -2421,7 +2427,7 @@ void main() {
         await _selectChartsRegion(tester, ExploreRegion.world);
         await tester.tap(find.byKey(const ValueKey('charts-kind-albums')));
         await tester.pumpAndSettle();
-        final worldAlbums = catalog.topAlbumsFor(ExploreRegion.world);
+        final worldAlbums = catalog.forRegion(ExploreRegion.world).topAlbums;
         await _jumpTo(tester, 420);
         await _tapListen(tester);
         expect(host.played, [worldAlbums.first.leadTrack!.id]);
@@ -2531,7 +2537,7 @@ void main() {
       'Global and per-country region selection syncs across ExploreHub, Releases, Genre, MoodsGenres, and Charts ($brightness)',
       (tester) async {
         final tracks = _fixture(count: 10);
-        final catalog = ExploreCatalog.fromTracks(tracks);
+        final catalog = ExploreCatalogSource.defaultSource.build(tracks);
         final host = _Host(tracks: tracks);
         addTearDown(host.dispose);
         final isFr = brightness == Brightness.light;
@@ -2566,7 +2572,7 @@ void main() {
           findsOneWidget,
         );
         final hubDiscover = tester.widget<WeightedCardCarousel>(find.byType(WeightedCardCarousel));
-        expect(hubDiscover.items.first.title, catalog.discoverCarouselFor(jp).first.title);
+        expect(hubDiscover.items.first.title, catalog.forRegion(jp).discover.first.title);
         _expectClean(tester, 'hub japan $brightness');
 
         // Open ReleasesPage -> Japan is already active, subtitle & top-bar Play match Japan.
@@ -2583,7 +2589,7 @@ void main() {
         await _tapListen(tester, expectedTooltip: isFr ? 'Écouter' : 'Listen');
         expect(
           host.played.last,
-          catalog.filteredSingles(const ReleaseFilter.all(), region: jp).first.id,
+          catalog.forRegion(jp).filteredSingles(const ReleaseFilter.all()).first.id,
         );
         _expectClean(tester, 'releases japan $brightness');
 
@@ -2593,7 +2599,11 @@ void main() {
         await _tapListen(tester, expectedTooltip: isFr ? 'Écouter' : 'Listen');
         expect(
           host.played.last,
-          catalog.filteredSingles(const ReleaseFilter.all(), region: ExploreRegion.world).first.id,
+          catalog
+              .forRegion(ExploreRegion.world)
+              .filteredSingles(const ReleaseFilter.all())
+              .first
+              .id,
         );
         _expectClean(tester, 'releases world $brightness');
 
@@ -2636,14 +2646,14 @@ void main() {
           findsOneWidget,
         );
         await _tapListen(tester, expectedTooltip: isFr ? 'Écouter' : 'Listen');
-        expect(host.played.last, catalog.categoryFor(genreId, region: jp)!.tracks.first.id);
+        expect(host.played.last, catalog.forRegion(jp).categoriesById[genreId]!.tracks.first.id);
 
         // Switch to France on GenrePage -> top-bar Play updates to France's category tracks.
         await _selectRegion(tester, 'genre-region-toggle', ExploreRegion.france);
         await _tapListen(tester, expectedTooltip: isFr ? 'Écouter' : 'Listen');
         expect(
           host.played.last,
-          catalog.categoryFor(genreId, region: ExploreRegion.france)!.tracks.first.id,
+          catalog.forRegion(ExploreRegion.france).categoriesById[genreId]!.tracks.first.id,
         );
         _expectClean(tester, 'genre france $brightness');
 
@@ -2715,8 +2725,10 @@ void main() {
       await _openShortcut(tester, 'explore-open-charts');
       expect(find.byType(ChartsPage), findsOneWidget);
 
-      final oldLeadId = ExploreCatalog.fromTracks(initialTracks)
-          .topTracksFor(ExploreRegion.france)
+      final oldLeadId = ExploreCatalogSource.defaultSource
+          .build(initialTracks)
+          .forRegion(ExploreRegion.france)
+          .topTracks
           .first
           .track
           .id;
@@ -2760,12 +2772,20 @@ void main() {
 
       expect(
         host.played.single,
-        ExploreCatalog.fromTracks(replacement).topTracksFor(ExploreRegion.france).first.track.id,
+        ExploreCatalogSource.defaultSource
+            .build(replacement)
+            .forRegion(ExploreRegion.france)
+            .topTracks
+            .first
+            .track
+            .id,
       );
       await tester.pumpAndSettle();
       await _tapListen(tester);
-      final newLeadId = ExploreCatalog.fromTracks(replacement)
-          .topTracksFor(ExploreRegion.france)
+      final newLeadId = ExploreCatalogSource.defaultSource
+          .build(replacement)
+          .forRegion(ExploreRegion.france)
+          .topTracks
           .first
           .track
           .id;
