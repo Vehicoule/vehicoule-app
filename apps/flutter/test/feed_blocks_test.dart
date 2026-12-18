@@ -3,10 +3,10 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/cover.dart';
-import 'package:vehicoule/music/artwork_cards.dart';
-import 'package:vehicoule/music/category_blocks.dart';
+import 'package:vehicoule/music/media_card.dart';
+import 'package:vehicoule/music/media_row.dart';
+import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/music/track_actions.dart';
-import 'package:vehicoule/music/track_rows.dart';
 import 'package:vehicoule/music/weighted_card_carousel.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
@@ -187,7 +187,7 @@ void main() {
     });
   });
 
-  group('TrackRowCard & SliverTrackRowGroup', () {
+  group('TrackMediaRow & MediaRows', () {
     testWidgets(
       'applies concentric 24/10 G2 corners, G2 cover clips, stacked 32 dp rank/delta, and callbacks',
       (tester) async {
@@ -206,7 +206,7 @@ void main() {
         await _mountFeed(
           tester,
           slivers: [
-            SliverTrackRowGroup.actions(
+            MediaCollection.rows(
               tracks: tracks,
               actions: actions,
               startRank: 4,
@@ -219,7 +219,7 @@ void main() {
         expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
 
         final cards = find.descendant(
-          of: find.byType(TrackRowCard),
+          of: find.byType(TrackMediaRow),
           matching: find.byWidgetPredicate(
             (w) =>
                 w is Material &&
@@ -250,13 +250,13 @@ void main() {
 
         // Ranked 50x50 covers use G2 ClipRSuperellipse with AppRadius.thumbInner (8).
         expect(
-          find.descendant(of: find.byType(TrackRowCard), matching: find.byType(ClipRRect)),
+          find.descendant(of: find.byType(TrackMediaRow), matching: find.byType(ClipRRect)),
           findsNothing,
         );
         final thumbClips = tester
             .widgetList<ClipRSuperellipse>(
               find.descendant(
-                of: find.byType(TrackRowCard),
+                of: find.byType(TrackMediaRow),
                 matching: find.byType(ClipRSuperellipse),
               ),
             )
@@ -275,7 +275,7 @@ void main() {
         expect(find.byIcon(Icons.remove_rounded), findsNothing);
         expect(
           find.descendant(
-            of: find.byType(TrackRowCard),
+            of: find.byType(TrackMediaRow),
             matching: find.byWidgetPredicate(
               (w) =>
                   w is DecoratedBox && (w.decoration as BoxDecoration?)?.shape == BoxShape.circle,
@@ -291,7 +291,7 @@ void main() {
 
         // Favorite callback on heart tap (without triggering row play).
         final favButtons = find.descendant(
-          of: find.byType(TrackRowCard),
+          of: find.byType(TrackMediaRow),
           matching: find.byType(IconButton),
         );
         await tester.tap(favButtons.at(1));
@@ -302,16 +302,16 @@ void main() {
         // Unranked rows give concentric 15 dp outer G2 corners on first/last thumbnails.
         await _mountFeed(
           tester,
-          slivers: [SliverTrackRowGroup.actions(tracks: tracks, actions: actions)],
+          slivers: [MediaCollection.rows(tracks: tracks, actions: actions)],
         );
         expect(
-          find.descendant(of: find.byType(TrackRowCard), matching: find.byType(ClipRRect)),
+          find.descendant(of: find.byType(TrackMediaRow), matching: find.byType(ClipRRect)),
           findsNothing,
         );
         final unrankedClips = tester
             .widgetList<ClipRSuperellipse>(
               find.descendant(
-                of: find.byType(TrackRowCard),
+                of: find.byType(TrackMediaRow),
                 matching: find.byType(ClipRSuperellipse),
               ),
             )
@@ -353,7 +353,7 @@ void main() {
           SliverToBoxAdapter(
             child: ValueListenableBuilder<int>(
               valueListenable: identity,
-              builder: (_, id, _) => TrackRowCard(
+              builder: (_, id, _) => TrackMediaRow(
                 track: track,
                 first: true,
                 last: true,
@@ -382,7 +382,7 @@ void main() {
     });
   });
 
-  group('TrackColumnsCarousel', () {
+  group('MediaColumns', () {
     testWidgets('snap follows both width changes on the mounted Scrollable', (tester) async {
       const key = ValueKey('resize-columns');
       final tracks = playerTracks();
@@ -391,15 +391,16 @@ void main() {
         gutter: 14,
         slivers: [
           SliverToBoxAdapter(
-            child: TrackColumnsCarousel(
+            child: MediaCollection.columns(
               listKey: key,
               tracks: tracks,
               rowsPerColumn: 1,
-              currentId: null,
-              activeId: null,
-              playIdentity: (t) => t.id,
-              play: (_) => () {},
-              favorite: (_) => () {},
+              actions: TrackActions(
+                current: null,
+                playing: false,
+                play: (_) => () {},
+                favorite: (_) => () {},
+              ),
             ),
           ),
         ],
@@ -431,15 +432,16 @@ void main() {
         tester,
         slivers: [
           SliverToBoxAdapter(
-            child: TrackColumnsCarousel(
+            child: MediaCollection.columns(
               listKey: listKey,
               tracks: tracks,
-              currentId: null,
-              activeId: null,
-              playIdentity: (t) => t.id,
-              play: (t) =>
-                  () => played.add(t.id),
-              favorite: (_) => () {},
+              actions: TrackActions(
+                current: null,
+                playing: false,
+                play: (t) =>
+                    () => played.add(t.id),
+                favorite: (_) => () {},
+              ),
             ),
           ),
         ],
@@ -447,7 +449,7 @@ void main() {
 
       expect(tester.takeException(), isNull);
       final rowEdges = find.descendant(
-        of: find.byType(TrackColumnsCarousel),
+        of: find.byType(MediaColumns),
         matching: find.byType(EdgeActions),
       );
       expect(rowEdges, findsNWidgets(6));
@@ -480,14 +482,15 @@ void main() {
         spacing: true,
         slivers: [
           SliverToBoxAdapter(
-            child: TrackColumnsCarousel(
+            child: MediaCollection.columns(
               listKey: const ValueKey('narrow-columns'),
               tracks: tracks,
-              currentId: null,
-              activeId: null,
-              playIdentity: (t) => t.id,
-              play: (_) => () {},
-              favorite: (_) => () {},
+              actions: TrackActions(
+                current: null,
+                playing: false,
+                play: (_) => () {},
+                favorite: (_) => () {},
+              ),
             ),
           ),
         ],
@@ -1073,10 +1076,10 @@ void main() {
     });
   });
 
-  group('ArtworkShelf, ArtistCard, SliverCoverGrid & BentoPodium', () {
+  group('MediaShelf, MediaCard.artist, MediaGrid & MediaPodium', () {
     for (final artistCards in [false, true]) {
       testWidgets(
-        'ArtworkShelf(artistCards: $artistCards) renders cleanly, fires onTap, safe at 280x2',
+        'MediaCollection.shelf(artistCards: $artistCards) renders cleanly, fires onTap, safe at 280x2',
         (tester) async {
           final tracks = playerTracks().take(5).toList();
           final tapped = <String>[];
@@ -1097,7 +1100,7 @@ void main() {
             size: const Size(400, 890),
             slivers: [
               SliverToBoxAdapter(
-                child: ArtworkShelf(items: items(), artistCards: artistCards),
+                child: MediaCollection.shelf(items: items(), artistCards: artistCards),
               ),
             ],
           );
@@ -1106,21 +1109,32 @@ void main() {
           expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
           expect(
             find.descendant(
-              of: find.byType(ArtworkShelf),
-              matching: find.byType(artistCards ? ArtistCard : ArtworkCard),
+              of: find.byType(MediaShelf),
+              matching: find.byWidgetPredicate(
+                (w) =>
+                    w is MediaCard &&
+                    w.variant == (artistCards ? MediaCardVariant.artist : MediaCardVariant.cover),
+              ),
             ),
             findsWidgets,
           );
           if (artistCards) {
             final cardMat = find.descendant(
-              of: find.byType(ArtistCard).first,
+              of: find
+                  .byWidgetPredicate((w) => w is MediaCard && w.variant == MediaCardVariant.artist)
+                  .first,
               matching: find.byWidgetPredicate(
                 (w) => w is Material && w.shape is RoundedSuperellipseBorder,
               ),
             );
             expect(_superellipseRadiusOf(tester, cardMat).topLeft.x, AppRadius.card);
             expect(
-              find.descendant(of: find.byType(ArtistCard), matching: find.byType(ClipRRect)),
+              find.descendant(
+                of: find.byWidgetPredicate(
+                  (w) => w is MediaCard && w.variant == MediaCardVariant.artist,
+                ),
+                matching: find.byType(ClipRRect),
+              ),
               findsWidgets,
             );
           } else {
@@ -1128,7 +1142,11 @@ void main() {
             final cardTucks = tester
                 .widgetList<EdgeTuck>(
                   find.descendant(
-                    of: find.byType(ArtworkCard).first,
+                    of: find
+                        .byWidgetPredicate(
+                          (w) => w is MediaCard && w.variant == MediaCardVariant.cover,
+                        )
+                        .first,
                     matching: find.byType(EdgeTuck),
                   ),
                 )
@@ -1152,7 +1170,7 @@ void main() {
             textScale: 2.0,
             slivers: [
               SliverToBoxAdapter(
-                child: ArtworkShelf(items: items(), artistCards: artistCards),
+                child: MediaCollection.shelf(items: items(), artistCards: artistCards),
               ),
             ],
           );
@@ -1163,7 +1181,7 @@ void main() {
       );
     }
 
-    testWidgets('SliverCoverGrid uses 2 columns at 400 dp, collapses at 280 dp x2, fires onTap', (
+    testWidgets('MediaGrid uses 2 columns at 400 dp, collapses at 280 dp x2, fires onTap', (
       tester,
     ) async {
       final tracks = playerTracks().take(4).toList();
@@ -1184,7 +1202,7 @@ void main() {
       await _mountFeed(
         tester,
         size: const Size(400, 890),
-        slivers: [SliverCoverGrid(items: items())],
+        slivers: [MediaCollection.grid(items: items())],
       );
 
       expect(tester.takeException(), isNull);
@@ -1204,7 +1222,7 @@ void main() {
         tester,
         size: const Size(280, 890),
         textScale: 2.0,
-        slivers: [SliverCoverGrid(items: items())],
+        slivers: [MediaCollection.grid(items: items())],
       );
 
       expect(tester.takeException(), isNull);
@@ -1213,7 +1231,7 @@ void main() {
       expect(narrow1.top, greaterThan(narrow0.bottom));
     });
 
-    testWidgets('BentoPodium renders #1 hero over #2|#3, handles 0..3 items, stacks at 280x2', (
+    testWidgets('MediaPodium renders #1 hero over #2|#3, handles 0..3 items, stacks at 280x2', (
       tester,
     ) async {
       final tracks = playerTracks().take(3).toList();
@@ -1235,13 +1253,13 @@ void main() {
       await _mountFeed(
         tester,
         size: const Size(400, 890),
-        slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(3)))],
+        slivers: [SliverToBoxAdapter(child: MediaCollection.podium(items: make(3)))],
       );
 
       expect(tester.takeException(), isNull);
       expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
       final cards = find.descendant(
-        of: find.byType(BentoPodium),
+        of: find.byType(MediaPodium),
         matching: find.byType(EdgeActions),
       );
       expect(cards, findsNWidgets(3));
@@ -1262,11 +1280,11 @@ void main() {
         await _mountFeed(
           tester,
           size: const Size(400, 890),
-          slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(count)))],
+          slivers: [SliverToBoxAdapter(child: MediaCollection.podium(items: make(count)))],
         );
         expect(tester.takeException(), isNull);
         expect(
-          find.descendant(of: find.byType(BentoPodium), matching: find.byType(EdgeActions)),
+          find.descendant(of: find.byType(MediaPodium), matching: find.byType(EdgeActions)),
           findsNWidgets(count),
         );
       }
@@ -1277,12 +1295,12 @@ void main() {
         size: const Size(280, 890),
         textScale: 2.0,
         spacing: true,
-        slivers: [SliverToBoxAdapter(child: BentoPodium(items: make(3)))],
+        slivers: [SliverToBoxAdapter(child: MediaCollection.podium(items: make(3)))],
       );
       expect(tester.takeException(), isNull);
       expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
       final stacked = find.descendant(
-        of: find.byType(BentoPodium),
+        of: find.byType(MediaPodium),
         matching: find.byType(EdgeActions),
       );
       expect(tester.getRect(stacked.at(1)).top, greaterThan(tester.getRect(stacked.at(0)).bottom));
@@ -1290,307 +1308,303 @@ void main() {
     });
   });
 
-  group(
-    'Category blocks: MoodChipRail, MoodIconGrid, SliverGroupedTileGrid, SliverFeedHeading',
-    () {
-      testWidgets('MoodChipRail supports action icons & selectable filter chips, safe at 280x2', (
+  group('Category blocks: MediaChipRail, MediaIconGrid, MediaTiles, SliverFeedHeading', () {
+    testWidgets('MediaChipRail supports action icons & selectable filter chips, safe at 280x2', (
+      tester,
+    ) async {
+      final tapped = <int>[];
+      List<MediaCardItem> chips() => [
+        MediaCardItem(
+          key: const ValueKey('chip-0'),
+          title: 'Tout',
+          selected: true,
+          pressIdentity: ('chip', 0),
+          onTap: () => tapped.add(0),
+        ),
+        MediaCardItem(
+          key: const ValueKey('chip-1'),
+          title: 'Détente',
+          icon: Icons.spa_rounded,
+          pressIdentity: ('chip', 1),
+          onTap: () => tapped.add(1),
+        ),
+        MediaCardItem(
+          key: const ValueKey('chip-2'),
+          title: 'Énergie',
+          icon: Icons.bolt_rounded,
+          pressIdentity: ('chip', 2),
+          onTap: () => tapped.add(2),
+        ),
+      ];
+
+      await _mountFeed(
         tester,
-      ) async {
-        final tapped = <int>[];
-        List<MoodChipItem> chips() => [
-          MoodChipItem(
-            key: const ValueKey('chip-0'),
-            label: 'Tout',
-            selected: true,
-            pressIdentity: ('chip', 0),
-            onTap: () => tapped.add(0),
+        size: const Size(400, 890),
+        slivers: [
+          SliverToBoxAdapter(
+            child: MediaCollection.chips(listKey: const ValueKey('mood-chip-rail'), items: chips()),
           ),
-          MoodChipItem(
-            key: const ValueKey('chip-1'),
-            label: 'Détente',
-            icon: Icons.spa_rounded,
-            pressIdentity: ('chip', 1),
-            onTap: () => tapped.add(1),
+        ],
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+      final edges = find.descendant(
+        of: find.byType(MediaChipRail),
+        matching: find.byType(EdgeActions),
+      );
+      expect(edges, findsNWidgets(3));
+      for (final edge in tester.widgetList<EdgeActions>(edges)) {
+        expect(edge.kind, EdgeKind.card);
+        expect(edge.radius, AppRadius.chip);
+      }
+
+      final c0 = tester.getRect(find.byKey(const ValueKey('chip-0')));
+      final c1 = tester.getRect(find.byKey(const ValueKey('chip-1')));
+      expect(c0.height, greaterThanOrEqualTo(48));
+      expect((c1.top - c0.top).abs(), lessThan(1));
+      expect(c1.left, greaterThan(c0.right));
+
+      await tester.tap(find.byKey(const ValueKey('chip-1')));
+      await tester.pump();
+      expect(tapped, [1]);
+
+      await _mountFeed(
+        tester,
+        size: const Size(280, 640),
+        textScale: 2.0,
+        spacing: true,
+        slivers: [SliverToBoxAdapter(child: MediaCollection.chips(items: chips()))],
+      );
+      expect(tester.takeException(), isNull);
+      expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+    });
+
+    testWidgets('MediaIconGrid is a lazy SliverGrid with 2 cols at 400 dp and 1 col at 280x2', (
+      tester,
+    ) async {
+      final tapped = <int>[];
+      List<MediaCardItem> items() => [
+        for (var i = 0; i < 4; i++)
+          MediaCardItem(
+            key: ValueKey('mood-$i'),
+            title: i.isEven ? 'Bonne humeur $i' : 'Concentration $i',
+            icon: Icons.auto_awesome_rounded,
+            pressIdentity: ('mood', i),
+            onTap: () => tapped.add(i),
           ),
-          MoodChipItem(
-            key: const ValueKey('chip-2'),
-            label: 'Énergie',
-            icon: Icons.bolt_rounded,
-            pressIdentity: ('chip', 2),
-            onTap: () => tapped.add(2),
-          ),
+      ];
+
+      await _mountFeed(
+        tester,
+        size: const Size(400, 890),
+        slivers: [MediaCollection.icons(items: items())],
+      );
+
+      expect(tester.takeException(), isNull);
+      expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+      expect(find.byType(SliverGrid), findsOneWidget);
+
+      final mood = tester.getSemantics(find.bySemanticsLabel('Bonne humeur 0')).getSemanticsData();
+      expect(mood.flagsCollection.isButton, isTrue);
+      expect(mood.flagsCollection.isSelected.toBoolOrNull(), isNull);
+      expect(mood.hasAction(SemanticsAction.tap), isTrue);
+
+      final m0 = tester.getRect(find.byKey(const ValueKey('mood-0')));
+      final m1 = tester.getRect(find.byKey(const ValueKey('mood-1')));
+      expect(m0.height, greaterThanOrEqualTo(56));
+      expect((m1.top - m0.top).abs(), lessThan(1));
+      expect(m1.left, greaterThan(m0.right));
+
+      await tester.tap(find.byKey(const ValueKey('mood-2')));
+      await tester.pump();
+      expect(tapped, [2]);
+
+      await _mountFeed(
+        tester,
+        size: const Size(280, 640),
+        textScale: 2.0,
+        spacing: true,
+        slivers: [MediaCollection.icons(items: items())],
+      );
+      expect(tester.takeException(), isNull);
+      expect(
+        tester.getRect(find.byKey(const ValueKey('mood-1'))).top,
+        greaterThan(tester.getRect(find.byKey(const ValueKey('mood-0'))).bottom),
+      );
+    });
+
+    testWidgets(
+      'MediaTiles uses lazy SliverList, 24/10 corners, 46x46 concentric thumbs, 2 cols at 400 and 1 at 280',
+      (tester) async {
+        final tracks = playerTracks().take(4).toList();
+        final tapped = <String>[];
+
+        List<MediaCardItem> items() => [
+          for (final t in tracks)
+            MediaCardItem(
+              title: t.title,
+              subtitle: t.artist,
+              artworkAsset: t.artworkAsset,
+              pressIdentity: t.id,
+              onTap: () => tapped.add(t.id),
+            ),
         ];
+
+        await _mountFeed(
+          tester,
+          size: const Size(400, 890),
+          slivers: [MediaCollection.tiles(items: items())],
+        );
+
+        expect(tester.takeException(), isNull);
+        expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
+        expect(find.byType(SliverList), findsOneWidget);
+
+        final tiles = find.descendant(
+          of: find.byType(MediaTiles),
+          matching: find.byWidgetPredicate(
+            (w) => w is Material && w.shape is RoundedSuperellipseBorder,
+          ),
+        );
+        expect(tiles, findsNWidgets(4));
+
+        // 2-column layout check.
+        final r0 = tester.getRect(tiles.at(0));
+        final r1 = tester.getRect(tiles.at(1));
+        expect((r1.top - r0.top).abs(), lessThan(1));
+        expect(r1.left, greaterThan(r0.right));
+
+        // 24 dp outer / 10 dp inner corners on 2x2 grid.
+        final rad0 = _superellipseRadiusOf(tester, tiles.at(0));
+        expect(rad0.topLeft.x, AppRadius.card);
+        expect(rad0.topRight.x, AppRadius.groupInner);
+        expect(rad0.bottomLeft.x, AppRadius.groupInner);
+        expect(rad0.bottomRight.x, AppRadius.groupInner);
+
+        final rad1 = _superellipseRadiusOf(tester, tiles.at(1));
+        expect(rad1.topLeft.x, AppRadius.groupInner);
+        expect(rad1.topRight.x, AppRadius.card);
+        expect(rad1.bottomLeft.x, AppRadius.groupInner);
+        expect(rad1.bottomRight.x, AppRadius.groupInner);
+
+        final rad2 = _superellipseRadiusOf(tester, tiles.at(2));
+        expect(rad2.topLeft.x, AppRadius.groupInner);
+        expect(rad2.topRight.x, AppRadius.groupInner);
+        expect(rad2.bottomLeft.x, AppRadius.card);
+        expect(rad2.bottomRight.x, AppRadius.groupInner);
+
+        final rad3 = _superellipseRadiusOf(tester, tiles.at(3));
+        expect(rad3.topLeft.x, AppRadius.groupInner);
+        expect(rad3.topRight.x, AppRadius.groupInner);
+        expect(rad3.bottomLeft.x, AppRadius.groupInner);
+        expect(rad3.bottomRight.x, AppRadius.card);
+
+        // Per-tile EdgeActions(EdgeKind.row, r=24).
+        final edges = tester
+            .widgetList<EdgeActions>(
+              find.descendant(of: find.byType(MediaTiles), matching: find.byType(EdgeActions)),
+            )
+            .toList();
+        expect(edges, hasLength(4));
+        for (final edge in edges) {
+          expect(edge.kind, EdgeKind.row);
+          expect(edge.radius, AppRadius.card);
+        }
+
+        await tester.tap(tiles.at(2));
+        await tester.pump();
+        expect(tapped, [tracks[2].id]);
+
+        // Collapse to 1 column at 280 dp + 2.0x textScale with zero overflow.
+        await _mountFeed(
+          tester,
+          size: const Size(280, 640),
+          textScale: 2.0,
+          spacing: true,
+          slivers: [MediaCollection.tiles(items: items())],
+        );
+
+        expect(tester.takeException(), isNull);
+        final narrowTiles = find.descendant(
+          of: find.byType(MediaTiles),
+          matching: find.byWidgetPredicate(
+            (w) => w is Material && w.shape is RoundedSuperellipseBorder,
+          ),
+        );
+        expect(
+          tester.getRect(narrowTiles.at(1)).top,
+          greaterThan(tester.getRect(narrowTiles.at(0)).bottom),
+        );
+        final firstNarrow = _superellipseRadiusOf(tester, narrowTiles.at(0));
+        expect(firstNarrow.topLeft.x, AppRadius.card);
+        expect(firstNarrow.topRight.x, AppRadius.card);
+        expect(firstNarrow.bottomLeft.x, AppRadius.groupInner);
+        expect(firstNarrow.bottomRight.x, AppRadius.groupInner);
+      },
+    );
+
+    testWidgets(
+      'SliverFeedHeading uses sectionGap/headingBottom defaults and quiet trailing arrow icon button',
+      (tester) async {
+        var actionTaps = 0;
+        const actionKey = ValueKey('heading-see-all');
 
         await _mountFeed(
           tester,
           size: const Size(400, 890),
           slivers: [
-            SliverToBoxAdapter(
-              child: MoodChipRail(listKey: const ValueKey('mood-chip-rail'), items: chips()),
+            const MediaCollection.heading(title: 'Défaut'),
+            MediaCollection.heading(
+              title: 'Nouvelles sorties',
+              top: 18,
+              actionLabel: 'Voir tout',
+              actionKey: actionKey,
+              onAction: () => actionTaps++,
             ),
           ],
         );
 
         expect(tester.takeException(), isNull);
-        expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
-        final edges = find.descendant(
-          of: find.byType(MoodChipRail),
-          matching: find.byType(EdgeActions),
-        );
-        expect(edges, findsNWidgets(3));
-        for (final edge in tester.widgetList<EdgeActions>(edges)) {
-          expect(edge.kind, EdgeKind.card);
-          expect(edge.radius, AppRadius.chip);
-        }
+        expect(tester.getRect(find.text('Défaut')).top, AppSpace.sectionGap);
 
-        final c0 = tester.getRect(find.byKey(const ValueKey('chip-0')));
-        final c1 = tester.getRect(find.byKey(const ValueKey('chip-1')));
-        expect(c0.height, greaterThanOrEqualTo(48));
-        expect((c1.top - c0.top).abs(), lessThan(1));
-        expect(c1.left, greaterThan(c0.right));
-
-        await tester.tap(find.byKey(const ValueKey('chip-1')));
-        await tester.pump();
-        expect(tapped, [1]);
-
-        await _mountFeed(
-          tester,
-          size: const Size(280, 640),
-          textScale: 2.0,
-          spacing: true,
-          slivers: [SliverToBoxAdapter(child: MoodChipRail(items: chips()))],
-        );
-        expect(tester.takeException(), isNull);
-        expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
-      });
-
-      testWidgets('MoodIconGrid is a lazy SliverGrid with 2 cols at 400 dp and 1 col at 280x2', (
-        tester,
-      ) async {
-        final tapped = <int>[];
-        List<MoodChipItem> items() => [
-          for (var i = 0; i < 4; i++)
-            MoodChipItem(
-              key: ValueKey('mood-$i'),
-              label: i.isEven ? 'Bonne humeur $i' : 'Concentration $i',
-              icon: Icons.auto_awesome_rounded,
-              pressIdentity: ('mood', i),
-              onTap: () => tapped.add(i),
-            ),
-        ];
-
-        await _mountFeed(
-          tester,
-          size: const Size(400, 890),
-          slivers: [MoodIconGrid(items: items())],
-        );
-
-        expect(tester.takeException(), isNull);
-        expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
-        expect(find.byType(SliverGrid), findsOneWidget);
-
-        final m0 = tester.getRect(find.byKey(const ValueKey('mood-0')));
-        final m1 = tester.getRect(find.byKey(const ValueKey('mood-1')));
-        expect(m0.height, greaterThanOrEqualTo(56));
-        expect((m1.top - m0.top).abs(), lessThan(1));
-        expect(m1.left, greaterThan(m0.right));
-
-        await tester.tap(find.byKey(const ValueKey('mood-2')));
-        await tester.pump();
-        expect(tapped, [2]);
-
-        await _mountFeed(
-          tester,
-          size: const Size(280, 640),
-          textScale: 2.0,
-          spacing: true,
-          slivers: [MoodIconGrid(items: items())],
-        );
-        expect(tester.takeException(), isNull);
+        final actionFinder = find.byKey(actionKey);
+        expect(actionFinder, findsOneWidget);
+        expect(tester.getSize(actionFinder), const Size(48, 48));
         expect(
-          tester.getRect(find.byKey(const ValueKey('mood-1'))).top,
-          greaterThan(tester.getRect(find.byKey(const ValueKey('mood-0'))).bottom),
+          find.descendant(of: actionFinder, matching: find.byIcon(Icons.arrow_forward_rounded)),
+          findsOneWidget,
         );
-      });
+        expect(find.byTooltip('Voir tout'), findsOneWidget);
+        expect(find.ancestor(of: actionFinder, matching: find.byType(EdgeActions)), findsOneWidget);
 
-      testWidgets(
-        'SliverGroupedTileGrid uses lazy SliverList, 24/10 corners, 46x46 concentric thumbs, 2 cols at 400 and 1 at 280',
-        (tester) async {
-          final tracks = playerTracks().take(4).toList();
-          final tapped = <String>[];
+        await tester.tap(actionFinder);
+        await tester.pump();
+        expect(actionTaps, 1);
 
-          List<GroupedTileItem> items() => [
-            for (final t in tracks)
-              GroupedTileItem(
-                title: t.title,
-                subtitle: t.artist,
-                artworkAsset: t.artworkAsset,
-                pressIdentity: t.id,
-                onTap: () => tapped.add(t.id),
-              ),
-          ];
-
-          await _mountFeed(
-            tester,
-            size: const Size(400, 890),
-            slivers: [SliverGroupedTileGrid(items: items())],
-          );
-
-          expect(tester.takeException(), isNull);
-          expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
-          expect(find.byType(SliverList), findsOneWidget);
-
-          final tiles = find.descendant(
-            of: find.byType(SliverGroupedTileGrid),
-            matching: find.byWidgetPredicate(
-              (w) => w is Material && w.shape is RoundedSuperellipseBorder,
+        // Narrow 280 dp + 2.0x textScale: zero overflow.
+        await _mountFeed(
+          tester,
+          size: const Size(280, 640),
+          textScale: 2.0,
+          spacing: true,
+          slivers: [
+            MediaCollection.heading(
+              title: 'Ambiances et genres musicaux',
+              top: 18,
+              actionLabel: 'Voir tout',
+              actionKey: actionKey,
+              onAction: () => actionTaps++,
             ),
-          );
-          expect(tiles, findsNWidgets(4));
+          ],
+        );
 
-          // 2-column layout check.
-          final r0 = tester.getRect(tiles.at(0));
-          final r1 = tester.getRect(tiles.at(1));
-          expect((r1.top - r0.top).abs(), lessThan(1));
-          expect(r1.left, greaterThan(r0.right));
-
-          // 24 dp outer / 10 dp inner corners on 2x2 grid.
-          final rad0 = _superellipseRadiusOf(tester, tiles.at(0));
-          expect(rad0.topLeft.x, AppRadius.card);
-          expect(rad0.topRight.x, AppRadius.groupInner);
-          expect(rad0.bottomLeft.x, AppRadius.groupInner);
-          expect(rad0.bottomRight.x, AppRadius.groupInner);
-
-          final rad1 = _superellipseRadiusOf(tester, tiles.at(1));
-          expect(rad1.topLeft.x, AppRadius.groupInner);
-          expect(rad1.topRight.x, AppRadius.card);
-          expect(rad1.bottomLeft.x, AppRadius.groupInner);
-          expect(rad1.bottomRight.x, AppRadius.groupInner);
-
-          final rad2 = _superellipseRadiusOf(tester, tiles.at(2));
-          expect(rad2.topLeft.x, AppRadius.groupInner);
-          expect(rad2.topRight.x, AppRadius.groupInner);
-          expect(rad2.bottomLeft.x, AppRadius.card);
-          expect(rad2.bottomRight.x, AppRadius.groupInner);
-
-          final rad3 = _superellipseRadiusOf(tester, tiles.at(3));
-          expect(rad3.topLeft.x, AppRadius.groupInner);
-          expect(rad3.topRight.x, AppRadius.groupInner);
-          expect(rad3.bottomLeft.x, AppRadius.groupInner);
-          expect(rad3.bottomRight.x, AppRadius.card);
-
-          // Per-tile EdgeActions(EdgeKind.row, r=24).
-          final edges = tester
-              .widgetList<EdgeActions>(
-                find.descendant(
-                  of: find.byType(SliverGroupedTileGrid),
-                  matching: find.byType(EdgeActions),
-                ),
-              )
-              .toList();
-          expect(edges, hasLength(4));
-          for (final edge in edges) {
-            expect(edge.kind, EdgeKind.row);
-            expect(edge.radius, AppRadius.card);
-          }
-
-          await tester.tap(tiles.at(2));
-          await tester.pump();
-          expect(tapped, [tracks[2].id]);
-
-          // Collapse to 1 column at 280 dp + 2.0x textScale with zero overflow.
-          await _mountFeed(
-            tester,
-            size: const Size(280, 640),
-            textScale: 2.0,
-            spacing: true,
-            slivers: [SliverGroupedTileGrid(items: items())],
-          );
-
-          expect(tester.takeException(), isNull);
-          final narrowTiles = find.descendant(
-            of: find.byType(SliverGroupedTileGrid),
-            matching: find.byWidgetPredicate(
-              (w) => w is Material && w.shape is RoundedSuperellipseBorder,
-            ),
-          );
-          expect(
-            tester.getRect(narrowTiles.at(1)).top,
-            greaterThan(tester.getRect(narrowTiles.at(0)).bottom),
-          );
-          final firstNarrow = _superellipseRadiusOf(tester, narrowTiles.at(0));
-          expect(firstNarrow.topLeft.x, AppRadius.card);
-          expect(firstNarrow.topRight.x, AppRadius.card);
-          expect(firstNarrow.bottomLeft.x, AppRadius.groupInner);
-          expect(firstNarrow.bottomRight.x, AppRadius.groupInner);
-        },
-      );
-
-      testWidgets(
-        'SliverFeedHeading uses sectionGap/headingBottom defaults and quiet trailing arrow icon button',
-        (tester) async {
-          var actionTaps = 0;
-          const actionKey = ValueKey('heading-see-all');
-
-          await _mountFeed(
-            tester,
-            size: const Size(400, 890),
-            slivers: [
-              const SliverFeedHeading(title: 'Défaut'),
-              SliverFeedHeading(
-                title: 'Nouvelles sorties',
-                top: 18,
-                actionLabel: 'Voir tout',
-                actionKey: actionKey,
-                onAction: () => actionTaps++,
-              ),
-            ],
-          );
-
-          expect(tester.takeException(), isNull);
-          expect(tester.getRect(find.text('Défaut')).top, AppSpace.sectionGap);
-
-          final actionFinder = find.byKey(actionKey);
-          expect(actionFinder, findsOneWidget);
-          expect(tester.getSize(actionFinder), const Size(48, 48));
-          expect(
-            find.descendant(of: actionFinder, matching: find.byIcon(Icons.arrow_forward_rounded)),
-            findsOneWidget,
-          );
-          expect(find.byTooltip('Voir tout'), findsOneWidget);
-          expect(
-            find.ancestor(of: actionFinder, matching: find.byType(EdgeActions)),
-            findsOneWidget,
-          );
-
-          await tester.tap(actionFinder);
-          await tester.pump();
-          expect(actionTaps, 1);
-
-          // Narrow 280 dp + 2.0x textScale: zero overflow.
-          await _mountFeed(
-            tester,
-            size: const Size(280, 640),
-            textScale: 2.0,
-            spacing: true,
-            slivers: [
-              SliverFeedHeading(
-                title: 'Ambiances et genres musicaux',
-                top: 18,
-                actionLabel: 'Voir tout',
-                actionKey: actionKey,
-                onAction: () => actionTaps++,
-              ),
-            ],
-          );
-
-          expect(tester.takeException(), isNull);
-          expect(find.byKey(actionKey), findsOneWidget);
-          expect(tester.getSize(find.byKey(actionKey)), const Size(48, 48));
-        },
-      );
-    },
-  );
+        expect(tester.takeException(), isNull);
+        expect(find.byKey(actionKey), findsOneWidget);
+        expect(tester.getSize(find.byKey(actionKey)), const Size(48, 48));
+      },
+    );
+  });
 
   group('SubpageHeaderBar & FloatingTopBar', () {
     for (final (brightness, locale) in [
@@ -1829,7 +1843,7 @@ void main() {
             ),
             SliverToBoxAdapter(child: Cover(asset: tracks[0].artworkAsset, size: 50)),
             SliverToBoxAdapter(
-              child: ArtworkShelf(
+              child: MediaCollection.shelf(
                 items: [
                   for (final t in tracks)
                     MediaCardItem(
@@ -1842,7 +1856,7 @@ void main() {
                 ],
               ),
             ),
-            SliverCoverGrid(
+            MediaCollection.grid(
               items: [
                 for (final t in tracks.take(2))
                   MediaCardItem(
@@ -1854,10 +1868,10 @@ void main() {
                   ),
               ],
             ),
-            SliverGroupedTileGrid(
+            MediaCollection.tiles(
               items: [
                 for (final t in tracks.take(2))
-                  GroupedTileItem(
+                  MediaCardItem(
                     title: t.title,
                     subtitle: t.artist,
                     artworkAsset: t.artworkAsset,
@@ -1903,13 +1917,14 @@ void main() {
             slivers: [
               const SliverToBoxAdapter(child: SizedBox(height: 120)),
               SliverToBoxAdapter(
-                child: TrackColumnsCarousel(
+                child: MediaCollection.columns(
                   tracks: tracks,
-                  currentId: null,
-                  activeId: null,
-                  playIdentity: (t) => t.id,
-                  play: (_) => () {},
-                  favorite: (_) => () {},
+                  actions: TrackActions(
+                    current: null,
+                    playing: false,
+                    play: (_) => () {},
+                    favorite: (_) => () {},
+                  ),
                 ),
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
@@ -1929,7 +1944,7 @@ void main() {
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
               SliverToBoxAdapter(
-                child: ArtworkShelf(
+                child: MediaCollection.shelf(
                   artistCards: true,
                   items: [
                     for (final t in tracks.take(4))
@@ -1944,11 +1959,11 @@ void main() {
               ),
               const SliverToBoxAdapter(child: SizedBox(height: 16)),
               SliverToBoxAdapter(
-                child: MoodChipRail(
+                child: MediaCollection.chips(
                   items: [
                     for (var i = 0; i < 4; i++)
-                      MoodChipItem(
-                        label: 'Mood $i',
+                      MediaCardItem(
+                        title: 'Mood $i',
                         icon: Icons.bolt_rounded,
                         pressIdentity: ('mood', i),
                         onTap: () {},
@@ -1961,12 +1976,7 @@ void main() {
           );
 
           expect(tester.takeException(), isNull);
-          for (final type in [
-            TrackColumnsCarousel,
-            WeightedCardCarousel,
-            ArtworkShelf,
-            MoodChipRail,
-          ]) {
+          for (final type in [MediaColumns, WeightedCardCarousel, MediaShelf, MediaChipRail]) {
             final tucks = find.descendant(of: find.byType(type), matching: find.byType(EdgeTuck));
             expect(tucks, findsWidgets, reason: 'Expected EdgeTuck inside $type');
             for (final element in tucks.evaluate()) {
@@ -2058,7 +2068,7 @@ void main() {
       },
     );
 
-    testWidgets('MoodChipRail merges isSelected onto the focusable button node', (tester) async {
+    testWidgets('MediaChipRail merges isSelected onto the focusable button node', (tester) async {
       final semantics = tester.ensureSemantics();
       try {
         await _mountFeed(
@@ -2066,18 +2076,18 @@ void main() {
           size: const Size(400, 890),
           slivers: [
             SliverToBoxAdapter(
-              child: MoodChipRail(
+              child: MediaCollection.chips(
                 items: [
-                  MoodChipItem(
+                  MediaCardItem(
                     key: const ValueKey('sem-chip-0'),
-                    label: 'All',
+                    title: 'All',
                     selected: true,
                     pressIdentity: 0,
                     onTap: () {},
                   ),
-                  MoodChipItem(
+                  MediaCardItem(
                     key: const ValueKey('sem-chip-1'),
-                    label: 'Chill',
+                    title: 'Chill',
                     semanticLabel: 'Chill mood',
                     icon: Icons.spa_rounded,
                     pressIdentity: 1,
@@ -2105,6 +2115,168 @@ void main() {
       } finally {
         semantics.dispose();
       }
+    });
+
+    testWidgets('Plain icon and halo-free pill compress before scroll wins the gesture', (
+      tester,
+    ) async {
+      await _mountFeed(
+        tester,
+        disableAnimations: false,
+        slivers: [
+          SliverToBoxAdapter(
+            child: Row(
+              children: [
+                ExpressiveIconButton(
+                  tooltip: 'Close',
+                  icon: const Icon(Icons.close),
+                  onPressed: () {},
+                ),
+                ExpressivePillButton(onPressed: () {}, child: const Text('Lyrics')),
+              ],
+            ),
+          ),
+          const SliverToBoxAdapter(child: SizedBox(height: 1200)),
+        ],
+      );
+      for (final finder in [find.byType(IconButton), find.byType(FilledButton)]) {
+        double scale() => tester.renderObject<RenderBox>(finder).getTransformTo(null).entry(0, 0);
+        double radius() => _superellipseRadiusOf(
+          tester,
+          find.descendant(of: finder, matching: find.byType(Material)).first,
+        ).topLeft.x;
+        expect(radius(), 24);
+        final held = await tester.startGesture(tester.getCenter(finder));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 48));
+        expect(scale(), lessThan(1));
+        expect(radius(), lessThan(24));
+        await held.cancel();
+        await tester.pumpAndSettle();
+        expect(scale(), 1);
+        expect(radius(), 24);
+      }
+    });
+
+    testWidgets('Icon selection interpolates its resting shape in both directions', (tester) async {
+      final selected = ValueNotifier(false);
+      addTearDown(selected.dispose);
+      await _mountFeed(
+        tester,
+        disableAnimations: false,
+        slivers: [
+          SliverToBoxAdapter(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: selected,
+              builder: (_, value, _) => ExpressiveIconButton(
+                tooltip: 'Shuffle',
+                selected: value,
+                onPressed: () {},
+                icon: const Icon(Icons.shuffle),
+              ),
+            ),
+          ),
+        ],
+      );
+      double radius() => _superellipseRadiusOf(
+        tester,
+        find.descendant(of: find.byType(IconButton), matching: find.byType(Material)).first,
+      ).topLeft.x;
+      for (final value in [true, false]) {
+        selected.value = value;
+        await tester.pump();
+        await tester.pump(AppMotion.short ~/ 2);
+        expect(radius(), inExclusiveRange(15, 24));
+        await tester.pumpAndSettle();
+        expect(radius(), value ? 15 : 24);
+      }
+    });
+
+    testWidgets('Connected press expands the segment and tightens its seam until release', (
+      tester,
+    ) async {
+      await _mountFeed(
+        tester,
+        disableAnimations: false,
+        slivers: [
+          SliverToBoxAdapter(
+            child: ConnectedButtonGroup(
+              segments: [
+                for (final label in ['Play', 'Shuffle', 'Save'])
+                  ConnectedButtonSegment(label: label, onPressed: () {}),
+              ],
+            ),
+          ),
+        ],
+      );
+      final buttons = find.byType(FilledButton);
+      final middle = buttons.at(1);
+      double width(Finder finder) => tester.getSize(finder).width;
+      double seam() => _superellipseRadiusOf(
+        tester,
+        find.descendant(of: middle, matching: find.byType(Material)).first,
+      ).topLeft.x;
+      final rest = width(middle);
+      expect(seam(), AppRadius.groupInner);
+      final held = await tester.startGesture(tester.getCenter(middle));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 48));
+      expect(width(middle), greaterThan(rest));
+      expect(width(buttons.first), lessThan(rest));
+      expect(width(buttons.last), lessThan(rest));
+      expect(seam(), inExclusiveRange(AppRadius.seamPressed, AppRadius.groupInner));
+      await tester.pumpAndSettle();
+      expect(seam(), closeTo(AppRadius.seamPressed, .01));
+      await held.cancel();
+      await tester.pumpAndSettle();
+      expect(width(middle), closeTo(rest, .01));
+      expect(seam(), AppRadius.groupInner);
+    });
+
+    testWidgets('Unbounded connected actions cancel a held tap when the action changes', (
+      tester,
+    ) async {
+      final revision = ValueNotifier(0);
+      addTearDown(revision.dispose);
+      final tapped = <int>[];
+      const key = ValueKey('changing-action');
+      await _mountFeed(
+        tester,
+        slivers: [
+          SliverToBoxAdapter(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: ValueListenableBuilder<int>(
+                valueListenable: revision,
+                builder: (_, value, _) => ConnectedButtonGroup(
+                  segments: [
+                    ConnectedButtonSegment(
+                      key: key,
+                      label: 'Play',
+                      actionIdentity: value,
+                      onPressed: () => tapped.add(value),
+                    ),
+                    ConnectedButtonSegment(label: 'Shuffle', onPressed: () {}),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      );
+      final button = find.byKey(key);
+      expect(tester.getSize(button).height, greaterThanOrEqualTo(52));
+      expect(tester.getSize(button).width, greaterThanOrEqualTo(48));
+      final held = await tester.startGesture(tester.getCenter(button));
+      revision.value++;
+      await tester.pump();
+      await held.up();
+      await tester.pumpAndSettle();
+      expect(tapped, isEmpty);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(tapped, [1]);
+      expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
     });
 
     testWidgets(

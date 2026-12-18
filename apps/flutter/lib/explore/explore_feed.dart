@@ -1,8 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/category_blocks.dart';
+import '../music/media_card.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../ui/feed.dart';
 import '../ui/tokens.dart';

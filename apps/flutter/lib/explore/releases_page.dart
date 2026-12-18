@@ -1,9 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/artwork_cards.dart';
-import '../music/category_blocks.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/track_rows.dart';
 import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -133,9 +131,9 @@ class _ReleasesPageState extends State<ReleasesPage> {
       visibleGenreIds.add(filter.categoryId!);
     }
 
-    MoodChipItem chip(String id, String label, ReleaseFilter value) => MoodChipItem(
+    MediaCardItem chip(String id, String label, ReleaseFilter value) => MediaCardItem(
       key: ValueKey('releases-filter-$id'),
-      label: label,
+      title: label,
       selected: filter == value,
       pressIdentity: ('releases-filter', value),
       onTap: () => _selectFilter(value),
@@ -161,7 +159,10 @@ class _ReleasesPageState extends State<ReleasesPage> {
       slivers: (_) => [
         SliverToBoxAdapter(
           key: const PageStorageKey('filters'),
-          child: MoodChipRail(listKey: const ValueKey('releases-filter-rail'), items: chipItems),
+          child: MediaCollection.chips(
+            listKey: const ValueKey('releases-filter-rail'),
+            items: chipItems,
+          ),
         ),
         if (showFeatured) ...[
           const SliverToBoxAdapter(child: SizedBox(height: 14)),
@@ -185,11 +186,11 @@ class _ReleasesPageState extends State<ReleasesPage> {
           ),
         ],
         if (singles.isNotEmpty) ...[
-          SliverFeedHeading(title: s.newSingles, top: AppSpace.sectionGap),
+          MediaCollection.heading(title: s.newSingles, top: AppSpace.sectionGap),
           if (singles.length >= 6)
             SliverToBoxAdapter(
               key: PageStorageKey(('singles', region, filter)),
-              child: TrackColumnsCarousel.actions(
+              child: MediaCollection.columns(
                 listKey: ValueKey(('releases-singles', region, filter)),
                 tracks: singles,
                 actions: actions,
@@ -198,15 +199,15 @@ class _ReleasesPageState extends State<ReleasesPage> {
               ),
             )
           else
-            SliverTrackRowGroup.actions(
+            MediaCollection.rows(
               tracks: singles,
               actions: actions,
               scope: ('releases-single', region, filter),
             ),
         ],
         if (albums.isNotEmpty) ...[
-          SliverFeedHeading(title: s.albumsAndEps, top: AppSpace.sectionGap),
-          SliverCoverGrid(
+          MediaCollection.heading(title: s.albumsAndEps, top: AppSpace.sectionGap),
+          MediaCollection.grid(
             items: [
               for (final album in albums)
                 playableMediaCard(
@@ -220,15 +221,15 @@ class _ReleasesPageState extends State<ReleasesPage> {
             ],
           ),
         ],
-        if (!hasFilteredContent) SliverEmptyState(message: s.exploreEmpty),
+        if (!hasFilteredContent) MediaCollection.empty(message: s.exploreEmpty),
         if (followedArtists.isNotEmpty) ...[
-          SliverFeedHeading(
+          MediaCollection.heading(
             title: s.followedArtists,
             top: hasFilteredContent ? AppSpace.sectionGap : 8,
           ),
           SliverToBoxAdapter(
             key: const PageStorageKey('artists'),
-            child: ArtworkShelf(
+            child: MediaCollection.shelf(
               artistCards: true,
               items: [
                 for (final artist in followedArtists)

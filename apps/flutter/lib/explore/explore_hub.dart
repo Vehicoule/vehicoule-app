@@ -1,9 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/artwork_cards.dart';
-import '../music/category_blocks.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/track_rows.dart';
 import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -121,10 +119,10 @@ class ExploreHub extends StatelessWidget {
           ),
         ),
         if (catalog.tracks.isEmpty)
-          SliverEmptyState(message: s.exploreEmpty)
+          MediaCollection.empty(message: s.exploreEmpty)
         else ...[
           if (discoverItems.isNotEmpty) ...[
-            SliverFeedHeading(title: s.discover, top: 20, trailing: regionChip),
+            MediaCollection.heading(title: s.discover, top: 20, trailing: regionChip),
             SliverToBoxAdapter(
               child: WeightedCardCarousel(
                 carouselKey: const ValueKey('explore-discover-carousel'),
@@ -153,7 +151,7 @@ class ExploreHub extends StatelessWidget {
               ),
             ),
           if (catalog.moods.isNotEmpty) ...[
-            SliverFeedHeading(
+            MediaCollection.heading(
               title: s.moodsAndMoments,
               actionLabel: s.seeAll,
               onAction: onOpenMoodsGenres,
@@ -161,13 +159,13 @@ class ExploreHub extends StatelessWidget {
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('moods'),
-              child: MoodChipRail(
+              child: MediaCollection.chips(
                 listKey: const ValueKey('explore-mood-rail'),
                 items: [
                   for (final cat in catalog.moodsFor(region))
-                    MoodChipItem(
+                    MediaCardItem(
                       key: ValueKey('explore-category-${cat.id}'),
-                      label: cat.displayTitle(s.categoryLabel),
+                      title: cat.displayTitle(s.categoryLabel),
                       icon: cat.moodIcon != null ? moodIconData(cat.moodIcon!) : null,
                       pressIdentity: ('explore-category', region, cat.id),
                       onTap: () => onOpenCategory(cat.id),
@@ -177,7 +175,7 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (releaseAlbums.isNotEmpty) ...[
-            SliverFeedHeading(
+            MediaCollection.heading(
               title: s.newAlbumsAndSingles,
               actionLabel: s.seeAll,
               onAction: onOpenReleases,
@@ -185,7 +183,7 @@ class ExploreHub extends StatelessWidget {
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('releases'),
-              child: ArtworkShelf(
+              child: MediaCollection.shelf(
                 listKey: const ValueKey('explore-new-releases-shelf'),
                 items: [
                   for (final album in releaseAlbums)
@@ -202,7 +200,7 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (trendingTracks.isNotEmpty) ...[
-            SliverFeedHeading(
+            MediaCollection.heading(
               title: s.trending,
               actionLabel: s.seeAll,
               onAction: onOpenCharts,
@@ -211,7 +209,7 @@ class ExploreHub extends StatelessWidget {
             if (trendingTracks.length >= 6)
               SliverToBoxAdapter(
                 key: const PageStorageKey('trending'),
-                child: TrackColumnsCarousel.actions(
+                child: MediaCollection.columns(
                   listKey: const ValueKey('explore-trending-carousel'),
                   tracks: trendingTracks,
                   actions: actions,
@@ -220,7 +218,7 @@ class ExploreHub extends StatelessWidget {
                 ),
               )
             else
-              SliverTrackRowGroup.actions(
+              MediaCollection.rows(
                 key: const ValueKey('explore-trending-carousel'),
                 tracks: trendingTracks,
                 actions: actions,
@@ -228,16 +226,16 @@ class ExploreHub extends StatelessWidget {
               ),
           ],
           if (topGenres.isNotEmpty) ...[
-            SliverFeedHeading(
+            MediaCollection.heading(
               title: s.genresHeading,
               actionLabel: s.seeAll,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-see-all-moods-genres'),
             ),
-            SliverGroupedTileGrid(
+            MediaCollection.tiles(
               items: [
                 for (final cat in topGenres)
-                  GroupedTileItem(
+                  MediaCardItem(
                     key: ValueKey('explore-category-${cat.id}'),
                     title: cat.displayTitle(s.categoryLabel),
                     artworkAsset: cat.artworkAsset,

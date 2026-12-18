@@ -9,9 +9,9 @@ import 'package:vehicoule/explore/explore_model.dart';
 import 'package:vehicoule/explore/genre_page.dart';
 import 'package:vehicoule/explore/moods_genres_page.dart';
 import 'package:vehicoule/explore/releases_page.dart';
-import 'package:vehicoule/music/artwork_cards.dart';
-import 'package:vehicoule/music/category_blocks.dart';
-import 'package:vehicoule/music/track_rows.dart';
+import 'package:vehicoule/music/media_card.dart';
+import 'package:vehicoule/music/media_row.dart';
+import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/music/weighted_card_carousel.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
@@ -261,7 +261,7 @@ Future<void> _tapReleaseChip(WidgetTester tester, String key) async {
 }
 
 bool _isReleaseChipSelected(WidgetTester tester, String key) {
-  final rail = tester.widget<MoodChipRail>(find.byType(MoodChipRail));
+  final rail = tester.widget<MediaChipRail>(find.byType(MediaChipRail));
   return rail.items.firstWhere((item) => item.key == ValueKey(key)).selected;
 }
 
@@ -288,10 +288,10 @@ void _expectBackButtonTopStart(WidgetTester tester) {
 }
 
 List<String> _hubMoodIds(WidgetTester tester) {
-  final rail = find.byType(MoodChipRail);
+  final rail = find.byType(MediaChipRail);
   if (rail.evaluate().isEmpty) return const [];
   return [
-    for (final item in tester.widget<MoodChipRail>(rail).items)
+    for (final item in tester.widget<MediaChipRail>(rail).items)
       if (item.key is ValueKey<String> &&
           (item.key! as ValueKey<String>).value.startsWith('explore-category-'))
         (item.key! as ValueKey<String>).value.substring('explore-category-'.length),
@@ -303,12 +303,12 @@ List<String> _hubGenreIds(WidgetTester tester) {
   if (hub.evaluate().isEmpty) return const [];
   final grid = find.descendant(
     of: hub,
-    matching: find.byType(SliverGroupedTileGrid, skipOffstage: false),
+    matching: find.byType(MediaTiles, skipOffstage: false),
     skipOffstage: false,
   );
   if (grid.evaluate().isEmpty) return const [];
   return [
-    for (final item in tester.widget<SliverGroupedTileGrid>(grid).items)
+    for (final item in tester.widget<MediaTiles>(grid).items)
       if (item.key is ValueKey<String> &&
           (item.key! as ValueKey<String>).value.startsWith('explore-category-'))
         (item.key! as ValueKey<String>).value.substring('explore-category-'.length),
@@ -316,9 +316,9 @@ List<String> _hubGenreIds(WidgetTester tester) {
 }
 
 List<String> _groupedTileTitles(WidgetTester tester, {int index = 0}) {
-  final grids = find.byType(SliverGroupedTileGrid);
+  final grids = find.byType(MediaTiles);
   if (grids.evaluate().length <= index) return const [];
-  return tester.widget<SliverGroupedTileGrid>(grids.at(index)).items.map((i) => i.title).toList();
+  return tester.widget<MediaTiles>(grids.at(index)).items.map((i) => i.title).toList();
 }
 
 WeightedCardCarousel? _findCarousel(WidgetTester tester, Key key) {
@@ -328,21 +328,21 @@ WeightedCardCarousel? _findCarousel(WidgetTester tester, Key key) {
 }
 
 List<Track> _releaseSingles(WidgetTester tester) {
-  final columns = find.byType(TrackColumnsCarousel);
+  final columns = find.byType(MediaColumns);
   if (columns.evaluate().isNotEmpty) {
-    return tester.widget<TrackColumnsCarousel>(columns).tracks;
+    return tester.widget<MediaColumns>(columns).tracks;
   }
-  final rows = find.byType(SliverTrackRowGroup);
+  final rows = find.byType(MediaRows);
   if (rows.evaluate().isNotEmpty) {
-    return tester.widget<SliverTrackRowGroup>(rows).tracks;
+    return tester.widget<MediaRows>(rows).tracks;
   }
   return const [];
 }
 
 List<MediaCardItem> _releaseAlbums(WidgetTester tester) {
-  final grid = find.byType(SliverCoverGrid);
+  final grid = find.byType(MediaGrid);
   if (grid.evaluate().isEmpty) return const [];
-  return tester.widget<SliverCoverGrid>(grid).items;
+  return tester.widget<MediaGrid>(grid).items;
 }
 
 void main() {
@@ -372,7 +372,7 @@ void main() {
       final releases = find.byKey(const ValueKey('explore-open-releases'));
       final charts = find.byKey(const ValueKey('explore-open-charts'));
       final moodsGenres = find.byKey(const ValueKey('explore-open-moods-genres'));
-      await holdAcross(find.byType(TrackRowCard), explore);
+      await holdAcross(find.byType(TrackMediaRow), explore);
       await holdAcross(charts, home);
       await _openExplore(tester);
       expect(find.byType(ExploreHub), findsOneWidget);
@@ -380,7 +380,7 @@ void main() {
       expect(find.byType(ReleasesPage), findsOneWidget);
       await holdAcross(find.byTooltip('Add to favorites'), home);
       await _openExplore(tester);
-      await holdAcross(find.byType(TrackRowCard), home);
+      await holdAcross(find.byType(TrackMediaRow), home);
       await _openExplore(tester);
       await holdAcross(find.byIcon(Icons.arrow_back_rounded), home);
       await _openExplore(tester);
@@ -439,7 +439,10 @@ void main() {
     await _jumpTo(tester, 320);
     expect(_scrollController(tester).offset, greaterThan(0));
 
-    final card = find.byType(ArtworkCard).hitTestable().first;
+    final card = find
+        .byWidgetPredicate((w) => w is MediaCard && w.variant == MediaCardVariant.cover)
+        .hitTestable()
+        .first;
     final held = await tester.startGesture(tester.getCenter(card), pointer: 201);
     await tester.pump(const Duration(milliseconds: 120));
 
@@ -562,7 +565,7 @@ void main() {
     await _openExplore(tester);
     await _openShortcut(tester, 'explore-open-charts');
     for (var rank = 4; rank <= 10; rank++) {
-      final row = find.byWidgetPredicate((w) => w is TrackRowCard && w.rank == rank);
+      final row = find.byWidgetPredicate((w) => w is TrackMediaRow && w.rank == rank);
       await _scrollToFind(tester, row);
       await tester.ensureVisible(row);
       await tester.pumpAndSettle();
@@ -627,14 +630,14 @@ void main() {
       expect(find.byKey(const ValueKey('explore-open-moods-genres')), findsOneWidget);
       expect(find.byKey(const ValueKey('explore-mood-rail')), findsOneWidget);
       expect(_hubMoodIds(tester), catalog.moods.map((m) => m.id));
-      final moodRail = tester.widget<MoodChipRail>(find.byType(MoodChipRail));
+      final moodRail = tester.widget<MediaChipRail>(find.byType(MediaChipRail));
       expect(moodRail.items.every((item) => item.icon != null), isTrue);
 
       // New albums & singles shelf
       await _jumpTo(tester, 240);
       expect(find.text('New albums & singles'), findsOneWidget);
       expect(find.byKey(const ValueKey('explore-see-all-releases')), findsOneWidget);
-      final newShelf = tester.widget<ArtworkShelf>(find.byType(ArtworkShelf).first);
+      final newShelf = tester.widget<MediaShelf>(find.byType(MediaShelf).first);
       expect(newShelf.items.map((i) => i.title), catalog.newAlbums.map((a) => a.title));
       final firstAlbumTitle = catalog.newAlbums.first.title;
       await tester.tap(
@@ -650,7 +653,7 @@ void main() {
       await _scrollToFind(tester, find.byKey(const ValueKey('explore-trending-carousel')));
       expect(find.text('Trending'), findsOneWidget);
       expect(find.byKey(const ValueKey('explore-see-all-charts')), findsOneWidget);
-      final trending = tester.widget<TrackColumnsCarousel>(find.byType(TrackColumnsCarousel));
+      final trending = tester.widget<MediaColumns>(find.byType(MediaColumns));
       expect(
         trending.tracks.map((t) => t.id),
         catalog.topTracksFor(ExploreRegion.france).take(9).map((e) => e.track.id),
@@ -660,7 +663,7 @@ void main() {
       await _scrollToBottom(tester);
       expect(find.text('Genres'), findsOneWidget);
       expect(find.byKey(const ValueKey('explore-see-all-moods-genres')), findsOneWidget);
-      expect(find.byType(SliverGroupedTileGrid), findsOneWidget);
+      expect(find.byType(MediaTiles), findsOneWidget);
       expect(_hubGenreIds(tester), catalog.genreIds.take(6));
       _expectClean(tester, 'explore hub');
 
@@ -686,79 +689,78 @@ void main() {
     },
   );
 
-  testWidgets(
-    'MoodsGenresPage displays MoodIconGrid & SliverGroupedTileGrid and cascades back cleanly',
-    (tester) async {
-      final tracks = _fixture();
-      final host = _Host(tracks: tracks);
-      addTearDown(host.dispose);
-      await _mount(tester, host);
-      final catalog = ExploreCatalog.fromTracks(tracks);
+  testWidgets('MoodsGenresPage displays MediaIconGrid & MediaTiles and cascades back cleanly', (
+    tester,
+  ) async {
+    final tracks = _fixture();
+    final host = _Host(tracks: tracks);
+    addTearDown(host.dispose);
+    await _mount(tester, host);
+    final catalog = ExploreCatalog.fromTracks(tracks);
 
-      await _openExplore(tester);
-      await _openShortcut(tester, 'explore-open-moods-genres');
-      expect(find.byType(MoodsGenresPage), findsOneWidget);
-      expect(find.byType(UniverseSelector), findsNothing);
-      _expectBackButtonTopStart(tester);
-      expect(
-        find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Moods & genres')),
-        findsOneWidget,
-      );
-      expect(find.text('Moods & moments'), findsOneWidget);
-      expect(find.byKey(const ValueKey('moods-genres-mood-focus')), findsOneWidget);
-      expect(
-        tester.widget<MoodIconGrid>(find.byType(MoodIconGrid)).items,
-        hasLength(catalog.moods.length),
-      );
-      await _scrollToFind(tester, find.text('Genres'));
-      expect(find.text('Genres'), findsOneWidget);
-      expect(
-        tester.widget<SliverGroupedTileGrid>(find.byType(SliverGroupedTileGrid)).items,
-        hasLength(catalog.genres.length),
-      );
-      _expectClean(tester, 'moods & genres page');
+    await _openExplore(tester);
+    await _openShortcut(tester, 'explore-open-moods-genres');
+    expect(find.byType(MoodsGenresPage), findsOneWidget);
+    expect(find.byType(UniverseSelector), findsNothing);
+    _expectBackButtonTopStart(tester);
+    expect(
+      find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Moods & genres')),
+      findsOneWidget,
+    );
+    expect(find.text('Moods & moments'), findsOneWidget);
+    expect(find.byKey(const ValueKey('moods-genres-mood-focus')), findsOneWidget);
+    expect(
+      tester.widget<MediaIconGrid>(find.byType(MediaIconGrid)).items,
+      hasLength(catalog.moods.length),
+    );
+    await _scrollToFind(tester, find.text('Genres'));
+    expect(find.text('Genres'), findsOneWidget);
+    expect(
+      tester.widget<MediaTiles>(find.byType(MediaTiles)).items,
+      hasLength(catalog.genres.length),
+    );
+    _expectClean(tester, 'moods & genres page');
 
-      // Open a mood category, then navigate to a related mood, then cascade Back.
-      await _jumpTo(tester, 0);
-      await tester.tap(find.byKey(const ValueKey('moods-genres-mood-focus')));
-      await tester.pumpAndSettle();
-      expect(find.byType(GenrePage), findsOneWidget);
-      expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-focus');
-      expect(
-        find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Focus')),
-        findsOneWidget,
-      );
-      _expectClean(tester, 'mood focus page');
+    // Open a mood category, then navigate to a related mood, then cascade Back.
+    await _jumpTo(tester, 0);
+    await tester.tap(find.byKey(const ValueKey('moods-genres-mood-focus')));
+    await tester.pumpAndSettle();
+    expect(find.byType(GenrePage), findsOneWidget);
+    expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-focus');
+    expect(
+      find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Focus')),
+      findsOneWidget,
+    );
+    _expectClean(tester, 'mood focus page');
 
-      await _scrollToBottom(tester);
-      await tester.tap(find.byKey(const ValueKey('genre-related-mood-chill')));
-      await tester.pumpAndSettle();
-      expect(find.byType(GenrePage), findsOneWidget);
-      expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-chill');
-      expect(
-        find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Chill')),
-        findsOneWidget,
-      );
-      _expectClean(tester, 'mood chill page');
+    await _scrollToBottom(tester);
+    await tester.tap(find.byKey(const ValueKey('genre-related-mood-chill')));
+    await tester.pumpAndSettle();
+    expect(find.byType(GenrePage), findsOneWidget);
+    expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-chill');
+    expect(
+      find.descendant(of: find.byType(SubpageHeaderBar), matching: find.text('Chill')),
+      findsOneWidget,
+    );
+    _expectClean(tester, 'mood chill page');
 
-      await _systemBack(tester);
-      expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-focus');
-      expect(_scrollController(tester).offset, greaterThan(0));
+    await _systemBack(tester);
+    expect(tester.widget<GenrePage>(find.byType(GenrePage)).categoryId, 'mood-focus');
+    expect(_scrollController(tester).offset, greaterThan(0));
 
-      await _systemBack(tester);
-      expect(find.byType(MoodsGenresPage), findsOneWidget);
-      expect(find.byType(UniverseSelector), findsNothing);
+    await _systemBack(tester);
+    expect(find.byType(MoodsGenresPage), findsOneWidget);
+    expect(find.byType(UniverseSelector), findsNothing);
 
-      await _systemBack(tester);
-      expect(find.byType(ExploreHub), findsOneWidget);
-      expect(find.byType(UniverseSelector), findsOneWidget);
+    await _systemBack(tester);
+    expect(find.byType(ExploreHub), findsOneWidget);
+    expect(find.byType(UniverseSelector), findsOneWidget);
 
-      await _systemBack(tester);
-      expect(find.byType(ExploreHub), findsNothing);
-      expect(find.text('For you'), findsOneWidget);
-      _expectClean(tester, 'moods-genres back cascade');
-    },
-  );
+    await _systemBack(tester);
+    expect(find.byType(ExploreHub), findsNothing);
+    expect(find.text('For you'), findsOneWidget);
+    _expectClean(tester, 'moods-genres back cascade');
+  });
 
   testWidgets(
     'GenrePage eliminates duplicate albums, renders tonal artists & artwork related genres, and cascades back',
@@ -795,12 +797,9 @@ void main() {
       expect(featured, isNotNull);
       expect(featured!.flexWeights, isNull);
       expect(featured.items.map((item) => item.title), electro.highlights.map((c) => c.title));
-      expect(find.byType(SliverTrackRowGroup), findsNothing);
+      expect(find.byType(MediaRows), findsNothing);
       expect(
-        tester
-            .widget<TrackColumnsCarousel>(find.byType(TrackColumnsCarousel))
-            .tracks
-            .map((t) => t.id),
+        tester.widget<MediaColumns>(find.byType(MediaColumns)).tracks.map((t) => t.id),
         electro.tracks.map((t) => t.id),
       );
 
@@ -809,11 +808,17 @@ void main() {
         await _scrollToFind(tester, find.text(heading));
         expect(find.text(heading), findsOneWidget, reason: heading);
         if (heading == 'Artists') {
-          await _scrollToFind(tester, find.byType(ArtistCard));
-          expect(find.byType(ArtistCard), findsWidgets);
+          await _scrollToFind(
+            tester,
+            find.byWidgetPredicate((w) => w is MediaCard && w.variant == MediaCardVariant.artist),
+          );
+          expect(
+            find.byWidgetPredicate((w) => w is MediaCard && w.variant == MediaCardVariant.artist),
+            findsWidgets,
+          );
         }
         if (heading == 'Recent releases') {
-          await _scrollToFind(tester, find.byType(SliverCoverGrid));
+          await _scrollToFind(tester, find.byType(MediaGrid));
           expect(
             _releaseAlbums(tester).map((item) => item.title),
             electro.albums.map((a) => a.title),
@@ -822,7 +827,7 @@ void main() {
       }
       expect(find.text('Essential albums'), findsNothing);
       await _scrollToBottom(tester);
-      expect(find.byType(SliverGroupedTileGrid), findsOneWidget);
+      expect(find.byType(MediaTiles), findsOneWidget);
       _expectClean(tester, 'genre page');
 
       final related = find.byKey(const ValueKey('genre-related-genre-rock'));
@@ -861,9 +866,7 @@ void main() {
     },
   );
 
-  testWidgets('GenrePage uses SliverTrackRowGroup when < 6 tracks (no orphan column)', (
-    tester,
-  ) async {
+  testWidgets('GenrePage uses MediaRows when < 6 tracks (no orphan column)', (tester) async {
     final host = _Host(tracks: _fixture(count: 4));
     addTearDown(host.dispose);
     await _mount(tester, host);
@@ -871,12 +874,9 @@ void main() {
     await _openExplore(tester);
     await _openShortcut(tester, 'explore-category-genre-electro');
     expect(find.byType(GenrePage), findsOneWidget);
-    expect(find.byType(TrackColumnsCarousel), findsNothing);
-    expect(find.byType(SliverTrackRowGroup), findsOneWidget);
-    expect(
-      tester.widget<SliverTrackRowGroup>(find.byType(SliverTrackRowGroup)).tracks,
-      hasLength(4),
-    );
+    expect(find.byType(MediaColumns), findsNothing);
+    expect(find.byType(MediaRows), findsOneWidget);
+    expect(tester.widget<MediaRows>(find.byType(MediaRows)).tracks, hasLength(4));
     _expectClean(tester, 'genre page < 6 tracks');
   });
 
@@ -1002,7 +1002,7 @@ void main() {
   });
 
   testWidgets(
-    'ReleasesPage uses borderless MoodChipRail, resets carousels on filter change, and plays or favorites tracks',
+    'ReleasesPage uses borderless MediaChipRail, resets carousels on filter change, and plays or favorites tracks',
     (tester) async {
       final tracks = _fixture(liked: {'outside'});
       final host = _Host(tracks: tracks);
@@ -1027,7 +1027,7 @@ void main() {
         }
         expect(_releaseSingles(tester).map((t) => t.id), singles.map((t) => t.id));
         if (albums.isNotEmpty) {
-          await _scrollToFind(tester, find.byType(SliverCoverGrid));
+          await _scrollToFind(tester, find.byType(MediaGrid));
         }
         expect(_releaseAlbums(tester).map((item) => item.title), albums.map((a) => a.title));
         await _jumpTo(tester, 0);
@@ -1092,7 +1092,7 @@ void main() {
 
       final lead = allSingles.first;
       final rowTitle = find.descendant(
-        of: find.byType(TrackRowCard),
+        of: find.byType(TrackMediaRow),
         matching: find.text(lead.title),
       );
       expect(rowTitle, findsOneWidget);
@@ -1100,7 +1100,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(host.played.last, lead.id);
 
-      final row = find.ancestor(of: rowTitle, matching: find.byType(TrackRowCard));
+      final row = find.ancestor(of: rowTitle, matching: find.byType(TrackMediaRow));
       final tooltip = lead.liked ? 'Remove from favorites' : 'Add to favorites';
       final heart = find.descendant(of: row, matching: find.byTooltip(tooltip));
       expect(heart, findsOneWidget);
@@ -1109,7 +1109,10 @@ void main() {
       expect(host.favorited, [lead.id]);
 
       await _scrollToFind(tester, find.text('Followed artists'));
-      expect(find.byType(ArtistCard), findsWidgets);
+      expect(
+        find.byWidgetPredicate((w) => w is MediaCard && w.variant == MediaCardVariant.artist),
+        findsWidgets,
+      );
       _expectClean(tester, 'releases playback');
     },
   );
@@ -1166,7 +1169,7 @@ void main() {
     rankedNotifier.value = rotatedRanked;
     await tester.pumpAndSettle();
 
-    final rail = tester.widget<MoodChipRail>(find.byType(MoodChipRail));
+    final rail = tester.widget<MediaChipRail>(find.byType(MediaChipRail));
     expect(
       rail.items.any(
         (item) => item.key == ValueKey('releases-filter-$activeGenre') && item.selected,
@@ -1177,7 +1180,7 @@ void main() {
   });
 
   testWidgets(
-    'ChartsPage uses ConnectedButtonGroup, BentoPodium (#1-#3 visible at once), and SliverGroupedTileGrid',
+    'ChartsPage uses ConnectedButtonGroup, MediaPodium (#1-#3 visible at once), and MediaTiles',
     (tester) async {
       final tracks = _fixture();
       final host = _Host(tracks: tracks);
@@ -1196,10 +1199,10 @@ void main() {
       final worldTracks = catalog.topTracksFor(ExploreRegion.world);
       expect(worldTracks.first.track.id, isNot(franceTracks.first.track.id));
 
-      BentoPodium podium(ExploreRegion region, ChartKind kind) {
+      MediaPodium podium(ExploreRegion region, ChartKind kind) {
         final finder = find.byKey(ValueKey(('charts-podium', region, kind)));
         expect(finder, findsOneWidget);
-        return tester.widget<BentoPodium>(finder);
+        return tester.widget<MediaPodium>(finder);
       }
 
       // Region chip lives in SubpageHeaderBar with M3E surface styling and opens a picker sheet.
@@ -1226,18 +1229,18 @@ void main() {
       expect(find.text('#3'), findsOneWidget);
       for (final entry in franceTracks.take(3)) {
         expect(
-          find.descendant(of: find.byType(BentoPodium), matching: find.text(entry.track.title)),
+          find.descendant(of: find.byType(MediaPodium), matching: find.text(entry.track.title)),
           findsOneWidget,
         );
       }
 
-      var tailRows = tester.widget<SliverTrackRowGroup>(find.byType(SliverTrackRowGroup));
+      var tailRows = tester.widget<MediaRows>(find.byType(MediaRows));
       expect(tailRows.startRank, 4);
       expect(tailRows.tracks.map((t) => t.id), [
         for (final entry in franceTracks.skip(3)) entry.track.id,
       ]);
       expect(tailRows.rankDeltas, [for (final entry in franceTracks.skip(3)) entry.delta]);
-      expect(find.byType(SliverCoverGrid), findsNothing);
+      expect(find.byType(MediaGrid), findsNothing);
       _expectClean(tester, 'charts france tracks');
 
       await _tapListen(tester);
@@ -1249,7 +1252,7 @@ void main() {
       expect(podium(ExploreRegion.world, ChartKind.tracks).items.map((item) => item.title), [
         for (final entry in worldTracks.take(3)) entry.track.title,
       ]);
-      tailRows = tester.widget<SliverTrackRowGroup>(find.byType(SliverTrackRowGroup));
+      tailRows = tester.widget<MediaRows>(find.byType(MediaRows));
       expect(tailRows.tracks.map((t) => t.id), [
         for (final entry in worldTracks.skip(3)) entry.track.id,
       ]);
@@ -1259,22 +1262,19 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('charts-kind-albums')));
       await tester.pumpAndSettle();
-      expect(find.byType(SliverTrackRowGroup), findsNothing);
+      expect(find.byType(MediaRows), findsNothing);
       final worldAlbums = catalog.topAlbumsFor(ExploreRegion.world);
       expect(podium(ExploreRegion.world, ChartKind.albums).items.map((item) => item.title), [
         for (final album in worldAlbums.take(3)) album.title,
       ]);
-      final grid = tester.widget<SliverCoverGrid>(find.byType(SliverCoverGrid));
+      final grid = tester.widget<MediaGrid>(find.byType(MediaGrid));
       expect(grid.items.map((item) => item.badge), ['#4', '#5', '#6', '#7', '#8', '#9', '#10']);
       expect(grid.items.map((item) => item.title), [
         for (final album in worldAlbums.skip(3)) album.title,
       ]);
-      expect(find.byType(TrackRowCard), findsNothing);
+      expect(find.byType(TrackMediaRow), findsNothing);
       final tailTitle = worldAlbums[3].title;
-      final tailTile = find.descendant(
-        of: find.byType(SliverCoverGrid),
-        matching: find.text(tailTitle),
-      );
+      final tailTile = find.descendant(of: find.byType(MediaGrid), matching: find.text(tailTitle));
       await _jumpTo(tester, 360);
       expect(tailTile, findsOneWidget);
       await tester.tap(tailTile);
@@ -1285,8 +1285,8 @@ void main() {
       await _jumpTo(tester, 0);
       await tester.tap(find.byKey(const ValueKey('charts-kind-tracks')));
       await tester.pumpAndSettle();
-      expect(find.byType(SliverCoverGrid), findsNothing);
-      expect(find.byType(SliverTrackRowGroup), findsOneWidget);
+      expect(find.byType(MediaGrid), findsNothing);
+      expect(find.byType(MediaRows), findsOneWidget);
       await _selectChartsRegion(tester, ExploreRegion.france);
       expect(find.descendant(of: toggle, matching: find.text('France')), findsOneWidget);
       expect(
@@ -1304,10 +1304,7 @@ void main() {
       final genreTitles = _groupedTileTitles(tester);
       expect(genreTitles, hasLength(6));
       final jumpTitle = genreTitles[1];
-      final jumpTile = find.descendant(
-        of: find.byType(SliverGroupedTileGrid),
-        matching: find.text(jumpTitle),
-      );
+      final jumpTile = find.descendant(of: find.byType(MediaTiles), matching: find.text(jumpTitle));
       expect(jumpTile, findsOneWidget);
       await tester.tap(jumpTile);
       await tester.pumpAndSettle();
@@ -1797,7 +1794,7 @@ void main() {
     expect(find.byKey(const ValueKey('explore-mood-rail')), findsNothing);
     expect(find.byKey(const ValueKey('explore-trending-carousel')), findsNothing);
     expect(find.byKey(const ValueKey('explore-discover-carousel')), findsNothing);
-    expect(find.byType(SliverGroupedTileGrid), findsNothing);
+    expect(find.byType(MediaTiles), findsNothing);
     expect(find.text('Discover'), findsNothing);
     _expectClean(tester, 'empty hub');
 
@@ -1910,8 +1907,8 @@ void main() {
     await _openShortcut(tester, 'explore-category-genre-electro');
     expect(find.byType(GenrePage), findsOneWidget);
     expect(find.text('Nothing to explore yet'), findsNothing);
-    expect(find.byType(TrackColumnsCarousel), findsNothing);
-    expect(find.byType(SliverTrackRowGroup), findsOneWidget);
+    expect(find.byType(MediaColumns), findsNothing);
+    expect(find.byType(MediaRows), findsOneWidget);
     final electro = catalog.categoryFor('genre-electro')!;
     expect(electro.tracks, isNotEmpty);
     final lead = electro.tracks.first;
@@ -1940,9 +1937,9 @@ void main() {
     const all = ReleaseFilter.all();
     // Hero duplicates singles when library has only 2 tracks -> hero suppressed.
     expect(_findCarousel(tester, const ValueKey(('releases-featured', all))), isNull);
-    expect(find.byType(TrackColumnsCarousel), findsNothing);
+    expect(find.byType(MediaColumns), findsNothing);
     expect(_releaseSingles(tester).map((t) => t.id), catalog.filteredSingles(all).map((t) => t.id));
-    await _scrollToFind(tester, find.byType(SliverCoverGrid));
+    await _scrollToFind(tester, find.byType(MediaGrid));
     expect(
       _releaseAlbums(tester).map((i) => i.title),
       catalog.filteredAlbums(all).map((a) => a.title),
@@ -1969,19 +1966,19 @@ void main() {
     expect(find.byType(ChartsPage), findsOneWidget);
     expect(find.text('Nothing to explore yet'), findsNothing);
     final france = catalog.topTracksFor(ExploreRegion.france);
-    final podium = tester.widget<BentoPodium>(
+    final podium = tester.widget<MediaPodium>(
       find.byKey(const ValueKey(('charts-podium', ExploreRegion.france, ChartKind.tracks))),
     );
     expect(podium.items, hasLength(2));
-    expect(find.byType(SliverTrackRowGroup), findsNothing);
+    expect(find.byType(MediaRows), findsNothing);
     await _tapListen(tester);
     expect(host.played.last, france.first.track.id);
     await tester.tap(find.byKey(const ValueKey('charts-kind-albums')));
     await tester.pumpAndSettle();
-    expect(find.byType(SliverCoverGrid), findsNothing);
+    expect(find.byType(MediaGrid), findsNothing);
     expect(
       tester
-          .widget<BentoPodium>(
+          .widget<MediaPodium>(
             find.byKey(const ValueKey(('charts-podium', ExploreRegion.france, ChartKind.albums))),
           )
           .items,
@@ -2005,9 +2002,9 @@ void main() {
     await _openExplore(tester);
     expect(find.byType(ExploreHub), findsOneWidget);
 
-    // Capture the hub's onPlay and onFavorite callbacks from a TrackRowCard on the hub.
-    await _scrollToFind(tester, find.byType(TrackRowCard));
-    final hubRow = tester.widget<TrackRowCard>(find.byType(TrackRowCard).first);
+    // Capture the hub's onPlay and onFavorite callbacks from a TrackMediaRow on the hub.
+    await _scrollToFind(tester, find.byType(TrackMediaRow));
+    final hubRow = tester.widget<TrackMediaRow>(find.byType(TrackMediaRow).first);
     final capturedPlay = hubRow.onPlay;
     final capturedFavorite = hubRow.onFavorite;
     expect(capturedPlay, isNotNull);
@@ -2024,8 +2021,8 @@ void main() {
     expect(host.favorited, isEmpty);
 
     // Capture a callback from ChartsPage, then switch away to Home (Explore inactive).
-    await _scrollToFind(tester, find.byType(TrackRowCard));
-    final chartsRow = tester.widget<TrackRowCard>(find.byType(TrackRowCard).first);
+    await _scrollToFind(tester, find.byType(TrackMediaRow));
+    final chartsRow = tester.widget<TrackMediaRow>(find.byType(TrackMediaRow).first);
     final chartsPlay = chartsRow.onPlay;
     final chartsFavorite = chartsRow.onFavorite;
     expect(chartsPlay, isNotNull);
@@ -2066,7 +2063,7 @@ void main() {
       await _mount(tester, host);
       await _openExplore(tester);
 
-      // ReleasesPage MoodChipRail filter chips.
+      // ReleasesPage MediaChipRail filter chips.
       await _openShortcut(tester, 'explore-open-releases');
       expect(find.byType(ReleasesPage), findsOneWidget);
 
@@ -2678,8 +2675,8 @@ void main() {
       await _openExplore(tester);
       expect(find.byType(ExploreHub), findsOneWidget);
 
-      await _scrollToFind(tester, find.byType(TrackRowCard));
-      final firstRow = tester.widget<TrackRowCard>(find.byType(TrackRowCard).first);
+      await _scrollToFind(tester, find.byType(TrackMediaRow));
+      final firstRow = tester.widget<TrackMediaRow>(find.byType(TrackMediaRow).first);
       final targetId = firstRow.track.id;
       expect(firstRow.track.liked, isFalse);
 
@@ -2692,12 +2689,12 @@ void main() {
       host.notifyListeners();
       await tester.pump();
 
-      final updatedRow = tester.widget<TrackRowCard>(find.byType(TrackRowCard).first);
+      final updatedRow = tester.widget<TrackMediaRow>(find.byType(TrackMediaRow).first);
       expect(updatedRow.track.id, targetId);
       expect(updatedRow.track.liked, isTrue);
       expect(
         find.descendant(
-          of: find.byType(TrackRowCard).first,
+          of: find.byType(TrackMediaRow).first,
           matching: find.byIcon(Icons.favorite_rounded),
         ),
         findsOneWidget,

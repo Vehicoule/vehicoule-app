@@ -4,10 +4,8 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
-import '../music/artwork_cards.dart';
-import '../music/category_blocks.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/track_rows.dart';
 import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -144,43 +142,43 @@ class MusicHome extends StatelessWidget {
               onPlay: actions.play(tracks.first),
             ),
           ),
-          SliverFeedHeading(title: s.repeat, top: 0),
+          MediaCollection.heading(title: s.repeat, top: 0),
           if (tracks.length >= 8)
             SliverToBoxAdapter(
-              child: TrackColumnsCarousel.actions(tracks: tracks.sublist(1, 7), actions: actions),
+              child: MediaCollection.columns(tracks: tracks.sublist(1, 7), actions: actions),
             )
           else
-            SliverTrackRowGroup.actions(tracks: tracks.sublist(1, repeatEnd), actions: actions),
-          SliverFeedHeading(title: s.forYou),
+            MediaCollection.rows(tracks: tracks.sublist(1, repeatEnd), actions: actions),
+          MediaCollection.heading(title: s.forYou),
           SliverToBoxAdapter(
             child: WeightedCardCarousel(
               items: [for (final track in forYouTracks) playableCard(track)],
             ),
           ),
           if (artists.isNotEmpty) ...[
-            SliverFeedHeading(title: s.artists),
+            MediaCollection.heading(title: s.artists),
             SliverToBoxAdapter(
-              child: ArtworkShelf(
+              child: MediaCollection.shelf(
                 artistCards: true,
                 items: [for (final lead in artists) playableCard(lead, artist: true)],
               ),
             ),
           ],
           if (picks.isNotEmpty) ...[
-            SliverFeedHeading(title: s.quickPicks),
+            MediaCollection.heading(title: s.quickPicks),
             SliverToBoxAdapter(
-              child: ArtworkShelf(
+              child: MediaCollection.shelf(
                 listKey: const ValueKey('quick-picks-shelf'),
                 items: [for (final track in picks) playableCard(track)],
               ),
             ),
           ],
           if (tracks.length > moreStart) ...[
-            SliverFeedHeading(title: s.more),
-            SliverTrackRowGroup.actions(tracks: tracks.sublist(moreStart), actions: actions),
+            MediaCollection.heading(title: s.more),
+            MediaCollection.rows(tracks: tracks.sublist(moreStart), actions: actions),
           ],
         ] else if (tracks.isNotEmpty)
-          SliverTrackRowGroup.actions(tracks: tracks, actions: actions),
+          MediaCollection.rows(tracks: tracks, actions: actions),
       ],
     );
   }

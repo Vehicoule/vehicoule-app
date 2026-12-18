@@ -1,10 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/artwork_cards.dart';
-import '../music/category_blocks.dart';
+import '../music/media_card.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/track_rows.dart';
-import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/connected_button_group.dart';
@@ -110,7 +108,7 @@ class ChartsPage extends StatelessWidget {
     final genreItems = [
       for (final id in rankedGenres.take(6))
         if (catalog.categoryFor(id, region: region) case final cat?)
-          GroupedTileItem(
+          MediaCardItem(
             key: ValueKey('charts-category-${cat.id}'),
             title: cat.displayTitle(s.categoryLabel),
             artworkAsset: cat.artworkAsset,
@@ -131,7 +129,7 @@ class ChartsPage extends StatelessWidget {
       bottomSpace: !isEmpty,
       slivers: (_) => [
         if (isEmpty)
-          SliverEmptyState(message: s.exploreEmpty)
+          MediaCollection.empty(message: s.exploreEmpty)
         else ...[
           FeedInset(
             bottom: 16,
@@ -157,13 +155,13 @@ class ChartsPage extends StatelessWidget {
           ),
           if (podiumItems.isNotEmpty)
             SliverToBoxAdapter(
-              child: BentoPodium(
+              child: MediaCollection.podium(
                 key: ValueKey(('charts-podium', region, kind)),
                 items: podiumItems,
               ),
             ),
           if (kind == ChartKind.tracks && tailTracks.isNotEmpty)
-            SliverTrackRowGroup.actions(
+            MediaCollection.rows(
               tracks: [for (final entry in tailTracks) entry.track],
               actions: actions,
               scope: ('charts-tail-track', region),
@@ -172,13 +170,13 @@ class ChartsPage extends StatelessWidget {
               top: 12,
             )
           else if (kind == ChartKind.albums && tailAlbums.isNotEmpty)
-            SliverCoverGrid(
+            MediaCollection.grid(
               items: [for (final (i, album) in tailAlbums.indexed) rankedAlbum(album, i + 4)],
               top: 12,
             ),
           if (genreItems.isNotEmpty) ...[
-            SliverFeedHeading(title: s.byGenre, top: AppSpace.sectionGap),
-            SliverGroupedTileGrid(items: genreItems),
+            MediaCollection.heading(title: s.byGenre, top: AppSpace.sectionGap),
+            MediaCollection.tiles(items: genreItems),
           ],
         ],
       ],

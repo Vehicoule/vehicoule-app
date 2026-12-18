@@ -1,9 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/artwork_cards.dart';
-import '../music/category_blocks.dart';
+import '../music/media_collection.dart';
 import '../music/track_actions.dart';
-import '../music/track_rows.dart';
 import '../music/weighted_card_carousel.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -104,14 +102,14 @@ class GenrePage extends StatelessWidget {
             ),
           ),
         if (tracks.isNotEmpty) ...[
-          SliverFeedHeading(
+          MediaCollection.heading(
             title: s.essentials,
             top: highlights.isNotEmpty ? AppSpace.sectionGap : 4,
           ),
           if (tracks.length >= 6)
             SliverToBoxAdapter(
               key: PageStorageKey(('essential', region)),
-              child: TrackColumnsCarousel.actions(
+              child: MediaCollection.columns(
                 listKey: ValueKey(('category-essential', categoryId, region)),
                 tracks: tracks,
                 actions: actions,
@@ -120,18 +118,18 @@ class GenrePage extends StatelessWidget {
               ),
             )
           else
-            SliverTrackRowGroup.actions(
+            MediaCollection.rows(
               tracks: tracks,
               actions: actions,
               scope: ('category-essential', categoryId, region),
             ),
         ] else
-          SliverEmptyState(message: s.exploreEmpty),
+          MediaCollection.empty(message: s.exploreEmpty),
         if (artists.isNotEmpty) ...[
-          SliverFeedHeading(title: s.artists, top: AppSpace.sectionGap),
+          MediaCollection.heading(title: s.artists, top: AppSpace.sectionGap),
           SliverToBoxAdapter(
             key: const PageStorageKey('artists'),
-            child: ArtworkShelf(
+            child: MediaCollection.shelf(
               artistCards: true,
               items: [
                 for (final artist in artists)
@@ -149,8 +147,8 @@ class GenrePage extends StatelessWidget {
           ),
         ],
         if (albums.isNotEmpty) ...[
-          SliverFeedHeading(title: s.recentReleases, top: AppSpace.sectionGap),
-          SliverCoverGrid(
+          MediaCollection.heading(title: s.recentReleases, top: AppSpace.sectionGap),
+          MediaCollection.grid(
             items: [
               for (final album in albums)
                 playableMediaCard(
@@ -165,14 +163,14 @@ class GenrePage extends StatelessWidget {
           ),
         ],
         if (related.isNotEmpty) ...[
-          SliverFeedHeading(
+          MediaCollection.heading(
             title: category?.kind == ExploreCategoryKind.mood ? s.moodsAndMoments : s.relatedGenres,
             top: tracks.isNotEmpty ? AppSpace.sectionGap : 8,
           ),
-          SliverGroupedTileGrid(
+          MediaCollection.tiles(
             items: [
               for (final rel in related)
-                GroupedTileItem(
+                MediaCardItem(
                   key: ValueKey('genre-related-${rel.id}'),
                   title: rel.displayTitle(s.categoryLabel),
                   artworkAsset: rel.artworkAsset,

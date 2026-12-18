@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/category_blocks.dart';
+import '../music/media_card.dart';
+import '../music/media_collection.dart';
 import '../strings.dart';
 import '../ui/tokens.dart';
 import 'explore_feed.dart';
@@ -52,16 +53,16 @@ class MoodsGenresPage extends StatelessWidget {
       title: s.moodsAndGenres,
       slivers: (_) => [
         if (catalog.moods.isEmpty && orderedGenres.isEmpty)
-          SliverEmptyState(message: s.exploreEmpty)
+          MediaCollection.empty(message: s.exploreEmpty)
         else ...[
           if (catalog.moods.isNotEmpty) ...[
-            SliverFeedHeading(title: s.moodsAndMoments, top: 6),
-            MoodIconGrid(
+            MediaCollection.heading(title: s.moodsAndMoments, top: 6),
+            MediaCollection.icons(
               items: [
                 for (final cat in catalog.moodsFor(region))
-                  MoodChipItem(
+                  MediaCardItem(
                     key: ValueKey('moods-genres-${cat.id}'),
-                    label: cat.displayTitle(s.categoryLabel),
+                    title: cat.displayTitle(s.categoryLabel),
                     icon: cat.moodIcon != null ? moodIconData(cat.moodIcon!) : null,
                     pressIdentity: ('moods-genres', region, cat.id),
                     onTap: () => onOpenCategory(cat.id),
@@ -70,14 +71,14 @@ class MoodsGenresPage extends StatelessWidget {
             ),
           ],
           if (orderedGenres.isNotEmpty) ...[
-            SliverFeedHeading(
+            MediaCollection.heading(
               title: s.genresHeading,
               top: catalog.moods.isNotEmpty ? AppSpace.sectionGap : 6,
             ),
-            SliverGroupedTileGrid(
+            MediaCollection.tiles(
               items: [
                 for (final cat in orderedGenres)
-                  GroupedTileItem(
+                  MediaCardItem(
                     key: ValueKey('moods-genres-${cat.id}'),
                     title: cat.displayTitle(s.categoryLabel),
                     artworkAsset: cat.artworkAsset,

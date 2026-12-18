@@ -332,12 +332,7 @@ double _morphRadius(double rest, double pressed, double press, {required double 
   return raw.clamp(math.max(0.0, lo - pad), math.min(maxRadius, hi + pad));
 }
 
-/// M3E icon button with immediate pointer-down spring press, bidirectional G2
-/// shape morphing, and expressive toggle bounce.
-///
-/// Allocates zero [AnimationController]s / [Ticker]s at rest; press, shape, and
-/// toggle pop controllers are created lazily on first interaction.
-class ExpressiveIconButton extends StatefulWidget {
+class ExpressiveIconButton extends StatelessWidget {
   const ExpressiveIconButton({
     super.key,
     required this.tooltip,
@@ -365,14 +360,11 @@ class ExpressiveIconButton extends StatefulWidget {
   final VoidCallback? onPressed;
   final Object? actionIdentity;
 
-  /// Optional logical item identity (e.g. track ID). When [itemScope] changes
-  /// across builds on a recycled row, selection state snaps without firing the
-  /// expressive toggle pop or shape transition.
+  /// Reset Material state when a recycled row changes tracks.
   final Object? itemScope;
   final bool? selected;
 
-  /// Optional identity for multi-state toggles (e.g. 3-state repeat). Changes
-  /// fire the expressive pop spring; defaults to [selected] when omitted.
+  /// Distinguish modes of a multi-state toggle such as repeat.
   final Object? popKey;
   final Size size;
   final double? iconSize;
@@ -385,150 +377,120 @@ class ExpressiveIconButton extends StatefulWidget {
   final double pressedRadius;
 
   @override
-  State<ExpressiveIconButton> createState() => _ExpressiveIconButtonState();
+  Widget build(BuildContext context) {
+    final style = IconButton.styleFrom(
+      sizeVariant: ButtonSizeVariant.small,
+      shapeVariant: ButtonShapeVariant.round,
+      minimumSize: const Size.square(48),
+      fixedSize: size,
+      padding: EdgeInsets.zero,
+      iconSize: iconSize,
+      backgroundColor: background,
+      foregroundColor: foreground,
+      disabledBackgroundColor: disabledBackground,
+      disabledForegroundColor: disabledForeground,
+      animationDuration: Duration.zero,
+    );
+    final selected = this.selected;
+    final glyph = selected == null
+        ? icon
+        : _ToggleGlyph(
+            mode: popKey ?? selected,
+            selected: selected,
+            child: selected ? selectedIcon ?? icon : icon,
+          );
+
+    // Keep selection and pointer progress independent so either can reverse mid-press.
+    Widget button(double rest, Widget? child) => PressSpring(
+      weights: [onPressed == null ? 0 : 1],
+      identities: [(itemScope, actionIdentity, popKey ?? selected)],
+      childBuilder: (_, _) => child!,
+      builder: (_, press, scope, glyph) {
+        final radius = _morphRadius(rest, pressedRadius, press, maxRadius: size.shortestSide / 2);
+        return Transform.scale(
+          scale: (1 - .06 * press).clamp(.86, 1.06),
+          transformHitTests: false,
+          child: scope.trackPointer(
+            0,
+            enabled: onPressed != null,
+            child: IconButton.filledTonal(
+              statesController: scope.statesFor(0),
+              tooltip: tooltip,
+              isSelected: selected,
+              onPressed: onPressed,
+              icon: glyph!,
+              style: style.copyWith(
+                shape: WidgetStatePropertyAll(g2Border(BorderRadius.circular(radius))),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+
+    if (selected == null) return button(restingRadius, glyph);
+    final target = selected ? selectedRadius : restingRadius;
+    final reduced = AppMotion.isReduced(context);
+    return TweenAnimationBuilder<double>(
+      key: ValueKey(itemScope),
+      tween: Tween(end: target),
+      duration: reduced ? Duration.zero : AppMotion.short,
+      curve: AppMotion.shapeCurve,
+      child: glyph,
+      builder: (_, radius, child) => button(reduced ? target : radius, child),
+    );
+  }
 }
 
-class _ExpressiveIconButtonState extends State<ExpressiveIconButton> with TickerProviderStateMixin {
+/// Animate only a change of mode, never the first frame of a recycled track.
+class _ToggleGlyph extends StatefulWidget {
+  const _ToggleGlyph({required this.mode, required this.selected, required this.child});
+  final Object mode;
+  final bool selected;
+  final Widget child;
+  @override
+  State<_ToggleGlyph> createState() => _ToggleGlyphState();
+}
+
+class _ToggleGlyphState extends State<_ToggleGlyph> with SingleTickerProviderStateMixin {
   AnimationController? _pop;
-  AnimationController? _shape;
-  late double _shapeFrom = _targetRadius;
-  late double _shapeTo = _targetRadius;
-  bool _reduced = false;
-
-  double get _targetRadius =>
-      widget.selected == true ? widget.selectedRadius : widget.restingRadius;
-
-  double get _restingRadius {
-    final shape = _shape;
-    if (shape == null || !shape.isAnimating) return _shapeTo;
-    final t = AppMotion.shapeCurve.transform(shape.value);
-    return _shapeFrom + (_shapeTo - _shapeFrom) * t;
-  }
-
-  /// Stops the pop/shape controllers and snaps both to the rest radius. Used
-  /// when reduced motion is enabled or the logical item scope changes.
-  void _snapToRest() {
-    if (_pop != null && (_pop!.isAnimating || _pop!.value != 0)) {
-      _pop!
-        ..stop()
-        ..value = 0;
-    }
-    _shape?.stop();
-    _shapeFrom = _shapeTo = _targetRadius;
-  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _reduced = MediaQuery.disableAnimationsOf(context);
-    if (_reduced) _snapToRest();
+    if (AppMotion.isReduced(context)) _pop?.value = 0;
   }
 
   @override
-  void didUpdateWidget(ExpressiveIconButton oldWidget) {
+  void didUpdateWidget(_ToggleGlyph oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final nextRadius = _targetRadius;
-    final oldRadius = oldWidget.selected == true
-        ? oldWidget.selectedRadius
-        : oldWidget.restingRadius;
-    final sameScope = widget.itemScope == oldWidget.itemScope;
+    if (widget.mode == oldWidget.mode || AppMotion.isReduced(context)) return;
+    final pop = _pop ??= AnimationController.unbounded(vsync: this);
+    pop.animateWith(
+      SpringSimulation(AppMotion.pressRelease, 0, 0, widget.selected ? 5.2 : -3.4, snapToEnd: true),
+    );
+  }
 
-    if (!sameScope || _reduced) {
-      _snapToRest();
-      return;
-    }
-
-    if (nextRadius != oldRadius) {
-      _shapeFrom = _restingRadius;
-      _shapeTo = nextRadius;
-      final shape = _shape ??= AnimationController(vsync: this, duration: AppMotion.short);
-      shape
-        ..duration = AppMotion.short
-        ..forward(from: 0);
-    }
-
-    final changed = widget.popKey != null || oldWidget.popKey != null
-        ? oldWidget.popKey != widget.popKey
-        : oldWidget.selected != null &&
-              widget.selected != null &&
-              oldWidget.selected != widget.selected;
-    if (changed) {
-      final positive = widget.selected ?? true;
-      final pop = _pop ??= AnimationController.unbounded(vsync: this, value: 0);
-      pop.animateWith(
-        SpringSimulation(AppMotion.pressRelease, 0, 0, positive ? 5.2 : -3.4, snapToEnd: true),
-      );
-    }
+  @override
+  Widget build(BuildContext context) {
+    final pop = _pop;
+    if (pop == null || AppMotion.isReduced(context)) return widget.child;
+    return AnimatedBuilder(
+      animation: pop,
+      child: widget.child,
+      builder: (_, child) =>
+          Transform.scale(scale: (1 + pop.value * .09).clamp(.82, 1.28), child: child),
+    );
   }
 
   @override
   void dispose() {
     _pop?.dispose();
-    _shape?.dispose();
     super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final isSelected = widget.selected == true;
-    final maxRadius = math.min(widget.size.width, widget.size.height) / 2;
-    final iconWidget = isSelected && widget.selectedIcon != null
-        ? widget.selectedIcon!
-        : widget.icon;
-
-    return PressSpring(
-      weights: [widget.onPressed != null ? 1 : 0],
-      identities: [widget.actionIdentity],
-      builder: (_, press, scope, _) {
-        final scale = (1 - 0.06 * press).clamp(0.86, 1.06);
-        return AnimatedBuilder(
-          animation: _shape ?? kAlwaysCompleteAnimation,
-          builder: (_, _) {
-            final radius = _morphRadius(
-              _restingRadius,
-              widget.pressedRadius,
-              press,
-              maxRadius: maxRadius,
-            );
-            return Transform.scale(
-              scale: scale,
-              transformHitTests: false,
-              child: scope.button(
-                0,
-                tooltip: widget.tooltip,
-                isSelected: widget.selected,
-                onPressed: widget.onPressed,
-                size: widget.size,
-                radius: BorderRadius.circular(radius),
-                iconSize: widget.iconSize,
-                background: widget.background,
-                foreground: widget.foreground,
-                disabledBackground: widget.disabledBackground,
-                disabledForeground: widget.disabledForeground,
-                icon: AnimatedBuilder(
-                  animation: _pop ?? kAlwaysDismissedAnimation,
-                  child: iconWidget,
-                  builder: (_, child) {
-                    final popValue = _pop?.value ?? 0.0;
-                    return popValue == 0.0
-                        ? child!
-                        : Transform.scale(
-                            scale: (1 + popValue * .09).clamp(0.82, 1.28),
-                            child: child,
-                          );
-                  },
-                ),
-              ),
-            );
-          },
-        );
-      },
-    );
   }
 }
 
-/// M3E filled pill button with immediate pointer-down spring compression, G2
-/// superellipse corner morphing, and optional concentric G2 canvas halo.
+/// Tonal pill or primary action with a spring-driven concentric G2 halo.
 class ExpressivePillButton extends StatelessWidget {
   const ExpressivePillButton({
     super.key,
@@ -543,6 +505,7 @@ class ExpressivePillButton extends StatelessWidget {
     this.disabledBackground,
     this.disabledForeground,
     this.textStyle,
+    this.selected,
     this.haloColor,
     this.haloInset = 0,
     this.restingRadius = 24,
@@ -561,6 +524,7 @@ class ExpressivePillButton extends StatelessWidget {
   final Color? disabledBackground;
   final Color? disabledForeground;
   final TextStyle? textStyle;
+  final bool? selected;
   final Color? haloColor;
   final double haloInset;
   final double restingRadius;
@@ -569,10 +533,25 @@ class ExpressivePillButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final style = FilledButton.styleFrom(
+      sizeVariant: ButtonSizeVariant.small,
+      shapeVariant: ButtonShapeVariant.round,
+      minimumSize: minimumSize ?? const Size.square(48),
+      fixedSize: size,
+      padding: padding ?? EdgeInsets.zero,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      backgroundColor: background,
+      foregroundColor: foreground,
+      disabledBackgroundColor: disabledBackground,
+      disabledForegroundColor: disabledForeground,
+      textStyle: textStyle,
+    );
+    final buildButton = haloColor == null || haloInset <= 0 ? FilledButton.tonal : FilledButton.new;
+    // Both outlines must sample the same spring, including during release.
     final maxRadius = math.max(restingRadius, pressedRadius);
     return PressSpring(
       weights: [onPressed != null ? 1 : 0],
-      identities: [actionIdentity],
+      identities: [(actionIdentity, selected)],
       childBuilder: (_, _) => child,
       builder: (_, press, scope, content) {
         final radius = _morphRadius(restingRadius, pressedRadius, press, maxRadius: maxRadius);
@@ -586,21 +565,13 @@ class ExpressivePillButton extends StatelessWidget {
             child: scope.trackPointer(
               0,
               enabled: onPressed != null,
-              child: FilledButton(
+              child: buildButton(
+                isSelected: selected,
                 statesController: scope.statesFor(0),
                 onPressed: onPressed,
-                style: FilledButton.styleFrom(
-                  minimumSize: minimumSize ?? Size.zero,
-                  fixedSize: size,
-                  padding: padding ?? EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  backgroundColor: background,
-                  foregroundColor: foreground,
-                  disabledBackgroundColor: disabledBackground,
-                  disabledForegroundColor: disabledForeground,
-                  textStyle: textStyle,
+                style: style.copyWith(
                   animationDuration: Duration.zero,
-                  shape: g2Border(BorderRadius.circular(radius)),
+                  shape: WidgetStatePropertyAll(g2Border(BorderRadius.circular(radius))),
                 ),
                 child: content!,
               ),

@@ -1,8 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/music/artwork_cards.dart';
-import 'package:vehicoule/music/category_blocks.dart';
-import 'package:vehicoule/music/track_rows.dart';
+import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/music/weighted_card_carousel.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
@@ -86,8 +84,8 @@ void main() {
     expect(selectedTab(tester), 1);
     expect(exploreScroller, findsOneWidget);
     expect(find.byType(WeightedCardCarousel), findsOneWidget);
-    expect(find.byType(MoodChipRail), findsOneWidget);
-    expect(find.byType(ArtworkShelf), findsOneWidget);
+    expect(find.byType(MediaChipRail), findsOneWidget);
+    expect(find.byType(MediaShelf), findsOneWidget);
 
     final exploreController = tester.widget<CustomScrollView>(exploreScroller).controller!;
     expect(exploreController.position.maxScrollExtent, greaterThan(200));
@@ -108,8 +106,8 @@ void main() {
     await tester.fling(exploreScroller, const Offset(0, -220), 4200);
     await tester.pumpAndSettle();
     expect(exploreController.offset, greaterThan(200));
-    expect(find.byType(TrackColumnsCarousel), findsOneWidget);
-    expect(find.byType(SliverGroupedTileGrid), findsOneWidget);
+    expect(find.byType(MediaColumns), findsOneWidget);
+    expect(find.byType(MediaTiles), findsOneWidget);
 
     await tester.fling(exploreScroller, const Offset(0, 220), 4200);
     await tester.pumpAndSettle();
