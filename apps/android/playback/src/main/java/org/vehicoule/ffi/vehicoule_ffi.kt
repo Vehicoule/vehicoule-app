@@ -875,6 +875,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_plugin_stream(
@@ -1095,6 +1097,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_page(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1419,6 +1423,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page() and 0xFFFF) != 29262) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream() and 0xFFFF) != 58661) {
@@ -2570,6 +2577,11 @@ public interface VehicouleHostInterface {
     fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
     
     /**
+     * Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
+     */
+    fun `musicPage`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): FfiMusicPage
+    
+    /**
      * Opens a revocable Range stream from an opaque `stream_token` emitted by
      * `PlatformPlayerBridge::on_load`, keeping raw stream URLs out of platform players.
      */
@@ -3288,6 +3300,25 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
+     */
+    @Throws(FfiException::class)override fun `musicPage`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): FfiMusicPage {
+            return FfiConverterTypeFfiMusicPage.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_page(
+        it,
+        
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
 }
@@ -5196,6 +5227,82 @@ public object FfiConverterTypeFfiMediaItem: FfiConverterRustBuffer<FfiMediaItem>
             FfiConverterOptionalLong.write(value.`likedAtMs`, buf)
             FfiConverterLong.write(value.`createdAtMs`, buf)
             FfiConverterLong.write(value.`updatedAtMs`, buf)
+    }
+}
+
+
+
+data class FfiMusicOverview (
+    var `savedTracks`: kotlin.Long
+    , 
+    var `likedTracks`: kotlin.Long
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMusicOverview: FfiConverterRustBuffer<FfiMusicOverview> {
+    override fun read(buf: ByteBuffer): FfiMusicOverview {
+        return FfiMusicOverview(
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMusicOverview) = (
+            FfiConverterLong.allocationSize(value.`savedTracks`) +
+            FfiConverterLong.allocationSize(value.`likedTracks`)
+    )
+
+    override fun write(value: FfiMusicOverview, buf: ByteBuffer) {
+            FfiConverterLong.write(value.`savedTracks`, buf)
+            FfiConverterLong.write(value.`likedTracks`, buf)
+    }
+}
+
+
+
+data class FfiMusicPage (
+    var `tracks`: List<FfiMediaItem>
+    , 
+    var `overview`: FfiMusicOverview?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMusicPage: FfiConverterRustBuffer<FfiMusicPage> {
+    override fun read(buf: ByteBuffer): FfiMusicPage {
+        return FfiMusicPage(
+            FfiConverterSequenceTypeFfiMediaItem.read(buf),
+            FfiConverterOptionalTypeFfiMusicOverview.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMusicPage) = (
+            FfiConverterSequenceTypeFfiMediaItem.allocationSize(value.`tracks`) +
+            FfiConverterOptionalTypeFfiMusicOverview.allocationSize(value.`overview`)
+    )
+
+    override fun write(value: FfiMusicPage, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiMediaItem.write(value.`tracks`, buf)
+            FfiConverterOptionalTypeFfiMusicOverview.write(value.`overview`, buf)
     }
 }
 
@@ -7353,6 +7460,38 @@ public object FfiConverterOptionalTypeFfiMediaItem: FfiConverterRustBuffer<FfiMe
         } else {
             buf.put(1)
             FfiConverterTypeFfiMediaItem.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiMusicOverview: FfiConverterRustBuffer<FfiMusicOverview?> {
+    override fun read(buf: ByteBuffer): FfiMusicOverview? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiMusicOverview.read(buf)
+    }
+
+    override fun allocationSize(value: FfiMusicOverview?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiMusicOverview.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiMusicOverview?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiMusicOverview.write(value, buf)
         }
     }
 }

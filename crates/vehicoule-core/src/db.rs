@@ -13,7 +13,8 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
+
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 /// Maximum JSON backup payload size accepted by [`LibraryStore::import_backup_json`] (32 MiB)
 /// to bound memory usage against untrusted or corrupted backup files.
@@ -193,6 +194,16 @@ pub struct LibraryStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+pub struct MusicPage {
+    pub tracks: Vec<MediaItem>,
+    pub overview: Option<MusicOverview>,
+}
+
+pub struct MusicOverview {
+    pub saved_tracks: i64,
+    pub liked_tracks: i64,
+}
+
 pub(crate) struct StoredPlaybackSession {
     pub queue: SessionQueue,
     pub position_ms: u64,
@@ -249,6 +260,11 @@ impl LibraryStore {
                     queue_json TEXT NOT NULL,
                     position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
                 );",
+            )?;
+            tx.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_music_tracks
+                 ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
+                 WHERE universe = 'music' AND kind = 'track';",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -714,6 +730,47 @@ impl LibraryStore {
         offset: u32,
     ) -> Result<Vec<MediaItem>, CoreError> {
         list_liked_conn(&self.lock(), universe, limit, offset)
+    }
+
+    /// Counts and the first page share a SQLite snapshot. Later pages skip the aggregate.
+    pub fn music_page(&self, offset: u32, limit: u32) -> Result<MusicPage, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music page size must be between 1 and 100".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let overview = if offset == 0 {
+            Some(tx.query_row(
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE liked = 1)
+                 FROM media_items WHERE universe = 'music' AND kind = 'track'",
+                [],
+                |row| {
+                    Ok(MusicOverview {
+                        saved_tracks: row.get(0)?,
+                        liked_tracks: row.get(1)?,
+                    })
+                },
+            )?)
+        } else {
+            None
+        };
+        let tracks = {
+            let mut stmt = tx.prepare(
+                "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                        track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                        explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+                 FROM media_items
+                 WHERE universe = 'music' AND kind = 'track' AND liked = 1
+                 ORDER BY liked_at_ms DESC, updated_at_ms DESC, id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            stmt.query_map(params![limit, offset], row_to_media_item)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(MusicPage { tracks, overview })
     }
 
     /// Deletes a collection by ID, cascading to `collection_items`.
@@ -2019,6 +2076,26 @@ mod tests {
             .import_backup_json(&store.export_backup_json(20).unwrap())
             .unwrap();
         assert_eq!(restored.get_media_item(&item.id).unwrap(), Some(item));
+    }
+
+    #[test]
+    fn migrating_v3_indexes_existing_music_without_changing_likes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.pragma_update(None, "user_version", 3).unwrap();
+        let track = sample_track("Track", "Artist", Universe::Music, MediaKind::Track);
+        upsert_media_item_conn(&conn, &track).unwrap();
+        set_liked_conn(&conn, &track.id, true, 42).unwrap();
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        let page = store.music_page(0, 4).unwrap();
+        assert_eq!(page.overview.unwrap().liked_tracks, 1);
+        assert_eq!(page.tracks[0].id, track.id);
+        assert_eq!(page.tracks[0].liked_at_ms, Some(42));
+        let indexed: bool = store.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_music_tracks')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert!(indexed);
     }
 
     #[test]

@@ -332,7 +332,8 @@ data class Player (
   val playing: Boolean,
   val selected: Boolean,
   val problem: PlaybackProblem? = null,
-  val seekable: Boolean
+  val seekable: Boolean,
+  val libraryRevision: Long? = null
 ) : PlaybackEvent()
  {
   companion object {
@@ -344,7 +345,8 @@ data class Player (
       val selected = pigeonVar_list[4] as Boolean
       val problem = pigeonVar_list[5] as PlaybackProblem?
       val seekable = pigeonVar_list[6] as Boolean
-      return Player(choices, track, loadId, playing, selected, problem, seekable)
+      val libraryRevision = pigeonVar_list[7] as Long?
+      return Player(choices, track, loadId, playing, selected, problem, seekable, libraryRevision)
     }
   }
   fun toList(): List<Any?> {
@@ -356,6 +358,7 @@ data class Player (
       selected,
       problem,
       seekable,
+      libraryRevision,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -366,7 +369,7 @@ data class Player (
       return true
     }
     val other = other as Player
-    return PlaybackPigeonUtils.deepEquals(this.choices, other.choices) && PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem) && PlaybackPigeonUtils.deepEquals(this.seekable, other.seekable)
+    return PlaybackPigeonUtils.deepEquals(this.choices, other.choices) && PlaybackPigeonUtils.deepEquals(this.track, other.track) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.selected, other.selected) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem) && PlaybackPigeonUtils.deepEquals(this.seekable, other.seekable) && PlaybackPigeonUtils.deepEquals(this.libraryRevision, other.libraryRevision)
   }
 
   override fun hashCode(): Int {
@@ -378,10 +381,11 @@ data class Player (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.selected)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.seekable)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.libraryRevision)
     return result
   }
   override fun toString(): String {
-    return "Player(choices=$choices, track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem, seekable=$seekable)"
+    return "Player(choices=$choices, track=$track, loadId=$loadId, playing=$playing, selected=$selected, problem=$problem, seekable=$seekable, libraryRevision=$libraryRevision)"
   }
 }
 
@@ -494,6 +498,92 @@ data class PlaybackCommand (
     return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class MusicOverview (
+  val savedTracks: Long,
+  val likedTracks: Long
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): MusicOverview {
+      val savedTracks = pigeonVar_list[0] as Long
+      val likedTracks = pigeonVar_list[1] as Long
+      return MusicOverview(savedTracks, likedTracks)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      savedTracks,
+      likedTracks,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as MusicOverview
+    return PlaybackPigeonUtils.deepEquals(this.savedTracks, other.savedTracks) && PlaybackPigeonUtils.deepEquals(this.likedTracks, other.likedTracks)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.savedTracks)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.likedTracks)
+    return result
+  }
+  override fun toString(): String {
+    return "MusicOverview(savedTracks=$savedTracks, likedTracks=$likedTracks)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class MusicPage (
+  val tracks: List<Track>,
+  val overview: MusicOverview? = null,
+  val problem: PlaybackProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): MusicPage {
+      val tracks = pigeonVar_list[0] as List<Track>
+      val overview = pigeonVar_list[1] as MusicOverview?
+      val problem = pigeonVar_list[2] as PlaybackProblem?
+      return MusicPage(tracks, overview, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      tracks,
+      overview,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as MusicPage
+    return PlaybackPigeonUtils.deepEquals(this.tracks, other.tracks) && PlaybackPigeonUtils.deepEquals(this.overview, other.overview) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.tracks)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.overview)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "MusicPage(tracks=$tracks, overview=$overview, problem=$problem)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -532,6 +622,16 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
           PlaybackCommand.fromList(it)
         }
       }
+      136.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          MusicOverview.fromList(it)
+        }
+      }
+      137.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          MusicPage.fromList(it)
+        }
+      }
       else -> super.readValueOfType(type, buffer)
     }
   }
@@ -565,6 +665,14 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(135)
         writeValue(stream, value.toList())
       }
+      is MusicOverview -> {
+        stream.write(136)
+        writeValue(stream, value.toList())
+      }
+      is MusicPage -> {
+        stream.write(137)
+        writeValue(stream, value.toList())
+      }
       else -> super.writeValue(stream, value)
     }
   }
@@ -576,6 +684,7 @@ val PlaybackPigeonMethodCodec = StandardMethodCodec(PlaybackPigeonCodec())
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface PlaybackApi {
   suspend fun send(command: PlaybackCommand): PlaybackProblem?
+  suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage?
 
   companion object {
     /** The codec used by PlaybackApi. */
@@ -595,6 +704,27 @@ interface PlaybackApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.send(commandArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val offsetArg = args[1] as Long
+            val limitArg = args[2] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.musicPage(revisionArg, offsetArg, limitArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

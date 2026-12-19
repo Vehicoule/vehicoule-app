@@ -214,6 +214,7 @@ class Player extends PlaybackEvent {
     required this.selected,
     this.problem,
     required this.seekable,
+    this.libraryRevision,
   });
 
   List<Track>? choices;
@@ -230,8 +231,10 @@ class Player extends PlaybackEvent {
 
   bool seekable;
 
+  int? libraryRevision;
+
   List<Object?> _toList() {
-    return <Object?>[choices, track, loadId, playing, selected, problem, seekable];
+    return <Object?>[choices, track, loadId, playing, selected, problem, seekable, libraryRevision];
   }
 
   Object encode() {
@@ -248,6 +251,7 @@ class Player extends PlaybackEvent {
       selected: result[4]! as bool,
       problem: result[5] as PlaybackProblem?,
       seekable: result[6]! as bool,
+      libraryRevision: result[7] as int?,
     );
   }
 
@@ -266,7 +270,8 @@ class Player extends PlaybackEvent {
         _deepEquals(playing, other.playing) &&
         _deepEquals(selected, other.selected) &&
         _deepEquals(problem, other.problem) &&
-        _deepEquals(seekable, other.seekable);
+        _deepEquals(seekable, other.seekable) &&
+        _deepEquals(libraryRevision, other.libraryRevision);
   }
 
   @override
@@ -275,7 +280,7 @@ class Player extends PlaybackEvent {
 
   @override
   String toString() {
-    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem, seekable: $seekable)';
+    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem, seekable: $seekable, libraryRevision: $libraryRevision)';
   }
 }
 
@@ -412,6 +417,99 @@ class PlaybackCommand {
   }
 }
 
+class MusicOverview {
+  MusicOverview({required this.savedTracks, required this.likedTracks});
+
+  int savedTracks;
+
+  int likedTracks;
+
+  List<Object?> _toList() {
+    return <Object?>[savedTracks, likedTracks];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static MusicOverview decode(Object result) {
+    result as List<Object?>;
+    return MusicOverview(savedTracks: result[0]! as int, likedTracks: result[1]! as int);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! MusicOverview || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(savedTracks, other.savedTracks) &&
+        _deepEquals(likedTracks, other.likedTracks);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'MusicOverview(savedTracks: $savedTracks, likedTracks: $likedTracks)';
+  }
+}
+
+class MusicPage {
+  MusicPage({required this.tracks, this.overview, this.problem});
+
+  List<Track> tracks;
+
+  MusicOverview? overview;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[tracks, overview, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static MusicPage decode(Object result) {
+    result as List<Object?>;
+    return MusicPage(
+      tracks: (result[0]! as List<Object?>).cast<Track>(),
+      overview: result[1] as MusicOverview?,
+      problem: result[2] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! MusicPage || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(tracks, other.tracks) &&
+        _deepEquals(overview, other.overview) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'MusicPage(tracks: $tracks, overview: $overview, problem: $problem)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -440,6 +538,12 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is PlaybackCommand) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
+    } else if (value is MusicOverview) {
+      buffer.putUint8(136);
+      writeValue(buffer, value.encode());
+    } else if (value is MusicPage) {
+      buffer.putUint8(137);
+      writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
     }
@@ -464,6 +568,10 @@ class _PigeonCodec extends StandardMessageCodec {
         return Position.decode(readValue(buffer)!);
       case 135:
         return PlaybackCommand.decode(readValue(buffer)!);
+      case 136:
+        return MusicOverview.decode(readValue(buffer)!);
+      case 137:
+        return MusicPage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -503,6 +611,28 @@ class PlaybackApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as PlaybackProblem?;
+  }
+
+  Future<MusicPage?> musicPage(int revision, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
   }
 }
 

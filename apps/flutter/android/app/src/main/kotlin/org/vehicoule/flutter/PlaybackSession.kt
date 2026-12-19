@@ -131,6 +131,7 @@ internal class PlaybackSession(
     private var connection: Job? = null
     private var startGeneration = 0L
     private var selected = false
+    private var libraryChanges: MutableStateFlow<Long>? = null
 
     private fun connect(): Job {
         connection?.takeIf { it.isActive }?.let { return it }
@@ -172,6 +173,7 @@ internal class PlaybackSession(
         emit(Connection(false))
         val ids = withContext(runtime.io) { runtime.preview }
         val changes = withContext(runtime.executor) { runtime.changes }
+        libraryChanges = changes.library
         var sentLibrary: Long? = null
         try {
             changes.observeSnapshots(
@@ -198,6 +200,7 @@ internal class PlaybackSession(
                     emit(
                         Player(
                             choices = choices,
+                            libraryRevision = if (choices != null) library else null,
                             track = item?.track(),
                             loadId = load,
                             playing = snapshot.toggleWillPause,
@@ -219,6 +222,28 @@ internal class PlaybackSession(
         } finally {
             disconnect(connection, notify = false)
         }
+    }
+
+    // A Pigeon call can outlive the STARTED session and a synchronous SQLite read.
+    suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage? {
+        if (!scope.isActive) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        }
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        val result = withContext(runtime.io) {
+            try {
+                val page = runtime.host.musicPage(offset.toUInt(), limit.toUInt())
+                MusicPage(
+                    tracks = page.tracks.map { it.track() },
+                    overview = page.overview?.let { MusicOverview(it.savedTracks, it.likedTracks) },
+                )
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result.takeIf { scope.isActive && changes.value == revision }
     }
 
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {

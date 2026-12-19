@@ -92,6 +92,9 @@ internal class PlaybackBridge(
         return session.send(command)
     }
 
+    override suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage? =
+        active?.musicPage(revision, offset, limit)
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

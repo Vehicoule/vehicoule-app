@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music_library.dart';
 import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback_clock.dart';
@@ -46,6 +47,55 @@ void main() {
   );
 
   PlayerSheet player(WidgetTester tester) => tester.widget<PlayerSheet>(find.byType(PlayerSheet));
+
+  testWidgets('music reads are lazy and expire on reorder, reattachment and disposal', (
+    tester,
+  ) async {
+    const channel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage';
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final codec = PlaybackApi.pigeonChannelCodec;
+    final requests = <List<Object?>>[];
+    final page = MusicPage(
+      tracks: [Track(id: 'saved', title: 'Saved', artist: 'Artist', liked: true)],
+      overview: MusicOverview(savedTracks: 5, likedTracks: 1),
+    );
+    final gate = Completer<void>();
+    messenger.setMockMessageHandler(channel, (message) async {
+      requests.add(codec.decodeMessage(message)! as List<Object?>);
+      await gate.future;
+      return codec.encodeMessage([page]);
+    });
+    addTearDown(() => messenger.setMockMessageHandler(channel, null));
+    await mount(tester);
+    MusicReader? reader() => MusicLibraryScope.of(tester.element(find.byType(PlayerSheet)));
+    expect(reader(), isNull);
+    events.add(_player()..libraryRevision = 3);
+    await tester.pump();
+    expect(requests, isEmpty);
+    final first = reader()!;
+    final pending = first(0, 4);
+    events.add(_player(playing: true));
+    expect(reader(), same(first));
+    events.add(_player()..libraryRevision = 4);
+    gate.complete();
+    expect(await pending, isNull);
+    expect(await first(4, 50), isNull);
+    final current = reader()!;
+    expect(await current(0, 4), page);
+    events.add(Connection(ready: false));
+    events.add(_player()..libraryRevision = 4);
+    expect(await current(4, 50), isNull);
+    final restored = reader()!;
+    expect(await restored(0, 4), page);
+    await tester.pumpWidget(const SizedBox());
+    expect(await restored(4, 50), isNull);
+    expect(requests, [
+      [3, 0, 4],
+      [4, 0, 4],
+      [4, 0, 4],
+    ]);
+    expect(commands, isEmpty);
+  });
 
   testWidgets('player enters above fixed navigation and replaces artwork and text together', (
     tester,

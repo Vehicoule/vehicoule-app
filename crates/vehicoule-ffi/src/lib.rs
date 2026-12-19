@@ -29,10 +29,11 @@ pub use types::{
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
     FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch,
-    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiPlayHistoryEntry, FfiPlaybackProgress,
-    FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot,
-    FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind,
-    FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
+    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiPlayHistoryEntry,
+    FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot,
+    FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode,
+    FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
+    StreamIdentity,
 };
 
 use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
@@ -569,6 +570,7 @@ impl VehicouleHost {
     // -------------------------------------------------------------------------
 
     pub fn upsert_media_item(&self, item: FfiMediaItem) -> Result<(), FfiError> {
+        let music_track = item.universe == FfiUniverse::Music && item.kind == FfiMediaKind::Track;
         let domain: MediaItem = item.into();
         self.store.upsert_media_item(&domain)?;
         // A metadata-only edit can reorder an existing like. Invalidate
@@ -577,6 +579,8 @@ impl VehicouleHost {
             || !matches!(self.store.get_media_item(&domain.id), Ok(Some(item)) if !item.liked)
         {
             self.snapshots.refresh_active_library(&self.store);
+        } else if music_track {
+            self.snapshots.invalidate_music_overview();
         }
         Ok(())
     }
@@ -612,6 +616,18 @@ impl VehicouleHost {
         self.snapshots
             .set_liked(&self.store, &MediaId(media_id), liked, now_ms)?;
         Ok(())
+    }
+
+    /// Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
+    pub fn music_page(&self, offset: u32, limit: u32) -> Result<FfiMusicPage, FfiError> {
+        let page = self.store.music_page(offset, limit)?;
+        Ok(FfiMusicPage {
+            tracks: page.tracks.into_iter().map(Into::into).collect(),
+            overview: page.overview.map(|counts| FfiMusicOverview {
+                saved_tracks: counts.saved_tracks,
+                liked_tracks: counts.liked_tracks,
+            }),
+        })
     }
 
     /// Fetch up to 100 liked items. Restart at offset zero when Library changes.
@@ -780,6 +796,10 @@ impl VehicouleHost {
         let item = self.catalog.save_search_hit(hit.into())?;
         if item.liked {
             self.snapshots.refresh_active_library(&self.store);
+        } else if item.universe == vehicoule_core::Universe::Music
+            && item.kind == vehicoule_core::MediaKind::Track
+        {
+            self.snapshots.invalidate_music_overview();
         }
         Ok(item.into())
     }
@@ -1565,6 +1585,61 @@ mod tests {
     }
 
     #[test]
+    fn music_overview_and_offsets_only_include_music_tracks() {
+        let host = VehicouleHost::new().unwrap();
+        let empty = host.music_page(0, 4).unwrap();
+        assert_eq!(empty.overview.unwrap().saved_tracks, 0);
+        assert!(empty.tracks.is_empty());
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        host.upsert_media_item(sample_ffi_item("saved", "Saved"))
+            .unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap() > 0);
+        for (id, universe, kind) in [
+            ("album", FfiUniverse::Music, FfiMediaKind::Album),
+            ("other", FfiUniverse::Video, FfiMediaKind::Movie),
+        ] {
+            let mut item = sample_ffi_item(id, id);
+            item.universe = universe;
+            item.kind = kind;
+            host.upsert_media_item(item).unwrap();
+            host.set_liked(id.into(), true, 99).unwrap();
+        }
+        for index in (0..101).rev() {
+            let id = format!("track-{index:03}");
+            host.store
+                .upsert_media_item(&sample_ffi_item(&id, &id).into())
+                .unwrap();
+            host.store.set_liked(&MediaId(id), true, 42).unwrap();
+        }
+        let first = host.music_page(0, 100).unwrap();
+        assert_eq!(
+            first.overview,
+            Some(FfiMusicOverview {
+                saved_tracks: 102,
+                liked_tracks: 101
+            })
+        );
+        assert_eq!(first.tracks.len(), 100);
+        assert_eq!(first.tracks[0].id, "track-000");
+        let last = host.music_page(100, 100).unwrap();
+        assert!(last.overview.is_none());
+        assert_eq!(last.tracks.len(), 1);
+        assert_eq!(last.tracks[0].id, "track-100");
+        assert!(host.music_page(101, 100).unwrap().tracks.is_empty());
+        for limit in [0, 101] {
+            assert!(matches!(
+                host.music_page(0, limit),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+        host.set_liked("track-000".into(), false, 120).unwrap();
+        let refreshed = host.music_page(0, 1).unwrap();
+        assert_eq!(refreshed.overview.unwrap().liked_tracks, 100);
+        assert_eq!(refreshed.tracks[0].id, "track-001");
+    }
+
+    #[test]
     fn liked_pages_break_timestamp_ties_and_refill_the_preview() {
         let host = VehicouleHost::new().unwrap();
         for index in (0..101).rev() {
@@ -1727,7 +1802,7 @@ mod tests {
             assert_eq!(hits[0].id, "track-omt");
 
             let preview = host.library_snapshot();
-            assert_eq!(preview.version, 1);
+            assert_eq!(preview.version, 2);
             assert_eq!(preview.liked_items.len(), 1);
             let lib_snap = host.refresh_library(FfiUniverse::Music).unwrap();
             assert_eq!(lib_snap.liked_items, preview.liked_items);

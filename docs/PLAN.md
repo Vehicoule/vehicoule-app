@@ -20,7 +20,7 @@ The [compact Library design](DESIGN.md#music-library) is a target. M2 remains op
 | Slice | Acceptance boundary |
 | --- | --- |
 | L0 · Reference | Record three comparable [profile runs](../apps/flutter/test/bench/README.md#library-baseline) before changing runtime behavior. Preserve failed attempts and report existing gate failures. |
-| L1 · Library reads | Read a bounded overview and track-only liked pages via the existing Android host. Test invalidation during a read and reattachment without interrupting playback. |
+| L1 · Library reads | The Android host exposes saved and liked track counts with the first page of up to 100 liked Music tracks. Invalidation and reattachment discard pending reads without interrupting playback. |
 | L2 · First local track | Import one user-selected audio document through SAF on a clean installation. Play, like, restart and restore it without preview IDs. |
 | L3 · Hub and liked tracks | Complete that path from the Library tab. Verify empty, sparse, populated and failed reads, including removal and undo. |
 | L4 · Listening activity | Preserve repeated plays in paged history. Compare personal Top 50 ranks over adjacent windows of 30 days, six months or one year. |

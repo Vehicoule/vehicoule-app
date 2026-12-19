@@ -29,6 +29,8 @@ Each UniFFI `VehicouleHost` supports one active [snapshot observer](../crates/ve
 
 Library includes the first 100 likes. Use `list_liked_page(universe, offset, limit)` for the full list, with 1 to 100 items per page. Restart at offset zero after a Library notification because the order may have changed.
 
+For Flutter Music, use `music_page(offset, limit)` with 1 to 100 tracks. SQLite filters before pagination. Offset zero includes saved and liked track counts in the same read transaction. Unliked Music track writes also invalidate these counts. On Android the process observer forwards its Library revision with the initial Player projection and each Library change. A new [Music reader](../apps/flutter/lib/music_library.dart) starts at offset zero, even when reattachment repeats the same revision. Discard expired replies (null), keep failures distinct from empty pages and request data only when needed. Reads run on the I/O dispatcher independently of Media3 commands.
+
 A Tokio watch channel must retain its latest value even with zero receivers. Use `send_replace` for replacement or `send_if_modified` for a guarded update. Plain `send` can leave a later synchronous getter with stale state. Transport commands use a dedicated FIFO dispatcher outside Tokio, while snapshot notifications use a separate off-Tokio dispatcher backed by a bounded per-scope coalescing mailbox with generation fencing. Ordering is local to each dispatcher, and callback panics are isolated so neither dispatcher thread exits. Kotlin or Swift can re-enter a synchronous host method during a callback. Keep typed player errors in snapshots for localization. [FFI bridge](../crates/vehicoule-ffi/src/bridge.rs)
 
 ## Android session checks
