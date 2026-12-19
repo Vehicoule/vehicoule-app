@@ -1606,6 +1606,10 @@ mod tests {
     #[test]
     fn catalog_batches_invalidate_counts_and_refresh_likes_after_partial_failure() {
         let host = VehicouleHost::new().unwrap();
+        let initial = host.library_snapshot().version;
+        host.finish_catalog_tracks(Ok(((), vec![]))).unwrap();
+        assert_eq!(host.library_snapshot().version, initial);
+
         let track: MediaItem = sample_ffi_item("catalog", "First").into();
         host.store.upsert_media_item(&track).unwrap();
         let before = host.library_snapshot().version;
@@ -1622,7 +1626,15 @@ mod tests {
         );
 
         host.set_liked("catalog".into(), true, 42).unwrap();
-        let mut edited = track;
+        let other: MediaItem = sample_ffi_item("other", "Other").into();
+        host.store.upsert_media_item(&other).unwrap();
+        let mut edited = host.store.get_media_item(&track.id).unwrap().unwrap();
+        edited.title = "Mixed batch".into();
+        host.store.upsert_media_item(&edited).unwrap();
+        host.finish_catalog_tracks(Ok(((), vec![other, edited.clone()])))
+            .unwrap();
+        assert_eq!(host.library_snapshot().liked_items[0].title, "Mixed batch");
+
         edited.title = "Updated".into();
         host.store.upsert_media_item(&edited).unwrap();
         let error = CoreError::InvalidInput("later track failed".into());
