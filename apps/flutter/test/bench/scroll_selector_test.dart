@@ -72,8 +72,18 @@ void main() {
 
     for (final (from, to) in tabSwitchLegs) {
       expect(selectedTab(tester), from);
+      final incoming = tabIndicator(tester, to);
+      final outgoing = tabIndicator(tester, from);
       await tapTab(tester, to);
+      await tester.pump();
+      await tester.pump(Durations.medium2 ~/ 2);
+      expect(selectedTab(tester), to);
+      expect(to == 1 ? exploreScroller : homeScroller, findsOneWidget);
+      expect(incoming.value, inExclusiveRange(0, 1));
+      expect(outgoing.value, inExclusiveRange(0, 1));
       await tester.pumpAndSettle();
+      expect(incoming.isCompleted, isTrue);
+      expect(outgoing.isDismissed, isTrue);
       expect(selectedTab(tester), to);
       expect(homeScroller, to == 0 ? findsOneWidget : findsNothing);
       expect(exploreScroller, to == 1 ? findsOneWidget : findsNothing);
