@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
@@ -254,6 +255,7 @@ void main() {
         await held.up();
         await t.pumpAndSettle();
         expect(t.getBottomLeft(queue).dy, 890);
+        expect(t.widget<ListView>(queue).childrenDelegate.estimatedChildCount, 4);
         expect(calls, isEmpty);
         await t.tap(control);
         expect(calls.single.mediaId, tracks[1].id);
@@ -283,15 +285,22 @@ void main() {
     final choices = sheetTracks();
     select(choices: choices);
     await t.pumpAndSettle();
-    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final feed = t
+        .widget<CustomScrollView>(
+          find.byWidgetPredicate(
+            (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
+          ),
+        )
+        .controller!;
     feed.jumpTo(feed.position.maxScrollExtent);
     await t.pumpAndSettle();
+    final target = MusicHome.partitionTracks(choices).quickPicks.first;
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
-    final pick = find.descendant(of: shelf, matching: find.text(choices[5].title));
+    final pick = find.descendant(of: shelf, matching: find.text(target.title));
     expect(pick.hitTestable(), findsOneWidget);
     await interrupt(t, pick, () => select(choices: choices, index: 1, load: 12));
     await t.tap(pick);
-    expect(calls.single.mediaId, choices[5].id);
+    expect(calls.single.mediaId, target.id);
     expect(calls.single.loadId, 12);
   });
 

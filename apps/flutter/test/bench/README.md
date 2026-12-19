@@ -21,17 +21,24 @@ python3 test/bench/scroll.py --stage-check
 python3 test/bench/scroll.py -d <device-id>
 ```
 
-To re-print the summary of an existing recording offline:
+To re-print the summary of an existing recording offline (optionally with custom
+UI/raster gates, JSON output, or non-zero exit on gate failure):
 
 ```sh
 python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frames.json
+python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frames.json --ui-gate-ms 1.0 --json --fail-on-gate
 ```
+
+`--summarize` requires all expected benchmark phases to be present; a partial
+report fails the gate with a `Missing phases:` list instead of passing silently.
+Emulator devices are rejected by default; pass `--allow-emulator` to opt in
+(results are not representative of physical hardware).
 
 Offline unit checks:
 
 ```sh
 flutter test --no-pub test/bench
-python3 -m unittest discover -s test/bench -p '*_test.py'
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s test/bench -p '*_test.py'
 ```
 
 The runner rejects a missing, replaced or stale JNI build receipt **before**
@@ -48,27 +55,51 @@ provenance before drive. It installs or updates only `org.vehicoule.flutter.scro
 The test plays fixture audio, checks progress and pauses on exit.
 
 Compare the first round trip separately from the six warm ones. The test then
-performs four synthetic flings and six 600 ms selector drags (Music → Books →
-Video → Music → Video → Books → Music). Each leg checks the selected button,
-not just whether the Music feed disappeared. The selector frame window measures
-finger travel through the first pump after release, not the subsequent fade
-settling. This route differs from schema 1. The runner reloads a fresh track
-for opening and closing the sheet (mini-player tap, sheet drag, mini-player
-drag up, collapse tap), forward and backward timeline seek
-drags, and four paused legs. Linear feed scrolls take 900 ms each. Playback stays
-on the same load and advances through active interactions; each timeline drag
-checks its live preview and a host position jump on the same load that exceeds
-ordinary 1× progress plus one second of sampling slack. The recorded jumps are
-evidence of a discontinuity near the target, not a correlated seek-ID ack.
+performs four synthetic flings, six 600 ms selector drags (Music → Books →
+Video → Music → Video → Books → Music), six Home ↔ Explore navigation bar tab
+switches (`tab_switch`), four vertical flings across `ExploreHub`
+(`explore_scroll`), and four horizontal flings across the hero
+`WeightedCardCarousel` (`carousel_fling`). Each selector leg checks the
+selected button, not just whether the Music feed disappeared. The selector frame
+window measures finger travel through the first pump after release, not the
+subsequent fade settling. This route differs from schema 1. The runner reloads a
+fresh track for opening and closing the sheet (mini-player tap, sheet drag,
+mini-player drag up, collapse tap), forward and backward timeline seek drags,
+four paused legs, and a zero-input `idle_paused` frame window (flagging more
+than two stray frames by default via `--idle-max-frames`). Linear feed scrolls
+take 900 ms each. Playback stays on the same load and advances through active
+interactions; each timeline drag checks its live preview and a host position
+jump on the same load that exceeds ordinary 1× progress plus one second of
+sampling slack. The recorded jumps are evidence of a discontinuity near the
+target, not a correlated seek-ID ack.
 
 Timing windows are half-open `(start, end]` from the trigger frame through the
 final motion frame, without 16 ms edge trimming and without post-motion settle
-or seek-confirmation idle tails. The summary reports `UI`, `raster`, and
-combined `frame` (`max(UI, raster)`) stage budget misses separately from `span`
-(`vsyncStart` through `rasterFinish`) counts over one refresh period, because
-pipelined frames can overlap without missing a frame. These timings describe
-pipeline work, not CPU, display presentation, cold launch or physical touch
-latency.
+or seek-confirmation idle tails. Sheet open/close legs and `tab_switch` legs
+use `MotionSettleTracker` to find the final motion frame: the window ends at
+the last frame with value motion or target arrival, confirmed stable for 120 ms,
+rather than a fixed sleep. `validate_run` rejects reports with non-monotonic
+frame timestamps, frames falling outside their phase's declared `windows_us`,
+or leg windows with zero frames (truncated legs); `idle_paused` may have zero
+frames. The summary reports `UI`, `raster`, and
+combined `frame` (`max(UI, raster)`) means, quantiles, and stage budget misses
+separately from `span` (`vsyncStart` through `rasterFinish`) counts over one
+refresh period, because pipelined frames can overlap without missing a frame.
+It also prints a per-phase gate table (`frames`, `ui_mean_ms`, `ui_p95_ms`,
+`raster_mean_ms`, `raster_p95_ms`, `misses`, and PASS/FAIL) and stores
+`gate_summary` in `scroll_frames.json`. Gates per interactive phase:
+
+- **UI gate** (`--ui-gate-ms`, default `1.0`): UI mean and p95 must stay under.
+- **Raster gate** (`--raster-gate-ms`, default: the frame budget derived from
+  the refresh rate, e.g. `8.33 ms` at 120 Hz): raster mean and p95 must stay
+  under. A raster-only regression (fast UI, slow raster) fails the phase.
+- **Frame misses** (`--max-frame-misses`, default `0`): frames where UI or
+  raster exceeds `budget_us` are counted; any miss fails the phase by default.
+- **Idle gate** (`--idle-max-frames`, default `2`): `idle_paused` allows up to
+  this many stray frames.
+
+These timings describe pipeline work, not CPU, display presentation, cold
+launch or physical touch latency.
 
 ## Process CPU (schema 2)
 

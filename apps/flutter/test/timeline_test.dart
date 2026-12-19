@@ -1,3 +1,5 @@
+import 'dart:ui' show SemanticsAction;
+
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -8,6 +10,27 @@ import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
 import 'playback_clock_test_support.dart';
+
+// Inspect the rendered handle, since interpolated frames deliberately leave
+// the Material slider's keyboard and semantics value unchanged.
+double paintedFraction(WidgetTester tester) {
+  final slider = find.byType(Slider);
+  final width = tester.getSize(slider).width - 16;
+  late double fraction;
+  double translation = 0;
+  expect(
+    slider,
+    paints..something((method, args) {
+      if (method == #translate) translation = args.first as double;
+      if (method != #drawRRect) return false;
+      final rect = args.first as RRect;
+      if (rect.height < 20) return false;
+      fraction = (translation + rect.center.dx) / width;
+      return true;
+    }),
+  );
+  return fraction;
+}
 
 void main() {
   final slider = find.byType(Slider);
@@ -57,6 +80,7 @@ void main() {
                   child: PlaybackTimeline(
                     key: keyed ? const ValueKey('track') : null,
                     sample: sample,
+                    progress: progress,
                     clock: clock,
                     onSeek: enabled ? acceptSeeks(seeks.add) : null,
                     transfer: 1,
@@ -90,12 +114,61 @@ void main() {
     await mount(t, moving: true);
     final boundary = t.element(slider).findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
     boundary.debugResetMetrics();
-    final initial = value(t);
+    final control = t.widget<Slider>(slider);
+    final label = t.widget<Text>(find.text('0:15'));
+    final initial = paintedFraction(t);
     await t.pump(const Duration(milliseconds: 16));
     clock.update(active: false);
-    expect(value(t), greaterThan(initial));
+    expect(paintedFraction(t), greaterThan(initial));
+    expect(t.widget<Slider>(slider), same(control));
+    expect(t.widget<Text>(find.text('0:15')), same(label));
     expect(boundary.debugAsymmetricPaintCount, greaterThan(0));
     expect(boundary.debugSymmetricPaintCount, 0);
+  });
+
+  testWidgets('host polls refresh keyboard and semantics without rebuilding the timeline', (
+    t,
+  ) async {
+    await mount(t, moving: true);
+    final timeline = t.widget<PlaybackTimeline>(find.byType(PlaybackTimeline));
+    progress.value = Position(loadId: 1, positionMs: 30000, durationMs: 60000, advancing: true);
+    await t.pump();
+    expect(t.widget<PlaybackTimeline>(find.byType(PlaybackTimeline)), same(timeline));
+    expect(find.semantics.byAction(SemanticsAction.increase).evaluate().single.value, '0:30');
+    expect(value(t), closeTo(.5, .001));
+    final control = t.widget<Slider>(slider);
+    await t.pump(const Duration(milliseconds: 16));
+    expect(t.widget<Slider>(slider), same(control));
+    control.focusNode!.requestFocus();
+    await t.pump();
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pump();
+    expect(seeks.single, greaterThan(30000));
+    clock.cancelPendingSeek();
+  });
+
+  testWidgets('a second boundary repaints only the timestamp subtree', (t) async {
+    await mount(t, ms: 15950, moving: true);
+    await t.pump();
+    final boundary = t
+        .element(find.text('0:15'))
+        .findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+    boundary.debugResetMetrics();
+    await t.pump(const Duration(milliseconds: 100));
+    expect(find.text('0:16'), findsOneWidget);
+    expect(boundary.debugAsymmetricPaintCount, greaterThan(0));
+    expect(boundary.debugSymmetricPaintCount, 0);
+  });
+
+  testWidgets('elapsed time ignores polls within a second and changes at the boundary', (t) async {
+    await mount(t, ms: 15000);
+    final label = t.widget<Text>(find.text('0:15'));
+    for (final ms in [15250, 15500, 15750, 15999]) {
+      await mount(t, ms: ms);
+      expect(t.widget<Text>(find.text('0:15')), same(label));
+    }
+    await mount(t, ms: 16000);
+    expect(find.text('0:16'), findsOneWidget);
   });
 
   testWidgets('Active track stays 5.8 dp across pause and play over a 4.0 dp inactive bar', (
@@ -226,13 +299,13 @@ void main() {
     await g.up();
     await t.pump();
     final target = seeks.single;
-    double last = value(t);
+    double last = paintedFraction(t);
     for (int i = 1; i <= 60; i++) {
       final ms = i * 16;
       await t.pump(const Duration(milliseconds: 16));
       if (i == 6) await mount(t, moving: true, ms: 15000 + ms);
       if (i == 15 || i == 31 || i == 47) await mount(t, moving: true, ms: target + ms - 100);
-      final current = value(t);
+      final current = paintedFraction(t);
       expect((current - last) * 60000, inInclusiveRange(10, 21), reason: 'frame $i');
       last = current;
     }

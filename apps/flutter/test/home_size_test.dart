@@ -3,7 +3,8 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'player_test_support.dart';
@@ -14,6 +15,7 @@ Future<void> _mount(
   required double scale,
   required bool fr,
   String? firstTitle,
+  List<Track>? tracks,
   bool spacing = false,
   bool playing = false,
   int currentIndex = 5,
@@ -24,10 +26,10 @@ Future<void> _mount(
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await loadPlayerFonts(tester);
-  final tracks = playerTracks(firstTitle: firstTitle);
+  final list = tracks ?? playerTracks(firstTitle: firstTitle);
   Widget shell() => CompactShell(
-    tracks: tracks,
-    current: tracks[currentIndex],
+    tracks: list,
+    current: list[currentIndex],
     playing: playing,
     play: (_) => () {},
     favorite: (_) => () {},
@@ -66,10 +68,13 @@ Future<void> _mount(
   await tester.pump(const Duration(milliseconds: 450));
 }
 
-ScrollController _scrollOf(WidgetTester tester) =>
-    tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+Finder _feedScroller() =>
+    find.byWidgetPredicate((w) => w is CustomScrollView && w.scrollDirection == Axis.vertical);
 
-double _viewportHeight(WidgetTester tester) => tester.getSize(find.byType(CustomScrollView)).height;
+ScrollController _scrollOf(WidgetTester tester) =>
+    tester.widget<CustomScrollView>(_feedScroller()).controller!;
+
+double _viewportHeight(WidgetTester tester) => tester.getSize(_feedScroller()).height;
 
 double _header() => 44 + 6 + 65;
 
@@ -197,7 +202,7 @@ void main() {
       const Rect.fromLTRB(22, 244, 100.3, 264),
     );
     expect(tester.getRect(find.text('En boucle').first).top, 320);
-    expect(tester.getRect(find.byType(ListTile).first).top, 359);
+    expect(tester.getRect(find.byType(ListTile).first).top, 360);
     _expectRect(
       tester.getRect(find.widgetWithIcon(TextButton, Icons.music_note_rounded)),
       const Rect.fromLTRB(17, 53, 129, 101),
@@ -291,7 +296,10 @@ void main() {
       scroll.jumpTo(rowTop - stillVisibleTarget);
       await tester.pump();
       await tester.pump();
-      expect(tester.binding.transientCallbackCount, greaterThan(0));
+      // At the top edge, 'Outside In' is also the active lead for Milo Jane in
+      // the tonal Artistes shelf once it scrolls into the viewport.
+      final expectedBefore = edge == 'top' ? 2 : 1;
+      expect(tester.binding.transientCallbackCount, expectedBefore);
 
       final visible = cut - 4;
       final target = edge == 'top' ? _header() + visible - rowHeight : viewport - visible;
@@ -301,33 +309,49 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(tester.getTopLeft(row).dy, closeTo(target, .01));
-      expect(tester.binding.transientCallbackCount, 0);
+      expect(tester.binding.transientCallbackCount, expectedBefore - 1);
     });
   }
 
-  testWidgets('Quick picks equalizer runs when visible and sleeps after horizontal scroll', (
+  testWidgets('Quick picks equalizer wakes when scrolled into view and sleeps past the edge', (
     tester,
   ) async {
+    final eleven = [
+      ...playerTracks(),
+      Track(
+        id: 'extra',
+        title: 'Extra',
+        artist: 'Avril',
+        liked: false,
+        artworkAsset: 'sillage.jpg',
+      ),
+    ];
     await _mount(
       tester,
-      size: const Size(400, 890),
+      size: const Size(240, 640),
       scale: 1.0,
       fr: true,
+      tracks: eleven,
       playing: true,
-      currentIndex: 5,
+      currentIndex: 8,
       reduceMotion: false,
     );
     final scroll = _scrollOf(tester);
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
     await tester.pump();
-    // Track 5 ('Rivages') is the first Quick pick card and is not in Off the radar.
+    // Track 8 ('Low Light') is the third Quick pick card, clipped past the
+    // horizontal edge cutoff until the shelf scrolls left.
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
     expect(shelf, findsOneWidget);
+    expect(tester.binding.transientCallbackCount, 0);
+
+    await tester.drag(shelf, const Offset(-400, 0));
+    await tester.pump();
+    await tester.pump();
     expect(tester.binding.transientCallbackCount, greaterThan(0));
 
-    // Scroll the Quick picks shelf horizontally so the first card leaves the shelf viewport.
-    await tester.drag(shelf, const Offset(-400, 0));
+    await tester.drag(shelf, const Offset(400, 0));
     await tester.pump();
     await tester.pump();
     expect(tester.binding.transientCallbackCount, 0);
@@ -419,5 +443,43 @@ void main() {
     } finally {
       semantics.dispose();
     }
+  });
+
+  testWidgets('banner restores after window height growth snaps scroll via correctPixels()', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      await _mount(tester, size: const Size(400, 890), scale: 1.0, fr: true);
+      final scroll = _scrollOf(tester);
+
+      scroll.jumpTo(220);
+      await tester.pump();
+      expect(find.semantics.byLabel('Sillage'), findsNothing);
+      expect(find.semantics.byLabel('Écouter'), findsNothing);
+      expect(find.text('Écouter').hitTestable(), findsNothing);
+
+      // Grow the window so maxScrollExtent collapses to 0 and ScrollPosition
+      // snaps pixels back to 0 via correctPixels() without scroll notifications.
+      await tester.binding.setSurfaceSize(const Size(400, 2400));
+      await tester.pump();
+      await tester.pump();
+
+      expect(scroll.offset, 0.0);
+      expect(find.semantics.byLabel('Sillage'), findsOneWidget);
+      expect(find.semantics.byLabel('Écouter'), findsOneWidget);
+      expect(find.text('Écouter').hitTestable(), findsOneWidget);
+      expect(Focus.of(tester.element(find.text('Écouter'))).canRequestFocus, isTrue);
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets('banner kicker wraps at 280dp 200% French without clipping', (tester) async {
+    await _mount(tester, size: const Size(280, 640), scale: 2.0, fr: true, firstTitle: 'Sillage');
+    final kicker = tester.renderObject<RenderParagraph>(find.text('DÉCOUVERTE DU JOUR').first);
+    expect(kicker.maxLines, 2);
+    expect(kicker.didExceedMaxLines, isFalse);
+    expect(tester.takeException(), isNull);
   });
 }

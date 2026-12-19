@@ -1,8 +1,12 @@
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/cover.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
+import 'package:vehicoule/player/queue_pane.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/edge_tuck.dart';
 import 'package:vehicoule/ui/press.dart';
 
 import 'player_test_support.dart';
@@ -74,9 +78,210 @@ Future<({int Function() plays})> _mountSheet(
   return (plays: () => playCount);
 }
 
+Future<void> _expandQueue(WidgetTester t) async {
+  await t.tap(find.bySemanticsLabel('Open player'));
+  await settleSheet(t);
+  await t.tap(find.bySemanticsLabel('Up next'));
+  await settleSheet(t);
+}
+
 void main() {
+  testWidgets('expanded queue tucks each card without its gap using the sheet scroll position', (
+    t,
+  ) async {
+    final catalog = sheetTracks(count: 6);
+    await _mountSheet(t, tracks: catalog);
+    await _expandQueue(t);
+    final pane = find.byType(QueuePane);
+    final queue = t.widget<QueuePane>(pane);
+    expect(queue.f.q, 1);
+    final list = find.descendant(of: pane, matching: find.byType(ListView));
+    final viewport = FeedViewport.maybeOf(t.element(list))!;
+    final scroll = queue.controller.queueScroll;
+    expect(viewport.scroll, same(scroll));
+    expect(viewport.height, t.getSize(list).height);
+    expect(viewport.header, 0);
+    for (final (i, track) in catalog.skip(1).indexed) {
+      final title = find.descendant(of: list, matching: find.text(track.title));
+      final row = find.ancestor(of: title, matching: find.byType(EdgeTuck));
+      final edge = t.renderObject<RenderEdgeTuck>(row);
+      expect(edge.scroll, same(scroll));
+      expect(edge.position, same(scroll.position));
+      expect(edge.kind, EdgeKind.row);
+      expect(edge.radius, AppRadius.card);
+      expect(edge.header, 0);
+      expect(edge.paintEffects, isTrue);
+      expect(edge.first, i == 0);
+      expect(edge.last, i == catalog.length - 2);
+      final card = find.ancestor(of: title, matching: find.byType(Material)).first;
+      expect(t.getRect(row), t.getRect(card));
+    }
+  });
+
+  testWidgets('a middle queue card morphs and fades at both edges without hidden taps', (t) async {
+    final catalog = [
+      ...sheetTracks(),
+      for (var i = 0; i < 4; i++)
+        Track(id: 'extra$i', title: 'Extra $i', artist: 'Artist', liked: false),
+    ];
+    final state = await _mountSheet(t, tracks: catalog);
+    await _expandQueue(t);
+    final pane = find.byType(QueuePane);
+    final scroll = t.widget<QueuePane>(pane).controller.queueScroll;
+    final list = find.descendant(of: pane, matching: find.byType(ListView));
+    final bounds = t.getRect(list);
+    Finder title(int index) =>
+        find.descendant(of: list, matching: find.text(catalog[index + 1].title));
+    Finder row(int index) => find.ancestor(of: title(index), matching: find.byType(EdgeTuck));
+    List<Layer> layers(Finder card) {
+      final boundary = find.ancestor(of: card, matching: find.byType(RepaintBoundary)).first;
+      final layers = t.renderObject(boundary).debugLayer!.depthFirstIterateChildren();
+      expect(layers.whereType<ClipPathLayer>(), isEmpty);
+      return layers;
+    }
+
+    Future<void> alignTop(Finder card, double y) async {
+      scroll.jumpTo(scroll.offset + t.getTopLeft(card).dy - y);
+      await t.pumpAndSettle();
+      expect(t.getTopLeft(card).dy, closeTo(y, .01));
+    }
+
+    final middle = row(4);
+    final height = t.getSize(middle).height;
+    expect(layers(row(0)).whereType<ClipRSuperellipseLayer>(), isEmpty);
+    expect(layers(middle).whereType<ClipRSuperellipseLayer>(), isEmpty);
+
+    await alignTop(middle, bounds.top + 32);
+    final morph = layers(middle).whereType<ClipRSuperellipseLayer>().single;
+    expect(morph.clipRSuperellipse!.tlRadiusX, greaterThan(AppRadius.groupInner));
+    expect(morph.clipRSuperellipse!.tlRadiusX, lessThan(AppRadius.card));
+    await alignTop(middle, bounds.top);
+    final shape = layers(middle).whereType<ClipRSuperellipseLayer>().single.clipRSuperellipse!;
+    expect(shape.tlRadiusX, AppRadius.card);
+    expect(shape.trRadiusX, AppRadius.card);
+    expect(shape.blRadiusX, AppRadius.groupInner);
+    expect(shape.height, height);
+
+    for (final (index, top) in [(4, true), (7, false)]) {
+      final card = row(index);
+      double y(double visible) => top ? bounds.top + visible - height : bounds.bottom - visible;
+      await alignTop(card, y(30));
+      final faded = layers(card);
+      final clip = faded.whereType<ClipRSuperellipseLayer>().single.clipRSuperellipse!;
+      expect(clip.height, 30);
+      expect(top ? clip.tlRadiusX : clip.blRadiusX, AppRadius.card);
+      expect(faded.whereType<OpacityLayer>().any((l) => l.alpha! > 0 && l.alpha! < 255), isTrue);
+      final point = Offset(bounds.center.dx, top ? bounds.top + 6 : bounds.bottom - 6);
+      final edge = t.renderObject<RenderEdgeTuck>(card);
+      expect(Focus.of(t.element(title(index))).canRequestFocus, isTrue);
+      expect(t.hitTestOnBinding(point).path.any((entry) => entry.target == edge), isTrue);
+      await alignTop(card, y(12));
+      expect(Focus.of(t.element(title(index))).canRequestFocus, isFalse);
+      expect(t.hitTestOnBinding(point).path.any((entry) => entry.target == edge), isFalse);
+      await t.tapAt(point);
+      await settleSheet(t);
+      expect(state.plays(), 0);
+    }
+  });
+
+  testWidgets('sheet motion reuses queue delegates and defers the invisible list', (t) async {
+    final catalog = sheetTracks();
+    await _mountSheet(t, tracks: catalog);
+    final queue = find.byKey(const ValueKey('queue-layer'));
+    final list = find.descendant(of: queue, matching: find.byType(ListView));
+    final drag = await t.startGesture(t.getCenter(find.bySemanticsLabel('Open player')));
+    await drag.moveBy(const Offset(0, -30));
+    await drag.moveBy(const Offset(0, -60));
+    await t.pump();
+    expect(queue, findsNothing);
+    await drag.moveBy(const Offset(0, -350));
+    await t.pump();
+    final initial = t.widget<ListView>(list);
+    for (final dy in [-20.0, -30.0, 40.0]) {
+      await drag.moveBy(Offset(0, dy));
+      await t.pump();
+      expect(t.widget<ListView>(list).childrenDelegate, same(initial.childrenDelegate));
+    }
+    await drag.up();
+    await settleSheet(t);
+    await t.tap(find.bySemanticsLabel('Up next'));
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 60));
+    final expanded = t.widget<ListView>(list);
+    final first = find.descendant(of: list, matching: find.text(catalog[1].title));
+    final title = t.widget<Text>(first);
+    await t.pump(const Duration(milliseconds: 32));
+    expect(t.widget<ListView>(list), same(expanded));
+    expect(t.widget<Text>(first), same(title));
+    await settleSheet(t);
+    final row = t.getSemantics(first).getSemanticsData();
+    expect(row.flagsCollection.isButton, isTrue);
+    expect(row.hasAction(SemanticsAction.tap), isTrue);
+  });
+
+  testWidgets('queue thumbnails follow outer corners and only inner seams add a gap', (t) async {
+    final catalog = sheetTracks(count: 3);
+    await _mountSheet(t, tracks: catalog);
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await settleSheet(t);
+    final list = find.byType(ListView).last;
+    final covers = find.descendant(of: list, matching: find.byType(Cover));
+    void check(int index, BorderRadius radius, double gap) {
+      final cover = covers.at(index);
+      final clip = find.ancestor(of: cover, matching: find.byType(ClipRSuperellipse)).first;
+      expect(t.widget<ClipRSuperellipse>(clip).borderRadius, radius);
+      final card = find.ancestor(of: cover, matching: find.byType(Material)).first;
+      final row = find.ancestor(of: card, matching: find.byType(Padding)).first;
+      expect(t.getSize(row).height - t.getSize(card).height, closeTo(gap, .01));
+    }
+
+    const inner = Radius.circular(8);
+    const outer = Radius.circular(16);
+    const top = BorderRadius.only(
+      topLeft: outer,
+      topRight: inner,
+      bottomLeft: inner,
+      bottomRight: inner,
+    );
+    const bottom = BorderRadius.only(
+      topLeft: inner,
+      topRight: inner,
+      bottomLeft: outer,
+      bottomRight: inner,
+    );
+    check(0, top, 2);
+    check(1, bottom, 0);
+    await t.tap(find.bySemanticsLabel('Up next'));
+    await settleSheet(t);
+    check(0, top, 2);
+    check(1, bottom, 0);
+  });
+
+  testWidgets('one track blocks a queue drag but still allows explicit lyrics', (t) async {
+    await _mountSheet(t, tracks: sheetTracks(count: 1));
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await settleSheet(t);
+    final collapse = find.byTooltip('Collapse');
+    final start = t.getCenter(collapse);
+    final finger = await t.startGesture(const Offset(200, 400));
+    await finger.moveBy(const Offset(0, -30));
+    await finger.moveBy(const Offset(0, -300));
+    await t.pump();
+    expect(t.getCenter(collapse), start);
+    await finger.up();
+    await settleSheet(t);
+    expect(t.getCenter(collapse), start);
+    expect(find.byKey(const ValueKey('queue-layer')), findsNothing);
+    await t.tap(find.text('Lyrics'));
+    await settleSheet(t);
+    expect(find.byKey(const ValueKey('lyrics-scroll')), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await settleSheet(t);
+    expect(t.getCenter(collapse), start);
+  });
+
   for (final (french, textScale, lineHeight) in [(false, 1.0, null), (true, 1.45, 1.65)]) {
-    testWidgets('Resting portrait queue keeps 8 dp gap and >= 48 dp visible opener '
+    testWidgets('Resting portrait queue keeps 2 dp gap and >= 48 dp visible opener '
         '(french=$french, scale=$textScale)', (t) async {
       final catalog = sheetTracks();
       await _mountSheet(
@@ -100,8 +305,11 @@ void main() {
       final firstCard = find.ancestor(of: firstTitle, matching: find.byType(Material)).first;
       final secondCard = find.ancestor(of: secondTitle, matching: find.byType(Material)).first;
 
+      expect(t.widget<QueuePane>(find.byType(QueuePane)).f.q, 0);
+      expect(find.ancestor(of: firstCard, matching: find.byType(EdgeTuck)), findsOneWidget);
+      expect(find.ancestor(of: secondCard, matching: find.byType(EdgeTuck)), findsNothing);
       final gap = t.getRect(secondCard).top - t.getRect(firstCard).bottom;
-      expect(gap, closeTo(8.0, 0.5));
+      expect(gap, closeTo(2.0, 0.5));
 
       final insets = Rect.fromLTRB(
         0,
@@ -201,7 +409,7 @@ void main() {
     expect(find.semantics.byLabel('Up next'), findsOneWidget);
   });
 
-  for (final (trackCount, expectedBottomRadius) in [(3, 24.0), (5, 7.0)]) {
+  for (final (trackCount, expectedBottomRadius) in [(3, 24.0), (5, 10.0)]) {
     testWidgets('Option 1 peeking opener uses ${expectedBottomRadius.toInt()} dp bottom radius '
         'when remaining == ${trackCount - 1}', (t) async {
       final tracks = sheetTracks(count: trackCount);
@@ -218,7 +426,7 @@ void main() {
       expect(
         shape.borderRadius,
         BorderRadius.vertical(
-          top: const Radius.circular(24),
+          top: const Radius.circular(10),
           bottom: Radius.circular(expectedBottomRadius),
         ),
       );

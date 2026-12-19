@@ -1,13 +1,14 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
-import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/player/player_sheet.dart';
+import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
 
 Position sample(int ms) => Position(positionMs: ms, durationMs: 45000, advancing: true);
@@ -86,13 +87,30 @@ Future<void> pumpButton(
   final size = tester.getSize(track);
   final canvas = TestRecordingCanvas();
   tester.widget<CustomPaint>(track).painter!.paint(canvas, size);
-  final draw = canvas.invocations.single;
-  expect(draw.invocation.memberName, #drawPath);
-  return (
-    path: draw.invocation.positionalArguments[0] as Path,
-    stroke: (draw.invocation.positionalArguments[1] as Paint).strokeWidth,
-    size: size,
-  );
+  final (path, scale, pen) = _lastRingPath(canvas);
+  return (path: path, stroke: pen.strokeWidth * scale, size: size);
+}
+
+// The painter caches a normalized outline and maps it into logical pixels.
+(Path, double, Paint) _lastRingPath(TestRecordingCanvas canvas) {
+  final transform = Matrix4.identity();
+  var scale = 1.0;
+  late Path path;
+  late Paint paint;
+  for (final call in canvas.invocations) {
+    final args = call.invocation.positionalArguments;
+    switch (call.invocation.memberName) {
+      case #translate:
+        transform.translateByDouble(args[0] as double, args[1] as double, 0, 1);
+      case #scale:
+        scale = args.first as double;
+        transform.scaleByDouble(scale, scale, 1, 1);
+      case #drawPath:
+        path = (args.first as Path).transform(transform.storage);
+        paint = args[1] as Paint;
+    }
+  }
+  return (path, scale, paint);
 }
 
 ({ValueNotifier<Position?> progress, ValueNotifier<double> clock}) _buttonNotifiers() {
@@ -165,6 +183,29 @@ void main() {
   setUp(() {
     progress = ValueNotifier(sample(11250));
     addTearDown(progress.dispose);
+  });
+
+  testWidgets('a fading progress ring batches ticks by visible pixel distance', (t) async {
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetDevicePixelRatio);
+    final clock = ValueNotifier(.25);
+    addTearDown(clock.dispose);
+    await pumpButton(t, progress: progress, clock: clock, playing: true, transfer: .5);
+    await t.pumpAndSettle();
+    final boundary = t
+        .element(_trackCanvasFinder())
+        .findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+    boundary.debugResetMetrics();
+    // About one physical pixel on a 68 dp ring, at half opacity.
+    clock.value = .255;
+    await t.pump();
+    expect(boundary.debugAsymmetricPaintCount, 0);
+    clock.value = .26;
+    await t.pump();
+    expect(boundary.debugAsymmetricPaintCount, 1);
+    clock.value = .259;
+    await t.pump();
+    expect(boundary.debugAsymmetricPaintCount, 2);
   });
 
   for (final (language, play, add, remove, collapse, previous, next) in [
@@ -404,7 +445,7 @@ void main() {
         final canvas = TestRecordingCanvas();
         final ring = find.descendant(of: ringSemantics, matching: find.byType(CustomPaint));
         tester.widget<CustomPaint>(ring).painter!.paint(canvas, Size.square(size));
-        final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
+        final (path, _, _) = _lastRingPath(canvas);
         return path.computeMetrics().first.length;
       }
 
@@ -482,9 +523,13 @@ void main() {
         reason: 'metric origin $reason',
       );
 
+      // The normalized cache rounds the radius to 1/64 of the centerline
+      // diameter. Check its perimeter and deviation from the live button separately.
+      final step = centerlineRect.width / 64;
+      final cachedRadius = (centerline / step).round() * step;
       expect(
         metric.length,
-        closeTo(_expectedOutlineLength(outline.size, outline.stroke, centerline), .1),
+        closeTo(_expectedOutlineLength(outline.size, outline.stroke, cachedRadius), .1),
         reason: 'outline length $reason',
       );
 

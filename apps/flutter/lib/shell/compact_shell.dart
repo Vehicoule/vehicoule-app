@@ -1,12 +1,17 @@
 import 'dart:math' as math;
-import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
-import '../home/music_home.dart';
+import '../explore/explore_flow.dart';
+import '../home/banner_progress.dart';
+import '../home/music_home.dart' show MusicHome;
 import '../playback.g.dart';
 import '../strings.dart';
+import '../theme.dart';
+import '../ui/press.dart';
+import '../ui/text.dart';
+import '../ui/top_bar.dart';
 import 'universe_selector.dart';
 
 class CompactShell extends StatefulWidget {
@@ -39,65 +44,84 @@ class CompactShell extends StatefulWidget {
 class _CompactShellState extends State<CompactShell> with SingleTickerProviderStateMixin {
   // Three universe controls and two disabled utilities, plus both capsule insets.
   static const _headerWidthWithUtilities = 5 * 48 + 2 * 6;
+  static const _headerGap = 12.0;
 
   int _tab = 0, _world = 0;
   final _scroll = ScrollController();
-  final _solid = ValueNotifier<double>(1);
+  late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
+  final _homePointers = PagePointers();
+  final _headerPointers = PagePointers();
+  final _explore = GlobalKey<ExploreFlowState>();
+  bool _visitedExplore = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
   // Refresh both indicators on touch; keep keyboard focus on the new item.
   final _destinationKeys = List<Key>.generate(3, (_) => UniqueKey());
 
-  bool _featured = false;
-  double _header = 0, _bannerHeight = 0;
   Object? _bannerKey, _extraKey, _homeKey;
   double _cachedBannerHeight = 0, _cachedExtra = 0;
   Widget? _cachedHome;
-  static final _pillBlur = ImageFilter.blur(sigmaX: 5, sigmaY: 5);
+  bool _reduced = false;
+  double _fadeTarget = 1;
 
   bool get _isHome => _world == 0 && _tab == 0;
+  bool get _isExplore => _world == 0 && _tab == 1;
 
   @override
-  void initState() {
-    super.initState();
-    _scroll.addListener(_syncSolid);
-    _homeFade.addListener(_syncSolid);
+  void didUpdateWidget(CompactShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Cold-start library loads toggle the banner action on the same frame.
+    _banner.featured = widget.tracks.length >= 5;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduced = MediaQuery.disableAnimationsOf(context);
+    _syncHomeFade();
+  }
+
+  void _syncHomeFade() {
+    final target = _isHome ? 1.0 : 0.0;
+    if (_reduced || _isExplore) {
+      if (_homeFade.isAnimating || _homeFade.value != target) _homeFade.value = target;
+    } else if (_fadeTarget != target) {
+      _homeFade.animateTo(target);
+    }
+    _fadeTarget = target;
   }
 
   @override
   void dispose() {
-    _scroll
-      ..removeListener(_syncSolid)
-      ..dispose();
+    _banner.dispose();
+    _scroll.dispose();
     _homeCurve.dispose();
-    _homeFade
-      ..removeListener(_syncSolid)
-      ..dispose();
-    _solid.dispose();
+    _homeFade.dispose();
     super.dispose();
   }
 
-  double _computeSolid() {
-    if (!_featured) return 1;
-    final offset = _scroll.hasClients ? _scroll.offset : 0.0;
-    return 1 - _homeCurve.value * MusicHome.bannerOpacity(_bannerHeight - _header - offset);
-  }
-
-  void _syncSolid() {
-    final next = _computeSolid();
-    if (_solid.value != next) _solid.value = next;
+  void _cancelPagePointers() {
+    _headerPointers.cancel();
+    _homePointers.cancel();
+    _explore.currentState?.cancelPointers();
   }
 
   void _navigate(int index) {
-    if (index == _tab) return;
+    if (index == _tab) {
+      if (_isExplore) _explore.currentState?.popToRootOrScrollTop();
+      return;
+    }
+    _cancelPagePointers();
     setState(() {
       _destinationKeys[_tab] = UniqueKey();
       if (FocusManager.instance.highlightMode == FocusHighlightMode.touch) {
         _destinationKeys[index] = UniqueKey();
       }
       _tab = index;
+      _visitedExplore |= _isExplore;
     });
+    _syncHomeFade();
   }
 
   @override
@@ -106,21 +130,21 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   Widget _layout(BuildContext context, BoxConstraints bounds) {
     final s = Strings.of(context);
     final theme = Theme.of(context);
-    final media = MediaQuery.of(context);
+    final padding = MediaQuery.paddingOf(context);
     final locale = Localizations.maybeLocaleOf(context);
-    final bodyWidth = bounds.maxWidth - media.padding.horizontal;
+    final bodyWidth = bounds.maxWidth - padding.horizontal;
     final gutter = compactGutter(bodyWidth);
     final headerWidth = bodyWidth - 2 * gutter;
-    final top = media.padding.top + 6;
-    final header = top + 65;
+    final top = padding.top + AppSpace.topChromeOffset;
+    final header = top + AppSpace.topHeaderClearance;
     final featured = widget.tracks.length >= 5;
     final lead = featured ? widget.tracks.first : null;
     final textEnv = (
-      media.textScaler,
-      media.boldText,
-      media.lineHeightScaleFactorOverride,
-      media.letterSpacingOverride,
-      media.wordSpacingOverride,
+      MediaQuery.textScalerOf(context),
+      MediaQuery.boldTextOf(context),
+      MediaQuery.maybeLineHeightScaleFactorOverrideOf(context),
+      MediaQuery.maybeLetterSpacingOverrideOf(context),
+      MediaQuery.maybeWordSpacingOverrideOf(context),
       locale,
     );
     final bannerKey = (
@@ -143,20 +167,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
     final bannerHeight = _cachedBannerHeight;
     final dark = theme.brightness == Brightness.dark;
-    final motion = media.disableAnimations ? Duration.zero : Durations.medium2;
+    final motion = _reduced ? Duration.zero : Durations.medium2;
     final colors = theme.colorScheme;
     final canvas = theme.scaffoldBackgroundColor;
 
-    _featured = featured;
-    _header = header;
-    _bannerHeight = bannerHeight;
-    final target = _isHome ? 1.0 : 0.0;
-    if (motion == Duration.zero) {
-      _homeFade.value = target;
-    } else if (_homeFade.value != target) {
-      _homeFade.animateTo(target, duration: motion);
-    }
-    _solid.value = _computeSolid();
+    _banner.resize(featured ? bannerHeight - header : 0);
 
     final extraKey = (bodyWidth, gutter, textEnv, theme.textTheme.labelLarge);
     if (_extraKey != extraKey) {
@@ -178,32 +193,96 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       header,
       bannerHeight,
       widget.tracks,
-      widget.playbackIdentity,
-      widget.current,
+      Object.hashAll([
+        for (final track in widget.tracks)
+          Object.hash(track.id, track.title, track.artist, track.liked, track.artworkAsset),
+      ]),
+      widget.current?.id,
       widget.playing,
+      widget.playbackIdentity,
       widget.play,
       widget.favorite,
     );
-    if (_homeKey != homeKey || _cachedHome == null) {
+    if (_cachedHome == null || _homeKey != homeKey) {
       _homeKey = homeKey;
-      _cachedHome = MusicHome(
-        scroll: _scroll,
-        header: header,
-        bannerHeight: bannerHeight,
-        tracks: widget.tracks,
-        playbackIdentity: widget.playbackIdentity,
-        current: widget.current,
-        playing: widget.playing,
-        play: widget.play,
-        favorite: widget.favorite,
+      _cachedHome = _homePointers.listen(
+        MusicHome(
+          progress: _banner,
+          scroll: _scroll,
+          header: header,
+          bannerHeight: bannerHeight,
+          tracks: widget.tracks,
+          playbackIdentity: widget.playbackIdentity,
+          current: widget.current,
+          playing: widget.playing,
+          play: widget.play,
+          favorite: widget.favorite,
+        ),
       );
     }
+
+    Widget overlay(Widget navigator, TopBarSpec? spec) => Stack(
+      fit: StackFit.expand,
+      children: [
+        _Destination(
+          visible: _isExplore,
+          interactive: _isExplore,
+          child: ColoredBox(color: canvas, child: navigator),
+        ),
+        ValueListenableBuilder<({bool darkIcons, bool shield})>(
+          valueListenable: _banner.flags,
+          builder: (_, flags, _) {
+            return AnnotatedRegion<SystemUiOverlayStyle>(
+              value:
+                  (dark || !flags.darkIcons
+                          ? SystemUiOverlayStyle.light
+                          : SystemUiOverlayStyle.dark)
+                      .copyWith(
+                        statusBarColor: Colors.transparent,
+                        systemNavigationBarColor: Colors.transparent,
+                        systemNavigationBarIconBrightness: dark
+                            ? Brightness.light
+                            : Brightness.dark,
+                      ),
+              child: flags.shield
+                  ? Align(
+                      alignment: Alignment.topCenter,
+                      child: SizedBox(
+                        height: header,
+                        width: double.infinity,
+                        child: const AbsorbPointer(child: SizedBox.expand()),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            );
+          },
+        ),
+        Positioned(
+          top: top,
+          left: gutter,
+          right: gutter,
+          child: _headerPointers.listen(
+            _headerRow(
+              context,
+              s,
+              colors,
+              extra,
+              spec: spec,
+              showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+            ),
+          ),
+        ),
+      ],
+    );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     return PopScope(
       canPop: _tab == 0,
       onPopInvokedWithResult: (popped, _) {
-        if (!popped && widget.onPlayerBack?.call() != true) _navigate(0);
+        if (popped) return;
+        if (widget.onPlayerBack?.call() == true) return;
+        if (_isExplore && _explore.currentState?.pop() == true) return;
+        _navigate(0);
       },
       child: Scaffold(
         body: SafeArea(
@@ -221,22 +300,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   return Stack(
                     fit: StackFit.expand,
                     children: [
-                      Visibility(
-                        visible: amount > 0,
-                        maintainState: true,
-                        child: ExcludeSemantics(
-                          excluding: !_isHome,
-                          child: ExcludeFocus(
-                            excluding: !_isHome,
-                            child: IgnorePointer(ignoring: !_isHome, child: homeChild!),
-                          ),
-                        ),
-                      ),
+                      _Destination(visible: amount > 0, interactive: _isHome, child: homeChild!),
                       if (amount > 0 && amount < 1)
                         IgnorePointer(
                           child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
                         ),
-                      if (amount < .5)
+                      if (!_isHome && !_isExplore && amount < .5)
                         Center(
                           child: Text(
                             s.noContent,
@@ -251,42 +320,21 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   );
                 },
               ),
-              // System bar style & invisible header tap shield once banner scrolls off.
-              ValueListenableBuilder<double>(
-                valueListenable: _solid,
-                builder: (_, solid, _) => AnnotatedRegion<SystemUiOverlayStyle>(
-                  value:
-                      (dark || solid < .35 ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
-                          .copyWith(
-                            statusBarColor: Colors.transparent,
-                            systemNavigationBarColor: Colors.transparent,
-                            systemNavigationBarIconBrightness: dark
-                                ? Brightness.light
-                                : Brightness.dark,
-                          ),
-                  child: solid >= .95
-                      ? Align(
-                          alignment: Alignment.topCenter,
-                          child: SizedBox(
-                            height: header,
-                            width: double.infinity,
-                            child: const AbsorbPointer(child: SizedBox.expand()),
-                          ),
-                        )
-                      : const SizedBox.shrink(),
-                ),
-              ),
-              Positioned(
-                top: top,
-                left: gutter,
-                right: gutter,
-                child: _headerRow(
-                  s,
-                  colors,
-                  extra,
-                  showUtilities: headerWidth >= _headerWidthWithUtilities,
-                ),
-              ),
+              if (_visitedExplore)
+                ExploreFlow(
+                  key: _explore,
+                  builder: overlay,
+                  header: header,
+                  isActive: () => _isExplore,
+                  tracks: widget.tracks,
+                  playbackIdentity: widget.playbackIdentity,
+                  current: widget.current,
+                  playing: widget.playing,
+                  play: widget.play,
+                  favorite: widget.favorite,
+                )
+              else
+                overlay(const SizedBox.shrink(), null),
             ],
           ),
         ),
@@ -300,7 +348,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),
                 ),
-              if (media.disableAnimations)
+              if (_reduced)
                 miniPlayer
               else
                 AnimatedSize(
@@ -337,58 +385,116 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     );
   }
 
-  Widget _headerRow(Strings s, ColorScheme colors, double extra, {required bool showUtilities}) {
-    Widget capsule(Widget child) => ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(27),
-      child: ValueListenableBuilder<double>(
-        valueListenable: _solid,
-        child: Padding(padding: const EdgeInsets.all(3), child: child),
-        builder: (_, solid, content) => BackdropFilter.grouped(
-          enabled: solid < .98,
-          filter: _pillBlur,
-          child: Material(
-            animationDuration: Duration.zero,
-            color: colors.primary.withValues(alpha: .70 + .30 * solid),
-            child: content,
-          ),
-        ),
-      ),
+  Widget _headerRow(
+    BuildContext context,
+    Strings s,
+    ColorScheme colors,
+    double extra, {
+    required TopBarSpec? spec,
+    required bool showUtilities,
+  }) {
+    final chrome = shellChromeColors(colors);
+    Widget capsule(Widget child) => TopBarCapsule(
+      materialKey: const ValueKey('shell-capsule'),
+      chrome: chrome,
+      solid: _banner.solid,
+      child: child,
     );
 
-    final disabled = colors.onPrimary.withValues(alpha: .60);
-    return BackdropGroup(
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    Widget utilitiesCapsule() => capsule(
+      Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          UniverseSelector(
-            capsule: capsule,
-            names: s.universes,
-            extra: extra,
-            selected: _world,
-            onSelected: (index) => setState(() => _world = index),
+          TopBarIconButton(
+            tooltip: s.search,
+            icon: Icons.search_rounded,
+            chrome: chrome,
+            onPressed: null,
           ),
-          if (showUtilities)
-            capsule(
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  IconButton(
-                    tooltip: s.search,
-                    onPressed: null,
-                    disabledColor: disabled,
-                    icon: const Icon(Icons.search_rounded),
-                  ),
-                  IconButton(
-                    tooltip: s.settings,
-                    onPressed: null,
-                    disabledColor: disabled,
-                    icon: const Icon(Icons.settings_outlined, size: 22),
-                  ),
-                ],
-              ),
-            ),
+          TopBarIconButton(
+            tooltip: s.settings,
+            icon: Icons.settings_rounded,
+            chrome: chrome,
+            onPressed: null,
+          ),
         ],
       ),
     );
+
+    if (spec != null) {
+      final trailing = switch (spec.trailingActions) {
+        final actions? when actions.isNotEmpty => capsule(
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final a in actions)
+                TopBarIconButton(
+                  key: a.key,
+                  chrome: chrome,
+                  tooltip: a.tooltip,
+                  icon: a.icon,
+                  actionIdentity: a.actionIdentity,
+                  onPressed: a.onPressed,
+                ),
+            ],
+          ),
+        ),
+        _ => utilitiesCapsule(),
+      };
+      return FloatingTopBar(
+        leading: capsule(
+          TopBarIconButton(
+            chrome: chrome,
+            tooltip: s.back,
+            icon: Icons.arrow_back_rounded,
+            actionIdentity: 'shell-back',
+            onPressed: spec.onBack,
+          ),
+        ),
+        trailing: trailing,
+      );
+    }
+
+    return FloatingTopBar(
+      leading: UniverseSelector(
+        capsule: capsule,
+        chrome: chrome,
+        names: s.universes,
+        extra: extra,
+        selected: _world,
+        onSelected: (index) {
+          if (index == _world) return;
+          _cancelPagePointers();
+          setState(() {
+            _world = index;
+            _visitedExplore |= _isExplore;
+          });
+          _syncHomeFade();
+        },
+      ),
+      trailing: showUtilities ? utilitiesCapsule() : null,
+    );
   }
+}
+
+class _Destination extends StatelessWidget {
+  const _Destination({required this.visible, required this.interactive, required this.child});
+
+  final bool visible, interactive;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Offstage(
+    offstage: !visible,
+    child: TickerMode(
+      enabled: interactive,
+      child: ExcludeFocus(
+        excluding: !interactive,
+        child: ExcludeSemantics(
+          excluding: !interactive,
+          child: IgnorePointer(ignoring: !interactive, child: child),
+        ),
+      ),
+    ),
+  );
 }

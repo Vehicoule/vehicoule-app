@@ -73,7 +73,8 @@ void main() {
       matching: find.byKey(const ValueKey('play-progress-ring')),
     );
     t.widget<CustomPaint>(paint).painter!.paint(canvas, Size.square(size));
-    final path = canvas.invocations.last.invocation.positionalArguments.first as Path;
+    final draw = canvas.invocations.where((i) => i.invocation.memberName == #drawPath).last;
+    final path = draw.invocation.positionalArguments.first as Path;
     return path.computeMetrics().first.length;
   }
 

@@ -104,6 +104,27 @@ _mountLyrics(
 }
 
 void main() {
+  testWidgets('auto-follow waits for every stationary pointer to lift', (t) async {
+    final state = await _mountLyrics(t, reduced: true);
+    final first = await t.startGesture(const Offset(80, 90));
+    final second = await t.startGesture(const Offset(210, 170));
+    final before = state.scroll.offset;
+    state.progress.value = Position(
+      loadId: 1,
+      positionMs: 39500,
+      durationMs: _durationMs,
+      advancing: false,
+    );
+    await t.pumpAndSettle();
+    expect(state.scroll.offset, before);
+    await first.cancel();
+    await t.pumpAndSettle();
+    expect(state.scroll.offset, before);
+    await second.cancel();
+    await t.pumpAndSettle();
+    expect(state.scroll.offset, greaterThan(before));
+  });
+
   testWidgets(
     'Rejected tap preserves manual scroll hold until 4s timer expires; admitted tap resumes immediately',
     (t) async {

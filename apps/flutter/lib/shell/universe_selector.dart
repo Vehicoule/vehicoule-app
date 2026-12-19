@@ -1,15 +1,18 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show DeviceGestureSettings, DragStartBehavior;
+import 'package:flutter/gestures.dart'
+    show DeviceGestureSettings, DragStartBehavior, GestureBinding;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:material_ui/material_ui.dart';
 
+import '../theme.dart';
 import '../ui/press.dart';
 
 class UniverseSelector extends StatefulWidget {
   const UniverseSelector({
     super.key,
     required this.capsule,
+    required this.chrome,
     required this.names,
     required this.extra,
     required this.selected,
@@ -17,6 +20,7 @@ class UniverseSelector extends StatefulWidget {
   });
 
   final Widget Function(Widget) capsule;
+  final ShellChromeColors chrome;
   final List<String> names;
   final double extra;
   final int selected;
@@ -61,6 +65,8 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
 
   @override
   void dispose() {
+    if (_pointer case final pointer?) GestureBinding.instance.cancelPointer(pointer);
+    _pointer = null;
     _pos
       ..removeStatusListener(_onPosStatus)
       ..dispose();
@@ -158,154 +164,44 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
     );
   }
 
+  void _release(PointerEvent event) {
+    if (!mounted || event.pointer != _pointer) return;
+    _pointer = null;
+    _animatePress(0);
+    if (event is PointerCancelEvent && _dragging) {
+      _dragging = false;
+      _animatePos(widget.selected.toDouble());
+    }
+  }
+
+  void _select(int i) {
+    if (!mounted || _pointer != null || _dragging) return;
+    _tapFrom = widget.selected;
+    _tapTo = i;
+    _animatePos(i.toDouble(), velocity: _pos.velocity);
+    if (i != widget.selected) widget.onSelected(i);
+  }
+
   @override
   Widget build(BuildContext context) {
-    final held = _pointer != null;
     final maxIndex = widget.names.length - 1;
-
-    // Keep widget.capsule outside any Transform.scale so BackdropFilter never
-    // reallocates blur surfaces during spring press or drag frames.
-    return AbsorbPointer(
-      absorbing: held,
-      child: Listener(
-        onPointerDown: (e) {
-          if (_pointer == null) {
-            setState(() => _pointer = e.pointer);
-            _animatePress(1.0);
-          }
-        },
-        onPointerUp: (e) {
-          if (e.pointer == _pointer) {
-            setState(() => _pointer = null);
-            _animatePress(0.0);
-          }
-        },
-        onPointerCancel: (e) {
-          if (e.pointer == _pointer) {
-            setState(() => _pointer = null);
-            _animatePress(0.0);
-            if (_dragging) {
-              _dragging = false;
-              _tapFrom = _tapTo = null;
-              _animatePos(widget.selected.toDouble());
-            }
-          }
-        },
-        child: widget.capsule(
-          AnimatedBuilder(
-            animation: _merged,
-            builder: (context, _) {
-              final rawPos = _pos.value;
-              final p = rawPos.clamp(0.0, maxIndex.toDouble());
-              final press = _press.value.clamp(-0.2, 1.25);
-              return _buttons(rawPos, p, press);
-            },
-          ),
-        ),
-      ),
+    return Listener(
+      onPointerDown: (event) {
+        if (!mounted) return;
+        if (_pointer != null || _dragging) {
+          GestureBinding.instance.cancelPointer(event.pointer);
+          return;
+        }
+        _pointer = event.pointer;
+        _animatePress(1);
+      },
+      onPointerUp: _release,
+      onPointerCancel: _release,
+      child: widget.capsule(_gestures(maxIndex)),
     );
   }
 
-  Widget _buttons(double rawPos, double p, double press) {
-    final colors = Theme.of(context).colorScheme;
-    final maxIndex = widget.names.length - 1;
-    final skipMiddle =
-        !_dragging && _tapFrom != null && _tapTo != null && (_tapTo! - _tapFrom!).abs() == 2;
-    final shares = skipMiddle
-        ? [1.0 - p / 2.0, 0.0, p / 2.0]
-        : [
-            (1.0 - p).clamp(0.0, 1.0),
-            (1.0 - (p - 1.0).abs()).clamp(0.0, 1.0),
-            (p - 1.0).clamp(0.0, 1.0),
-          ];
-
-    final basePillWidth = 48.0 + widget.extra;
-    final overshoot = rawPos - p;
-    final double pillLeft, pillWidth;
-    if (overshoot < 0) {
-      final squish = (-overshoot * 14.0).clamp(0.0, 6.0);
-      pillLeft = 0.0;
-      pillWidth = basePillWidth - squish;
-    } else if (overshoot > 0) {
-      final squish = (overshoot * 14.0).clamp(0.0, 6.0);
-      pillLeft = 48.0 * maxIndex + squish;
-      pillWidth = basePillWidth - squish;
-    } else {
-      pillLeft = 48.0 * p;
-      pillWidth = basePillWidth;
-    }
-    final pillRight = pillLeft + pillWidth;
-    // Inward M3E press compression keeps the concentric 3 dp capsule margin intact.
-    final pillScale = (1.0 - 0.03 * press).clamp(0.94, 1.015);
-
-    final widths = [
-      48.0 + widget.extra * shares[0],
-      48.0 + widget.extra * shares[1],
-      48.0 + widget.extra * shares[2],
-    ];
-    final lefts = [0.0, widths[0], widths[0] + widths[1]];
-
-    Widget button(int i) {
-      final share = shares[i];
-      final center = lefts[i] + widths[i] / 2;
-      final cover = ((math.min(pillRight, center + 14) - math.max(pillLeft, center - 14)) / 28.0)
-          .clamp(0.0, 1.0);
-      final fg = Color.lerp(colors.onPrimary, colors.primary, cover)!;
-      // Open the label slot to full width before opacity ramps so letters never clip mid-glyph.
-      final fullAt = widget.extra > 0
-          ? math.max(0.68, 1.0 - 22.0 / widget.extra).clamp(0.68, 0.96)
-          : 1.0;
-      final labelWidthFactor = (share / fullAt).clamp(0.0, 1.0);
-      // Non-overlapping handoff: outgoing label exits before midpoint, incoming enters after.
-      final labelAlpha = Interval(fullAt - 0.04, 0.96, curve: Curves.easeOut).transform(share);
-      final itemScale = (1.0 - 0.03 * press * cover).clamp(0.94, 1.015);
-
-      return Transform.scale(
-        scale: itemScale,
-        transformHitTests: false,
-        child: Semantics(
-          selected: widget.selected == i,
-          child: TextButton(
-            style: _pillStyle.copyWith(
-              foregroundColor: WidgetStatePropertyAll(fg),
-              fixedSize: WidgetStatePropertyAll(Size(widths[i], 48)),
-            ),
-            onPressed: () {
-              if (_dragging) return;
-              _tapFrom = widget.selected;
-              _tapTo = i;
-              _animatePos(i.toDouble(), velocity: _pos.velocity);
-              if (i != widget.selected) widget.onSelected(i);
-            },
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(_icons[i], size: 22, semanticLabel: widget.names[i]),
-                if (widget.extra > 0 && share > .01)
-                  ExcludeSemantics(
-                    child: ClipRect(
-                      child: Align(
-                        alignment: AlignmentDirectional.centerStart,
-                        widthFactor: labelWidthFactor,
-                        child: Padding(
-                          padding: const EdgeInsets.only(left: 4),
-                          child: Text(
-                            widget.names[i],
-                            maxLines: 1,
-                            softWrap: false,
-                            style: TextStyle(color: fg.withValues(alpha: fg.a * labelAlpha)),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-      );
-    }
-
+  Widget _gestures(int maxIndex) {
     return MediaQuery(
       data: MediaQuery.of(context)
           .copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 5)),
@@ -313,6 +209,7 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
         excludeFromSemantics: true,
         dragStartBehavior: DragStartBehavior.down,
         onHorizontalDragStart: (_) {
+          if (!mounted || _pointer == null) return;
           _dragging = true;
           _tapFrom = _tapTo = null;
           _dragTravel = 0.0;
@@ -320,7 +217,7 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
           _pos.value = _pos.value.clamp(0.0, maxIndex.toDouble());
         },
         onHorizontalDragUpdate: (e) {
-          if (!_dragging) return;
+          if (!mounted || !_dragging) return;
           _dragTravel += e.delta.dx;
           final step = e.delta.dx / 48.0;
           final cur = _pos.value;
@@ -329,16 +226,12 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
             _pos.value = maxD + ((cur - maxD) + step * 0.22).clamp(0.0, 0.28);
           } else if (cur <= 0.0 && step < 0) {
             _pos.value = -((-cur) - step * 0.22).clamp(0.0, 0.28);
-          } else if (cur > maxD && step < 0) {
-            _pos.value = (maxD + step).clamp(0.0, maxD);
-          } else if (cur < 0.0 && step > 0) {
-            _pos.value = step.clamp(0.0, maxD);
           } else {
             _pos.value = (cur + step).clamp(-0.28, maxD + 0.28);
           }
         },
         onHorizontalDragEnd: (details) {
-          if (!_dragging) return;
+          if (!mounted || !_dragging) return;
           _dragging = false;
           final vUnits = details.velocity.pixelsPerSecond.dx / 48.0;
           final int target;
@@ -356,36 +249,188 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
           if (target != widget.selected) widget.onSelected(target);
         },
         onHorizontalDragCancel: () {
-          if (!_dragging) return;
+          if (!mounted || !_dragging) return;
           _dragging = false;
           _tapFrom = _tapTo = null;
           _animatePos(widget.selected.toDouble());
         },
-        child: Stack(
-          children: [
-            Positioned(
-              left: pillLeft,
-              top: 0,
-              bottom: 0,
-              width: pillWidth,
-              child: IgnorePointer(
-                child: Transform.scale(
-                  scale: pillScale,
-                  transformHitTests: false,
-                  child: DecoratedBox(
-                    key: const ValueKey('universe-indicator'),
-                    decoration: ShapeDecoration(
-                      color: colors.onPrimary,
-                      shape: g2Border(BorderRadius.circular(24)),
-                    ),
-                  ),
-                ),
+        child: RepaintBoundary(
+          child: Stack(
+            children: [
+              _indicator(),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [for (var i = 0; i <= maxIndex; i++) _slot(i)],
               ),
-            ),
-            Row(mainAxisSize: MainAxisSize.min, children: [button(0), button(1), button(2)]),
-          ],
+            ],
+          ),
         ),
       ),
     );
   }
+
+  double get _position => _pos.value.clamp(0.0, 2.0);
+  double get _compression => .03 * _press.value.clamp(-.2, 1.25);
+
+  // The G2 shape and its layout stay fixed. Only its paint transform moves.
+  Widget _indicator() {
+    final width = 48 + widget.extra;
+    return IgnorePointer(
+      child: AnimatedBuilder(
+        animation: _merged,
+        child: SizedBox(
+          width: width,
+          height: 48,
+          child: DecoratedBox(
+            key: const ValueKey('universe-indicator'),
+            decoration: ShapeDecoration(
+              color: widget.chrome.activePill,
+              shape: g2Border(BorderRadius.circular(AppRadius.pillCompact)),
+            ),
+          ),
+        ),
+        builder: (_, child) {
+          final p = _position;
+          final overshoot = ((_pos.value - p) * 14).clamp(-6.0, 6.0);
+          final scale = 1 - _compression;
+          return Transform.translate(
+            offset: Offset(48 * p + overshoot / 2, 0),
+            child: Transform.scale(
+              scaleX: scale * (1 - overshoot.abs() / width),
+              scaleY: scale,
+              child: child,
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  // Keep the Material tap, keyboard and semantics targets at their committed
+  // widths. The tight viewport isolates moving ink from button layout.
+  Widget _slot(int i) {
+    final selected = widget.selected == i;
+    final width = 48 + (selected ? widget.extra : 0.0);
+    final center = 48 * i + width / 2 + (i > widget.selected ? widget.extra : 0);
+    final label = widget.names[i];
+    final style = Theme.of(context).textTheme.labelLarge!;
+    final active = Icon(_icons[i], size: 22, color: widget.chrome.activeInk, semanticLabel: label);
+    final idle = Icon(_icons[i], size: 22, color: widget.chrome.capsuleInk, semanticLabel: label);
+    return SizedBox(
+      width: width,
+      height: 48,
+      child: MergeSemantics(
+        child: Semantics(
+          selected: selected,
+          child: TextButton(
+            style: _pillStyle,
+            onPressed: () => _select(i),
+            child: SizedBox.expand(
+              child: OverflowBox(
+                minWidth: 48 + widget.extra,
+                maxWidth: 48 + widget.extra,
+                child: Flow.unwrapped(
+                  clipBehavior: Clip.none,
+                  delegate: _SlotInk(this, i, center, widget.extra),
+                  children: [
+                    AnimatedBuilder(
+                      animation: _pos,
+                      builder: (_, _) {
+                        final cover = _geometry(i).cover;
+                        if (cover == 0) return idle;
+                        if (cover == 1) return active;
+                        return Icon(
+                          _icons[i],
+                          size: 22,
+                          semanticLabel: label,
+                          color: Color.lerp(idle.color, active.color, cover),
+                        );
+                      },
+                    ),
+                    if (widget.extra > 0)
+                      ExcludeSemantics(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          softWrap: false,
+                          style: style.copyWith(color: widget.chrome.activeInk),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  ({double center, double share, double cover}) _geometry(int i) {
+    final p = _position;
+    final skip =
+        !_dragging && _tapFrom != null && _tapTo != null && (_tapTo! - _tapFrom!).abs() == 2;
+    final first = skip ? 1 - p / 2 : (1 - p).clamp(0.0, 1.0);
+    final last = skip ? p / 2 : (p - 1).clamp(0.0, 1.0);
+    final share = switch (i) {
+      0 => first,
+      1 => 1 - first - last,
+      _ => last,
+    };
+    final before = switch (i) {
+      0 => 0.0,
+      1 => first,
+      _ => 1 - last,
+    };
+    final center = 48 * i + 24 + widget.extra * (before + share / 2);
+    final left = 48 * p;
+    final cover =
+        ((math.min(left + 48 + widget.extra, center + 14) - math.max(left, center - 14)) / 28)
+            .clamp(0.0, 1.0);
+    return (center: center, share: share, cover: cover);
+  }
+}
+
+// Repaint the already laid-out glyphs at their interpolated centers. Neither
+// the label nor its Material tap target changes constraints during a drag.
+class _SlotInk extends FlowDelegate {
+  _SlotInk(this.state, this.index, this.committedCenter, this.extra)
+    : super(repaint: state._merged);
+
+  final _UniverseSelectorState state;
+  final int index;
+  final double committedCenter, extra;
+
+  @override
+  BoxConstraints getConstraintsForChild(int i, BoxConstraints constraints) => constraints.loosen();
+
+  @override
+  void paintChildren(FlowPaintingContext context) {
+    final (:center, :cover, :share) = state._geometry(index);
+    final scale = 1 - state._compression * cover;
+    final x = context.size.width / 2 + center - committedCenter;
+    final y = context.size.height / 2;
+    Matrix4 position(int child, double dx) {
+      final size = context.getChildSize(child)!;
+      return Matrix4.identity()
+        ..translateByDouble(x + (dx - size.width / 2) * scale, y - size.height / 2 * scale, 0, 1)
+        ..scaleByDouble(scale, scale, 1, 1);
+    }
+
+    var shift = 0.0;
+    if (extra > 0 && share > .01) {
+      final fullAt = (1 - 22 / extra).clamp(.68, .96);
+      shift = (context.getChildSize(1)!.width + 4) * (share / fullAt).clamp(0.0, 1.0) / 2;
+      final alpha = Interval(fullAt - .04, .96, curve: Curves.easeOut).transform(share);
+      if (alpha > 0) context.paintChild(1, transform: position(1, 13), opacity: alpha);
+    }
+    context.paintChild(0, transform: position(0, -shift));
+  }
+
+  @override
+  bool shouldRepaint(_SlotInk old) =>
+      index != old.index ||
+      committedCenter != old.committedCenter ||
+      extra != old.extra ||
+      state != old.state;
 }

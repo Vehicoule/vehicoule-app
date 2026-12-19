@@ -1,7 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'player_test_support.dart';
@@ -106,11 +106,11 @@ void main() {
           await t.pump();
           final label = find.text(fr ? 'À suivre' : 'Up next');
           if (label.evaluate().isEmpty) continue;
-          final opacities = t.widgetList<Opacity>(
-            find.ancestor(of: label, matching: find.byType(Opacity)),
+          final fades = t.widgetList<FadeTransition>(
+            find.ancestor(of: label, matching: find.byType(FadeTransition)),
           );
-          expect(opacities, isNotEmpty);
-          final visible = opacities.every((o) => o.opacity > 0);
+          expect(fades, isNotEmpty);
+          final visible = fades.every((o) => o.opacity.value > 0);
           if (visible) {
             final row = find.ancestor(of: label, matching: find.byType(InkWell)).first;
             expect(t.getBottomLeft(row).dy, lessThanOrEqualTo(size.height - 24));
@@ -210,10 +210,13 @@ void main() {
         await t.tap(find.text('Mirage').last);
         await settleSheet(t);
         expect(chosen, tracks[6]);
-        await t.drag(find.byType(ListView), const Offset(0, -200));
+        final queueList = find.byWidgetPredicate(
+          (w) => w is ListView && w.scrollDirection == Axis.vertical,
+        );
+        await t.drag(queueList, const Offset(0, -200));
         await settleSheet(t);
         expect(top(), closeTo(50, .01));
-        expect(t.widget<ListView>(find.byType(ListView)).controller!.offset, greaterThan(0));
+        expect(t.widget<ListView>(queueList).controller!.offset, greaterThan(0));
         await t.binding.handlePopRoute();
         await settleSheet(t);
         expect(top(), panel);

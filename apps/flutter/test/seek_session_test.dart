@@ -47,6 +47,7 @@ void main() {
     int? load,
     bool seekable = true,
     bool playing = false,
+    List<Track>? choices,
   }) {
     events.add(
       Player(
@@ -54,7 +55,7 @@ void main() {
         playing: playing,
         track: track,
         loadId: load,
-        choices: [track],
+        choices: choices ?? [track],
         seekable: seekable,
       ),
     );
@@ -171,6 +172,36 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  for (final ownerFirst in [true, false]) {
+    testWidgets('two fingers cancel scrubbing in either release order (ownerFirst=$ownerFirst)', (
+      t,
+    ) async {
+      final (events, calls) = await mount(t);
+      events.add(Connection(ready: true));
+      select(events, load: 11);
+      await t.pumpAndSettle();
+      await open(t);
+      final owner = await t.startGesture(t.getCenter(slider));
+      await t.pump(const Duration(milliseconds: 150));
+      await owner.moveBy(const Offset(55, 0));
+      await t.pump();
+      expect(t.widget<Slider>(slider).value, greaterThan(.4));
+      final other = await t.startGesture(t.getCenter(slider) - const Offset(45, 0));
+      await t.pump();
+      await (ownerFirst ? owner : other).up();
+      final remaining = ownerFirst ? other : owner;
+      await remaining.moveBy(const Offset(30, 0));
+      await remaining.up();
+      await t.pumpAndSettle();
+      expect(calls, isEmpty);
+      expectProgress(t, 2 / 60);
+      await t.tap(slider);
+      await t.pump();
+      expect(calls.single.positionMs, 30000);
+      await t.pumpWidget(const SizedBox());
+    });
+  }
+
   testWidgets('Vertical movement on the actual player timeline never seeks', (t) async {
     final (events, calls) = await mount(t);
     events.add(Connection(ready: true));
@@ -244,6 +275,7 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  final nextTrack = Track(id: 'shore', title: 'Shore', artist: 'Ocean', liked: false);
   for (final width in [480.0, 600.0]) {
     for (final cancel in [false, true]) {
       final finish = cancel ? 'cancel' : 'release';
@@ -252,7 +284,7 @@ void main() {
         (t) async {
           final (events, calls) = await mount(t, viewport: Size(width, 320));
           events.add(Connection(ready: true));
-          select(events, load: 11);
+          select(events, load: 11, choices: [track, nextTrack]);
           await t.pumpAndSettle();
           await t.tap(find.bySemanticsLabel('Open player'));
           await t.pumpAndSettle();

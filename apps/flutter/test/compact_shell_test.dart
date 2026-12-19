@@ -2,8 +2,9 @@ import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
 
 void main() {
@@ -19,6 +20,7 @@ void main() {
     int count = 10,
     bool ready = true,
     bool playing = false,
+    int? currentIndex,
     Size? viewport,
     double horizontalInset = 0,
   }) async {
@@ -44,7 +46,7 @@ void main() {
         ),
         home: CompactShell(
           tracks: tracks.take(count).toList(),
-          current: tracks[count - 1],
+          current: tracks[currentIndex ?? count - 1],
           playing: playing,
           play: (item) => ready ? () => actions.add(item.id) : null,
           favorite: (item) =>
@@ -56,13 +58,45 @@ void main() {
     if (!playing) await tester.pumpAndSettle();
   }
 
+  testWidgets('icon-only selector cancels a held finger when Explore hides the header', (t) async {
+    await mount(t, viewport: const Size(320, 740));
+    await t.tap(find.byIcon(Icons.explore_outlined));
+    await t.pumpAndSettle();
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    expect(t.getSize(video).width, 48);
+    expect(find.text('Music'), findsNothing);
+    final finger = await t.startGesture(t.getCenter(video));
+    await t.pump(const Duration(milliseconds: 40));
+    await t.tap(find.byKey(const ValueKey('explore-open-releases')));
+    await t.pumpAndSettle();
+    expect(video, findsNothing);
+    await finger.up();
+    await t.pumpAndSettle();
+    expect(t.takeException(), isNull);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(_selected(t, find.widgetWithIcon(TextButton, Icons.music_note_rounded)), isTrue);
+  });
+
+  testWidgets('two taps before a frame give the selector to the first pointer only', (t) async {
+    await mount(t);
+    final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
+    final first = await t.startGesture(t.getCenter(video));
+    final other = await t.startGesture(t.getCenter(find.byIcon(Icons.auto_stories_rounded)));
+    await first.up();
+    await other.up();
+    await t.pumpAndSettle();
+    expect(_selected(t, video), isTrue);
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('Only disabled utilities yield to real universe targets under tight safe width', (
     t,
   ) async {
     await mount(t, viewport: const Size(280, 640), horizontalInset: 24, dark: true, scale: 2);
     expect(t.takeException(), isNull);
     final search = find.byIcon(Icons.search_rounded);
-    final settings = find.byIcon(Icons.settings_outlined);
+    final settings = find.byIcon(Icons.settings_rounded);
     expect(search, findsNothing);
     expect(settings, findsNothing);
     final video = find.byIcon(Icons.smart_display_rounded);
@@ -155,7 +189,7 @@ void main() {
   testWidgets('the equalizer sleeps outside the feed and resumes on return', (tester) async {
     await mount(tester, playing: true);
     await tester.pumpAndSettle();
-    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
     expect(tester.binding.transientCallbackCount, greaterThan(0));
@@ -171,7 +205,8 @@ void main() {
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
     final search = find.byTooltip('Search');
     final start = tester.getCenter(search);
-    double height() => tester.getBottomLeft(music).dy - tester.getTopLeft(music).dy;
+    final pill = find.byKey(const ValueKey('universe-indicator'));
+    double height() => tester.getBottomLeft(pill).dy - tester.getTopLeft(pill).dy;
     final rest = height();
     final center = tester.getCenter(music);
     final finger = await tester.startGesture(tester.getCenter(music));
@@ -211,6 +246,30 @@ void main() {
     expect(find.text('No content yet'), findsOneWidget);
   });
 
+  testWidgets('moving selector ink leaves the Material targets and label layout intact', (t) async {
+    await mount(t);
+    final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
+    final finger = await t.startGesture(t.getCenter(music));
+    await finger.moveBy(const Offset(7, 0));
+    await t.pump();
+    var rebuilds = 0;
+    final original = debugOnRebuildDirtyWidget;
+    try {
+      debugOnRebuildDirtyWidget = (element, builtOnce) {
+        if (element.widget is TextButton || element.widget is MediaQuery) rebuilds++;
+      };
+      for (var i = 0; i < 10; i++) {
+        await finger.moveBy(const Offset(6, 0));
+        await t.pump(const Duration(microseconds: 8333));
+      }
+    } finally {
+      debugOnRebuildDirtyWidget = original;
+      await finger.cancel();
+      await t.pumpAndSettle();
+    }
+    expect(rebuilds, 0);
+  });
+
   testWidgets('a drag previews each universe and commits only on release', (tester) async {
     await mount(tester);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
@@ -226,7 +285,7 @@ void main() {
       final gesture = await tester.startGesture(tester.getCenter(from));
       await gesture.moveBy(Offset(dx, 0));
       await tester.pump();
-      expect(tester.getSize(to).width, greaterThan(48));
+      expect(tester.getSize(to).width, 48, reason: 'preview keeps tap slots stable');
       expect(_selected(tester, from), isTrue);
       expect(_selected(tester, to), isFalse);
       expect(find.text('Listen'), from == music ? findsOneWidget : findsNothing);
@@ -309,7 +368,12 @@ void main() {
     final edge = tester.getCenter(indicator).dx;
     await gesture.moveBy(const Offset(-12, 0));
     await tester.pump();
-    expect(tester.getCenter(indicator).dx, lessThan(edge - 10));
+    // The compressed pill first unwinds its 0.28-slot overshoot.
+    final unwinding = tester.getCenter(indicator).dx;
+    expect(unwinding, inExclusiveRange(edge - 3, edge));
+    await gesture.moveBy(const Offset(-12, 0));
+    await tester.pump();
+    expect(tester.getCenter(indicator).dx, inExclusiveRange(unwinding - 12, unwinding - 10));
     await gesture.cancel();
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
@@ -325,6 +389,28 @@ void main() {
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
     expect(find.text('Listen'), findsOneWidget);
+  });
+
+  testWidgets('universe buttons announce selection on their own action node', (t) async {
+    await mount(t);
+    void check(String label, bool selected) {
+      var node = find.semantics.byLabel(label).evaluate().single;
+      while (node.isMergedIntoParent) {
+        node = node.parent!;
+      }
+      final data = node.getSemanticsData();
+      expect(data.label, label);
+      expect(data.flagsCollection.isButton, isTrue);
+      expect(data.flagsCollection.isSelected.toBoolOrNull(), selected);
+      expect(data.hasAction(SemanticsAction.tap), isTrue);
+    }
+
+    check('Music', true);
+    check('Video', false);
+    await t.tap(find.byIcon(Icons.smart_display_rounded));
+    await t.pumpAndSettle();
+    check('Music', false);
+    check('Video', true);
   });
 
   testWidgets('icon navigation keeps named, reachable destinations', (tester) async {
@@ -346,13 +432,15 @@ void main() {
     await tester.tap(find.text('Track 1'));
     await tester.tap(find.text('Track 3'));
     expect(actions, ['id0', 'id1', 'id3']);
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
+    await tester.drag(_feedScroller(), const Offset(0, -450));
     await tester.pumpAndSettle();
     expect(find.text('Listen').hitTestable(), findsNothing);
     expect(tester.getCenter(find.text('Transport')), transport);
     await tester.tap(find.byIcon(Icons.explore_outlined));
     await tester.pumpAndSettle();
-    expect(find.text('No content yet'), findsOneWidget);
+    expect(find.text('No content yet'), findsNothing);
+    expect(find.text('New releases'), findsOneWidget);
+    expect(find.text('Charts'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.library_books_outlined));
     await tester.pumpAndSettle();
     expect(find.text('No content yet'), findsOneWidget);
@@ -394,9 +482,11 @@ void main() {
   });
 
   testWidgets('a disconnected selected cover exposes its state without an action', (tester) async {
-    await mount(tester, count: 5, ready: false);
+    // Track 3 is the leading For you carousel card for six tracks. A narrow
+    // carousel preview has its own focus action even while disconnected.
+    await mount(tester, count: 6, currentIndex: 3, ready: false);
     final cover = tester.widget<Semantics>(
-      find.byWidgetPredicate((w) => w is Semantics && w.properties.label == 'Track 4, Artist 4'),
+      find.byWidgetPredicate((w) => w is Semantics && w.properties.label == 'Track 3, Artist 3'),
     );
     expect(cover.properties.selected, isTrue);
     expect(cover.properties.enabled, isFalse);
@@ -439,7 +529,7 @@ void main() {
     final search = find.byTooltip('Search');
     final settings = find.byTooltip('Settings');
     final position = tester.getCenter(search);
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
+    await tester.drag(_feedScroller(), const Offset(0, -450));
     await tester.pumpAndSettle();
     expect(tester.getCenter(search), position);
     for (final action in [search, settings]) {
@@ -451,7 +541,7 @@ void main() {
 
   testWidgets('the banner action stops receiving input before reaching the header', (tester) async {
     await mount(tester);
-    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
     final action = find.text('Listen');
     final header = find.byTooltip('Settings');
     final distance = tester.getCenter(action).dy - tester.getBottomLeft(header).dy;
@@ -552,7 +642,7 @@ void main() {
     tester,
   ) async {
     await mount(tester);
-    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
 
     RoundedSuperellipseBorder rowShape(String title) {
       final material = tester.widget<Material>(
@@ -561,27 +651,24 @@ void main() {
       return material.shape! as RoundedSuperellipseBorder;
     }
 
-    // Verify 3-row On repeat and 3-row Off the radar M3E grouped corner hierarchy (24 dp outer, 9 dp inner).
+    // Verify 3-row On repeat and 3-row Off the radar M3E grouped corner hierarchy (24 dp outer, 10 dp inner).
     final repeatFirst = rowShape('Track 1').borderRadius as BorderRadius;
     final repeatMid = rowShape('Track 2').borderRadius as BorderRadius;
     final repeatLast = rowShape('Track 3').borderRadius as BorderRadius;
     expect(repeatFirst.topLeft.x, 24);
-    expect(repeatFirst.bottomLeft.x, 9);
-    expect(repeatMid.topLeft.x, 9);
-    expect(repeatMid.bottomLeft.x, 9);
-    expect(repeatLast.topLeft.x, 9);
+    expect(repeatFirst.bottomLeft.x, AppRadius.groupInner);
+    expect(repeatMid.topLeft.x, AppRadius.groupInner);
+    expect(repeatMid.bottomLeft.x, AppRadius.groupInner);
+    expect(repeatLast.topLeft.x, AppRadius.groupInner);
     expect(repeatLast.bottomLeft.x, 24);
 
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
-    final first = rowShape('Track 7').borderRadius as BorderRadius;
-    final middle = rowShape('Track 8').borderRadius as BorderRadius;
+    final first = rowShape('Track 8').borderRadius as BorderRadius;
     final last = rowShape('Track 9').borderRadius as BorderRadius;
     expect(first.topLeft.x, 24);
-    expect(first.bottomLeft.x, 9);
-    expect(middle.topLeft.x, 9);
-    expect(middle.bottomLeft.x, 9);
-    expect(last.topLeft.x, 9);
+    expect(first.bottomLeft.x, AppRadius.groupInner);
+    expect(last.topLeft.x, AppRadius.groupInner);
     expect(last.bottomLeft.x, 24);
 
     // Sweep scroll positions: zero ClipPathLayers and at most edge-crossing opacity layers.
@@ -608,7 +695,7 @@ void main() {
     tester,
   ) async {
     await mount(tester, count: 10);
-    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pumpAndSettle();
 
@@ -616,19 +703,39 @@ void main() {
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
     expect(shelf, findsOneWidget);
 
-    // First Quick pick leads with Track 5 (distinct from adjacent For you wide card Track 6).
-    final firstPick = find.descendant(of: shelf, matching: find.text('Track 5'));
+    // First Quick pick leads with Track 6 (distinct from adjacent For you card Track 5).
+    final firstPick = find.descendant(of: shelf, matching: find.text('Track 6'));
     expect(firstPick, findsOneWidget);
     await tester.tap(firstPick);
-    expect(actions, ['id5']);
+    expect(actions, ['id6']);
 
     // Drag horizontally to reveal further picks and tap one.
     await tester.drag(shelf, const Offset(-320, 0));
     await tester.pumpAndSettle();
-    final laterPick = find.descendant(of: shelf, matching: find.text('Track 2'));
+    final laterPick = find.descendant(of: shelf, matching: find.text('Track 7'));
     expect(laterPick, findsOneWidget);
     await tester.tap(laterPick);
-    expect(actions, ['id5', 'id2']);
+    expect(actions, ['id6', 'id7']);
+  });
+
+  testWidgets('home track sections partition every track without duplicates', (tester) async {
+    final sectionTracks = tracks.take(10).toList();
+    final partition = MusicHome.partitionTracks(sectionTracks);
+    final groups = [partition.onRepeat, partition.forYou, partition.quickPicks, partition.offRadar];
+    final ids = [
+      for (final group in groups)
+        for (final track in group) track.id,
+    ];
+    expect(ids, hasLength(sectionTracks.length - 1));
+    expect(ids.toSet(), hasLength(sectionTracks.length - 1));
+    expect(ids, isNot(contains(sectionTracks.first.id)), reason: 'banner lead');
+    expect(
+      {sectionTracks.first.id, ...ids},
+      hasLength(sectionTracks.length),
+      reason: '10 tracks are covered with zero duplicates',
+    );
+    expect(ids.toSet(), sectionTracks.skip(1).map((t) => t.id).toSet());
+    expect(groups.every((group) => group.isNotEmpty), isTrue);
   });
 
   testWidgets('featured feed adapts cleanly across 1 to 10 tracks at 320 dp and 200% text', (
@@ -637,23 +744,42 @@ void main() {
     for (var count = 1; count <= 10; count++) {
       await mount(tester, count: count, scale: 2);
       expect(tester.takeException(), isNull, reason: 'overflow at initial mount for count=$count');
-      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
       scroll.jumpTo(scroll.position.maxScrollExtent);
       await tester.pump();
       expect(tester.takeException(), isNull, reason: 'overflow at bottom for count=$count');
     }
   });
 
+  testWidgets('resizing clamps Home scroll and restores the translucent chrome', (t) async {
+    await mount(t);
+    final scroll = t.widget<CustomScrollView>(_feedScroller()).controller!;
+    final capsule = find.byKey(const ValueKey('shell-capsule')).first;
+    double alpha() => t.widget<Material>(capsule).color!.a;
+    scroll.jumpTo(300);
+    await t.pumpAndSettle();
+    expect(alpha(), 1);
+    await t.binding.setSurfaceSize(const Size(412, 2400));
+    await t.pumpAndSettle();
+    expect(scroll.offset, 0);
+    expect(alpha(), closeTo(.70, .001));
+    await t.binding.setSurfaceSize(const Size(412, 800));
+    await t.pumpAndSettle();
+    expect(alpha(), closeTo(.70, .001));
+  });
+
   testWidgets('scrolling within the header fade updates tint without rebuilding actions', (
     tester,
   ) async {
     await mount(tester);
-    final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
     final search = find.widgetWithIcon(IconButton, Icons.search_rounded);
     final button = tester.widget<IconButton>(search);
     List<double> alphas() => [
-      for (final filter in tester.widgetList<BackdropFilter>(find.byType(BackdropFilter)))
-        (filter.child! as Material).color!.a,
+      for (final capsule in tester.widgetList<Material>(
+        find.byKey(const ValueKey('shell-capsule')),
+      ))
+        capsule.color!.a,
     ];
 
     expect(alphas(), [closeTo(.70, .001), closeTo(.70, .001)]);
@@ -675,38 +801,41 @@ void main() {
     ) async {
       await mount(tester, dark: dark);
       final colors = Theme.of(tester.element(find.byType(CompactShell))).colorScheme;
-      final filters = find.byType(BackdropFilter);
-      void check(double alpha) {
-        expect(filters, findsNWidgets(2));
-        for (final filter in tester.widgetList<BackdropFilter>(filters)) {
-          expect(filter.enabled, alpha < 1);
-          expect((filter.child! as Material).color, colors.primary.withValues(alpha: alpha));
+      final chrome = shellChromeColors(colors);
+      void check(double solid) {
+        expect(find.byType(BackdropFilter), findsNothing);
+        final groups = find.byKey(const ValueKey('shell-capsule'));
+        expect(groups, findsNWidgets(2));
+        for (final capsule in tester.widgetList<Material>(groups)) {
+          expect(capsule.color, chrome.capsuleFill(solid));
         }
         final indicator = tester.widget<DecoratedBox>(
           find.byKey(const ValueKey('universe-indicator')),
         );
-        expect((indicator.decoration as ShapeDecoration).color, colors.onPrimary);
-        for (final icon in [Icons.search_rounded, Icons.settings_outlined]) {
+        expect((indicator.decoration as ShapeDecoration).color, chrome.activePill);
+        for (final icon in [Icons.search_rounded, Icons.settings_rounded]) {
           final action = tester.widget<IconButton>(find.widgetWithIcon(IconButton, icon));
           expect(action.onPressed, isNull);
-          expect(action.disabledColor!.a, inExclusiveRange(0, colors.onPrimary.a));
+          final disabledFg = action.style!.foregroundColor!.resolve(const {WidgetState.disabled})!;
+          expect(disabledFg, chrome.capsuleInk.withValues(alpha: .60));
+          expect(disabledFg.a, inExclusiveRange(0, chrome.capsuleInk.a));
         }
       }
 
-      check(.70);
-      final scroll = tester.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+      check(0);
+      final scroll = tester.widget<CustomScrollView>(_feedScroller()).controller!;
       scroll.jumpTo(300);
       await tester.pumpAndSettle();
       check(1);
       scroll.jumpTo(0);
       await tester.pumpAndSettle();
-      check(.70);
+      check(0);
     });
 
     testWidgets('compact shell at 200% text and 320 dp, dark=$dark', (tester) async {
       await mount(tester, scale: 2, dark: dark);
       expect(tester.takeException(), isNull);
-      await tester.drag(find.byType(CustomScrollView), const Offset(0, -360));
+      await tester.drag(_feedScroller(), const Offset(0, -360));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       await tester.tap(find.byIcon(Icons.explore_outlined));
@@ -773,10 +902,7 @@ void main() {
       await midDrag.moveBy(const Offset(24, 0));
       await tester.pump();
       for (final label in ['Music', 'Video']) {
-        final found = find.text(label);
-        if (found.evaluate().isNotEmpty) {
-          expect(tester.widget<Text>(found).style!.color!.a, closeTo(0.0, 0.001));
-        }
+        expect(find.text(label).hitTestable(), findsNothing);
       }
       await midDrag.cancel();
       await tester.pumpAndSettle();
@@ -793,7 +919,53 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets('cold-start track load enables the banner action on the first frame', (tester) async {
+    final list = ValueNotifier<List<Track>>(const []);
+    addTearDown(list.dispose);
+    final played = <String>[];
+    await tester.binding.setSurfaceSize(const Size(412, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: playerTheme(Brightness.light),
+        locale: const Locale('en'),
+        supportedLocales: const [Locale('en')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(412, 800),
+            padding: EdgeInsets.only(top: 44, bottom: 24),
+            devicePixelRatio: 3,
+          ),
+          child: ValueListenableBuilder<List<Track>>(
+            valueListenable: list,
+            builder: (_, current, _) => CompactShell(
+              tracks: current,
+              current: null,
+              playing: false,
+              play: (track) =>
+                  () => played.add(track.id),
+              favorite: (_) => null,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Listen'), findsNothing);
+
+    list.value = tracks.take(10).toList();
+    await tester.pump();
+    final listen = find.text('Listen');
+    expect(listen.hitTestable(), findsOneWidget);
+    await tester.tap(listen);
+    expect(played, [tracks.first.id]);
+  });
 }
+
+Finder _feedScroller() =>
+    find.byWidgetPredicate((w) => w is CustomScrollView && w.scrollDirection == Axis.vertical);
 
 bool? _selected(WidgetTester tester, Finder button) {
   final target = tester.widget<TextButton>(button);

@@ -8,6 +8,7 @@ import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/timeline.dart';
 
 import 'playback_clock_test_support.dart';
+import 'timeline_test.dart' show paintedFraction;
 
 void main() {
   const durationMs = 60000;
@@ -64,7 +65,63 @@ void main() {
     );
   }
 
-  double sliderMs(WidgetTester t) => t.widget<Slider>(slider).value * durationMs;
+  double sliderMs(WidgetTester t) => paintedFraction(t) * durationMs;
+
+  testWidgets('only a listened clock schedules frames and resumes from the latest poll', (t) async {
+    final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+    void first() {}
+    void second() {}
+    expect(t.binding.transientCallbackCount, 0);
+    clock.addListener(first);
+    clock.addListener(second);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 50));
+    expect(clock.positionMs, 15050);
+    clock.removeListener(first);
+    expect(t.binding.transientCallbackCount, 1);
+    clock.removeListener(second);
+    expect(t.binding.transientCallbackCount, 0);
+    progress.value = pos(15500);
+    await t.pump(const Duration(milliseconds: 500));
+    expect(t.binding.transientCallbackCount, 0);
+    expect(clock.positionMs, 15500);
+    clock.addListener(first);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 50));
+    expect(clock.positionMs, 15550);
+    clock.removeListener(first);
+    expect(t.binding.transientCallbackCount, 0);
+  });
+
+  for (final start in [550, 800]) {
+    testWidgets('short seek from $start to 1250 snaps to the paused poll at 800', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(start), active: true);
+      clock.addListener(() {});
+      PlaybackSeek(clock, 1250).admit();
+      await t.pump();
+      progress.value = pos(800);
+      expect(clock.positionMs, 1250);
+      progress.value = pos(800, advancing: false);
+      expect(clock.positionMs, 800);
+      expect(clock.hasPendingSeek, isFalse);
+      expect(t.binding.transientCallbackCount, 0);
+    });
+  }
+
+  testWidgets('natural polls near a short forward seek do not fence a rejection', (t) async {
+    final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+    clock.addListener(() {});
+    final seek = PlaybackSeek(clock, 15300)..admit();
+    await t.pump();
+    for (final ms in [15250, 15500]) {
+      await t.pump(const Duration(milliseconds: 250));
+      progress.value = pos(ms);
+    }
+    expect(clock.hasPendingSeek, isFalse);
+    expect(seek.reject(), isTrue);
+    expect(clock.positionMs, 15500);
+    expect(seek.reject(), isFalse);
+  });
 
   testWidgets('a stationary seek report wins even before the pause event', (t) async {
     final progress = RawPositionNotifier(pos(15000));
@@ -411,7 +468,7 @@ void main() {
       await t.pump(const Duration(milliseconds: 750));
       expect(t.binding.transientCallbackCount, 0);
       expect(clock.positionMs, closeTo(15700, 1.0));
-      expect(t.widget<Slider>(slider).value, closeTo(15700 / 60000, 1e-4));
+      expect(paintedFraction(t), closeTo(15700 / 60000, 1e-4));
 
       // Stalled duplicate refines duration on ring clock and slider without restarting ticker.
       progress.emit(pos(15000, duration: 90000));
@@ -419,7 +476,7 @@ void main() {
       expect(t.binding.transientCallbackCount, 0);
       expect(clock.positionMs, closeTo(15700, 1.0));
       expect(clock.value, closeTo(15700 / 90000, 1e-4));
-      expect(t.widget<Slider>(slider).value, closeTo(15700 / 90000, 1e-4));
+      expect(paintedFraction(t), closeTo(15700 / 90000, 1e-4));
 
       // Active drag survives further duration refinement on the same load and commits once.
       final g = await t.startGesture(t.getCenter(slider));

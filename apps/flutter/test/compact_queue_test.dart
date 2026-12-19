@@ -4,7 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/transport.dart';
 
@@ -131,11 +131,11 @@ void main() {
       expect(heading, findsOneWidget);
       final headingButton = find.ancestor(of: heading, matching: find.byType(InkWell)).first;
       void verifyHeading() {
-        final opacities = t.widgetList<Opacity>(
-          find.ancestor(of: heading, matching: find.byType(Opacity)),
+        final opacities = t.widgetList<FadeTransition>(
+          find.ancestor(of: heading, matching: find.byType(FadeTransition)),
         );
         expect(opacities, isNotEmpty);
-        expect(opacities.every((o) => o.opacity > 0.9), isTrue);
+        expect(opacities.every((o) => o.opacity.value > 0.9), isTrue);
         expect(heading.hitTestable(), findsOneWidget);
         expect(
           t.getSemantics(headingButton).getSemanticsData().hasAction(SemanticsAction.tap),

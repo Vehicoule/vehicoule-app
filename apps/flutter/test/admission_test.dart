@@ -4,7 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/playback_clock.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/theme.dart';
 
 const _mediaId = 'local/daybreak';
@@ -105,26 +106,84 @@ void main() {
     expect(commands.single.loadId, 11);
   });
 
-  testWidgets('a repeated problem during start does not reopen admission', (t) async {
-    final result = pending = Completer<PlaybackProblem?>();
+  testWidgets('identical failed preview snapshots allow repeated retries', (t) async {
     await mount(t);
     events.add(Connection(ready: false));
-    events.add(_player(loadId: null, problem: PlaybackProblem.failed));
-    await t.pump();
+    for (var attempt = 1; attempt <= 3; attempt++) {
+      events.add(_player(loadId: null, problem: PlaybackProblem.failed));
+      await t.pump();
+      await t.tap(find.byType(ListTile));
+      await t.pump();
+      expect(commands, hasLength(attempt));
+      expect(commands.last.action, PlaybackAction.start);
+      expect(t.widget<ListTile>(find.byType(ListTile)).enabled, isFalse);
+    }
+  });
 
+  testWidgets('disconnect from ready releases a preview even without a reply', (t) async {
+    final old = pending = Completer<PlaybackProblem?>();
+    await mount(t);
+    events.add(Connection(ready: true));
+    events.add(_player(loadId: null));
+    await t.pump();
     await t.tap(find.byType(ListTile));
     await t.pump();
-    expect(commands, hasLength(1));
-    expect(commands.single.action, PlaybackAction.start);
+    events.add(Connection(ready: false));
+    await t.pump();
+    pending = null;
+    await t.tap(find.byType(ListTile));
+    old.complete(PlaybackProblem.offline);
+    await t.pump();
+    expect(commands, hasLength(2));
+    expect(find.text('Offline'), findsNothing);
+    expect(t.widget<ListTile>(find.byType(ListTile)).enabled, isFalse);
+  });
 
-    events.add(_player(loadId: null, liked: true, problem: PlaybackProblem.failed));
+  testWidgets('unexpected send failure releases preview admission', (t) async {
+    final reply = pending = Completer<PlaybackProblem?>();
+    await mount(t);
+    events.add(_player(loadId: null));
     await t.pump();
     await t.tap(find.byType(ListTile));
+    reply.completeError(StateError('bad reply'));
     await t.pump();
-    expect(commands, hasLength(1));
+    pending = null;
+    await t.tap(find.byType(ListTile));
+    expect(commands, hasLength(2));
+  });
 
-    result.complete(null);
+  testWidgets('a seek without a clock sample never reaches the host', (t) async {
+    await mount(t);
+    events.add(Connection(ready: true));
+    events.add(_player());
     await t.pump();
+    final progress = ValueNotifier<Position?>(null);
+    addTearDown(progress.dispose);
+    final clock = PlaybackClock(vsync: t, progress: progress);
+    addTearDown(clock.dispose);
+    final seek = PlaybackSeek(clock, 2000);
+    t.widget<PlayerSheet>(find.byType(PlayerSheet)).onSeek!(seek);
+    expect(seek.admitted, isFalse);
+    expect(commands, isEmpty);
+  });
+
+  testWidgets('replacing the event stream invalidates the old selection and callbacks', (t) async {
+    await mount(t);
+    events.add(_player(loadId: null));
+    await t.pump();
+    final old = events;
+    final start = t.widget<PlayerSheet>(find.byType(PlayerSheet)).onToggle!;
+    events = StreamController<PlaybackEvent>.broadcast(sync: true);
+    addTearDown(events.close);
+    await mount(t);
+    expect(old.hasListener, isFalse);
+    expect(events.hasListener, isTrue);
+    expect(t.widget<PlayerSheet>(find.byType(PlayerSheet)).onToggle, isNull);
+    events.add(_player(loadId: null));
+    start();
+    expect(commands, isEmpty);
+    await t.pump();
+    await t.tap(find.byType(ListTile));
     expect(commands, hasLength(1));
   });
 
@@ -245,32 +304,29 @@ void main() {
     },
   );
 
-  testWidgets(
-    'start failure after initial connect and disconnect reports error then clears on reconnect',
-    (t) async {
-      final result = pending = Completer<PlaybackProblem?>();
-      await mount(t);
-      events.add(Connection(ready: false));
-      events.add(_player(loadId: null));
-      await t.pump();
+  testWidgets('disconnect invalidates a late preview failure before reconnect', (t) async {
+    final result = pending = Completer<PlaybackProblem?>();
+    await mount(t);
+    events.add(Connection(ready: false));
+    events.add(_player(loadId: null));
+    await t.pump();
 
-      await t.tap(find.byType(ListTile));
-      await t.pump();
-      expect(commands, hasLength(1));
+    await t.tap(find.byType(ListTile));
+    await t.pump();
+    expect(commands, hasLength(1));
 
-      events.add(Connection(ready: true));
-      events.add(Connection(ready: false));
-      result.complete(PlaybackProblem.unavailable);
-      await t.pump();
+    events.add(Connection(ready: true));
+    events.add(Connection(ready: false));
+    result.complete(PlaybackProblem.unavailable);
+    await t.pump();
 
-      expect(find.text('Track unavailable'), findsOneWidget);
-      expect(t.widget<ListTile>(find.byType(ListTile)).enabled, isTrue);
+    expect(find.text('Track unavailable'), findsNothing);
+    expect(t.widget<ListTile>(find.byType(ListTile)).enabled, isTrue);
 
-      events.add(Connection(ready: true));
-      await t.pump();
-      expect(find.text('Track unavailable'), findsNothing);
-    },
-  );
+    events.add(Connection(ready: true));
+    await t.pump();
+    expect(find.text('Track unavailable'), findsNothing);
+  });
 
   testWidgets('late rejected toggle is cleared on reconnect', (t) async {
     final result = pending = Completer<PlaybackProblem?>();

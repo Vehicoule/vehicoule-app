@@ -1,7 +1,7 @@
 import 'package:flutter/semantics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/player_sheet.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
@@ -102,7 +102,13 @@ void main() {
   testWidgets('the status message blocks gestures on the covered feed', (t) async {
     await mount(t, message: _message);
     await settleSheet(t);
-    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final feed = t
+        .widget<CustomScrollView>(
+          find.byWidgetPredicate(
+            (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
+          ),
+        )
+        .controller!;
     expect(feed.position.maxScrollExtent, greaterThan(0));
     await t.dragFrom(t.getCenter(find.text(_message)), const Offset(0, -140));
     await settleSheet(t);
@@ -343,9 +349,7 @@ void main() {
     }
   });
 
-  testWidgets('Repeat cycles off -> all -> one with inverted M3E shapes opposite Shuffle', (
-    t,
-  ) async {
+  testWidgets('Repeat and Shuffle share circular rest and active squircle shapes', (t) async {
     final semantics = t.ensureSemantics();
     try {
       await mount(t);
@@ -368,15 +372,15 @@ void main() {
         matching: find.byType(IconButton),
       );
 
-      // Shuffle starts round (24); Repeat starts rounded square (14).
+      // Both mode actions start circular.
       expect(buttonRadius(shuffleFinder), closeTo(24, 0.1));
-      expect(buttonRadius(repeatOffFinder), closeTo(14, 0.1));
+      expect(buttonRadius(repeatOffFinder), closeTo(24, 0.1));
 
-      // Holding Repeat while off rounds it toward 24; holding Shuffle squares it toward 11.
+      // Both presses tighten the resting radius.
       final holdRepeat = await t.startGesture(t.getCenter(repeatOffFinder));
       await t.pump();
       await t.pump(const Duration(milliseconds: 60));
-      expect(buttonRadius(repeatOffFinder), greaterThan(18));
+      expect(buttonRadius(repeatOffFinder), lessThan(19));
       await holdRepeat.cancel();
       await settleSheet(t);
 
@@ -405,7 +409,7 @@ void main() {
           hasSelectedState: true,
         ),
       );
-      expect(buttonRadius(repeatOffFinder), closeTo(24, 0.1));
+      expect(buttonRadius(repeatOffFinder), closeTo(14, 0.1));
 
       await t.tap(find.byTooltip('Repeat all'));
       await t.pumpAndSettle();
@@ -424,18 +428,18 @@ void main() {
           hasSelectedState: true,
         ),
       );
-      expect(buttonRadius(repeatOneFinder), closeTo(24, 0.1));
+      expect(buttonRadius(repeatOneFinder), closeTo(14, 0.1));
 
       await t.tap(find.byTooltip('Repeat one'));
       await t.pumpAndSettle();
       expect(find.byTooltip('Repeat'), findsOneWidget);
       expect(find.byIcon(Icons.repeat_rounded), findsOneWidget);
-      expect(buttonRadius(repeatOffFinder), closeTo(14, 0.1));
+      expect(buttonRadius(repeatOffFinder), closeTo(24, 0.1));
 
-      // Toggle Shuffle to selected rounded square (13).
+      // Toggle Shuffle to selected rounded square (14).
       await t.tap(find.byTooltip('Shuffle'));
       await t.pumpAndSettle();
-      expect(buttonRadius(shuffleFinder), closeTo(13, 0.1));
+      expect(buttonRadius(shuffleFinder), closeTo(14, 0.1));
     } finally {
       semantics.dispose();
     }
@@ -459,12 +463,12 @@ void main() {
     var sawMidFlight = false;
     for (var frame = 0; frame < 36; frame++) {
       await t.pump(const Duration(milliseconds: 12));
-      final opacities = t.widgetList<Opacity>(
-        find.ancestor(of: button, matching: find.byType(Opacity)),
+      final opacities = t.widgetList<FadeTransition>(
+        find.ancestor(of: button, matching: find.byType(FadeTransition)),
       );
       expect(opacities, isNotEmpty);
       expect(
-        opacities.every((o) => o.opacity > 0.99),
+        opacities.every((o) => o.opacity.value > 0.99),
         isTrue,
         reason: 'Lyrics chip faded out at frame $frame',
       );
@@ -503,12 +507,12 @@ void main() {
       await settleSheet(t);
 
       // Zero blur cost when lyrics are closed.
-      expect(find.byType(ImageFiltered), findsNothing);
+      expect(t.widget<ImageFiltered>(find.byType(ImageFiltered)).enabled, isFalse);
 
       await t.tap(find.text('Lyrics'));
       await settleSheet(t);
 
-      expect(find.byType(ImageFiltered), findsOneWidget);
+      expect(t.widget<ImageFiltered>(find.byType(ImageFiltered)).enabled, isTrue);
       final mask = t.widget<ShaderMask>(
         find.ancestor(
           of: find.byKey(const ValueKey('lyrics-scroll')),
@@ -557,7 +561,7 @@ void main() {
       // Closing lyrics unmounts blur and listeners cleanly.
       await t.tap(find.byTooltip('Close lyrics'));
       await settleSheet(t);
-      expect(find.byType(ImageFiltered), findsNothing);
+      expect(t.widget<ImageFiltered>(find.byType(ImageFiltered)).enabled, isFalse);
       expect(find.text('When the evening falls'), findsNothing);
     },
   );

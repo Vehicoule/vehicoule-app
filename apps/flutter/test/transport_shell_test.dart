@@ -1,12 +1,13 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:vehicoule/player_sheet.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
-import 'package:vehicoule/shell.dart';
+import 'package:vehicoule/player/player_sheet.dart';
+import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/transport.dart';
+import 'package:vehicoule/timeline.dart';
 
 import 'player_test_support.dart';
 
@@ -246,6 +247,28 @@ void main() {
     await settleSheet(t);
     expect(fake.plays, 1);
     await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('position ticks reuse the timeline until its configuration changes', (t) async {
+    final fake = _Fake(tracks[2]);
+    addTearDown(fake.progress.dispose);
+    await mount(t, fake);
+    await open(t);
+    PlaybackTimeline timeline() => t.widget<PlaybackTimeline>(find.byType(PlaybackTimeline));
+    final initial = timeline();
+    for (var i = 1; i <= 4; i++) {
+      fake.progress.value = Position(
+        positionMs: 17400 + i * 250,
+        durationMs: 45000,
+        advancing: true,
+      );
+      await t.pump(const Duration(milliseconds: 250));
+      expect(timeline(), same(initial));
+    }
+    fake.progress.value = Position(positionMs: 18400, durationMs: 46000, advancing: false);
+    await t.pump();
+    expect(timeline().sample?.durationMs, 46000);
+    expect(timeline().sample?.advancing, isFalse);
   });
 
   testWidgets('Pause and unrelated updates preserve the shared slider and ring position', (

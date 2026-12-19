@@ -2,30 +2,117 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+/// Smooth 4-stop bottom-weighted scrim for media cards with overlaid white ink.
+const cardPhotoScrim = LinearGradient(
+  begin: Alignment.topCenter,
+  end: Alignment.bottomCenter,
+  stops: [0.0, 0.36, 0.68, 1.0],
+  colors: [Color(0x00000000), Color(0x1A000000), Color(0x8F000000), Color(0xDB000000)],
+);
+
+/// Vertical scrim for the full-bleed Home hero banner.
+const bannerPhotoScrim = LinearGradient(
+  begin: Alignment.topCenter,
+  end: Alignment.bottomCenter,
+  stops: [0.0, 0.30, 0.62, 1.0],
+  colors: [Color(0x9E000000), Color(0x1F000000), Color(0x8C000000), Color(0xCC000000)],
+);
+
+/// Corner radial-like glow anchoring the Home hero title and action.
+const bannerPhotoGlow = LinearGradient(
+  begin: Alignment.bottomLeft,
+  end: Alignment.topRight,
+  colors: [Color(0xc0000000), Colors.transparent],
+  stops: [.05, .64],
+);
+
+/// Clips [child] using G2 continuous [ClipRSuperellipse] whenever [borderRadius]
+/// is non-zero or [radius] is positive.
+Widget clipArtwork({
+  required double size,
+  double radius = 0,
+  BorderRadius? borderRadius,
+  required Widget child,
+}) {
+  if (borderRadius != null) {
+    if (borderRadius == BorderRadius.zero) return child;
+    return ClipRSuperellipse(borderRadius: borderRadius, child: child);
+  }
+  if (radius <= 0) return child;
+  return ClipRSuperellipse(borderRadius: BorderRadius.circular(radius), child: child);
+}
+
 class Cover extends StatelessWidget {
-  const Cover({super.key, required this.asset, required this.size});
+  const Cover({super.key, required this.asset, required this.size, this.radius});
+
   final String? asset;
   final double size;
 
-  static ImageProvider thumbnail(BuildContext context, String asset, double size) =>
-      ResizeImage.resizeIfNeeded(
-        math.max(1, (size * MediaQuery.devicePixelRatioOf(context)).ceil()),
-        null,
-        AssetImage(asset, bundle: DefaultAssetBundle.of(context)),
-      );
+  /// Optional corner radius; when provided and positive, clips with G2
+  /// continuous [ClipRSuperellipse].
+  final double? radius;
+
+  static ImageProvider thumbnail(BuildContext context, String asset, double size) {
+    final px = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
+    final quantized = math.max(32, ((px + 31) ~/ 32) * 32);
+    return ResizeImage.resizeIfNeeded(
+      quantized,
+      null,
+      AssetImage(asset, bundle: DefaultAssetBundle.of(context)),
+    );
+  }
 
   @override
-  Widget build(BuildContext context) => SizedBox.square(
-    dimension: size,
-    child: asset == null
-        ? ColoredBox(
-            color: Theme.of(context).colorScheme.surfaceContainerHigh,
-            child: const Icon(Icons.music_note_rounded),
-          )
-        : Image(
-            image: thumbnail(context, asset!, size),
-            fit: BoxFit.cover,
-            excludeFromSemantics: true,
-          ),
+  Widget build(BuildContext context) {
+    final content = SizedBox.square(
+      dimension: size,
+      child: asset == null
+          ? ColoredBox(
+              color: Theme.of(context).colorScheme.surfaceContainerHigh,
+              child: const Icon(Icons.music_note_rounded),
+            )
+          : Image(
+              key: ValueKey(asset),
+              image: thumbnail(context, asset!, size),
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              excludeFromSemantics: true,
+            ),
+    );
+    final r = radius;
+    return r == null ? content : clipArtwork(size: size, radius: r, child: content);
+  }
+}
+
+/// Full-bleed artwork with 32 px bucket-quantized decoding, asset-keyed gapless
+/// playback (never flashing stale artwork across target changes), and 4-stop scrims.
+class CoverBackdrop extends StatelessWidget {
+  const CoverBackdrop({
+    super.key,
+    required this.artworkAsset,
+    this.banner = false,
+    required this.decodeWidth,
+  });
+
+  final String? artworkAsset;
+  final bool banner;
+  final double decodeWidth;
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      artworkAsset == null
+          ? const ColoredBox(color: Colors.black87)
+          : Image(
+              key: ValueKey(artworkAsset),
+              image: Cover.thumbnail(context, artworkAsset!, decodeWidth),
+              fit: BoxFit.cover,
+              gaplessPlayback: true,
+              excludeFromSemantics: true,
+            ),
+      DecoratedBox(decoration: BoxDecoration(gradient: banner ? bannerPhotoScrim : cardPhotoScrim)),
+      if (banner) const DecoratedBox(decoration: BoxDecoration(gradient: bannerPhotoGlow)),
+    ],
   );
 }

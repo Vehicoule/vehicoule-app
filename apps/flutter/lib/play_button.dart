@@ -4,10 +4,10 @@ import 'dart:ui' show PathMetric;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
-import 'button_press.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'strings.dart';
+import 'ui/press.dart';
 
 class PlayButton extends StatelessWidget {
   const PlayButton({
@@ -67,25 +67,12 @@ class PlayButton extends StatelessWidget {
                   ),
                 ),
                 if (transfer < 1)
-                  ValueListenableBuilder<Position?>(
-                    valueListenable: progress,
-                    child: RepaintBoundary(
-                      child: CustomPaint(
-                        key: const ValueKey('play-progress-ring'),
-                        painter: _Track(
-                          outerRadius,
-                          (1 - transfer).clamp(0.0, 1.0),
-                          clock,
-                          colors.primary,
-                          colors.outline,
-                        ),
-                      ),
-                    ),
-                    builder: (_, value, ring) => Semantics(
-                      label: strings.progress,
-                      value: '${(value.fraction * 100).round()}%',
-                      child: ring,
-                    ),
+                  _ProgressRing(
+                    radius: outerRadius,
+                    opacity: (1 - transfer).clamp(0.0, 1.0),
+                    playing: playing,
+                    progress: progress,
+                    clock: clock,
                   ),
                 Center(
                   child: TweenAnimationBuilder<double>(
@@ -116,34 +103,145 @@ class PlayButton extends StatelessWidget {
   }
 }
 
+class _ProgressRing extends StatefulWidget {
+  const _ProgressRing({
+    required this.radius,
+    required this.opacity,
+    required this.playing,
+    required this.progress,
+    required this.clock,
+  });
+
+  final double radius;
+  final double opacity;
+  final bool playing;
+  final ValueListenable<Position?> progress;
+  final ValueListenable<double> clock;
+
+  @override
+  State<_ProgressRing> createState() => _ProgressRingState();
+}
+
+class _ProgressRingState extends State<_ProgressRing> {
+  late int _percent = _percentage;
+  int get _percentage => (widget.progress.value.fraction * 100).round();
+  final _repaint = ValueNotifier<int>(0);
+  double _lastPainted = 0;
+  double _perimeterPx = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.progress.addListener(_onSample);
+    widget.clock.addListener(_onTick);
+  }
+
+  @override
+  void didUpdateWidget(_ProgressRing oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.progress != widget.progress) {
+      oldWidget.progress.removeListener(_onSample);
+      widget.progress.addListener(_onSample);
+    }
+    if (oldWidget.clock != widget.clock) {
+      oldWidget.clock.removeListener(_onTick);
+      widget.clock.addListener(_onTick);
+    }
+    _percent = _percentage;
+  }
+
+  @override
+  void dispose() {
+    widget.progress.removeListener(_onSample);
+    widget.clock.removeListener(_onTick);
+    _repaint.dispose();
+    super.dispose();
+  }
+
+  void _onSample() {
+    final percent = _percentage;
+    if (percent != _percent) setState(() => _percent = percent);
+  }
+
+  void _onTick() {
+    final value = widget.clock.value;
+    final delta = value - _lastPainted;
+    if (widget.playing && delta >= 0 && value < 1 && delta * _perimeterPx * widget.opacity < .75) {
+      return;
+    }
+    _repaint.value++;
+  }
+
+  void _painted(double value, double perimeterPx) {
+    _lastPainted = value;
+    _perimeterPx = perimeterPx;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Semantics(
+      label: Strings.of(context).progress,
+      value: '$_percent%',
+      child: RepaintBoundary(
+        child: CustomPaint(
+          key: const ValueKey('play-progress-ring'),
+          painter: _Track(
+            widget.radius,
+            widget.opacity,
+            widget.clock,
+            colors.primary,
+            colors.outline,
+            MediaQuery.devicePixelRatioOf(context),
+            _painted,
+            _repaint,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+typedef _Outline = ({Path path, PathMetric metric});
+
 class _Track extends CustomPainter {
-  _Track(this.outerRadius, this.opacity, this.progress, this.active, this.inactive)
-    : super(repaint: progress);
+  _Track(
+    this.outerRadius,
+    this.opacity,
+    this.progress,
+    this.active,
+    this.inactive,
+    this.pixelRatio,
+    this.onPainted,
+    Listenable repaint,
+  ) : super(repaint: repaint);
 
   final double outerRadius;
   final double opacity;
   final ValueListenable<double> progress;
   final Color active;
   final Color inactive;
+  final double pixelRatio;
+  final void Function(double, double) onPainted;
 
+  static final _pen = Paint()
+    ..style = PaintingStyle.stroke
+    ..strokeCap = StrokeCap.round;
   static const _stroke = 4.0;
-  static final _cache = <(Size, double), PathMetric>{};
+  static const _reference = 100.0;
+  static final _cache = <int, _Outline>{};
 
-  static PathMetric _metricFor(Size size, double outerRadius) {
-    final key = (size, outerRadius);
-    final cached = _cache[key];
-    if (cached != null) return cached;
-    final metric = _buildOutline(size, outerRadius);
-    if (_cache.length >= 16) _cache.remove(_cache.keys.first);
-    _cache[key] = metric;
-    return metric;
+  // Quantize the centerline radius, keeping stroke and gap in logical pixels.
+  static _Outline _outlineFor(double side, double outerRadius) {
+    final key = (((outerRadius - _stroke / 2) / side).clamp(0.0, .5) * 64).round();
+    return _cache[key] ??= _buildOutline(key * _reference / 64);
   }
 
   /// Builds a clockwise G2 superellipse centerline contour starting at 12 o'clock.
-  static PathMetric _buildOutline(Size size, double outerRadius) {
-    final rect = (Offset.zero & size).deflate(_stroke / 2);
-    final r = (outerRadius - _stroke / 2).clamp(0.0, math.min(rect.width, rect.height) / 2);
-    final raw = g2Border(BorderRadius.circular(r)).getOuterPath(rect).computeMetrics().first;
+  static _Outline _buildOutline(double radius) {
+    const rect = Rect.fromLTWH(0, 0, _reference, _reference);
+    final path = g2Border(BorderRadius.circular(radius)).getOuterPath(rect);
+    final raw = path.computeMetrics().first;
     final len = raw.length;
     final target = rect.topCenter;
 
@@ -174,48 +272,57 @@ class _Track extends CustomPainter {
       }
     }
 
-    if (bestS < 1e-4 || (len - bestS) < 1e-4) return raw;
+    if (bestS < 1e-4 || (len - bestS) < 1e-4) return (path: path, metric: raw);
     final rotated = raw.extractPath(bestS, len)
       ..extendWithPath(raw.extractPath(0, bestS), Offset.zero);
-    return rotated.computeMetrics().first;
+    return (path: rotated, metric: rotated.computeMetrics().first);
   }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (opacity <= 0) return;
-    final metric = _metricFor(size, outerRadius);
-    final length = metric.length;
+    final side = size.shortestSide - _stroke;
+    if (opacity <= 0 || side <= 0) return;
+    final scale = side / _reference;
+    final outline = _outlineFor(side, outerRadius);
     final value = progress.value;
+    onPainted(value, outline.metric.length * scale * pixelRatio);
+    canvas
+      ..save()
+      ..translate((size.width - side) / 2, (size.height - side) / 2)
+      ..scale(scale);
+    _draw(canvas, outline, value, scale);
+    canvas.restore();
+  }
+
+  void _draw(Canvas canvas, _Outline outline, double value, double scale) {
+    final metric = outline.metric;
+    final length = metric.length;
+    final stroke = _stroke / scale;
     final activeColor = active.withValues(alpha: active.a * opacity);
     final inactiveColor = inactive.withValues(alpha: inactive.a * opacity);
-    final pen = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = _stroke
-      ..strokeCap = StrokeCap.round;
+    final pen = _pen..strokeWidth = stroke;
     if (value <= 0 || value >= 1) {
-      canvas.drawPath(
-        metric.extractPath(0, length),
-        pen..color = value <= 0 ? inactiveColor : activeColor,
-      );
+      canvas.drawPath(outline.path, pen..color = value <= 0 ? inactiveColor : activeColor);
       return;
     }
     final end = length * value;
-    final gap = math.min(_stroke + 3, end);
+    final gap = math.min((_stroke + 3) / scale, end);
     final remaining = length - end - 2 * gap;
     if (remaining > 0) {
       pen.color = inactiveColor.withValues(
-        alpha: inactiveColor.a * (remaining / _stroke).clamp(0.0, 1.0),
+        alpha: inactiveColor.a * (remaining / stroke).clamp(0.0, 1.0),
       );
       canvas.drawPath(metric.extractPath(end + gap, length - gap), pen);
     }
     pen
-      ..strokeWidth = math.min(_stroke, end)
+      ..strokeWidth = math.min(stroke, end)
       ..color = activeColor;
     canvas.drawPath(metric.extractPath(0, end), pen);
   }
 
   @override
   bool shouldRepaint(_Track old) =>
+      pixelRatio != old.pixelRatio ||
       outerRadius != old.outerRadius ||
       opacity != old.opacity ||
       progress != old.progress ||

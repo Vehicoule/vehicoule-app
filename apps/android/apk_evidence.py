@@ -24,6 +24,22 @@ LOCKS = (
     "apps/flutter/android/gradle/wrapper/gradle-wrapper.properties",
 )
 VARIANTS = ("compose-debug", "flutter-debug", "flutter-profile", "flutter-release")
+# AOT variants that must never embed debug-only Explore fixtures (benchmark-profile
+# intentionally passes VEHICOULE_LOCAL_EXPLORE=true for scroll.py).
+# Profile snapshots keep script URI metadata (`package:`/`file:///`) for part files
+# in VM service tables even when every symbol is tree-shaken; release strips those too.
+FORBIDDEN_AOT_SYMBOLS = (
+    b"LocalDebugExploreSource",
+    b"debug_catalog.dart",
+    b"_editorialOrder",
+)
+AOT_VARIANT_SYMBOLS = {
+    "flutter-profile": (
+        b"LocalDebugExploreSource",
+        b"_editorialOrder",
+    ),
+    "flutter-release": FORBIDDEN_AOT_SYMBOLS,
+}
 
 
 def sha256(data):
@@ -168,6 +184,30 @@ def check_variant(variant, badge, entries):
             "payload": payload}
 
 
+def check_aot_symbols(archive, variant):
+    """Scan every lib/*/libapp.so in AOT variants for debug-explore symbols.
+
+    Returns the sorted list of forbidden markers found (empty when clean).
+    Raises ValueError when any forbidden symbol appears in the AOT binary.
+    """
+    markers = AOT_VARIANT_SYMBOLS.get(variant)
+    if not markers:
+        return []
+    found = set()
+    for name in archive.namelist():
+        if not (name.startswith("lib/") and name.endswith("/libapp.so")):
+            continue
+        data = archive.read(name)
+        for marker in markers:
+            if marker in data:
+                found.add(marker.decode())
+    if found:
+        raise ValueError(
+            f"Forbidden debug-explore symbols in {variant} libapp.so: {sorted(found)}"
+        )
+    return []
+
+
 def check_native_abis(badge, entries):
     # A stray native dependency for a second ABI suffices for Android to
     # advertise it, even when that ABI has no Rust library or Flutter engine.
@@ -207,6 +247,7 @@ def inspect_apk(apk, variant, library, native, assets=ASSETS):
             identity = check_variant(variant, badge,
                                      {item.filename for item in archive.infolist() if item.file_size})
             identity["native_abis"] = abis
+            aot_symbols = check_aot_symbols(archive, variant)
     if packaged == raw:
         packaging = "identity"
     elif packaged == stripped_bytes(raw):
@@ -222,6 +263,7 @@ def inspect_apk(apk, variant, library, native, assets=ASSETS):
         "schema": 1, "variant": variant, "apk_sha256": apk_sha, "native": native,
         "bindings_input_sha256": sha256(raw), "packaging": packaging, "identity": identity,
         "packaged_sha256": sha256(packaged), "fixture_count": fixtures,
+        "aot_debug_explore_symbols": aot_symbols,
     }
 
 

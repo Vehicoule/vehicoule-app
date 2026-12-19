@@ -1,4 +1,5 @@
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,8 +7,37 @@ import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/press.dart';
 
 void main() {
+  testWidgets('press slots grow and shrink during a press', (t) async {
+    Widget slots(int count) => MaterialApp(
+      home: PressSpring(
+        weights: List.filled(count, 1.0),
+        identities: List.generate(count, (i) => i),
+        builder: (_, value, scope, child) => Row(
+          children: [
+            for (var i = 0; i < count; i++)
+              scope.trackPointer(
+                i,
+                enabled: true,
+                child: SizedBox.square(key: ValueKey(i), dimension: 48),
+              ),
+          ],
+        ),
+      ),
+    );
+    await t.pumpWidget(slots(1));
+    await t.pumpWidget(slots(2));
+    final gesture = await t.startGesture(t.getCenter(find.byKey(const ValueKey(1))));
+    await t.pump();
+    await t.pumpWidget(slots(1));
+    await gesture.up();
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey(1)), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
   Widget harness({
     required ValueNotifier<Position?> progress,
     bool playing = false,
@@ -198,6 +228,38 @@ void main() {
       await t.pumpAndSettle();
       expect(liveScale(t), closeTo(1.0, 0.001));
     });
+  });
+
+  testWidgets('collapsed ring batches subpixel ticks and unchanged semantic percentages', (
+    t,
+  ) async {
+    final progress = ValueNotifier<Position?>(
+      Position(positionMs: 15000, durationMs: 60000, advancing: true),
+    );
+    final clock = PlaybackClock(vsync: t, progress: progress);
+    addTearDown(progress.dispose);
+    addTearDown(clock.dispose);
+    await t.pumpWidget(harness(progress: progress, playing: true, onPressed: () {}, clock: clock));
+    await t.pump();
+    final ring = trackFinder();
+    final boundary = t.element(ring).findAncestorRenderObjectOfType<RenderRepaintBoundary>()!;
+    Semantics semantics() => t.element(ring).findAncestorWidgetOfExactType<Semantics>()!;
+    final initial = semantics();
+    expect(initial.properties.value, '25%');
+    boundary.debugResetMetrics();
+    for (var i = 0; i < 10; i++) {
+      await t.pump(const Duration(milliseconds: 8));
+    }
+    expect(boundary.debugAsymmetricPaintCount, 0);
+    progress.value = Position(positionMs: 15250, durationMs: 60000, advancing: true);
+    await t.pump(const Duration(milliseconds: 200));
+    expect(semantics(), same(initial));
+    expect(boundary.debugAsymmetricPaintCount, 1);
+    progress.value = Position(positionMs: 30000, durationMs: 60000, advancing: true);
+    await t.pump();
+    expect(semantics().properties.value, '50%');
+    expect(boundary.debugAsymmetricPaintCount, 2);
+    await t.pumpWidget(const SizedBox());
   });
 
   group('PlayButton preserves progress tracking real shape and tap hitbox', () {

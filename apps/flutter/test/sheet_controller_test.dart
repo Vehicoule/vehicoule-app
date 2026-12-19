@@ -3,7 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/player/sheet_controller.dart';
-import 'package:vehicoule/player_sheet_controller.dart' as barrel;
 
 ({PlayerSheetController controller, ScrollController queueScroll}) _createController(
   WidgetTester t, {
@@ -19,7 +18,14 @@ import 'package:vehicoule/player_sheet_controller.dart' as barrel;
     isMounted: isMounted ?? () => true,
     isReduced: isReduced ?? () => false,
   );
-  controller.updateMetrics(hasTrack: true, distance: 600, range: 240);
+  controller.updateMetrics(
+    hasTrack: true,
+    distance: 600,
+    range: 240,
+    maxDetent: maxDetent,
+    canShowLyrics: true,
+    hasQueue: true,
+  );
   addTearDown(() {
     controller.dispose();
     queueScroll.dispose();
@@ -74,28 +80,86 @@ Future<void> _mountQueueList(
 }
 
 void main() {
-  group('barrel compatibility', () {
-    testWidgets('player_sheet_controller.dart re-exports controller and enums', (t) async {
-      final queueScroll = ScrollController();
-      final c = barrel.PlayerSheetController(
-        vsync: t,
-        maxDetent: 2,
-        queueScroll: queueScroll,
-        isMounted: () => true,
-        isReduced: () => false,
+  for (final rejected in [false, true]) {
+    testWidgets('a jittering pointer cannot steal the winning drag (rejected=$rejected)', (
+      t,
+    ) async {
+      final (:controller, queueScroll: _) = _createController(t);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Listener(
+            onPointerDown: controller.onPointerDown,
+            onPointerCancel: controller.endBodyPull,
+            onPointerUp: controller.endBodyPull,
+            child: controller.wrapSheetGesture(
+              owner: .queue,
+              child: Row(
+                children: [
+                  for (var i = 0; i < 2; i++)
+                    Expanded(
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onHorizontalDragUpdate: (_) {},
+                        onTap: () {},
+                        child: const SizedBox.expand(),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
       );
-      addTearDown(() {
-        c.dispose();
-        queueScroll.dispose();
-      });
-
-      expect(c, isA<PlayerSheetController>());
-      expect(c.detent, barrel.SheetDetent.collapsed);
-      expect(c.detent, SheetDetent.collapsed);
-      expect(c.detailPane, barrel.DetailPane.queue);
-      expect(c.detailPane, DetailPane.queue);
-      expect(barrel.SheetDragSurface.sheet, SheetDragSurface.sheet);
+      final jitter = await t.startGesture(const Offset(100, 300));
+      for (var i = 0; i < 4; i++) {
+        await jitter.moveBy(const Offset(0, 7));
+        await jitter.moveBy(const Offset(0, -7));
+      }
+      if (rejected) await jitter.moveBy(const Offset(50, 0));
+      final winner = await t.startGesture(const Offset(600, 300));
+      await winner.moveBy(const Offset(0, -30));
+      await t.pump();
+      expect(controller.draggingQueue, isTrue);
+      await jitter.up();
+      await winner.moveBy(const Offset(0, -120));
+      await t.pump();
+      expect(controller.motion.value, closeTo(.2, .001));
+      await winner.cancel();
+      await t.pumpAndSettle();
+      expect(controller.dragging, isFalse);
+      expect(controller.motion.value, 0);
     });
+  }
+
+  testWidgets('losing lyrics clearance resets the blend and clamps an empty queue', (t) async {
+    final (:controller, :queueScroll) = _createController(t, isReduced: () => true);
+    await _mountQueueList(t, controller: controller, queueScroll: queueScroll);
+    void update({required bool queue, required bool lyrics}) => controller.updateMetrics(
+      hasTrack: true,
+      distance: 600,
+      range: 240,
+      maxDetent: queue || lyrics ? 2 : 1,
+      canShowLyrics: lyrics,
+      hasQueue: queue,
+    );
+    controller.openDetail(true);
+    expect(controller.lyricsBlend, 1);
+    update(queue: true, lyrics: false);
+    expect(controller.lyrics, isFalse);
+    expect(controller.lyricsBlend, 0);
+    expect(controller.detailPane, DetailPane.queue);
+    controller.openDetail(true);
+    expect(controller.lyrics, isFalse);
+    update(queue: false, lyrics: true);
+    expect(controller.motion.value, 1);
+    expect(controller.target, 1);
+    controller.openDetail(true);
+    expect(controller.lyricsBlend, 1);
+    update(queue: false, lyrics: false);
+    expect(controller.target, 1);
+    expect(controller.motion.value, 1);
+    expect(controller.lyricsBlend, 0);
+    expect(controller.lyrics, isFalse);
   });
 
   group('PlaybackSeek.admitted', () {

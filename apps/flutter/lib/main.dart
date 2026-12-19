@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'playback.g.dart';
 import 'playback_clock.dart';
-import 'player_sheet.dart';
+import 'player/player_sheet.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -49,7 +49,7 @@ enum _Link { idle, ready, lost }
 
 class _PlaybackShellState extends State<PlaybackShell> {
   final _progress = ValueNotifier<Position?>(null);
-  late final StreamSubscription<PlaybackEvent> _subscription;
+  late StreamSubscription<PlaybackEvent> _subscription;
   _Link _link = .idle;
   int _session = 0;
   // Events may invalidate a gesture and restore the old values before one frame.
@@ -70,6 +70,27 @@ class _PlaybackShellState extends State<PlaybackShell> {
   @override
   void initState() {
     super.initState();
+    _subscribe();
+  }
+
+  @override
+  void didUpdateWidget(PlaybackShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.events == oldWidget.events) return;
+    _subscription.cancel();
+    _session++;
+    _inputEpoch++;
+    _seekEpoch++;
+    _link = .idle;
+    _player = null;
+    _choices = const [];
+    _start = null;
+    _failure = null;
+    _progress.value = null;
+    _subscribe();
+  }
+
+  void _subscribe() {
     _subscription = widget.events.listen(
       _receive,
       onError: (Object _) => _setLink(.lost),
@@ -77,27 +98,31 @@ class _PlaybackShellState extends State<PlaybackShell> {
     );
   }
 
-  void _setLink(_Link next) => setState(() {
-    if (next == .idle) {
-      // A new activity starts disconnected, even if the old one never connected.
-      if (_link != .ready) _start = null;
-    } else {
-      _session++;
-      _failure = null;
-      // A preview start survives its own first connection, never a reconnect.
-      final start = _start;
-      _start = next == .ready && start != null && start.awaitingConnection
-          ? (token: start.token, awaitingConnection: false)
-          : null;
-    }
-    if (_link != next || next == .ready) {
-      _inputEpoch++;
-      _seekEpoch++;
-    }
-    _link = next;
-  });
+  void _setLink(_Link next) {
+    if (!mounted) return;
+    setState(() {
+      if (next == .idle) {
+        // A new activity starts disconnected, even if the old one never connected.
+        _start = null;
+      } else {
+        _session++;
+        _failure = null;
+        // A preview start survives its own first connection, never a reconnect.
+        final start = _start;
+        _start = next == .ready && start != null && start.awaitingConnection
+            ? (token: start.token, awaitingConnection: false)
+            : null;
+      }
+      if (_link != next || next == .ready) {
+        _inputEpoch++;
+        _seekEpoch++;
+      }
+      _link = next;
+    });
+  }
 
   void _receive(PlaybackEvent event) {
+    if (!mounted) return;
     switch (event) {
       case Position(:final loadId):
         if (_player case final p?
@@ -126,9 +151,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
         if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
         if (!event.selected || selectionChanged) _progress.value = null;
         setState(() {
-          if (event.selected ||
-              trackChanged ||
-              (event.problem != null && event.problem != prev?.problem)) {
+          if (event.selected || trackChanged || event.problem != null) {
             _start = null;
           }
           _player = event;
@@ -145,6 +168,37 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.dispose();
   }
 
+  bool _allows(
+    int session,
+    PlaybackAction action,
+    Player displayed,
+    Track item, {
+    required bool targeted,
+    PlaybackSeek? seek,
+  }) {
+    // Events can replace the selection before Flutter rebuilds the controls.
+    final player = _player;
+    if (!mounted || session != _session || player == null || !_canCommand(player)) return false;
+    if (targeted && !_choices.contains(item)) return false;
+    if (player.track?.id != displayed.track?.id ||
+        player.loadId != displayed.loadId ||
+        player.selected != displayed.selected) {
+      return false;
+    }
+
+    return switch (action) {
+      .start => displayed.selected || _start == null,
+      .toggle => player.playing == displayed.playing,
+      .favorite => item.id != player.track?.id || item.liked == player.track?.liked,
+      .seek =>
+        displayed.selected &&
+            displayed.seekable &&
+            player.seekable &&
+            seek != null &&
+            seek.positionMs >= 0,
+    };
+  }
+
   Future<void> _send(
     int session,
     PlaybackAction action,
@@ -152,33 +206,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Track? target,
     PlaybackSeek? seek,
   }) async {
-    // Events can replace the selection before Flutter rebuilds the controls.
-    final player = _player;
     final item = target ?? displayed.track;
+    if (item == null ||
+        !_allows(session, action, displayed, item, targeted: target != null, seek: seek)) {
+      return;
+    }
     final previewStart = action == .start && !displayed.selected;
-    final allowed =
-        mounted &&
-        player != null &&
-        _canCommand(player) &&
-        session == _session &&
-        item != null &&
-        (player.track?.id, player.loadId, player.selected) ==
-            (displayed.track?.id, displayed.loadId, displayed.selected) &&
-        (target == null || _choices.contains(target)) &&
-        switch (action) {
-          .start => !previewStart || _start == null,
-          .toggle => player.playing == displayed.playing,
-          .favorite => item.id != player.track?.id || item.liked == player.track?.liked,
-          .seek =>
-            displayed.selected &&
-                displayed.seekable &&
-                player.seekable &&
-                seek != null &&
-                seek.positionMs >= 0,
-        };
-    if (!allowed) return;
     final snapshot = _snapshots;
     seek?.admit();
+    if (seek != null && !seek.admitted) return;
     final token = previewStart ? Object() : null;
     if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
     PlaybackProblem? problem;
@@ -196,6 +232,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
       );
     } on PlatformException {
       problem = .disconnected;
+    } catch (_) {
+      // A codec or transport failure must release the same admission as a host error.
+      problem = .failed;
     }
     // A reply acknowledges admission. Only a snapshot changes transport.
     final fresh = token != null

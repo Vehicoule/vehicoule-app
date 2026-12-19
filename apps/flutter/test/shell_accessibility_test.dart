@@ -4,10 +4,12 @@ import 'dart:ui' show SemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/edge_tuck.dart';
 
 import 'player_test_support.dart';
 
@@ -139,6 +141,40 @@ void main() {
     expect(find.byType(NavigationBar), findsOneWidget);
   });
 
+  for (final explore in [false, true]) {
+    testWidgets('opening player cancels a held play command on ${explore ? "Explore" : "Home"}', (
+      t,
+    ) async {
+      await mount(t);
+      select(2);
+      await t.pumpAndSettle();
+      if (explore) {
+        await t.tap(find.byIcon(Icons.explore_outlined));
+        await t.pumpAndSettle();
+      }
+      final target = explore
+          ? find
+                .descendant(
+                  of: find.byKey(const ValueKey('explore-new-releases-shelf')),
+                  matching: find.byType(InkWell),
+                )
+                .hitTestable()
+                .first
+          : find.text('Listen');
+      final finger = await t.startGesture(t.getCenter(target));
+      await t.tap(find.bySemanticsLabel('Open player'));
+      await finger.up();
+      await t.pumpAndSettle();
+      expect(calls, isEmpty);
+      expect(find.byTooltip('Collapse').hitTestable(), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      await t.tap(target);
+      await t.pump();
+      expect(calls, hasLength(1));
+    });
+  }
+
   for (final universe in [true, false]) {
     final destination = universe ? 'Books' : 'Explore';
     testWidgets('Music Home loses focus and semantics as soon as $destination opens', (t) async {
@@ -153,7 +189,8 @@ void main() {
       await t.tap(find.byIcon(universe ? Icons.auto_stories_rounded : Icons.explore_outlined));
       await t.pump();
       await t.pump(const Duration(milliseconds: 50));
-      expect(play, findsOneWidget);
+      expect(play, universe ? findsOneWidget : findsNothing);
+      expect(find.text('Listen', skipOffstage: false), findsOneWidget);
       expect(play.hitTestable(), findsNothing);
       await t.sendKeyEvent(LogicalKeyboardKey.enter);
       await t.pump();
@@ -229,8 +266,14 @@ void main() {
         t.view.physicalSize = size;
         await t.pumpAndSettle();
         expect(t.widget<FilledButton>(chip).onPressed, isNotNull);
+        final closed = t.getSemantics(chip);
+        expect(closed.label, french ? 'Paroles' : 'Lyrics');
+        expect(closed.flagsCollection.isButton, isTrue);
         await t.tap(chip);
         await t.pumpAndSettle();
+        final opened = t.getSemantics(find.byIcon(Icons.lyrics_rounded));
+        expect(opened.label, french ? 'Fermer les paroles' : 'Close lyrics');
+        expect(opened.flagsCollection.isButton, isTrue);
         expect(line, findsOneWidget);
         expect(heading, findsNothing);
         t.view.physicalSize = compact;
@@ -457,14 +500,17 @@ void main() {
     expect(calls, isEmpty);
   });
 
+  final feedScroller = find.byWidgetPredicate(
+    (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
+  );
+
   for (final top in [true, false]) {
     final edge = top ? 'header' : 'navigation';
     testWidgets('A Home row clipped by the $edge leaves focus and semantics until visible', (
       t,
     ) async {
       await mount(t);
-      final scrollable = find.byType(CustomScrollView);
-      final scroll = t.widget<CustomScrollView>(scrollable).controller!;
+      final scroll = t.widget<CustomScrollView>(feedScroller).controller!;
       final name = top ? 'Outside In' : 'Low Light';
       final title = find.descendant(of: find.byType(ListTile), matching: find.text(name));
       final row = find.ancestor(of: title, matching: find.byType(ListTile));
@@ -481,7 +527,7 @@ void main() {
       rowFocus.requestFocus();
       await t.pump();
       expect(rowFocus.hasPrimaryFocus, isTrue);
-      final obscuredTop = top ? 16.0 : t.getBottomLeft(scrollable).dy - 10;
+      final obscuredTop = top ? 16.0 : t.getBottomLeft(feedScroller).dy - 10;
       scroll.jumpTo(scroll.offset + t.getTopLeft(row).dy - obscuredTop);
       await t.pump();
       expect(row.hitTestable(), findsNothing);
@@ -510,7 +556,7 @@ void main() {
 
   testWidgets('Jumping past a focused sliver clears it even when its paint is skipped', (t) async {
     await mount(t);
-    final feed = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
+    final feed = t.widget<CustomScrollView>(feedScroller).controller!;
     final row = find.descendant(of: find.byType(ListTile), matching: find.text('Outside In'));
     final spoken = find.semantics.byLabel(RegExp('^Outside In(?!,)'));
     for (var pass = 0; pass < 2; pass++) {
@@ -539,21 +585,33 @@ void main() {
     await mount(t);
     t.view.physicalSize = const Size(400, 630);
     await t.pumpAndSettle();
-    final scroll = t.widget<CustomScrollView>(find.byType(CustomScrollView)).controller!;
-    const shown = 640.0;
+    final scroll = t.widget<CustomScrollView>(feedScroller).controller!;
+    const shown = 420.0;
     scroll.jumpTo(shown);
     await t.pumpAndSettle();
-    final card = find.bySemanticsLabel('Mirage, Artist', skipOffstage: false).first;
-    final spoken = find.semantics.byLabel('Mirage, Artist');
+    final featured = MusicHome.partitionTracks(tracks).forYou.first;
+    final label = '${featured.title}, ${featured.artist}';
+    final card = find
+        .byWidgetPredicate(
+          (w) => w is Semantics && w.properties.label == label,
+          skipOffstage: false,
+        )
+        .first;
+    final spoken = find.semantics.byLabel(label);
     final action = find.descendant(of: card, matching: find.byType(InkWell));
     final focus = Focus.of(
       t.element(find.descendant(of: action, matching: find.byType(GestureDetector)).last),
     );
     expect(spoken, findsOneWidget);
     expect(focus.canRequestFocus, isTrue);
-    scroll.jumpTo(scroll.position.maxScrollExtent);
+    // The carousel's edge includes its indicator. Measure the clipped
+    // surface so changes to the preceding feed do not affect this test.
+    final surface = find.ancestor(of: action, matching: find.byType(EdgeActions)).first;
+    const header = 44 + AppSpace.topChromeOffset + 65;
+    scroll.jumpTo(scroll.offset + t.getBottomLeft(surface).dy - (header + 12));
     await t.pump();
-    expect(t.getBottomLeft(action).dy, lessThan(115 + 18));
+    expect(t.getBottomLeft(surface).dy, closeTo(header + 12, .01));
+    expect(t.getBottomLeft(action).dy, lessThan(header + 18));
     expect(action.hitTestable(), findsNothing);
     expect(spoken, findsNothing);
     expect(focus.canRequestFocus, isFalse);
@@ -562,6 +620,6 @@ void main() {
     expect(spoken, findsOneWidget);
     expect(focus.canRequestFocus, isTrue);
     await t.tap(action);
-    expect(calls.single.mediaId, 'mirage');
+    expect(calls.single.mediaId, featured.id);
   });
 }
