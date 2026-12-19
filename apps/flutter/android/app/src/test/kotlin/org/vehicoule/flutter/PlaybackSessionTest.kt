@@ -407,6 +407,7 @@ class PlaybackSessionTest {
                 assertEquals(listOf(id), runtime.setQueueCalls.single().mediaIds)
                 val remove = PlaybackCommand(PlaybackAction.FAVORITE, id, null, null, false, true, fromLikedTracks = true)
                 assertNull(session.send(remove))
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(remove.copy(mediaId = "a", liked = false)))
                 // A separate removal in the player must not consume the Library undo.
                 assertNull(session.send(remove.copy(mediaId = "a", fromLikedTracks = null)))
                 assertEquals(PlaybackProblem.UNAVAILABLE, session.send(remove.copy(liked = false, fromLikedTracks = null)))

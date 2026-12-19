@@ -27,6 +27,7 @@ class LibraryFlowState extends State<LibraryFlow> {
   final _tracks = <Track>[];
   int? _total;
   bool _detail = false;
+  int _visit = 0;
   bool _loading = false;
   bool _failed = false;
   bool _saving = false;
@@ -34,7 +35,11 @@ class LibraryFlowState extends State<LibraryFlow> {
 
   bool pop() {
     if (!_detail) return false;
-    setState(() => _detail = false);
+    setState(() {
+      _detail = false;
+      _visit++;
+      _removed = null;
+    });
     return true;
   }
 
@@ -81,12 +86,14 @@ class LibraryFlowState extends State<LibraryFlow> {
     if (_saving) return;
     final scope = MusicLibraryScope.scopeOf(context);
     if (scope == null || !identical(reader, _reader)) return;
+    final visit = _visit;
     setState(() => _saving = true);
     final success = await scope.command(reader, .favorite, track);
     if (!mounted) return;
     setState(() {
       _saving = false;
-      if (success) _removed = track.liked ? track : null;
+      if (visit != _visit) return;
+      if (!track.liked || success) _removed = success && track.liked ? track : null;
     });
   }
 

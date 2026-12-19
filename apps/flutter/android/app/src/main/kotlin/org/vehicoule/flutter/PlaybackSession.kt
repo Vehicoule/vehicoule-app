@@ -333,6 +333,10 @@ internal class PlaybackSession(
                 PlaybackAction.FAVORITE -> {
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
+                    // Liked tracks offers undo only for a removal this command performed.
+                    if (command.fromLikedTracks == true && item.liked != command.liked) {
+                        return PlaybackProblem.UNAVAILABLE
+                    }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
                     if (id != command.selectedId && id !in runtime.preview && id !in importedIds &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
