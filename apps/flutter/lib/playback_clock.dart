@@ -31,8 +31,7 @@ final class PlaybackSeek {
 
   bool reject() {
     if (_clock._unconfirmed != this) return false;
-    _clock._unconfirmed = null;
-    if (_clock.hasPendingSeek) _clock._reset(_clock._sample);
+    _clock._reset(_clock._sample);
     return true;
   }
 }
@@ -81,7 +80,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   // Optimistic rendering can expire before the host replies. Keep ownership
   // until a confirming sample, replacement request or identity change.
   PlaybackSeek? _unconfirmed;
-  ({int targetMs, Timer timeout})? _pending;
+  ({int targetMs, bool advancing, Timer timeout})? _pending;
 
   bool _notifyScheduled = false;
   bool _disposed = false;
@@ -180,6 +179,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _unconfirmed = request;
     _pending = (
       targetMs: target,
+      advancing: _sample?.advancing ?? false,
       timeout: Timer(_seekTimeout, () {
         _pending = null;
         _follow(_sample);
@@ -243,9 +243,11 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
     final pos = sample.positionMs.clamp(0, sample.durationMs);
     final confirming = _pending != null;
+    final settlingSeek = _unconfirmed != null;
     if (_unconfirmed case final seek?) {
       final target = _pending?.targetMs ?? seek.positionMs.clamp(0, sample.durationMs);
-      final changed = pos != _lastSampleMs || pos == target;
+      final paused = !sample.advancing && (_pending?.advancing ?? false);
+      final changed = pos != _lastSampleMs || pos == target || paused;
       final near =
           (pos - target).abs() < _seekConfirmWindowMs ||
           (confirming && (pos - _playheadMs).abs() < _seekConfirmWindowMs);
@@ -275,7 +277,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
               (!confirming && pos < _lastSampleMs) ||
               error > _seekThresholdMs ||
               error <= -_coastMs
-        : _reduced || confirming || pos < _lastSampleMs || pos > _playheadMs;
+        : _reduced || settlingSeek || pos < _lastSampleMs || pos > _playheadMs;
 
     if (!advancing) _ticker.stop();
     if (snap) {

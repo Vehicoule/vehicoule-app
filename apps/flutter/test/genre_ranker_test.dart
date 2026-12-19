@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:ui' show Locale;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vehicoule/explore/explore_model.dart';
@@ -234,37 +235,31 @@ void main() {
     refresh();
   });
 
-  test('shuffleTrackFor respects excludingTrackId and accepts injected Random', () {
+  test('shuffleFrom respects excludingTrackId and accepts injected Random', () {
     final catalog = ExploreCatalogSource.defaultSource.build(fixture(12));
-    final categoryId = catalog.genreIds.first;
-    final category = catalog.forRegion(null).categoriesById[categoryId]!;
+    final category = catalog.forRegion(null).genres.firstWhere((c) => c.tracks.length >= 2);
     final excluded = category.tracks.first.id;
 
     final seqA = [
       for (var i = 0; i < 6; i++)
-        catalog
-            .forRegion(null)
-            .shuffleTrackFor(categoryId, excludingTrackId: excluded, random: Random(100 + i)),
+        catalog.shuffleFrom(category.tracks, excludingTrackId: excluded, random: Random(100 + i)),
     ];
     final seqB = [
       for (var i = 0; i < 6; i++)
-        catalog
-            .forRegion(null)
-            .shuffleTrackFor(categoryId, excludingTrackId: excluded, random: Random(100 + i)),
+        catalog.shuffleFrom(category.tracks, excludingTrackId: excluded, random: Random(100 + i)),
     ];
     expect(seqA.map((t) => t?.id), seqB.map((t) => t?.id));
     expect(seqA.every((t) => t != null && t.id != excluded), isTrue);
-    expect(catalog.forRegion(null).shuffleTrackFor('missing', random: Random(1)), isNull);
+    expect(catalog.shuffleFrom(const [], random: Random(1)), isNull);
 
     final single = ExploreCatalogSource.defaultSource.build(fixture(1));
     final onlyId = single.tracks.single.id;
+    final onlyCategory = single.forRegion(null).genres.firstWhere((c) => c.tracks.isNotEmpty);
     expect(
-      single
-          .forRegion(null)
-          .shuffleTrackFor(categoryId, excludingTrackId: onlyId, random: Random(1)),
+      single.shuffleFrom(onlyCategory.tracks, excludingTrackId: onlyId, random: Random(1)),
       isNull,
     );
-    expect(single.forRegion(null).shuffleTrackFor(categoryId, random: Random(1))?.id, onlyId);
+    expect(single.shuffleFrom(onlyCategory.tracks, random: Random(1))?.id, onlyId);
   });
 
   for (final size in [0, 1, 2, 3, 4, 10, 25]) {
@@ -278,6 +273,7 @@ void main() {
         for (final a in items) {
           real(a.leadTrack);
           checkTracks(a.tracks);
+          expect(a.leadTrack, a.tracks.first);
         }
       }
 
@@ -311,18 +307,61 @@ void main() {
         expect(id, again.primaryGenreIdForTrack(t.id));
         expect(c.forRegion(null).categoriesById[id!]!.tracks, contains(t));
       }
-      expect(c.newAlbums, hasLength(size));
-      albums(c.newAlbums);
-      expect(c.discoverCarousel, hasLength(min(size, 6)));
-      expect(c.discoverCarousel.map((a) => a.id), again.discoverCarousel.map((a) => a.id));
 
-      expect(c.newSingles, hasLength(min(size, 9)));
+      // Real genre membership: every track belongs to exactly one genre and
+      // genres with zero real members stay empty.
+      final genreMembers = [
+        for (final g in c.genres)
+          for (final t in g.tracks) t.id,
+      ];
+      expect(genreMembers, hasLength(size));
+      expect(genreMembers.toSet(), input.map((t) => t.id).toSet());
+      for (final g in c.genres) {
+        for (final t in g.tracks) {
+          expect(c.primaryGenreIdForTrack(t.id), g.id);
+        }
+      }
+      final moodMembers = [
+        for (final m in c.moods)
+          for (final t in m.tracks) t.id,
+      ];
+      expect(moodMembers, hasLength(size));
+      expect(moodMembers.toSet(), input.map((t) => t.id).toSet());
+
+      // Genuine multi-track albums/EPs and disjoint singles.
+      albums(c.newAlbums);
+      expect(c.newAlbums.map((a) => a.id), again.newAlbums.map((a) => a.id));
+      for (final album in c.newAlbums) {
+        expect(album.kind, isNot(ExploreAlbumKind.single));
+        expect(album.tracks.length, inInclusiveRange(2, 4));
+        expect(album.tracks.map((t) => t.id).toSet().length, album.tracks.length);
+      }
+      final albumTrackIds = {
+        for (final album in c.newAlbums)
+          for (final t in album.tracks) t.id,
+      };
+      final singleIds = {for (final t in c.newSingles) t.id};
+      expect(albumTrackIds.intersection(singleIds), isEmpty);
+      expect({...albumTrackIds, ...singleIds}, input.map((t) => t.id).toSet());
+      checkTracks(c.newSingles);
+      expect(c.newSingles.map((t) => t.id), again.newSingles.map((t) => t.id));
+      if (size == 0) {
+        expect(c.newAlbums, isEmpty);
+        expect(c.newSingles, isEmpty);
+        expect(c.discoverCarousel, isEmpty);
+      } else {
+        expect(c.newAlbums.isNotEmpty, size != 1);
+        if (size >= 4) expect(c.newSingles, isNotEmpty);
+        expect(c.discoverCarousel, isNotEmpty);
+        expect(c.discoverCarousel, hasLength(lessThanOrEqualTo(min(size, 6))));
+      }
+      expect(c.discoverCarousel.map((a) => a.id), again.discoverCarousel.map((a) => a.id));
       checkTracks(c.tracks);
       cards(c.discoverCarousel);
 
       const all = ReleaseFilter.all();
-      expect(c.forRegion(null).filteredSingles(all), c.newSingles);
-      expect(c.forRegion(null).filteredAlbums(all), c.newAlbums);
+      expect(c.forRegion(null).filteredSingles(all), c.forRegion(null).singles);
+      expect(c.forRegion(null).filteredAlbums(all), c.forRegion(null).albums);
 
       final followed = c.categories
           .expand((c) => c.artists)
@@ -334,12 +373,10 @@ void main() {
         const ReleaseFilter.subscriptions(),
         ...c.categoryOrder.map(ReleaseFilter.category),
       ]) {
-        final singles = c.forRegion(null).filteredSingles(filter);
-        final releases = c.forRegion(null).filteredAlbums(filter);
+        final view = c.forRegion(null);
+        final singles = view.filteredSingles(filter);
+        final releases = view.filteredAlbums(filter);
 
-        for (final items in [singles, releases]) {
-          expect(items.isEmpty, size == 0);
-        }
         checkTracks(singles);
         albums(releases);
 
@@ -348,8 +385,15 @@ void main() {
           expect(releases.every((a) => followed.contains(a.artist)), isTrue);
         }
         if (filter.categoryId != null) {
-          expect(singles.every(c.categoriesById[filter.categoryId]!.tracks.contains), isTrue);
-          expect(releases.every((a) => a.categoryId == filter.categoryId), isTrue);
+          final category = view.categoriesById[filter.categoryId]!;
+          expect(singles.every(category.tracks.contains), isTrue);
+          expect(releases.every((a) => a.tracks.any(category.tracks.contains)), isTrue);
+          if (category.kind == ExploreCategoryKind.genre) {
+            expect(
+              singles.every((t) => c.primaryGenreIdForTrack(t.id) == filter.categoryId),
+              isTrue,
+            );
+          }
         }
       }
       for (final g in c.categoryOrder) {
@@ -360,54 +404,57 @@ void main() {
         expect(d.relatedCategoryIds.every(c.categoriesById.containsKey), isTrue);
         expect(d.tracks, again.forRegion(null).categoriesById[g]!.tracks);
         expect(d.artworkAsset, d.tracks.firstOrNull?.artworkAsset);
-        for (final items in [d.tracks, d.highlights, d.albums, d.artists]) {
-          expect(items.isEmpty, size == 0);
-        }
+        expect(d.tracks.isEmpty, d.highlights.isEmpty);
+        expect(d.tracks.isEmpty, d.artists.isEmpty);
+        expect(d.albums.isEmpty || d.tracks.isNotEmpty, isTrue);
         checkTracks(d.tracks);
         cards(d.highlights);
         albums(d.albums);
         artists(d.artists);
         final first = d.tracks.firstOrNull;
-        final pick = c
-            .forRegion(null)
-            .shuffleTrackFor(g, excludingTrackId: first?.id, random: Random(7));
-        expect(
-          pick?.id,
-          again
-              .forRegion(null)
-              .shuffleTrackFor(g, excludingTrackId: first?.id, random: Random(7))
-              ?.id,
+        final pick = c.shuffleFrom(d.tracks, excludingTrackId: first?.id, random: Random(7));
+        final againPick = again.shuffleFrom(
+          again.forRegion(null).categoriesById[g]!.tracks,
+          excludingTrackId: first?.id,
+          random: Random(7),
         );
+        expect(pick?.id, againPick?.id);
         if (size == 0) {
           expect(pick, isNull);
+          expect(c.shuffleFrom(d.tracks, random: Random(7)), isNull);
           continue;
         }
-        real(first);
-        if (d.tracks.length == 1) {
+        if (d.tracks.length <= 1) {
           expect(pick, isNull);
-          expect(c.forRegion(null).shuffleTrackFor(g, random: Random(7))?.id, first!.id);
+          if (first != null) {
+            expect(c.shuffleFrom(d.tracks, random: Random(7))?.id, first.id);
+          }
           continue;
         }
-        real(pick);
         expect(d.tracks, contains(pick));
-        if (size > 1) expect(pick!.id, isNot(first!.id));
+        expect(pick!.id, isNot(first!.id));
       }
       for (final region in LocalDebugExploreSource.defaultRegions) {
-        final chart = c.forRegion(region).topTracks;
+        final view = c.forRegion(region);
+        final chart = view.topTracks;
         expect(chart, hasLength(min(size, 10)));
-        expect(chart.map((e) => e.track), again.forRegion(region).topTracks.map((e) => e.track));
-        final releases = c.forRegion(region).topAlbums;
-        expect(releases, hasLength(chart.length));
+        expect(
+          chart.map((e) => e.track.id),
+          again.forRegion(region).topTracks.map((e) => e.track.id),
+        );
+        expect(chart.map((e) => e.track.id).toSet().length, chart.length);
+        final releases = view.topAlbums;
+        expect(releases, hasLength(c.newAlbums.length));
+        expect(releases.map((a) => a.id).toSet(), c.newAlbums.map((a) => a.id).toSet());
         albums(releases);
         for (final (i, e) in chart.indexed) {
           real(e.track);
           expect(e.rank, i + 1);
-
           expect(e.categoryId, c.primaryGenreIdForTrack(e.track.id));
         }
-        expect(c.forRegion(region).discover, hasLength(min(size, 6)));
-        expect(c.forRegion(region).albums, hasLength(size));
-        expect(c.forRegion(region).singles, hasLength(min(size, 9)));
+        expect(view.discover, hasLength(c.discoverCarousel.length));
+        expect(view.albums, hasLength(c.newAlbums.length));
+        expect(view.singles, hasLength(c.newSingles.length));
       }
       if (size >= 2) {
         final jp = const ExploreRegion.country('JP');
@@ -416,30 +463,36 @@ void main() {
           isNot(c.forRegion(ExploreRegion.world).topTracks.first.track.id),
         );
         expect(
-          c.forRegion(ExploreRegion.france).topAlbums.first.id,
-          isNot(c.forRegion(ExploreRegion.world).topAlbums.first.id),
-        );
-        expect(
           c.forRegion(ExploreRegion.france).topTracks.first.track.id,
           isNot(c.forRegion(jp).topTracks.first.track.id),
         );
-        expect(
-          c.forRegion(ExploreRegion.france).singles.first.id,
-          isNot(c.forRegion(ExploreRegion.world).singles.first.id),
-        );
-        expect(
-          c.forRegion(ExploreRegion.france).singles.first.id,
-          isNot(c.forRegion(jp).singles.first.id),
-        );
-        final genreId = c.genreIds.first;
-        expect(
-          c.forRegion(ExploreRegion.france).categoriesById[genreId]!.tracks.first.id,
-          isNot(c.forRegion(ExploreRegion.world).categoriesById[genreId]!.tracks.first.id),
-        );
-        expect(
-          c.forRegion(ExploreRegion.france).categoriesById[genreId]!.tracks.first.id,
-          isNot(c.forRegion(jp).categoriesById[genreId]!.tracks.first.id),
-        );
+        if (c.newAlbums.length >= 2) {
+          expect(
+            c.forRegion(ExploreRegion.france).topAlbums.first.id,
+            isNot(c.forRegion(ExploreRegion.world).topAlbums.first.id),
+          );
+        }
+        if (c.newSingles.length >= 2) {
+          expect(
+            c.forRegion(ExploreRegion.france).singles.first.id,
+            isNot(c.forRegion(ExploreRegion.world).singles.first.id),
+          );
+          expect(
+            c.forRegion(ExploreRegion.france).singles.first.id,
+            isNot(c.forRegion(jp).singles.first.id),
+          );
+        }
+        final multiGenre = c.genres.where((g) => g.tracks.length >= 2).firstOrNull;
+        if (multiGenre != null) {
+          expect(
+            c.forRegion(ExploreRegion.france).categoriesById[multiGenre.id]!.tracks.first.id,
+            isNot(c.forRegion(ExploreRegion.world).categoriesById[multiGenre.id]!.tracks.first.id),
+          );
+          expect(
+            c.forRegion(ExploreRegion.france).categoriesById[multiGenre.id]!.tracks.first.id,
+            isNot(c.forRegion(jp).categoriesById[multiGenre.id]!.tracks.first.id),
+          );
+        }
       }
     });
   }
@@ -478,7 +531,7 @@ void main() {
     for (final track in tracks) {
       expect(catalog.primaryGenreIdForTrack(track.id), isNull);
     }
-    expect(catalog.forRegion(null).shuffleTrackFor('genre-rock'), isNull);
+    expect(catalog.shuffleFrom(const []), isNull);
 
     final repo = CachedExploreRepository(source: source);
     final first = repo.syncCatalog(tracks);
@@ -500,6 +553,75 @@ void main() {
     expect(catalog.defaultRegion, ExploreRegion.world);
     expect(catalog.resolveRegion(const ExploreRegion.country('JP')), ExploreRegion.world);
     expect(catalog.resolveRegion(null), ExploreRegion.world);
+  });
+
+  test('default region follows locale country or bare French, never hardcoded France', () {
+    final catalog = ExploreCatalogSource.defaultSource.build(fixture(10));
+    expect(catalog.defaultRegionFor(const Locale('fr')), ExploreRegion.france);
+    expect(catalog.defaultRegionFor(const Locale('fr', 'FR')), ExploreRegion.france);
+    expect(catalog.defaultRegionFor(const Locale('en', 'US')), ExploreRegion.country('US'));
+    expect(catalog.defaultRegionFor(const Locale('en', 'GB')), ExploreRegion.country('GB'));
+    expect(catalog.defaultRegionFor(const Locale('ja', 'JP')), ExploreRegion.country('JP'));
+    expect(catalog.defaultRegionFor(const Locale('de', 'DE')), ExploreRegion.country('DE'));
+    expect(catalog.defaultRegionFor(const Locale('en')), ExploreRegion.world);
+    expect(catalog.defaultRegionFor(const Locale('es')), ExploreRegion.world);
+    expect(catalog.defaultRegionFor(const Locale('fr', 'CA')), ExploreRegion.world);
+    expect(catalog.defaultRegionFor(null), ExploreRegion.world);
+  });
+
+  test('genre membership stays authentic and unpopulated genres stay empty', () {
+    final tracks = fixture(10);
+    final catalog = ExploreCatalogSource.defaultSource.build(tracks);
+    final view = catalog.forRegion(null);
+    final seen = <String>[];
+    for (final genre in view.genres) {
+      if (genre.tracks.isEmpty) {
+        expect(genre.highlights, isEmpty);
+        expect(genre.albums, isEmpty);
+        expect(genre.artists, isEmpty);
+        continue;
+      }
+      for (final track in genre.tracks) {
+        expect(catalog.primaryGenreIdForTrack(track.id), genre.id);
+      }
+      seen.addAll(genre.tracks.map((t) => t.id));
+    }
+    expect(seen, hasLength(tracks.length));
+    expect(seen.toSet(), tracks.map((t) => t.id).toSet());
+    expect(view.genres.any((g) => g.tracks.isEmpty), isTrue);
+
+    final moodSeen = [
+      for (final mood in view.moods)
+        for (final track in mood.tracks) track.id,
+    ];
+    expect(moodSeen, hasLength(tracks.length));
+    expect(moodSeen.toSet(), tracks.map((t) => t.id).toSet());
+  });
+
+  test('followed artists survive growing the library from 24 to 25 tracks', () {
+    Track make(int i) => Track(
+      id: 'lib-$i',
+      title: 'Library $i',
+      artist: 'Unique Artist $i',
+      liked: false,
+      artworkAsset: 'cover-$i',
+    );
+    final base = [for (var i = 0; i < 24; i++) make(i)];
+    final grown = [...base, make(24)];
+    final before = ExploreCatalogSource.defaultSource.build(base);
+    final after = ExploreCatalogSource.defaultSource.build(grown);
+
+    Map<String, bool> followedBy(ExploreCatalog catalog) => {
+      for (final category in catalog.categories)
+        for (final artist in category.artists) artist.id: artist.followed,
+    };
+    final oldFollowed = followedBy(before);
+    final newFollowed = followedBy(after);
+    expect(oldFollowed, isNotEmpty);
+    expect(newFollowed.keys.toSet().containsAll(oldFollowed.keys), isTrue);
+    for (final entry in oldFollowed.entries) {
+      expect(newFollowed[entry.key], entry.value, reason: entry.key);
+    }
   });
 
   test('regional category overrides update moodsFor, followedArtistsFor, and subscriptions', () {

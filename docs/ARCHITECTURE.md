@@ -2,6 +2,8 @@
 
 ## Flutter transition
 
+Flutter’s `ExploreCatalogSource` is a UI preview seam. Debug builds and the profile benchmark (`VEHICOULE_LOCAL_EXPLORE=true`) use a deterministic local catalog. Release and standard profile builds use an empty catalog until Rust supplies provider data.
+
 Rust owns the library, plugins, network, downloads, artwork cache and playback state. Flutter renders scoped snapshots, sends intents and owns transient interaction state. Android keeps Media3 and its service. Desktop keeps the Rust libmpv host. Preserve the [security boundaries](PLAN.md#4-security-invariants) across every bridge.
 
 Start with Android and a desktop launch check. Share feature logic and theme roles. Let compact and expanded shells choose their own navigation and input. Design desktop after mobile Shell, Player and Home, then deliver new features across both.

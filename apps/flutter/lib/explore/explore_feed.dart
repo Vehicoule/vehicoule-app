@@ -72,9 +72,6 @@ MediaCardItem playableMediaCard(
   String? subtitle,
   String? badge,
   String? semanticLabel,
-  Object? fallbackId,
-  VoidCallback? openCategory,
-  String? onTapHint,
 }) => MediaCardItem(
   title: title,
   subtitle: subtitle,
@@ -82,10 +79,9 @@ MediaCardItem playableMediaCard(
   badge: badge,
   semanticLabel: semanticLabel,
   pressIdentity: track == null
-      ? (actions.playbackIdentity, scope, fallbackId)
+      ? (actions.playbackIdentity, scope)
       : actions.playIdentity(track, scope),
-  onTap: track == null ? openCategory : actions.play(track),
-  onTapHint: track == null ? onTapHint : null,
+  onTap: track == null ? null : actions.play(track),
   selected: track != null && actions.isSelected(track),
   active: track != null && actions.isActive(track),
 );

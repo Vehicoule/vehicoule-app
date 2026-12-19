@@ -11,28 +11,6 @@ import 'explore_sections.dart';
 
 /// Calm-canvas Explore sub-page for a single dynamic category (mood or genre).
 class GenrePage extends StatelessWidget {
-  GenrePage({
-    super.key,
-    required this.scroll,
-    required this.header,
-    required this.catalog,
-    required this.categoryId,
-    required Track? current,
-    Object? playbackIdentity,
-    required bool playing,
-    required VoidCallback? Function(Track) play,
-    required VoidCallback? Function(Track) favorite,
-    required this.onOpenCategory,
-    this.region,
-    this.onRegionChanged,
-  }) : actions = TrackActions(
-         current: current,
-         playbackIdentity: playbackIdentity,
-         playing: playing,
-         play: play,
-         favorite: favorite,
-       );
-
   const GenrePage.actions({
     super.key,
     required this.scroll,

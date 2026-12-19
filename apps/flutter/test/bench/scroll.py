@@ -20,6 +20,8 @@ import apk_evidence as evidence
 DEFAULT_MODE = "profile"
 DEFAULT_UI_GATE_MS = 1.0
 DEFAULT_IDLE_MAX_FRAMES = 2
+DEFAULT_RASTER_GATE_MS = None  # None means derive from budget_us (raster must fit in one frame)
+DEFAULT_MAX_FRAME_MISSES = 0
 INTERACTIVE_PHASES = (
     "first",
     "warm1",
@@ -235,14 +237,26 @@ def _phase_frames(data):
     return phases
 
 
-def evaluate_gates(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
+def evaluate_gates(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+                   raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+                   max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+                   require_all_phases=False):
     if not math.isfinite(ui_gate_ms) or ui_gate_ms <= 0:
         raise ValueError("ui_gate_ms must be a positive finite number")
     if isinstance(idle_max_frames, bool) or not isinstance(idle_max_frames, int) or idle_max_frames < 0:
         raise ValueError("idle_max_frames must be a non-negative integer")
+    if isinstance(max_frame_misses, bool) or not isinstance(max_frame_misses, int) or max_frame_misses < 0:
+        raise ValueError("max_frame_misses must be a non-negative integer")
     budget = data["budget_us"]
+    budget_ms = budget / 1000
+    if raster_gate_ms is None:
+        raster_gate_ms = budget_ms
+    if not math.isfinite(raster_gate_ms) or raster_gate_ms <= 0:
+        raise ValueError("raster_gate_ms must be a positive finite number")
+
+    phase_frames = _phase_frames(data)
     results = {}
-    for name, frames in _phase_frames(data).items():
+    for name, frames in phase_frames.items():
         metrics = phase_metrics(frames, budget)
         count = metrics["frames"]
         if name in IDLE_FRAME_PHASES:
@@ -262,6 +276,9 @@ def evaluate_gates(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAU
         else:
             ui_mean = metrics["ui_mean_ms"]
             ui_p95 = metrics["ui_p95_ms"]
+            raster_mean = metrics["raster_mean_ms"]
+            raster_p95 = metrics["raster_p95_ms"]
+            frame_misses = metrics["frame"]["misses"]
             failures = []
             if count == 0:
                 failures.append("no_frames")
@@ -270,37 +287,62 @@ def evaluate_gates(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAU
                     failures.append("ui_mean_ms")
                 if ui_p95 > ui_gate_ms:
                     failures.append("ui_p95_ms")
+                if raster_mean is not None and raster_mean > raster_gate_ms:
+                    failures.append("raster_mean_ms")
+                if raster_p95 is not None and raster_p95 > raster_gate_ms:
+                    failures.append("raster_p95_ms")
+                if frame_misses > max_frame_misses:
+                    failures.append(f"frame_misses>{max_frame_misses}")
             results[name] = {
                 "kind": "ui",
                 "frames": count,
                 "ui_mean_ms": ui_mean,
                 "ui_p95_ms": ui_p95,
-                "raster_mean_ms": metrics["raster_mean_ms"],
-                "raster_p95_ms": metrics["raster_p95_ms"],
+                "raster_mean_ms": raster_mean,
+                "raster_p95_ms": raster_p95,
+                "frame_misses": frame_misses,
                 "ui_gate_ms": ui_gate_ms,
+                "raster_gate_ms": raster_gate_ms,
+                "max_frame_misses": max_frame_misses,
                 "pass": not failures,
                 "failures": failures,
             }
+
+    missing = sorted(PHASES - set(phase_frames)) if require_all_phases else []
+    all_pass = bool(results) and all(row["pass"] for row in results.values())
     return {
         "ui_gate_ms": ui_gate_ms,
+        "raster_gate_ms": raster_gate_ms,
         "idle_max_frames": idle_max_frames,
-        "pass": bool(results) and all(row["pass"] for row in results.values()),
+        "max_frame_misses": max_frame_misses,
+        "missing_phases": missing,
+        "pass": all_pass and not missing,
         "phases": results,
     }
 
 
-def summary_json(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
-    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
+def summary_json(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+                 raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+                 max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+                 require_all_phases=False):
+    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+                           raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses,
+                           require_all_phases=require_all_phases)
     payload = {
         "refresh_rate_hz": data["refresh_rate_hz"],
         "budget_us": data["budget_us"],
         "ui_gate_ms": gates["ui_gate_ms"],
+        "raster_gate_ms": gates["raster_gate_ms"],
         "idle_max_frames": gates["idle_max_frames"],
+        "max_frame_misses": gates["max_frame_misses"],
+        "missing_phases": gates["missing_phases"],
         "pass": gates["pass"],
         "phases": gates["phases"],
     }
     if cpu := data.get("process_cpu_summary"):
         payload["process_cpu_summary"] = cpu
+    if device := data.get("device"):
+        payload["device"] = device
     return payload
 
 
@@ -345,7 +387,10 @@ def _fmt_ms(value, width=6):
     return f"{'-':>{width}}" if value is None else f"{value:{width}.2f}"
 
 
-def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
+def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+                   raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+                   max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+                   require_all_phases=False):
     budget = data["budget_us"]
     phases = _phase_frames(data)
     width = max(7, *(len(name) for name in phases)) if phases else 7
@@ -377,14 +422,20 @@ def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAU
         "Note: misses count frames with UI or raster over budget; "
         "span >1 refresh can overlap without a miss."
     )
-    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
+    gates = evaluate_gates(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+                           raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses,
+                           require_all_phases=require_all_phases)
     overall = "PASS" if gates["pass"] else "FAIL"
+    effective_raster_ms = gates["raster_gate_ms"]
     lines.append(
-        f"UI Gate (UI mean & p95 <= {ui_gate_ms:.2f} ms; idle_paused <= {idle_max_frames} frames): {overall}"
+        f"Gate (UI mean/p95 <= {ui_gate_ms:.2f} ms; raster mean/p95 <= {effective_raster_ms:.2f} ms; "
+        f"frame_misses <= {max_frame_misses}; idle_paused <= {idle_max_frames} frames): {overall}"
     )
+    if gates["missing_phases"]:
+        lines.append(f"Missing phases: {', '.join(gates['missing_phases'])}")
     lines.append(
         f"{'phase':{width}} {'frames':>7} {'ui_mean_ms':>10} {'ui_p95_ms':>9} "
-        f"{'raster_mean_ms':>14} {'raster_p95_ms':>13}  gate"
+        f"{'raster_mean_ms':>14} {'raster_p95_ms':>13} {'misses':>7}  gate"
     )
     for phase, row in gates["phases"].items():
         if row["kind"] == "idle":
@@ -393,14 +444,18 @@ def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAU
                 status = f"PASS ({row['frames']}/{limit} idle frames)"
             else:
                 status = f"FAIL ({row['frames']}/{limit} stray idle frames)"
+            misses_str = "-"
         elif row["pass"]:
             status = "PASS"
+            misses_str = str(row.get("frame_misses", 0))
         else:
             status = f"FAIL ({', '.join(row['failures'])})"
+            misses_str = str(row.get("frame_misses", 0))
         lines.append(
             f"{phase:{width}} {row['frames']:7} "
             f"{_fmt_ms(row['ui_mean_ms'], 10)} {_fmt_ms(row['ui_p95_ms'], 9)} "
-            f"{_fmt_ms(row['raster_mean_ms'], 14)} {_fmt_ms(row['raster_p95_ms'], 13)}  {status}"
+            f"{_fmt_ms(row['raster_mean_ms'], 14)} {_fmt_ms(row['raster_p95_ms'], 13)} "
+            f"{misses_str:>7}  {status}"
         )
     if cpu := data.get("process_cpu_summary"):
         cpu_width = max(14, *(len(name) for name in cpu))
@@ -417,11 +472,20 @@ def format_summary(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAU
     return "\n".join(lines)
 
 
-def summarize(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES, as_json=False):
+def summarize(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+              raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+              max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+              require_all_phases=False, as_json=False):
     if as_json:
-        print(json.dumps(summary_json(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames), indent=2))
+        print(json.dumps(summary_json(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+                                       raster_gate_ms=raster_gate_ms,
+                                       max_frame_misses=max_frame_misses,
+                                       require_all_phases=require_all_phases), indent=2))
     else:
-        print(format_summary(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames))
+        print(format_summary(data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+                             raster_gate_ms=raster_gate_ms,
+                             max_frame_misses=max_frame_misses,
+                             require_all_phases=require_all_phases))
 
 
 def process_metrics(rows):
@@ -447,8 +511,47 @@ def process_metrics(rows):
     }
 
 
-def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES):
-    # The offline summarizer deliberately still accepts historical partial files.
+def _in_window(ts_us, window):
+    """Half-open (start, end] window membership, matching scroll_window.dart."""
+    start, end = window
+    return end > start and start < ts_us <= end
+
+
+def _validate_phase_frames(name, phase):
+    """Verify frame timestamp monotonicity, window membership, and leg coverage."""
+    frames = phase.get("frames")
+    windows = phase.get("windows_us")
+    if not isinstance(frames, list):
+        raise ValueError(f"{name}: frames must be a list")
+    if name in IDLE_FRAME_PHASES:
+        return  # idle_paused may have zero frames; window shape checked separately
+    if not isinstance(windows, list) or not windows:
+        raise ValueError(f"{name}: missing windows_us")
+    for window in windows:
+        if (not isinstance(window, (list, tuple)) or len(window) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in window)
+                or window[1] <= window[0]):
+            raise ValueError(f"{name}: invalid window {window!r}")
+    prev_ts = None
+    for frame in frames:
+        if not isinstance(frame, (list, tuple)) or len(frame) < 1:
+            raise ValueError(f"{name}: malformed frame {frame!r}")
+        ts = frame[0]
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            raise ValueError(f"{name}: invalid frame timestamp {ts!r}")
+        if prev_ts is not None and ts <= prev_ts:
+            raise ValueError(f"{name}: non-monotonic frame timestamps ({prev_ts} then {ts})")
+        prev_ts = ts
+        if not any(_in_window(ts, w) for w in windows):
+            raise ValueError(f"{name}: frame at {ts}us outside all declared windows_us")
+    for window in windows:
+        if not any(_in_window(frame[0], window) for frame in frames):
+            raise ValueError(f"{name}: leg window {window} has no frames (truncated leg)")
+
+
+def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+                 raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+                 max_frame_misses=DEFAULT_MAX_FRAME_MISSES):
     if data.get("schema") != 2 or data.get("mode") != DEFAULT_MODE:
         raise ValueError("Expected a schema 2 profile benchmark")
     hz = data.get("refresh_rate_hz", 0)
@@ -465,6 +568,7 @@ def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT
                 raise ValueError("Incomplete benchmark phases")
         elif not frames:
             raise ValueError("Incomplete benchmark phases")
+        _validate_phase_frames(name, phase)
     if (phases["selector"].get("destinations") != [2, 1, 0, 1, 2, 0]
             or phases["selector"].get("legs") != 6):
         raise ValueError("Missing or incorrect selector route")
@@ -527,7 +631,9 @@ def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT
             raise ValueError(f"{name}: truncated idle phase")
     data["process_cpu_summary"] = summaries
     data["gate_summary"] = evaluate_gates(
-        data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames
+        data, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+        raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses,
+        require_all_phases=True,
     )
 
 
@@ -559,6 +665,9 @@ def run_profile(
     offline,
     ui_gate_ms=DEFAULT_UI_GATE_MS,
     idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
+    raster_gate_ms=DEFAULT_RASTER_GATE_MS,
+    max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+    allow_emulator=False,
 ):
     check_profile_sdk()
     source = evidence.source_info()
@@ -579,6 +688,11 @@ def run_profile(
     if evidence.source_info() != source:
         raise ValueError("Sources changed during staging; rebuild before testing")
     device = device_metadata(device_id)
+    if device.get("emulator") and not allow_emulator:
+        raise ValueError(
+            f"Refusing to benchmark on emulator {device_id!r}; "
+            "pass --allow-emulator to override (results are not representative)"
+        )
     if device.get("abi") != evidence.ABI or not device.get("model") or not device.get("sdk_int"):
         raise ValueError("Expected an identified arm64-v8a Android device")
     attempt.update(device=device, status="running")
@@ -594,7 +708,8 @@ def run_profile(
         cwd=app, check=True, env={**os.environ, "BENCH_OUTPUT_DIR": str(run_dir)},
     )
     raw = json.loads((run_dir / "scroll_raw.json").read_text())
-    validate_run(raw, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames)
+    validate_run(raw, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
+                 raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses)
     result = enrich_report(raw, device=device, git_info=source, recorded_at=utc_now())
     result["apk"] = attempt["apk"]
     result["staged_lock_sha256"] = attempt["staged_lock_sha256"]
@@ -612,8 +727,14 @@ def main(argv=None):
     parser.add_argument("--offline", action="store_true", help="Resolve staged pub dependencies offline")
     parser.add_argument("--ui-gate-ms", type=float, default=DEFAULT_UI_GATE_MS,
                         help=f"Strict per-phase UI mean/p95 gate in ms (default: {DEFAULT_UI_GATE_MS})")
+    parser.add_argument("--raster-gate-ms", type=float, default=DEFAULT_RASTER_GATE_MS,
+                        help="Per-phase raster mean/p95 gate in ms (default: frame budget from refresh rate)")
+    parser.add_argument("--max-frame-misses", type=int, default=DEFAULT_MAX_FRAME_MISSES,
+                        help=f"Maximum frames over budget allowed per phase (default: {DEFAULT_MAX_FRAME_MISSES})")
     parser.add_argument("--idle-max-frames", type=int, default=DEFAULT_IDLE_MAX_FRAMES,
                         help=f"Maximum stray frames allowed during idle_paused (default: {DEFAULT_IDLE_MAX_FRAMES})")
+    parser.add_argument("--allow-emulator", action="store_true",
+                        help="Allow benchmarking on an emulator device (not representative)")
     parser.add_argument("--json", action="store_true",
                         help="Emit per-phase metrics and gate results as JSON (with --summarize)")
     parser.add_argument("--fail-on-gate", action="store_true",
@@ -621,11 +742,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.summarize is not None:
         data = json.loads(args.summarize.read_text())
-        gates = evaluate_gates(data, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames)
+        gates = evaluate_gates(data, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames,
+                               raster_gate_ms=args.raster_gate_ms,
+                               max_frame_misses=args.max_frame_misses,
+                               require_all_phases=True)
         summarize(
             data,
             ui_gate_ms=args.ui_gate_ms,
             idle_max_frames=args.idle_max_frames,
+            raster_gate_ms=args.raster_gate_ms,
+            max_frame_misses=args.max_frame_misses,
+            require_all_phases=True,
             as_json=args.json,
         )
         return 1 if args.fail_on_gate and not gates["pass"] else 0
@@ -655,9 +782,13 @@ def main(argv=None):
                 offline=args.offline,
                 ui_gate_ms=args.ui_gate_ms,
                 idle_max_frames=args.idle_max_frames,
+                raster_gate_ms=args.raster_gate_ms,
+                max_frame_misses=args.max_frame_misses,
+                allow_emulator=args.allow_emulator,
             )
             summary = format_summary(
-                result, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames
+                result, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames,
+                raster_gate_ms=args.raster_gate_ms, max_frame_misses=args.max_frame_misses,
             )
             evidence.save_record(run_dir / "scroll_frames.json", result)
             attempt["status"] = "complete"
@@ -675,6 +806,8 @@ def main(argv=None):
                     result,
                     ui_gate_ms=args.ui_gate_ms,
                     idle_max_frames=args.idle_max_frames,
+                    raster_gate_ms=args.raster_gate_ms,
+                    max_frame_misses=args.max_frame_misses,
                 ),
                 indent=2,
             )

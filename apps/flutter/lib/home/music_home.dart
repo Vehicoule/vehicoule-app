@@ -44,7 +44,7 @@ class MusicHome extends StatelessWidget {
   static double _bannerBottom(TextScaler scaler) => 56 + math.max(0.0, scaler.scale(16) - 16);
 
   static List<(String, TextStyle, int)> _bannerLines(Strings s, TextTheme text, Track lead) => [
-    (s.discovery.toUpperCase(), text.labelSmall!.copyWith(color: Colors.white), 1),
+    (s.discovery.toUpperCase(), text.labelSmall!.copyWith(color: Colors.white), 2),
     (lead.title, text.displayMedium!.copyWith(color: Colors.white), 2),
     (
       lead.artist,
@@ -52,6 +52,35 @@ class MusicHome extends StatelessWidget {
       1,
     ),
   ];
+
+  /// Partitions the non-lead tracks into disjoint featured sections so no track
+  /// is repeated across the banner, On repeat, For you, Quick picks, or Off the
+  /// radar.
+  @visibleForTesting
+  static ({List<Track> onRepeat, List<Track> forYou, List<Track> quickPicks, List<Track> offRadar})
+  partitionTracks(List<Track> tracks) {
+    if (tracks.length < 5) {
+      return (onRepeat: const [], forYou: const [], quickPicks: const [], offRadar: const []);
+    }
+    final rest = tracks.sublist(1);
+    final repeatCount = rest.length <= 5 ? math.min(2, rest.length) : 3;
+    final forYouCount = math.min(2, rest.length - repeatCount);
+    final leftover = rest.length - repeatCount - forYouCount;
+    final picksCount = math.min(leftover, rest.length >= 10 ? 3 : 2);
+    var index = 0;
+    List<Track> take(int count) {
+      final slice = List<Track>.unmodifiable(rest.sublist(index, index + count));
+      index += count;
+      return slice;
+    }
+
+    return (
+      onRepeat: take(repeatCount),
+      forYou: take(forYouCount),
+      quickPicks: take(picksCount),
+      offRadar: List<Track>.unmodifiable(rest.sublist(index)),
+    );
+  }
 
   /// Reserves the measured banner text height while keeping a floor for short titles.
   static double bannerHeightFor(
@@ -84,10 +113,18 @@ class MusicHome extends StatelessWidget {
       favorite: favorite,
     );
 
-    final repeatEnd = tracks.length >= 8 ? 4 : 3;
-    final wideIndex = repeatEnd + 2;
-    final hasWide = tracks.length > wideIndex;
-    final moreStart = hasWide ? wideIndex + 1 : repeatEnd + 2;
+    final partition = featured
+        ? partitionTracks(tracks)
+        : (
+            onRepeat: const <Track>[],
+            forYou: const <Track>[],
+            quickPicks: const <Track>[],
+            offRadar: const <Track>[],
+          );
+    final onRepeat = partition.onRepeat;
+    final forYouTracks = partition.forYou;
+    final picks = partition.quickPicks;
+    final offRadar = partition.offRadar;
 
     MediaCardItem playableCard(Track track, {bool artist = false}) => MediaCardItem(
       title: artist ? track.artist : track.title,
@@ -100,16 +137,6 @@ class MusicHome extends StatelessWidget {
       semanticLabel: artist ? track.artist : null,
     );
 
-    // Lead with tracks distinct from the adjacent For you wide card and Off the radar rows.
-    final seenIds = <String>{};
-    final picks = tracks.length >= 6
-        ? [
-            for (var i = moreStart - 2; i >= 0; i--)
-              if (seenIds.add(tracks[i].id)) tracks[i],
-            for (var i = tracks.length - 1; i >= moreStart - 1; i--)
-              if (seenIds.add(tracks[i].id)) tracks[i],
-          ]
-        : const <Track>[];
     final seenArtists = <String>{};
     final artists = tracks.length >= 6
         ? [
@@ -117,18 +144,14 @@ class MusicHome extends StatelessWidget {
               if (seenArtists.add(track.artist)) track,
           ]
         : const <Track>[];
-    final forYouTracks = featured
-        ? [if (hasWide) tracks[wideIndex], tracks[repeatEnd], tracks[repeatEnd + 1]]
-        : const <Track>[];
+    final endsWithRows = !featured || offRadar.isNotEmpty;
 
     return Feed(
       scroll: scroll,
       header: header,
       top: featured ? 0 : header,
       // Grouped rows already include the final inter-row gap.
-      bottom: tracks.isEmpty
-          ? 0
-          : AppSpace.feedBottom - (!featured || tracks.length > moreStart ? AppSpace.groupGap : 0),
+      bottom: tracks.isEmpty ? 0 : AppSpace.feedBottom - (endsWithRows ? AppSpace.groupGap : 0),
       onOffset: progress.update,
       slivers: [
         if (featured) ...[
@@ -143,18 +166,15 @@ class MusicHome extends StatelessWidget {
             ),
           ),
           MediaCollection.heading(title: s.repeat, top: 0),
-          if (tracks.length >= 8)
+          MediaCollection.rows(tracks: onRepeat, actions: actions),
+          if (forYouTracks.isNotEmpty) ...[
+            MediaCollection.heading(title: s.forYou),
             SliverToBoxAdapter(
-              child: MediaCollection.columns(tracks: tracks.sublist(1, 7), actions: actions),
-            )
-          else
-            MediaCollection.rows(tracks: tracks.sublist(1, repeatEnd), actions: actions),
-          MediaCollection.heading(title: s.forYou),
-          SliverToBoxAdapter(
-            child: WeightedCardCarousel(
-              items: [for (final track in forYouTracks) playableCard(track)],
+              child: WeightedCardCarousel(
+                items: [for (final track in forYouTracks) playableCard(track)],
+              ),
             ),
-          ),
+          ],
           if (artists.isNotEmpty) ...[
             MediaCollection.heading(title: s.artists),
             SliverToBoxAdapter(
@@ -173,9 +193,9 @@ class MusicHome extends StatelessWidget {
               ),
             ),
           ],
-          if (tracks.length > moreStart) ...[
+          if (offRadar.isNotEmpty) ...[
             MediaCollection.heading(title: s.more),
-            MediaCollection.rows(tracks: tracks.sublist(moreStart), actions: actions),
+            MediaCollection.rows(tracks: offRadar, actions: actions),
           ],
         ] else if (tracks.isNotEmpty)
           MediaCollection.rows(tracks: tracks, actions: actions),
@@ -246,10 +266,10 @@ class _Banner extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
-                  ellipsizedText(lines[0].$1, lines[0].$2),
+                  ellipsizedText(lines[0].$1, lines[0].$2, maxLines: lines[0].$3),
                   const SizedBox(height: 3),
-                  Flexible(child: ellipsizedText(lines[1].$1, lines[1].$2, maxLines: 2)),
-                  ellipsizedText(lines[2].$1, lines[2].$2),
+                  Flexible(child: ellipsizedText(lines[1].$1, lines[1].$2, maxLines: lines[1].$3)),
+                  ellipsizedText(lines[2].$1, lines[2].$2, maxLines: lines[2].$3),
                 ],
               ),
             ),

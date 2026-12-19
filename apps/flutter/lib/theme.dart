@@ -84,6 +84,8 @@ BorderSide playerEdge(ColorScheme colors, [double visibility = 1]) => BorderSide
 
 /// Monochrome capsule surface and ink roles for the top floating shell chrome.
 ///
+/// Translucent monochrome fills (Zinc 0.70, Graphite 0.78) avoid
+/// BackdropFilter and its offscreen blur passes to protect the 120 Hz raster budget.
 /// Graphite keeps a calm dark neutral capsule (`#101114 @ 0.78` over hero ->
 /// `#23252B` solid) with a `#F6F7FA` active pill instead of a glaring white block.
 class ShellChromeColors {
@@ -101,7 +103,7 @@ class ShellChromeColors {
   final Color activePill;
   final Color activeInk;
 
-  /// Interpolates the capsule fill from frosted hero (`solid == 0`) to solid (`solid == 1`).
+  /// Interpolates the capsule fill from translucent hero (`solid == 0`) to solid (`solid == 1`).
   Color capsuleFill(double solid) =>
       Color.lerp(capsuleOverHero, capsuleSolid, solid.clamp(0.0, 1.0))!;
 }

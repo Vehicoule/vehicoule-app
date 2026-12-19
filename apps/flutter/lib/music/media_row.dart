@@ -74,6 +74,7 @@ class TrackMediaRow extends MediaRow {
     required this.onFavorite,
     this.rank,
     this.rankDelta,
+    this.deltaSemanticLabel,
   });
 
   final Track track;
@@ -82,6 +83,7 @@ class TrackMediaRow extends MediaRow {
   final VoidCallback? onPlay, onFavorite;
   final int? rank;
   final int? rankDelta;
+  final String? deltaSemanticLabel;
 
   // Cancel both recognizers together so a canceled heart cannot trigger playback.
   @override
@@ -145,25 +147,27 @@ class TrackMediaRow extends MediaRow {
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
-                      if (rankDelta != null) ...[
+                      if (rankDelta case final delta?) ...[
                         const SizedBox(height: 2),
-                        if (rankDelta! > 0)
-                          Icon(Icons.arrow_drop_up_rounded, size: 16, color: colors.primary)
-                        else if (rankDelta! < 0)
-                          Icon(Icons.arrow_drop_down_rounded, size: 16, color: colors.outline)
-                        else
-                          SizedBox.square(
-                            dimension: 16,
-                            child: Center(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: colors.outline,
-                                  shape: BoxShape.circle,
+                        Semantics(
+                          label: deltaSemanticLabel ?? (delta > 0 ? '+$delta' : '$delta'),
+                          child: delta > 0
+                              ? Icon(Icons.arrow_drop_up_rounded, size: 16, color: colors.primary)
+                              : delta < 0
+                              ? Icon(Icons.arrow_drop_down_rounded, size: 16, color: colors.outline)
+                              : SizedBox.square(
+                                  dimension: 16,
+                                  child: Center(
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: colors.outline,
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: const SizedBox.square(dimension: 4),
+                                    ),
+                                  ),
                                 ),
-                                child: const SizedBox.square(dimension: 4),
-                              ),
-                            ),
-                          ),
+                        ),
                       ],
                     ],
                   ),

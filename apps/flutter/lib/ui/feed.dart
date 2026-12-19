@@ -24,7 +24,7 @@ class FeedMetrics extends ChangeNotifier {
   double _scrollPixels = 0;
   double get scrollPixels => _scrollPixels;
 
-  ScrollPosition? get position => scroll?.positions.singleOrNull ?? _fallback;
+  ScrollPosition? get position => scroll?.positions.firstOrNull ?? _fallback;
   double get pixels {
     final p = position;
     return p != null && p.hasPixels ? p.pixels : 0;
@@ -135,7 +135,15 @@ class _FeedViewportState extends State<FeedViewport> {
   @override
   Widget build(BuildContext context) => NotificationListener<ScrollMetricsNotification>(
     onNotification: metrics.handle,
-    child: FeedScope(viewport: widget, metrics: metrics, child: widget.child),
+    child: NotificationListener<ScrollUpdateNotification>(
+      onNotification: (event) {
+        if (event.depth == 0 && event.metrics.axis == Axis.vertical && metrics.position == null) {
+          widget.onOffset?.call(event.metrics.pixels);
+        }
+        return false;
+      },
+      child: FeedScope(viewport: widget, metrics: metrics, child: widget.child),
+    ),
   );
 }
 

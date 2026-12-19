@@ -639,7 +639,8 @@ class GateAndNewPhasesTests(unittest.TestCase):
         self.assertEqual(gates["phases"]["idle_paused"]["failures"], ["idle_frames>2"])
 
         summary = scroll.format_summary(report)
-        self.assertIn("UI Gate (UI mean & p95 <= 1.00 ms; idle_paused <= 2 frames): FAIL", summary)
+        self.assertIn("Gate (UI mean/p95 <= 1.00 ms; raster mean/p95 <= 8.33 ms; "
+                      "frame_misses <= 0; idle_paused <= 2 frames): FAIL", summary)
         self.assertIn("ui_mean_ms", summary)
         self.assertIn("ui_p95_ms", summary)
         self.assertIn("raster_mean_ms", summary)
@@ -652,7 +653,7 @@ class GateAndNewPhasesTests(unittest.TestCase):
         relaxed = scroll.evaluate_gates(report, ui_gate_ms=1.5, idle_max_frames=3)
         self.assertTrue(relaxed["pass"])
         relaxed_summary = scroll.format_summary(report, ui_gate_ms=1.5, idle_max_frames=3)
-        self.assertIn("UI Gate (UI mean & p95 <= 1.50 ms; idle_paused <= 3 frames): PASS", relaxed_summary)
+        self.assertIn("frame_misses <= 0; idle_paused <= 3 frames): PASS", relaxed_summary)
         self.assertIn("PASS (3/3 idle frames)", relaxed_summary)
 
     def test_idle_paused_allows_up_to_two_stray_frames_and_rejects_invalid_gate_args(self):
@@ -673,14 +674,16 @@ class GateAndNewPhasesTests(unittest.TestCase):
 
     def test_cli_summarize_json_ui_gate_ms_and_fail_on_gate(self):
         fast = [[10000 + i * 8333, 800, 2200, 3500] for i in range(4)]
-        report = make_report(
-            {
-                "tab_switch": {"frames": fast},
-                "explore_scroll": {"frames": fast},
-                "carousel_fling": {"frames": fast},
-                "idle_paused": {"frames": []},
+        # Build a complete report: --summarize now requires all expected phases.
+        phases = {
+            name: {
+                "legs": 1 if name == "idle_paused" else 2,
+                "playing": name not in ("paused", "idle_paused"),
+                "frames": [] if name == "idle_paused" else list(fast),
             }
-        )
+            for name in ALL_PHASES
+        }
+        report = make_report(phases)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "scroll_frames.json"
             path.write_text(json.dumps(report))
@@ -693,6 +696,7 @@ class GateAndNewPhasesTests(unittest.TestCase):
             self.assertTrue(payload["pass"])
             self.assertEqual(payload["ui_gate_ms"], 1.0)
             self.assertEqual(payload["idle_max_frames"], 2)
+            self.assertEqual(payload["missing_phases"], [])
             self.assertAlmostEqual(payload["phases"]["tab_switch"]["ui_mean_ms"], 0.8)
             self.assertAlmostEqual(payload["phases"]["tab_switch"]["ui_p95_ms"], 0.8)
             self.assertAlmostEqual(payload["phases"]["tab_switch"]["raster_mean_ms"], 2.2)
@@ -708,7 +712,30 @@ class GateAndNewPhasesTests(unittest.TestCase):
                     ["--summarize", str(path), "--ui-gate-ms", "0.5", "--fail-on-gate"]
                 )
             self.assertEqual(rc_fail, 1)
-            self.assertIn("UI Gate (UI mean & p95 <= 0.50 ms; idle_paused <= 2 frames): FAIL", buf_fail.getvalue())
+            self.assertIn("idle_paused <= 2 frames): FAIL", buf_fail.getvalue())
+
+    def test_cli_summarize_rejects_partial_report_as_fail(self):
+        # A single-phase partial report must FAIL, not PASS, under --summarize.
+        fast = [[10000 + i * 8333, 500, 1500, 2500] for i in range(4)]
+        report = make_report({"tab_switch": {"frames": fast}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scroll_frames.json"
+            path.write_text(json.dumps(report))
+            # JSON output: check the missing_phases field.
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = scroll.main(["--summarize", str(path), "--json", "--fail-on-gate"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["pass"])
+            self.assertTrue(payload["missing_phases"])
+            self.assertIn("explore_scroll", payload["missing_phases"])
+            # Text output: check the "Missing phases:" line.
+            buf_text = io.StringIO()
+            with contextlib.redirect_stdout(buf_text):
+                rc_text = scroll.main(["--summarize", str(path), "--fail-on-gate"])
+            self.assertEqual(rc_text, 1)
+            self.assertIn("Missing phases:", buf_text.getvalue())
 
     def test_validate_run_enforces_new_phases_and_attaches_gate_summary(self):
         data = live_report()
@@ -761,6 +788,131 @@ class GateAndNewPhasesTests(unittest.TestCase):
         empty_explore["phases"]["explore_scroll"]["frames"] = []
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             scroll.validate_run(empty_explore)
+
+    def test_raster_only_regression_fails_gate(self):
+        # B2: ui=0.5ms (well under 1.0ms gate) but raster=100ms must FAIL.
+        fast_ui_slow_raster = [[10000 + i * 8333, 500, 100000, 101000] for i in range(4)]
+        report = make_report({"tab_switch": {"frames": fast_ui_slow_raster}})
+        gates = scroll.evaluate_gates(report)
+        self.assertFalse(gates["pass"])
+        row = gates["phases"]["tab_switch"]
+        self.assertFalse(row["pass"])
+        self.assertIn("raster_mean_ms", row["failures"])
+        self.assertIn("raster_p95_ms", row["failures"])
+        self.assertIn("frame_misses>0", row["failures"])
+        # UI alone is fine.
+        self.assertNotIn("ui_mean_ms", row["failures"])
+        self.assertNotIn("ui_p95_ms", row["failures"])
+
+        # With an explicit relaxed raster gate the same data can pass raster,
+        # but frame_misses still fails because raster exceeds budget_us.
+        relaxed = scroll.evaluate_gates(report, raster_gate_ms=200.0, max_frame_misses=10)
+        self.assertTrue(relaxed["phases"]["tab_switch"]["pass"])
+
+        # Bad raster_gate_ms values are rejected.
+        for bad in (0, -1.0, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                scroll.evaluate_gates(report, raster_gate_ms=bad)
+        for bad in (-1, True, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                scroll.evaluate_gates(report, max_frame_misses=bad)
+
+    def test_frame_misses_gate_catches_budget_overruns(self):
+        # Frames where UI or raster exceeds budget_us count as misses.
+        budget = 8333.33
+        over_budget = [[10000 + i * 8333, 500, 9000, 10000] for i in range(3)]
+        report = make_report({"fling": {"frames": over_budget}}, budget_us=budget)
+        gates = scroll.evaluate_gates(report)
+        row = gates["phases"]["fling"]
+        self.assertFalse(row["pass"])
+        self.assertIn("frame_misses>0", row["failures"])
+        self.assertEqual(row["frame_misses"], 3)
+        # Allowing misses passes the misses check (raster 9ms > 8.33ms budget gate still fails).
+        relaxed = scroll.evaluate_gates(report, max_frame_misses=5, raster_gate_ms=10.0)
+        self.assertTrue(relaxed["phases"]["fling"]["pass"])
+
+    def test_validate_run_rejects_nonmonotonic_frame_timestamps(self):
+        # Duplicate timestamps.
+        data = live_report()
+        data["phases"]["first"]["frames"][1][0] = data["phases"]["first"]["frames"][0][0]
+        with self.assertRaisesRegex(ValueError, "non-monotonic"):
+            scroll.validate_run(data)
+        # Out-of-order timestamps.
+        data = live_report()
+        frames = data["phases"]["first"]["frames"]
+        frames[0][0], frames[1][0] = frames[1][0], frames[0][0]
+        with self.assertRaisesRegex(ValueError, "non-monotonic"):
+            scroll.validate_run(data)
+
+    def test_validate_run_rejects_frames_outside_declared_windows(self):
+        data = live_report()
+        # Push a frame far outside every declared window for its phase.
+        data["phases"]["first"]["frames"][0][0] = 99999999
+        with self.assertRaisesRegex(ValueError, "outside all declared windows"):
+            scroll.validate_run(data)
+
+    def test_validate_run_rejects_truncated_leg_windows(self):
+        # Remove all frames from one leg window of a multi-window phase.
+        data = live_report()
+        phase = data["phases"]["first"]
+        # Keep only frames in the first window, drop the second window's frames.
+        first_window_end = phase["windows_us"][0][1]
+        phase["frames"] = [f for f in phase["frames"] if f[0] <= first_window_end]
+        with self.assertRaisesRegex(ValueError, "no frames"):
+            scroll.validate_run(data)
+
+    def test_validate_run_idle_paused_allows_zero_frames(self):
+        # idle_paused with zero frames and a valid window must pass frame validation.
+        data = live_report()
+        data["phases"]["idle_paused"]["frames"] = []
+        scroll.validate_run(data)
+        self.assertIn("gate_summary", data)
+
+    def test_emulator_rejected_by_default_and_allowed_with_flag(self):
+        emulator_device = {"id": "emulator-5554", "emulator": True, "model": "sdk_gphone64_arm64",
+                           "sdk_int": 34, "abi": "arm64-v8a"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_dir = root / "run"
+            run_dir.mkdir()
+            staged = root / "staged"
+            staged.mkdir()
+            (staged / "pubspec.lock").write_text("staged lock")
+            source = {"sha": "1" * 40, "dirty": False}
+            attempt = {"status": "preflight"}
+
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                mock.patch.object(scroll, "check_profile_sdk"),
+                mock.patch.object(scroll.evidence, "source_info", return_value=source),
+                mock.patch.object(scroll, "stage", return_value=(staged, {"library_sha256": "f" * 64})),
+                mock.patch.object(scroll.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(scroll.evidence, "inspect_apk", return_value={"apk_sha256": "a" * 64}),
+                mock.patch.object(scroll, "device_metadata", return_value=emulator_device),
+            ):
+                # Emulator rejected by default.
+                with self.assertRaisesRegex(ValueError, "emulator"):
+                    scroll.run_profile(
+                        "emulator-5554", root, run_dir, attempt,
+                        offline=True, allow_emulator=False,
+                    )
+                # With allow_emulator=True the emulator check is skipped; the run
+                # proceeds to the drive step (mocked), then scroll_raw.json is
+                # missing -> FileNotFoundError expected.
+                with self.assertRaises(FileNotFoundError):
+                    scroll.run_profile(
+                        "emulator-5554", root, run_dir, attempt,
+                        offline=True, allow_emulator=True,
+                    )
+
+        # The gate summary JSON includes the device fingerprint with emulator flag.
+        report = scroll.enrich_report(make_report(), device=emulator_device)
+        payload = scroll.summary_json(report)
+        self.assertEqual(payload["device"]["emulator"], True)
+        self.assertEqual(payload["device"]["id"], "emulator-5554")
 
 
 if __name__ == "__main__":

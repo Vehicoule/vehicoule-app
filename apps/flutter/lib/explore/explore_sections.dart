@@ -80,7 +80,6 @@ Widget exploreHighlights(
   Key? key,
   required Key carouselKey,
   required Object Function(String) scope,
-  ValueChanged<String>? openCategory,
 }) => SliverToBoxAdapter(
   child: WeightedCardCarousel(
     key: key,
@@ -95,9 +94,6 @@ Widget exploreHighlights(
           subtitle: item.subtitle,
           artworkAsset: item.artworkAsset,
           badge: s.currentBadgeLabel(item.badge.name),
-          fallbackId: openCategory == null ? null : item.categoryId,
-          openCategory: openCategory == null ? null : () => openCategory(item.categoryId),
-          onTapHint: openCategory == null ? null : s.explore,
         ),
     ],
   ),

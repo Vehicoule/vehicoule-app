@@ -4,10 +4,25 @@ import 'package:flutter/widgets.dart';
 /// home universe fades away. Only visibility changes rebuild input gates.
 class BannerProgress {
   BannerProgress(this.home, {required bool featured}) {
-    artwork.value = copy.value = action.value = featured ? 1 : 0;
-    actionable.value = featured;
+    _featured = featured;
+    _applyFeatured();
     _tint();
     home.addListener(_tint);
+  }
+
+  late bool _featured;
+  bool get featured => _featured;
+  set featured(bool value) {
+    if (_featured == value) return;
+    _featured = value;
+    _applyFeatured();
+    _tint();
+  }
+
+  void _applyFeatured() {
+    final visible = _featured ? 1.0 : 0.0;
+    artwork.value = copy.value = action.value = visible;
+    actionable.value = _featured;
   }
 
   static const hiddenThreshold = .01;

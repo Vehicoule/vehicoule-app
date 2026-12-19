@@ -84,6 +84,56 @@ BorderRadius _superellipseRadiusOf(WidgetTester tester, Finder materialFinder) {
 }
 
 void main() {
+  for (final brightness in Brightness.values) {
+    testWidgets('French headings, badges and rank changes at 200% in $brightness', (t) async {
+      await _mountFeed(
+        t,
+        brightness: brightness,
+        size: const Size(280, 890),
+        textScale: 2,
+        slivers: [
+          const SliverToBoxAdapter(child: FeedHeadingBox(title: 'Albums')),
+          const SliverToBoxAdapter(child: SubpageHeaderBar(title: 'Nouveautés')),
+          const SliverToBoxAdapter(
+            child: MediaCardSemantics(
+              item: MediaCardItem(title: 'Piano', badge: 'Tendance', pressIdentity: 1, onTap: null),
+              child: SizedBox(height: 48),
+            ),
+          ),
+          SliverToBoxAdapter(
+            child: TrackMediaRow(
+              track: playerTracks().first,
+              first: true,
+              last: true,
+              selected: false,
+              active: false,
+              playIdentity: 1,
+              onPlay: null,
+              onFavorite: null,
+              rank: 1,
+              rankDelta: 2,
+              deltaSemanticLabel: 'Gain de deux places',
+            ),
+          ),
+        ],
+      );
+      for (final title in ['Albums', 'Nouveautés']) {
+        expect(
+          t.getSemantics(find.text(title)).getSemanticsData().flagsCollection.isHeader,
+          isTrue,
+        );
+      }
+      final title = t.renderObject<RenderParagraph>(find.text('Nouveautés'));
+      expect(
+        title.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 10)),
+        hasLength(1),
+      );
+      expect(title.didExceedMaxLines, isFalse);
+      expect(find.bySemanticsLabel('Piano, Tendance'), findsOneWidget);
+      expect(find.bySemanticsLabel(RegExp('Gain de deux places')), findsOneWidget);
+    });
+  }
+
   group('TrackActions, FavoriteButton & ActiveEqualizer', () {
     test('TrackActions computes activeId, selection, and scoped playIdentity', () {
       final tracks = playerTracks().take(2).toList();
@@ -850,6 +900,104 @@ void main() {
     const key = ValueKey('regression-carousel');
     ScrollController controllerFor(WidgetTester tester, [Key carouselKey = key]) =>
         tester.widget<Scrollable>(find.byKey(carouselKey)).controller!;
+
+    testWidgets('horizontal clipping mutes and restores the active equalizer', (t) async {
+      await _mountFeed(
+        t,
+        disableAnimations: false,
+        slivers: [
+          SliverToBoxAdapter(
+            child: WeightedCardCarousel(
+              carouselKey: key,
+              items: [
+                const MediaCardItem(title: 'Active', active: true, pressIdentity: 0, onTap: null),
+                ...makeItems(playerTracks().take(5).toList(), onTap: (_) {}),
+              ],
+            ),
+          ),
+        ],
+      );
+      final controller = controllerFor(t);
+      expect(t.binding.transientCallbackCount, greaterThan(0));
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await t.pumpAndSettle(
+        const Duration(milliseconds: 50),
+        EnginePhase.sendSemanticsUpdate,
+        const Duration(seconds: 2),
+      );
+      expect(t.binding.transientCallbackCount, 0);
+      controller.jumpTo(0);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 500));
+      expect(t.binding.transientCallbackCount, greaterThan(0));
+    });
+
+    testWidgets('RTL mirrors both ends, focuses peeks and snaps after fractional resize', (
+      t,
+    ) async {
+      final tracks = playerTracks().take(6).toList();
+      final taps = <String>[];
+      await _mountFeed(
+        t,
+        slivers: [
+          SliverToBoxAdapter(
+            child: Directionality(
+              textDirection: TextDirection.rtl,
+              child: WeightedCardCarousel(
+                carouselKey: key,
+                flexWeights: const [],
+                items: makeItems(tracks, onTap: taps.add),
+              ),
+            ),
+          ),
+        ],
+      );
+      final controller = controllerFor(t);
+      Rect viewport() => t.getRect(find.byKey(key));
+      double step() => (viewport().width - 8) * .7 + 8;
+      Rect card(int i) => t.getRect(
+        find.ancestor(of: find.text(tracks[i].title), matching: find.byType(ClipRSuperellipse)),
+      );
+      void checkPair(int i, double share) {
+        final right = card(i);
+        final left = card(i + 1);
+        expect(right.right, closeTo(viewport().right, .1));
+        expect(left.left, closeTo(viewport().left, .1));
+        expect(right.left - left.right, closeTo(8, .1));
+        expect(right.width, closeTo((viewport().width - 8) * share, .1));
+        expect(left.width, closeTo((viewport().width - 8) * (1 - share), .1));
+      }
+
+      checkPair(0, .7);
+      await t.tapAt(card(1).center);
+      await t.pumpAndSettle();
+      expect(controller.offset, closeTo(step(), .1));
+      checkPair(1, .7);
+      final drag = await t.startGesture(viewport().center);
+      await drag.moveBy(const Offset(24, 0));
+      await t.pump();
+      await drag.moveBy(Offset(step() * .65, 0));
+      await t.pump();
+      final page = controller.offset / step();
+      expect(page, closeTo(1.65, .1));
+      await t.binding.setSurfaceSize(const Size(499.5, 890));
+      await t.pump();
+      expect(controller.offset / step(), closeTo(page, .001));
+      expect(card(1).right, closeTo(viewport().right, .1));
+      expect(card(3).left, closeTo(viewport().left, .1));
+      await t.pump(const Duration(milliseconds: 300));
+      await drag.up();
+      await t.pumpAndSettle();
+      expect(controller.offset, closeTo(2 * step(), .1));
+      checkPair(2, .7);
+      controller.jumpTo(controller.position.maxScrollExtent);
+      await t.pumpAndSettle();
+      checkPair(4, .3);
+      await t.tapAt(card(4).center);
+      await t.pumpAndSettle();
+      checkPair(4, .7);
+      expect(taps, isEmpty);
+    });
 
     Future<void> mountCarousel(WidgetTester tester, {Key carouselKey = key, int count = 6}) =>
         _mountFeed(

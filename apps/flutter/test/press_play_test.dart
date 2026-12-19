@@ -7,8 +7,37 @@ import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
+import 'package:vehicoule/ui/press.dart';
 
 void main() {
+  testWidgets('press slots grow and shrink during a press', (t) async {
+    Widget slots(int count) => MaterialApp(
+      home: PressSpring(
+        weights: List.filled(count, 1.0),
+        identities: List.generate(count, (i) => i),
+        builder: (_, value, scope, child) => Row(
+          children: [
+            for (var i = 0; i < count; i++)
+              scope.trackPointer(
+                i,
+                enabled: true,
+                child: SizedBox.square(key: ValueKey(i), dimension: 48),
+              ),
+          ],
+        ),
+      ),
+    );
+    await t.pumpWidget(slots(1));
+    await t.pumpWidget(slots(2));
+    final gesture = await t.startGesture(t.getCenter(find.byKey(const ValueKey(1))));
+    await t.pump();
+    await t.pumpWidget(slots(1));
+    await gesture.up();
+    await t.pumpAndSettle();
+    expect(find.byKey(const ValueKey(1)), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
   Widget harness({
     required ValueNotifier<Position?> progress,
     bool playing = false,

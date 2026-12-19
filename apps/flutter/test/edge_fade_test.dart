@@ -25,6 +25,25 @@ RenderObject _enclosingBoundary(RenderObject start) {
 }
 
 void main() {
+  testWidgets('viewport reports vertical updates without EdgeTuck or a controller', (t) async {
+    final offsets = <double>[];
+    await t.pumpWidget(
+      MaterialApp(
+        home: FeedViewport(
+          height: 600,
+          onOffset: offsets.add,
+          child: ListView(children: const [SizedBox(height: 2000)]),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    offsets.clear();
+    await t.drag(find.byType(ListView), const Offset(0, -180));
+    await t.pumpAndSettle();
+    expect(offsets.last, greaterThan(0));
+    expect(offsets.last, t.state<ScrollableState>(find.byType(Scrollable)).position.pixels);
+  });
+
   for (final enableSemantics in [true, false]) {
     testWidgets(
       'interior row, card, and label skip paint and semantics ticks on fractional viewport height '

@@ -2,8 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../music/media_card.dart';
 import '../music/media_collection.dart';
+import '../music/media_row.dart';
 import '../music/track_actions.dart';
-import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/connected_button_group.dart';
 import '../ui/feed.dart';
@@ -13,30 +13,6 @@ import 'explore_model.dart';
 import 'explore_sections.dart';
 
 class ChartsPage extends StatelessWidget {
-  ChartsPage({
-    super.key,
-    required this.scroll,
-    required this.header,
-    required this.catalog,
-    required this.rankedGenres,
-    required Track? current,
-    Object? playbackIdentity,
-    required bool playing,
-    required VoidCallback? Function(Track) play,
-    required VoidCallback? Function(Track) favorite,
-    required this.onOpenCategory,
-    this.region,
-    this.kind,
-    this.onRegionChanged,
-    this.onKindChanged,
-  }) : actions = TrackActions(
-         current: current,
-         playbackIdentity: playbackIdentity,
-         playing: playing,
-         play: play,
-         favorite: favorite,
-       );
-
   const ChartsPage.actions({
     super.key,
     required this.scroll,
@@ -71,7 +47,7 @@ class ChartsPage extends StatelessWidget {
 
     final trackEntries = view.topTracks;
     final albumEntries = view.topAlbums;
-    final isEmpty = catalog.tracks.isEmpty;
+    final isEmpty = trackEntries.isEmpty && albumEntries.isEmpty;
 
     MediaCardItem rankedAlbum(ExploreAlbum album, int rank, {bool podium = false}) =>
         playableMediaCard(
@@ -83,7 +59,6 @@ class ChartsPage extends StatelessWidget {
           title: album.title,
           subtitle: album.artist,
           artworkAsset: album.artworkAsset,
-          fallbackId: album.id,
           badge: s.rankLabel(rank),
           semanticLabel: '${s.rankLabel(rank)}, ${album.title}, ${album.artist}',
         );
@@ -105,15 +80,13 @@ class ChartsPage extends StatelessWidget {
         for (final (i, album) in albumEntries.take(3).indexed)
           rankedAlbum(album, i + 1, podium: true),
     ];
-    final tailTracks = trackEntries.skip(3);
-    final tailAlbums = albumEntries.skip(3);
-    final genreItems = categoryCards(
-      [for (final id in rankedGenres.take(6)) ?view.categoriesById[id]],
-      s,
-      region,
-      'charts-category',
-      onOpenCategory,
-    );
+    final tailTracks = trackEntries.skip(3).toList(growable: false);
+    final tailAlbums = albumEntries.skip(3).toList(growable: false);
+    final genreCategories = [
+      for (final id in rankedGenres)
+        if (view.categoriesById[id] case final category? when category.tracks.isNotEmpty) category,
+    ].take(6);
+    final genreItems = categoryCards(genreCategories, s, region, 'charts-category', onOpenCategory);
 
     return ExploreFeed(
       scroll: scroll,
@@ -154,14 +127,7 @@ class ChartsPage extends StatelessWidget {
               ),
             ),
           if (kind == ChartKind.tracks && tailTracks.isNotEmpty)
-            MediaCollection.rows(
-              tracks: [for (final entry in tailTracks) entry.track],
-              actions: actions,
-              scope: ('charts-tail-track', region),
-              startRank: 4,
-              rankDeltas: [for (final entry in tailTracks) entry.delta],
-              top: 12,
-            )
+            _RankedTrackRows(entries: tailTracks, actions: actions, region: region)
           else if (kind == ChartKind.albums && tailAlbums.isNotEmpty)
             MediaCollection.grid(
               items: [for (final (i, album) in tailAlbums.indexed) rankedAlbum(album, i + 4)],
@@ -173,6 +139,47 @@ class ChartsPage extends StatelessWidget {
           ],
         ],
       ],
+    );
+  }
+}
+
+class _RankedTrackRows extends StatelessWidget {
+  const _RankedTrackRows({required this.entries, required this.actions, required this.region});
+
+  final List<ExploreChartEntry> entries;
+  final TrackActions actions;
+  final ExploreRegion region;
+
+  @override
+  Widget build(BuildContext context) {
+    final gutter = FeedScope.of(context).gutter;
+    final s = Strings.of(context);
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter, 12, gutter, 0),
+      sliver: SliverList.builder(
+        itemCount: entries.length,
+        itemBuilder: (_, i) {
+          final entry = entries[i];
+          final track = entry.track;
+          return Padding(
+            key: ValueKey(track.id),
+            padding: const EdgeInsets.only(bottom: AppSpace.groupGap),
+            child: TrackMediaRow(
+              track: track,
+              first: i == 0,
+              last: i == entries.length - 1,
+              selected: actions.isSelected(track),
+              active: actions.isActive(track),
+              playIdentity: actions.playIdentity(track, ('charts-tail-track', region)),
+              onPlay: actions.play(track),
+              onFavorite: actions.favorite(track),
+              rank: entry.rank,
+              rankDelta: entry.delta,
+              deltaSemanticLabel: s.rankDeltaLabel(entry.delta),
+            ),
+          );
+        },
+      ),
     );
   }
 }

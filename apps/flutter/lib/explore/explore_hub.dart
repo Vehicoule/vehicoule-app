@@ -14,31 +14,6 @@ import 'explore_sections.dart';
 /// hero weighted discover carousel, monochrome moods, square releases,
 /// trending tracks, and grouped artwork genre tiles.
 class ExploreHub extends StatelessWidget {
-  ExploreHub({
-    super.key,
-    required this.scroll,
-    required this.header,
-    required this.catalog,
-    required this.rankedGenres,
-    required Track? current,
-    Object? playbackIdentity,
-    required bool playing,
-    required VoidCallback? Function(Track) play,
-    required VoidCallback? Function(Track) favorite,
-    required this.onOpenCategory,
-    required this.onOpenMoodsGenres,
-    required this.onOpenReleases,
-    required this.onOpenCharts,
-    this.region,
-    this.onRegionChanged,
-  }) : actions = TrackActions(
-         current: current,
-         playbackIdentity: playbackIdentity,
-         playing: playing,
-         play: play,
-         favorite: favorite,
-       );
-
   const ExploreHub.actions({
     super.key,
     required this.scroll,
@@ -72,7 +47,15 @@ class ExploreHub extends StatelessWidget {
     final view = catalog.forRegion(this.region);
     final region = view.region;
 
-    final topGenres = view.orderedGenres(rankedGenres).take(6);
+    final moods = [
+      for (final mood in view.moods)
+        if (mood.tracks.isNotEmpty) mood,
+    ];
+    final topGenres = view
+        .orderedGenres(rankedGenres)
+        .where((genre) => genre.tracks.isNotEmpty)
+        .take(6)
+        .toList();
 
     final discoverItems = view.discover;
     final releaseAlbums = view.albums;
@@ -119,7 +102,6 @@ class ExploreHub extends StatelessWidget {
               s,
               carouselKey: const ValueKey('explore-discover-carousel'),
               scope: (id) => ('explore-discover', region, id),
-              openCategory: onOpenCategory,
             ),
           ] else if (regionChip != null)
             FeedInset(
@@ -128,10 +110,10 @@ class ExploreHub extends StatelessWidget {
                 child: Align(alignment: AlignmentDirectional.centerStart, child: regionChip),
               ),
             ),
-          if (view.moods.isNotEmpty) ...[
+          if (moods.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.moodsAndMoments,
-              actionLabel: s.seeAll,
+              actionLabel: s.seeAllMoodsGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-open-moods-genres'),
             ),
@@ -140,7 +122,7 @@ class ExploreHub extends StatelessWidget {
               child: MediaCollection.chips(
                 listKey: const ValueKey('explore-mood-rail'),
                 items: categoryCards(
-                  view.moods,
+                  moods,
                   s,
                   region,
                   'explore-category',
@@ -153,7 +135,7 @@ class ExploreHub extends StatelessWidget {
           if (releaseAlbums.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.newAlbumsAndSingles,
-              actionLabel: s.seeAll,
+              actionLabel: s.seeAllNewReleases,
               onAction: onOpenReleases,
               actionKey: const ValueKey('explore-see-all-releases'),
             ),
@@ -178,7 +160,7 @@ class ExploreHub extends StatelessWidget {
           if (trendingTracks.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.trending,
-              actionLabel: s.seeAll,
+              actionLabel: s.seeAllCharts,
               onAction: onOpenCharts,
               actionKey: const ValueKey('explore-see-all-charts'),
             ),
@@ -194,7 +176,7 @@ class ExploreHub extends StatelessWidget {
           if (topGenres.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.genresHeading,
-              actionLabel: s.seeAll,
+              actionLabel: s.seeAllGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-see-all-moods-genres'),
             ),

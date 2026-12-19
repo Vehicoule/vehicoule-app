@@ -130,11 +130,9 @@ class PressSpring extends StatefulWidget {
 
 class PressSpringState extends State<PressSpring> with SingleTickerProviderStateMixin {
   AnimationController? _controller;
-  late final _states = List.generate(
-    widget.weights.length,
-    (_) => WidgetStatesController()..addListener(_onStatesChanged),
-  );
-  late final _active = List<(int, Offset)?>.filled(widget.weights.length, null);
+  final _states = <WidgetStatesController>[];
+  final _active = <(int, Offset)?>[];
+
   bool _reduced = false;
   bool _snapped = false;
   double _target = 0;
@@ -179,10 +177,30 @@ class PressSpringState extends State<PressSpring> with SingleTickerProviderState
   }
 
   @override
+  void initState() {
+    super.initState();
+    _resizeSlots();
+  }
+
+  int _resizeSlots() {
+    final length = widget.weights.length;
+    while (_states.length > length) {
+      _states.removeLast().dispose();
+      _active.removeLast();
+    }
+    final retained = _states.length;
+    while (_states.length < length) {
+      _states.add(WidgetStatesController()..addListener(_onStatesChanged));
+      _active.add(null);
+    }
+    return retained;
+  }
+
+  @override
   void didUpdateWidget(PressSpring oldWidget) {
     super.didUpdateWidget(oldWidget);
-    assert(widget.weights.length == _states.length);
-    for (var i = 0; i < _states.length; i++) {
+    final retained = _resizeSlots();
+    for (var i = 0; i < retained; i++) {
       if (widget.weights[i] == 0 || widget.identities?[i] != oldWidget.identities?[i]) {
         _release(i);
       }
@@ -510,7 +528,6 @@ class ExpressivePillButton extends StatelessWidget {
     this.haloInset = 0,
     this.restingRadius = 24,
     this.pressedRadius = 12,
-    this.scaleDelta = 0.04,
   });
 
   final VoidCallback? onPressed;
@@ -529,7 +546,6 @@ class ExpressivePillButton extends StatelessWidget {
   final double haloInset;
   final double restingRadius;
   final double pressedRadius;
-  final double scaleDelta;
 
   @override
   Widget build(BuildContext context) {
@@ -556,7 +572,7 @@ class ExpressivePillButton extends StatelessWidget {
       builder: (_, press, scope, content) {
         final radius = _morphRadius(restingRadius, pressedRadius, press, maxRadius: maxRadius);
         return Transform.scale(
-          scale: (1 - scaleDelta * press).clamp(0.90, 1.04),
+          scale: (1 - 0.04 * press).clamp(0.90, 1.04),
           transformHitTests: false,
           child: _withConcentricHalo(
             radius: radius,

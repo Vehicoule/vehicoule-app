@@ -17,11 +17,13 @@ Future<ExploreRegion?> showRegionPickerSheet(
   required List<ExploreRegion> regions,
 }) {
   if (regions.isEmpty) return Future<ExploreRegion?>.value(null);
+  final s = Strings.of(context);
   return showModalBottomSheet<ExploreRegion>(
     context: context,
     useSafeArea: true,
     useRootNavigator: true,
     isScrollControlled: true,
+    routeSettings: RouteSettings(name: s.region),
     backgroundColor: Theme.of(context).scaffoldBackgroundColor,
     shape: g2Border(const BorderRadius.vertical(top: Radius.circular(AppRadius.hero))),
     clipBehavior: Clip.none,
@@ -30,7 +32,6 @@ Future<ExploreRegion?> showRegionPickerSheet(
       final theme = Theme.of(sheetContext);
       final colors = theme.colorScheme;
       final text = theme.textTheme;
-      final s = Strings.of(sheetContext);
       final size = MediaQuery.sizeOf(sheetContext);
       final gutter = compactGutter(size.width);
       final maxSheetHeight = math.min(size.height * 0.72, 560.0);
@@ -76,7 +77,12 @@ Future<ExploreRegion?> showRegionPickerSheet(
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(6, 0, 6, 12),
-                      child: Text(s.region, style: text.titleLarge),
+                      child: Semantics(
+                        namesRoute: true,
+                        header: true,
+                        label: s.region,
+                        child: ExcludeSemantics(child: Text(s.region, style: text.titleLarge)),
+                      ),
                     ),
                   ],
                 ),
@@ -219,30 +225,31 @@ class RegionPickerChip extends StatelessWidget {
     return EdgeActions(
       kind: EdgeKind.card,
       radius: AppRadius.chip,
-      child: ExpressivePillButton(
-        key: toggleKey,
-        onPressed: () => _open(context),
-        actionIdentity: (actionScope, region),
-        minimumSize: const Size(48, 48),
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        background: colors.surface,
-        foreground: colors.onSurface,
-        textStyle: text.labelLarge,
-        restingRadius: AppRadius.chip,
-        pressedRadius: AppRadius.pressed,
-        child: Semantics(
-          button: true,
-          label: '${s.selectRegion}: $regionLabel',
-          excludeSemantics: true,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(Icons.public_rounded, size: 18),
-              const SizedBox(width: 6),
-              Flexible(child: ellipsizedText(regionLabel, null)),
-              const SizedBox(width: 2),
-              const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
-            ],
+      child: MergeSemantics(
+        child: ExpressivePillButton(
+          key: toggleKey,
+          onPressed: () => _open(context),
+          actionIdentity: (actionScope, region),
+          minimumSize: const Size(48, 48),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          background: colors.surface,
+          foreground: colors.onSurface,
+          textStyle: text.labelLarge,
+          restingRadius: AppRadius.chip,
+          pressedRadius: AppRadius.pressed,
+          child: Semantics(
+            label: '${s.selectRegion}: $regionLabel',
+            excludeSemantics: true,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.public_rounded, size: 18),
+                const SizedBox(width: 6),
+                Flexible(child: ellipsizedText(regionLabel, null)),
+                const SizedBox(width: 2),
+                const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
+              ],
+            ),
           ),
         ),
       ),

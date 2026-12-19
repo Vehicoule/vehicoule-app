@@ -4,6 +4,7 @@ import 'dart:ui' show SemanticsAction;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -588,13 +589,15 @@ void main() {
     const shown = 420.0;
     scroll.jumpTo(shown);
     await t.pumpAndSettle();
+    final featured = MusicHome.partitionTracks(tracks).forYou.first;
+    final label = '${featured.title}, ${featured.artist}';
     final card = find
         .byWidgetPredicate(
-          (w) => w is Semantics && w.properties.label == 'Mirage, Artist',
+          (w) => w is Semantics && w.properties.label == label,
           skipOffstage: false,
         )
         .first;
-    final spoken = find.semantics.byLabel('Mirage, Artist');
+    final spoken = find.semantics.byLabel(label);
     final action = find.descendant(of: card, matching: find.byType(InkWell));
     final focus = Focus.of(
       t.element(find.descendant(of: action, matching: find.byType(GestureDetector)).last),
@@ -617,6 +620,6 @@ void main() {
     expect(spoken, findsOneWidget);
     expect(focus.canRequestFocus, isTrue);
     await t.tap(action);
-    expect(calls.single.mediaId, 'mirage');
+    expect(calls.single.mediaId, featured.id);
   });
 }

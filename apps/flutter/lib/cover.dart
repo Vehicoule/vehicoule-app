@@ -91,21 +91,22 @@ class CoverBackdrop extends StatelessWidget {
     super.key,
     required this.artworkAsset,
     this.banner = false,
-    this.decodeWidth,
+    required this.decodeWidth,
   });
 
   final String? artworkAsset;
   final bool banner;
-  final double? decodeWidth;
+  final double decodeWidth;
 
-  Widget _buildStack(BuildContext context, double width) => Stack(
+  @override
+  Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
     children: [
       artworkAsset == null
           ? const ColoredBox(color: Colors.black87)
           : Image(
               key: ValueKey(artworkAsset),
-              image: Cover.thumbnail(context, artworkAsset!, width),
+              image: Cover.thumbnail(context, artworkAsset!, decodeWidth),
               fit: BoxFit.cover,
               gaplessPlayback: true,
               excludeFromSemantics: true,
@@ -114,11 +115,4 @@ class CoverBackdrop extends StatelessWidget {
       if (banner) const DecoratedBox(decoration: BoxDecoration(gradient: bannerPhotoGlow)),
     ],
   );
-
-  @override
-  Widget build(BuildContext context) {
-    final fixedWidth = decodeWidth;
-    if (fixedWidth != null) return _buildStack(context, fixedWidth);
-    return LayoutBuilder(builder: (context, size) => _buildStack(context, size.maxWidth));
-  }
 }

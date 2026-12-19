@@ -11,30 +11,7 @@ import 'explore_model.dart';
 import 'explore_sections.dart';
 
 /// Calm-canvas Explore sub-page for browsing new releases with live filters.
-class ReleasesPage extends StatefulWidget {
-  ReleasesPage({
-    super.key,
-    required this.scroll,
-    required this.header,
-    required this.catalog,
-    required this.rankedGenres,
-    required Track? current,
-    Object? playbackIdentity,
-    required bool playing,
-    required VoidCallback? Function(Track) play,
-    required VoidCallback? Function(Track) favorite,
-    this.filter,
-    this.onFilterChanged,
-    this.region,
-    this.onRegionChanged,
-  }) : actions = TrackActions(
-         current: current,
-         playbackIdentity: playbackIdentity,
-         playing: playing,
-         play: play,
-         favorite: favorite,
-       );
-
+class ReleasesPage extends StatelessWidget {
   const ReleasesPage.actions({
     super.key,
     required this.scroll,
@@ -58,57 +35,31 @@ class ReleasesPage extends StatefulWidget {
   final ExploreRegion? region;
   final ValueChanged<ExploreRegion>? onRegionChanged;
 
-  @override
-  State<ReleasesPage> createState() => _ReleasesPageState();
-}
-
-class _ReleasesPageState extends State<ReleasesPage> {
-  ReleaseFilter _localFilter = const ReleaseFilter.all();
-  ExploreRegion? _localRegion;
-
-  ExploreRegion get _region => widget.catalog.resolveRegion(widget.region ?? _localRegion);
-
-  void _setRegion(ExploreRegion next) {
-    if (next == _region) return;
-    if (widget.onRegionChanged != null) {
-      widget.onRegionChanged!(next);
-    } else {
-      setState(() => _localRegion = next);
-    }
-  }
-
-  void _selectFilter(ReleaseFilter next) {
-    if (widget.onFilterChanged != null) {
-      widget.onFilterChanged!(next);
-    } else if (_localFilter != next) {
-      setState(() => _localFilter = next);
-    }
-  }
-
-  @override
-  void didUpdateWidget(ReleasesPage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.filter == null) {
-      _localFilter = widget.catalog.forRegion(_region).resolveFilter(_localFilter);
-    }
-  }
-
-  static bool _sameLeadTracks(List<ExploreCurrent> featured, List<Track> singles) {
-    if (featured.length != singles.length) return false;
-    for (var i = 0; i < singles.length; i++) {
-      if (featured[i].leadTrack?.id != singles[i].id) return false;
-    }
-    return true;
+  /// Removes featured cards whose lead track is already presented in the
+  /// singles or albums grids, so one track is never repeated three times.
+  static List<ExploreCurrent> _uniqueFeatured(
+    List<ExploreCurrent> featured,
+    List<Track> singles,
+    List<ExploreAlbum> albums,
+  ) {
+    final shownLeads = <String>{
+      for (final track in singles) track.id,
+      for (final album in albums)
+        if (album.leadTrack case final lead?) lead.id,
+    };
+    return [
+      for (final item in featured)
+        if (item.leadTrack == null || !shownLeads.contains(item.leadTrack!.id)) item,
+    ];
   }
 
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
-    final region = _region;
-    final view = widget.catalog.forRegion(region);
-    final actions = widget.actions;
+    final region = catalog.resolveRegion(this.region);
+    final view = catalog.forRegion(region);
 
-    final filter = view.resolveFilter(widget.filter ?? _localFilter);
+    final filter = view.resolveFilter(this.filter ?? const ReleaseFilter.all());
     final singles = view.filteredSingles(filter);
     final albums = view.filteredAlbums(filter);
 
@@ -117,20 +68,20 @@ class _ReleasesPageState extends State<ReleasesPage> {
       ReleaseFilterKind.subscriptions => [
         for (final album in albums.take(5)) ExploreCurrent.fromAlbum(album),
       ],
-      ReleaseFilterKind.category => view.categoriesById[filter.categoryId!]!.highlights,
+      ReleaseFilterKind.category => view.categoriesById[filter.categoryId!]?.highlights ?? const [],
     };
-    final showFeatured = featured.isNotEmpty && !_sameLeadTracks(featured, singles);
+    final featuredItems = _uniqueFeatured(featured, singles, albums);
     final followedArtists = view.followedArtists;
-    final hasFilteredContent = showFeatured || singles.isNotEmpty || albums.isNotEmpty;
+    final hasFilteredContent = featuredItems.isNotEmpty || singles.isNotEmpty || albums.isNotEmpty;
 
-    final visibleGenreIds = {...widget.rankedGenres.take(6), ?filter.categoryId};
+    final visibleGenreIds = {...rankedGenres.take(6), ?filter.categoryId};
 
     MediaCardItem chip(String id, String label, ReleaseFilter value) => MediaCardItem(
       key: ValueKey('releases-filter-$id'),
       title: label,
       selected: filter == value,
       pressIdentity: ('releases-filter', value),
-      onTap: () => _selectFilter(value),
+      onTap: onFilterChanged == null ? null : () => onFilterChanged!(value),
     );
     final chipItems = [
       chip('all', s.all, const ReleaseFilter.all()),
@@ -140,14 +91,14 @@ class _ReleasesPageState extends State<ReleasesPage> {
           chip(cat.id, cat.displayTitle(s.categoryLabel), ReleaseFilter.category(cat.id)),
     ];
     return ExploreFeed(
-      scroll: widget.scroll,
-      header: widget.header,
-      catalog: widget.catalog,
+      scroll: scroll,
+      header: header,
+      catalog: catalog,
       region: region,
-      onRegionChanged: _setRegion,
+      onRegionChanged: onRegionChanged,
       scope: 'releases',
       title: s.newReleases,
-      subtitle: widget.catalog.regions.length > 1
+      subtitle: catalog.regions.length > 1
           ? s.regionReleasesSubtitle(region.code, label: region.label)
           : null,
       slivers: (_) => [
@@ -158,10 +109,10 @@ class _ReleasesPageState extends State<ReleasesPage> {
             items: chipItems,
           ),
         ),
-        if (showFeatured) ...[
+        if (featuredItems.isNotEmpty) ...[
           const SliverToBoxAdapter(child: SizedBox(height: 14)),
           exploreHighlights(
-            featured,
+            featuredItems,
             actions,
             s,
             key: ValueKey(('releases-featured-scope', region, filter)),

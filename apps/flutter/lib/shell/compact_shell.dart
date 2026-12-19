@@ -71,8 +71,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   @override
   void didUpdateWidget(CompactShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // Parent updates may pass new playback state or mutate Track.liked in place.
-    _cachedHome = null;
+    // Cold-start library loads toggle the banner action on the same frame.
+    _banner.featured = widget.tracks.length >= 5;
   }
 
   @override
@@ -189,7 +189,20 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
     final extra = _cachedExtra;
 
-    final homeKey = (header, bannerHeight);
+    final homeKey = (
+      header,
+      bannerHeight,
+      widget.tracks,
+      Object.hashAll([
+        for (final track in widget.tracks)
+          Object.hash(track.id, track.title, track.artist, track.liked, track.artworkAsset),
+      ]),
+      widget.current?.id,
+      widget.playing,
+      widget.playbackIdentity,
+      widget.play,
+      widget.favorite,
+    );
     if (_cachedHome == null || _homeKey != homeKey) {
       _homeKey = homeKey;
       _cachedHome = _homePointers.listen(

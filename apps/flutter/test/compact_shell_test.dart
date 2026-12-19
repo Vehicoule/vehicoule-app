@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
@@ -19,6 +20,7 @@ void main() {
     int count = 10,
     bool ready = true,
     bool playing = false,
+    int? currentIndex,
     Size? viewport,
     double horizontalInset = 0,
   }) async {
@@ -44,7 +46,7 @@ void main() {
         ),
         home: CompactShell(
           tracks: tracks.take(count).toList(),
-          current: tracks[count - 1],
+          current: tracks[currentIndex ?? count - 1],
           playing: playing,
           play: (item) => ready ? () => actions.add(item.id) : null,
           favorite: (item) =>
@@ -143,7 +145,7 @@ void main() {
   testWidgets('only the playing artwork animates, without shifting the row or card', (
     tester,
   ) async {
-    for (final count in [2, 6]) {
+    for (final count in [2, 5]) {
       await mount(tester, count: count);
       final title = find.text('Track ${count - 1}');
       final position = tester.getCenter(title);
@@ -480,11 +482,11 @@ void main() {
   });
 
   testWidgets('a disconnected selected cover exposes its state without an action', (tester) async {
-    // Six tracks put the selected title in the leading card. A narrow
+    // Track 3 is the leading For you carousel card for six tracks. A narrow
     // carousel preview has its own focus action even while disconnected.
-    await mount(tester, count: 6, ready: false);
+    await mount(tester, count: 6, currentIndex: 3, ready: false);
     final cover = tester.widget<Semantics>(
-      find.byWidgetPredicate((w) => w is Semantics && w.properties.label == 'Track 5, Artist 5'),
+      find.byWidgetPredicate((w) => w is Semantics && w.properties.label == 'Track 3, Artist 3'),
     );
     expect(cover.properties.selected, isTrue);
     expect(cover.properties.enabled, isFalse);
@@ -662,13 +664,10 @@ void main() {
 
     scroll.jumpTo(scroll.position.maxScrollExtent);
     await tester.pump();
-    final first = rowShape('Track 7').borderRadius as BorderRadius;
-    final middle = rowShape('Track 8').borderRadius as BorderRadius;
+    final first = rowShape('Track 8').borderRadius as BorderRadius;
     final last = rowShape('Track 9').borderRadius as BorderRadius;
     expect(first.topLeft.x, 24);
     expect(first.bottomLeft.x, AppRadius.groupInner);
-    expect(middle.topLeft.x, AppRadius.groupInner);
-    expect(middle.bottomLeft.x, AppRadius.groupInner);
     expect(last.topLeft.x, AppRadius.groupInner);
     expect(last.bottomLeft.x, 24);
 
@@ -704,19 +703,39 @@ void main() {
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
     expect(shelf, findsOneWidget);
 
-    // First Quick pick leads with Track 5 (distinct from adjacent For you wide card Track 6).
-    final firstPick = find.descendant(of: shelf, matching: find.text('Track 5'));
+    // First Quick pick leads with Track 6 (distinct from adjacent For you card Track 5).
+    final firstPick = find.descendant(of: shelf, matching: find.text('Track 6'));
     expect(firstPick, findsOneWidget);
     await tester.tap(firstPick);
-    expect(actions, ['id5']);
+    expect(actions, ['id6']);
 
     // Drag horizontally to reveal further picks and tap one.
     await tester.drag(shelf, const Offset(-320, 0));
     await tester.pumpAndSettle();
-    final laterPick = find.descendant(of: shelf, matching: find.text('Track 2'));
+    final laterPick = find.descendant(of: shelf, matching: find.text('Track 7'));
     expect(laterPick, findsOneWidget);
     await tester.tap(laterPick);
-    expect(actions, ['id5', 'id2']);
+    expect(actions, ['id6', 'id7']);
+  });
+
+  testWidgets('home track sections partition every track without duplicates', (tester) async {
+    final sectionTracks = tracks.take(10).toList();
+    final partition = MusicHome.partitionTracks(sectionTracks);
+    final groups = [partition.onRepeat, partition.forYou, partition.quickPicks, partition.offRadar];
+    final ids = [
+      for (final group in groups)
+        for (final track in group) track.id,
+    ];
+    expect(ids, hasLength(sectionTracks.length - 1));
+    expect(ids.toSet(), hasLength(sectionTracks.length - 1));
+    expect(ids, isNot(contains(sectionTracks.first.id)), reason: 'banner lead');
+    expect(
+      {sectionTracks.first.id, ...ids},
+      hasLength(sectionTracks.length),
+      reason: '10 tracks are covered with zero duplicates',
+    );
+    expect(ids.toSet(), sectionTracks.skip(1).map((t) => t.id).toSet());
+    expect(groups.every((group) => group.isNotEmpty), isTrue);
   });
 
   testWidgets('featured feed adapts cleanly across 1 to 10 tracks at 320 dp and 200% text', (
@@ -900,6 +919,49 @@ void main() {
       await tester.pumpAndSettle();
     },
   );
+
+  testWidgets('cold-start track load enables the banner action on the first frame', (tester) async {
+    final list = ValueNotifier<List<Track>>(const []);
+    addTearDown(list.dispose);
+    final played = <String>[];
+    await tester.binding.setSurfaceSize(const Size(412, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: playerTheme(Brightness.light),
+        locale: const Locale('en'),
+        supportedLocales: const [Locale('en')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(412, 800),
+            padding: EdgeInsets.only(top: 44, bottom: 24),
+            devicePixelRatio: 3,
+          ),
+          child: ValueListenableBuilder<List<Track>>(
+            valueListenable: list,
+            builder: (_, current, _) => CompactShell(
+              tracks: current,
+              current: null,
+              playing: false,
+              play: (track) =>
+                  () => played.add(track.id),
+              favorite: (_) => null,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Listen'), findsNothing);
+
+    list.value = tracks.take(10).toList();
+    await tester.pump();
+    final listen = find.text('Listen');
+    expect(listen.hitTestable(), findsOneWidget);
+    await tester.tap(listen);
+    expect(played, [tracks.first.id]);
+  });
 }
 
 Finder _feedScroller() =>

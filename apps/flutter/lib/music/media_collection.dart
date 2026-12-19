@@ -594,11 +594,14 @@ class FeedHeadingBox extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     return EdgeTuck(
       kind: EdgeKind.label,
-      child: Text(
-        title,
-        style: text.headlineSmall,
-        maxLines: maxLines,
-        overflow: maxLines == null ? null : TextOverflow.ellipsis,
+      child: Semantics(
+        header: true,
+        child: Text(
+          title,
+          style: text.headlineSmall,
+          maxLines: maxLines,
+          overflow: maxLines == null ? null : TextOverflow.ellipsis,
+        ),
       ),
     );
   }
@@ -755,7 +758,20 @@ class SubpageHeaderBar extends StatelessWidget {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(title, style: text.headlineLarge, maxLines: 2, overflow: TextOverflow.ellipsis),
+              Semantics(
+                header: true,
+                child: title.contains(RegExp(r'\s'))
+                    ? Text(
+                        title,
+                        style: text.headlineLarge,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      )
+                    : FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(title, style: text.headlineLarge, maxLines: 1),
+                      ),
+              ),
               if (hasSubtitle) ...[
                 const SizedBox(height: 4),
                 ellipsizedText(subtitle!, text.bodyMedium),

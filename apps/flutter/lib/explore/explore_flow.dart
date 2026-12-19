@@ -113,9 +113,8 @@ class ExploreFlowState extends State<ExploreFlow> {
 
   late ExploreCatalog _catalog;
   late GenreRanker _ranker;
-  late List<Track> _syncedTracks;
-  late int _syncedTrackCount;
-  ExploreRegion _region = ExploreRegion.france;
+  late ExploreRegion _region;
+  bool _regionChosen = false;
   bool _displayed = false;
   late bool _wasActive;
 
@@ -135,13 +134,14 @@ class ExploreFlowState extends State<ExploreFlow> {
 
   void _syncCatalogAndFavorites({required bool frozen}) {
     final result = _repository.syncCatalog(widget.tracks);
-    _syncedTracks = widget.tracks;
-    _syncedTrackCount = widget.tracks.length;
     if (result.catalogChanged) {
       _generation = Object();
       cancelPointers();
       _catalog = result.catalog;
-      _region = _catalog.resolveRegion(_region);
+      final fallback = _catalog.defaultRegionFor(Localizations.maybeLocaleOf(context));
+      _region = _catalog.resolveRegion(
+        _regionChosen && _catalog.regions.contains(_region) ? _region : fallback,
+      );
       _ranker.syncCatalogOrder(_catalog.genreIds, frozen: frozen);
     }
     if (result.catalogChanged || result.likedChanged) {
@@ -154,14 +154,21 @@ class ExploreFlowState extends State<ExploreFlow> {
     super.initState();
     _wasActive = widget.isActive();
     _catalog = _repository.getCatalog(widget.tracks);
-    _region = _catalog.defaultRegion;
-    _syncedTracks = widget.tracks;
-    _syncedTrackCount = widget.tracks.length;
     _ranker = GenreRanker(_catalog.genreIds);
     _syncFavorites(frozen: false);
     _observePlayback();
     _ranker.commitPending();
     _setHubDisplayed(_isHubDisplayed);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_regionChosen) {
+      _region = _catalog.resolveRegion(
+        _catalog.defaultRegionFor(Localizations.maybeLocaleOf(context)),
+      );
+    }
   }
 
   @override
@@ -172,31 +179,19 @@ class ExploreFlowState extends State<ExploreFlow> {
     }
 
     final wasDisplayed = _displayed;
-    final tracksListChanged =
-        !identical(widget.tracks, _syncedTracks) || widget.tracks.length != _syncedTrackCount;
-
     // Both widgets can read the same live shell state through isActive.
     final active = widget.isActive();
     if (_wasActive && !active) cancelPointers();
     _wasActive = active;
+
+    // Keep the cached catalog, ranker and favorites coherent even while
+    // Explore is hidden; repository cache hits are cheap metadata scans.
+    _syncCatalogAndFavorites(frozen: active && wasDisplayed);
+    _observePlayback();
     if (!active) {
-      // Keep playback ranking accurate if a newly added track starts playing
-      // while Explore is hidden, without scanning unchanged catalogs.
-      if (tracksListChanged &&
-          widget.playing &&
-          widget.current != null &&
-          _catalog.primaryGenreIdForTrack(widget.current!.id) == null) {
-        _syncCatalogAndFavorites(frozen: false);
-      }
-      _observePlayback();
       _setHubDisplayed(false);
       return;
     }
-
-    // Always synchronize cached catalog & in-place Track.liked mutations while
-    // active, even if playback or chrome changed in the same host rebuild.
-    _syncCatalogAndFavorites(frozen: wasDisplayed);
-    _observePlayback();
 
     final nextDisplayed = _isHubDisplayed;
     if (!wasDisplayed && nextDisplayed) {
@@ -398,7 +393,12 @@ class ExploreFlowState extends State<ExploreFlow> {
 
     void openCategory(String id) => open((_RouteKind.category, id));
     void changeRegion(ExploreRegion next) {
-      if (guard.valid() && region != next) _change(() => _region = _catalog.resolveRegion(next));
+      if (guard.valid() && _effectiveRegion != next) {
+        _change(() {
+          _regionChosen = true;
+          _region = _catalog.resolveRegion(next);
+        });
+      }
     }
 
     late final actions = TrackActions(

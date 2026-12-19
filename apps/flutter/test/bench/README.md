@@ -21,13 +21,18 @@ python3 test/bench/scroll.py --stage-check
 python3 test/bench/scroll.py -d <device-id>
 ```
 
-To re-print the summary of an existing recording offline (optionally with a custom
-UI gate, JSON output, or non-zero exit on gate failure):
+To re-print the summary of an existing recording offline (optionally with custom
+UI/raster gates, JSON output, or non-zero exit on gate failure):
 
 ```sh
 python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frames.json
 python3 test/bench/scroll.py --summarize build/bench/runs/<attempt>/scroll_frames.json --ui-gate-ms 1.0 --json --fail-on-gate
 ```
+
+`--summarize` requires all expected benchmark phases to be present; a partial
+report fails the gate with a `Missing phases:` list instead of passing silently.
+Emulator devices are rejected by default; pass `--allow-emulator` to opt in
+(results are not representative of physical hardware).
 
 Offline unit checks:
 
@@ -70,15 +75,31 @@ target, not a correlated seek-ID ack.
 
 Timing windows are half-open `(start, end]` from the trigger frame through the
 final motion frame, without 16 ms edge trimming and without post-motion settle
-or seek-confirmation idle tails. The summary reports `UI`, `raster`, and
+or seek-confirmation idle tails. Sheet open/close legs and `tab_switch` legs
+use `MotionSettleTracker` to find the final motion frame: the window ends at
+the last frame with value motion or target arrival, confirmed stable for 120 ms,
+rather than a fixed sleep. `validate_run` rejects reports with non-monotonic
+frame timestamps, frames falling outside their phase's declared `windows_us`,
+or leg windows with zero frames (truncated legs); `idle_paused` may have zero
+frames. The summary reports `UI`, `raster`, and
 combined `frame` (`max(UI, raster)`) means, quantiles, and stage budget misses
 separately from `span` (`vsyncStart` through `rasterFinish`) counts over one
 refresh period, because pipelined frames can overlap without missing a frame.
-It also prints a per-phase UI Gate table (`frames`, `ui_mean_ms`, `ui_p95_ms`,
-`raster_mean_ms`, `raster_p95_ms`, and PASS/FAIL against `--ui-gate-ms`,
-default `1.0`, plus stray idle frame counts for `idle_paused`) and stores
-`gate_summary` in `scroll_frames.json`. These timings describe pipeline work,
-not CPU, display presentation, cold launch or physical touch latency.
+It also prints a per-phase gate table (`frames`, `ui_mean_ms`, `ui_p95_ms`,
+`raster_mean_ms`, `raster_p95_ms`, `misses`, and PASS/FAIL) and stores
+`gate_summary` in `scroll_frames.json`. Gates per interactive phase:
+
+- **UI gate** (`--ui-gate-ms`, default `1.0`): UI mean and p95 must stay under.
+- **Raster gate** (`--raster-gate-ms`, default: the frame budget derived from
+  the refresh rate, e.g. `8.33 ms` at 120 Hz): raster mean and p95 must stay
+  under. A raster-only regression (fast UI, slow raster) fails the phase.
+- **Frame misses** (`--max-frame-misses`, default `0`): frames where UI or
+  raster exceeds `budget_us` are counted; any miss fails the phase by default.
+- **Idle gate** (`--idle-max-frames`, default `2`): `idle_paused` allows up to
+  this many stray frames.
+
+These timings describe pipeline work, not CPU, display presentation, cold
+launch or physical touch latency.
 
 ## Process CPU (schema 2)
 

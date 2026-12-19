@@ -569,18 +569,18 @@ void main() {
             expect(selectedTab(tester), from);
             final start = nowUs();
             await tapTab(tester, to);
-            await waitFor(
-              () =>
+            // Measure through the final motion frame: the NavigationBar indicator
+            // and content fade settle when the destination tab is selected and
+            // its scroller is mounted, confirmed stable by MotionSettleTracker.
+            final end = await settleMotion(
+              what: 'tab switch $from to $to',
+              target: () =>
                   selectedTab(tester) == to &&
                   (to == 1
                       ? exploreScroller.evaluate().isNotEmpty
                       : homeScroller.evaluate().isNotEmpty),
-              what: 'tab switch $from to $to',
-              seconds: 3,
+              value: () => 0.0,
             );
-            // Allow NavigationBar indicator and home fade transition frames to finish.
-            await Future<void>.delayed(const Duration(milliseconds: 350));
-            final end = nowUs();
             windows.add((start, end));
             expectContinuity();
             await Future<void>.delayed(const Duration(milliseconds: 200));

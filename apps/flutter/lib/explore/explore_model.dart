@@ -1,4 +1,5 @@
 import 'dart:math';
+import 'dart:ui' show Locale;
 
 import '../playback.g.dart';
 
@@ -19,8 +20,6 @@ enum ExploreMoodIcon {
 }
 
 final class ExploreRegion {
-  const ExploreRegion({required this.code, this.isGlobal = false, this.label});
-
   const ExploreRegion.global({this.label}) : code = 'world', isGlobal = true;
 
   const ExploreRegion.country(this.code, {this.label}) : isGlobal = false;
@@ -119,17 +118,6 @@ final class ExploreCurrent {
        leadTrack = album.leadTrack,
        tracks = album.tracks,
        artworkAsset = album.artworkAsset;
-
-  ExploreCurrent({
-    required this.id,
-    required this.title,
-    required this.subtitle,
-    required this.badge,
-    required this.categoryId,
-    this.leadTrack,
-    required List<Track> tracks,
-    this.artworkAsset,
-  }) : tracks = List.unmodifiable(tracks);
 
   final String id;
   final String title;
@@ -274,9 +262,23 @@ final class ExploreCatalog {
   late final List<String> categoryOrder = List.unmodifiable(categories.map((c) => c.id));
   late final List<String> genreIds = List.unmodifiable(genres.map((c) => c.id));
   late final List<String> moodIds = List.unmodifiable(moods.map((c) => c.id));
-  ExploreRegion get defaultRegion => regions.contains(ExploreRegion.france)
-      ? ExploreRegion.france
+  ExploreRegion get defaultRegion => regions.contains(ExploreRegion.world)
+      ? ExploreRegion.world
       : (regions.firstOrNull ?? ExploreRegion.world);
+
+  /// Picks the default region from the active locale: an explicit country code
+  /// that exists in [regions] wins, bare French maps to France, and everything
+  /// else falls back to the global region.
+  ExploreRegion defaultRegionFor(Locale? locale) {
+    final country = locale?.countryCode;
+    if (country != null && country.isNotEmpty) {
+      final match = ExploreRegion.country(country.toUpperCase());
+      if (regions.contains(match)) return match;
+    } else if (locale?.languageCode == 'fr' && regions.contains(ExploreRegion.france)) {
+      return ExploreRegion.france;
+    }
+    return defaultRegion;
+  }
 
   ExploreRegion resolveRegion(ExploreRegion? region) {
     if (region == null || regions.isEmpty) return defaultRegion;
@@ -305,29 +307,27 @@ final class ExploreCatalog {
 }
 
 final class ExploreView {
-  ExploreView._(this._catalog, this.region, ExploreRegionalContent? overrides)
-    : discover = overrides?.discoverCarousel ?? _catalog.discoverCarousel,
-      albums = overrides?.newAlbums ?? _catalog.newAlbums,
-      singles = overrides?.newSingles ?? _catalog.newSingles,
-      topTracks = overrides?.topTracks ?? _catalog.topTracks[region] ?? const [],
-      topAlbums = overrides?.topAlbums ?? _catalog.topAlbums[region] ?? const [],
+  ExploreView._(ExploreCatalog catalog, this.region, ExploreRegionalContent? overrides)
+    : discover = overrides?.discoverCarousel ?? catalog.discoverCarousel,
+      albums = overrides?.newAlbums ?? catalog.newAlbums,
+      singles = overrides?.newSingles ?? catalog.newSingles,
+      topTracks = overrides?.topTracks ?? catalog.topTracks[region] ?? const [],
+      topAlbums = overrides?.topAlbums ?? catalog.topAlbums[region] ?? const [],
       categoriesById = overrides?.categoriesById == null
-          ? _catalog.categoriesById
-          : Map.unmodifiable({..._catalog.categoriesById, ...?overrides?.categoriesById});
+          ? catalog.categoriesById
+          : Map.unmodifiable({...catalog.categoriesById, ...?overrides?.categoriesById});
 
-  final ExploreCatalog _catalog;
   final ExploreRegion region;
   final List<ExploreCurrent> discover;
   final List<ExploreAlbum> albums, topAlbums;
   final List<Track> singles;
   final List<ExploreChartEntry> topTracks;
   final Map<String, ExploreCategory> categoriesById;
-  late final List<ExploreCategory> categories = List.unmodifiable(categoriesById.values);
   late final List<ExploreCategory> moods = List.unmodifiable(
-    categories.where((c) => c.kind == ExploreCategoryKind.mood),
+    categoriesById.values.where((c) => c.kind == ExploreCategoryKind.mood),
   );
   late final List<ExploreCategory> genres = List.unmodifiable(
-    categories.where((c) => c.kind == ExploreCategoryKind.genre),
+    categoriesById.values.where((c) => c.kind == ExploreCategoryKind.genre),
   );
 
   Iterable<ExploreCategory> orderedGenres(Iterable<String> ranking) sync* {
@@ -344,7 +344,7 @@ final class ExploreView {
   List<ExploreArtist> _followedArtists() {
     final seen = <String>{};
     return List.unmodifiable([
-      for (final category in categories)
+      for (final category in categoriesById.values)
         for (final artist in category.artists)
           if (artist.followed && seen.add(artist.id)) artist,
     ]);
@@ -370,13 +370,8 @@ final class ExploreView {
     ReleaseFilterKind.subscriptions => List.unmodifiable(
       singles.where((t) => _followed.contains(t.artist)),
     ),
-    ReleaseFilterKind.category => categoriesById[filter.categoryId]?.tracks ?? const [],
+    ReleaseFilterKind.category => List.unmodifiable(
+      singles.where((t) => categoriesById[filter.categoryId]?.tracks.contains(t) ?? false),
+    ),
   };
-
-  Track? shuffleTrackFor(String categoryId, {String? excludingTrackId, Random? random}) =>
-      _catalog.shuffleFrom(
-        categoriesById[categoryId]?.tracks ?? const [],
-        excludingTrackId: excludingTrackId,
-        random: random,
-      );
 }

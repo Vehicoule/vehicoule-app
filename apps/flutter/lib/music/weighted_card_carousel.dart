@@ -141,7 +141,10 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
       );
     }
 
-    final effectiveWeights = widget.flexWeights ?? const [7, 3];
+    final effectiveWeights = switch (widget.flexWeights) {
+      final weights? when weights.isNotEmpty => weights,
+      _ => const [7, 3],
+    };
     final totalWeight = effectiveWeights.fold<int>(0, (sum, w) => sum + w);
     final maxWeight = effectiveWeights.reduce(math.max);
     final heroShare = totalWeight > 0 ? (maxWeight / totalWeight).clamp(0.5, 0.9) : 0.7;
@@ -491,7 +494,8 @@ class _CarouselSlotState extends State<_CarouselSlot> {
     _pending = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pending = false;
-      if (mounted) _focus.descendantsAreFocusable = _visible;
+      if (!mounted || _focus.descendantsAreFocusable == _visible) return;
+      setState(() => _focus.descendantsAreFocusable = _visible);
     });
   }
 
@@ -505,7 +509,10 @@ class _CarouselSlotState extends State<_CarouselSlot> {
   Widget build(BuildContext context) => Focus.withExternalFocusNode(
     focusNode: _focus,
     includeSemantics: false,
-    child: _CarouselSlotVisibility(onVisibilityChanged: _onVisibilityChanged, child: widget.child),
+    child: _CarouselSlotVisibility(
+      onVisibilityChanged: _onVisibilityChanged,
+      child: TickerMode(enabled: _visible, child: widget.child),
+    ),
   );
 }
 

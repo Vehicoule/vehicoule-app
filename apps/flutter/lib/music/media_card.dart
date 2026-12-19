@@ -65,6 +65,8 @@ class MediaCardSemantics extends StatelessWidget {
     final s = Strings.of(context);
     final subtitle = item.subtitle;
     final hasSubtitle = subtitle != null && subtitle.isNotEmpty;
+    final label = item.semanticLabel ?? (hasSubtitle ? '${item.title}, $subtitle' : item.title);
+    final badge = item.badge;
     final effectiveTap = onTap ?? item.onTap;
     return Semantics(
       button: true,
@@ -72,7 +74,7 @@ class MediaCardSemantics extends StatelessWidget {
       selected: playable || item.selected ? item.selected : null,
       onTapHint:
           onTapHint ?? item.onTapHint ?? (playable ? (item.active ? s.pause : s.play) : null),
-      label: item.semanticLabel ?? (hasSubtitle ? '${item.title}, $subtitle' : item.title),
+      label: badge == null || badge.isEmpty ? label : '$label, $badge',
       value: item.active ? s.playing : null,
       onTap: effectiveTap,
       excludeSemantics: true,

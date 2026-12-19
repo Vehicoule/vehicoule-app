@@ -8,12 +8,6 @@ part 'debug_catalog.dart';
 const useLocalExplore =
     !kReleaseMode && (kDebugMode || bool.fromEnvironment('VEHICOULE_LOCAL_EXPLORE'));
 
-bool resolveUseLocalExplore({
-  required bool isDebug,
-  required bool isRelease,
-  required bool localExploreDefine,
-}) => !isRelease && (isDebug || localExploreDefine);
-
 abstract interface class ExploreCatalogSource {
   static const ExploreCatalogSource defaultSource = useLocalExplore
       ? LocalDebugExploreSource()

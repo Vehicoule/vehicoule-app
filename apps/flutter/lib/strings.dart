@@ -77,14 +77,10 @@ final class Strings {
   String get badgeEssential => _fr ? 'Essentiel' : 'Essential';
   String get badgeNewRelease => _fr ? 'Nouveauté' : 'New';
   String get badgeTrending => _fr ? 'Tendance' : 'Trending';
-  String get badgeClassic => _fr ? 'Classique' : 'Classic';
-  String get badgeDeepCut => _fr ? 'Pépite' : 'Deep cut';
 
   String get kindAlbum => 'Album';
   String get kindEp => 'EP';
   String get kindSingle => 'Single';
-  String get kindLive => 'Live';
-  String get kindCompilation => 'Compilation';
 
   String get genreRock => 'Rock';
   String get genreReggae => 'Reggae';
@@ -99,28 +95,17 @@ final class Strings {
   String get genreClassical => _fr ? 'Classique' : 'Classical';
   String get genreSoundtracks => _fr ? 'Bandes orig.' : 'Soundtracks';
 
-  String genreName(String key) => switch (key) {
-    'rock' => genreRock,
-    'reggae' => genreReggae,
-    'hip_hop' || 'hipHop' || 'hip-hop' => genreHipHop,
-    'electro' || 'electronic' => genreElectro,
-    'jazz_soul' || 'jazzSoul' || 'jazz-soul' => genreJazzSoul,
-    'metal' => genreMetal,
-    'indie' => genreIndie,
-    'pop' => genrePop,
-    'funk' => genreFunk,
-    'afrobeat' => genreAfrobeat,
-    'classical' => genreClassical,
-    'soundtracks' || 'soundtrack' => genreSoundtracks,
-    _ => key,
-  };
-
   String get moodsAndGenres => _fr ? 'Ambiances & genres' : 'Moods & genres';
   String get moodsAndMoments => _fr ? 'Ambiances & moments' : 'Moods & moments';
   String get genresHeading => 'Genres';
   String get trending => _fr ? 'Tendances' : 'Trending';
   String get newAlbumsAndSingles => _fr ? 'Nouveaux albums et singles' : 'New albums & singles';
   String get seeAll => _fr ? 'Tout voir' : 'See all';
+  String get seeAllMoodsGenres =>
+      _fr ? 'Tout voir : ambiances et genres' : 'See all moods & genres';
+  String get seeAllNewReleases => _fr ? 'Tout voir : nouveautés' : 'See all new releases';
+  String get seeAllCharts => _fr ? 'Tout voir : classements' : 'See all charts';
+  String get seeAllGenres => _fr ? 'Tout voir : genres' : 'See all genres';
   String get focusCard => _fr ? 'Mettre au premier plan' : 'Bring into focus';
 
   String? tryCategoryLabel(String key) => switch (key) {
@@ -153,15 +138,13 @@ final class Strings {
     _ => null,
   };
 
-  String categoryLabel(String key) => tryCategoryLabel(key) ?? genreName(key);
+  String categoryLabel(String key) => tryCategoryLabel(key) ?? key;
 
   String currentBadgeLabel(String badgeName) => switch (badgeName) {
     'essential' => badgeEssential,
     'newRelease' => badgeNewRelease,
     'trending' => badgeTrending,
     'curated' => _fr ? 'Sélection' : 'Curated',
-    'classic' => badgeClassic,
-    'deepCut' => badgeDeepCut,
     _ => badgeName,
   };
 
@@ -169,14 +152,20 @@ final class Strings {
     'album' => kindAlbum,
     'ep' => kindEp,
     'single' => kindSingle,
-    'live' => kindLive,
-    'compilation' => kindCompilation,
     _ => kindName,
   };
 
   String artistMeta(String artist, String detail) => '$artist · $detail';
 
   String rankLabel(int rank) => '#$rank';
+
+  String rankDeltaLabel(int delta) {
+    if (delta == 0) return _fr ? 'Stable' : 'Steady';
+    final amount = delta.abs();
+    return delta > 0
+        ? (_fr ? 'En hausse de $amount' : 'Up $amount')
+        : (_fr ? 'En baisse de $amount' : 'Down $amount');
+  }
 
   String trackCount(int count) => _fr
       ? (count == 1 ? '$count titre' : '$count titres')

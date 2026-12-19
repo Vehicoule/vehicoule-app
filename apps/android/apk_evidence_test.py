@@ -285,5 +285,54 @@ class EvidenceTest(unittest.TestCase):
                 evidence.check_fixtures(archive, "flutter-debug", only_hidden)
 
 
+    def test_aot_libapp_so_symbol_scan_passes_clean_and_rejects_contaminated(self):
+        clean_libapp = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\xb7\x00" + b"clean_aot_code"
+        dirty_libapp = clean_libapp + b"LocalDebugExploreSource" + b"_editorialOrder"
+
+        # Non-release/benchmark variants skip the scan, even with debug-explore markers.
+        for variant in ("flutter-debug", "benchmark-profile"):
+            with self.subTest(variant=variant, case="allowed"):
+                self.archive([(evidence.ENTRY, RAW), ("lib/arm64-v8a/libapp.so", dirty_libapp)])
+                with patch.object(evidence, "verify_bindings"):
+                    report = self.inspect(variant)
+                self.assertEqual(report["aot_debug_explore_symbols"], [])
+
+        # Clean AOT variants: libapp.so without forbidden markers passes.
+        for variant in ("flutter-profile", "flutter-release"):
+            with self.subTest(variant=variant, case="clean"):
+                self.archive(
+                    [(evidence.ENTRY, RAW), ("lib/arm64-v8a/libapp.so", clean_libapp)],
+                    fixtures=False,
+                )
+                with patch.object(evidence, "verify_bindings"):
+                    report = self.inspect(variant)
+                self.assertEqual(report["aot_debug_explore_symbols"], [])
+
+        # Contaminated AOT variants: each forbidden marker fails with a clear error.
+        for marker in (b"LocalDebugExploreSource", b"debug_catalog.dart", b"_editorialOrder"):
+            for variant in ("flutter-profile", "flutter-release"):
+                with self.subTest(variant=variant, marker=marker):
+                    self.archive(
+                        [(evidence.ENTRY, RAW),
+                         ("lib/arm64-v8a/libapp.so", clean_libapp + marker)],
+                        fixtures=False,
+                    )
+                    with (
+                        patch.object(evidence, "verify_bindings"),
+                        self.assertRaisesRegex(ValueError, "debug-explore"),
+                    ):
+                        self.inspect(variant)
+
+        # Multiple forbidden markers are all reported.
+        self.archive(
+            [(evidence.ENTRY, RAW), ("lib/arm64-v8a/libapp.so", dirty_libapp)],
+            fixtures=False,
+        )
+        with (
+            patch.object(evidence, "verify_bindings"),
+            self.assertRaisesRegex(ValueError, "LocalDebugExploreSource"),
+        ):
+            self.inspect("flutter-release")
+
 if __name__ == "__main__":
     unittest.main()

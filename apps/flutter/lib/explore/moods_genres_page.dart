@@ -33,7 +33,14 @@ class MoodsGenresPage extends StatelessWidget {
     final s = Strings.of(context);
     final view = catalog.forRegion(this.region);
     final region = view.region;
-    final orderedGenres = view.orderedGenres(rankedGenreIds);
+    final moods = [
+      for (final mood in view.moods)
+        if (mood.tracks.isNotEmpty) mood,
+    ];
+    final orderedGenres = [
+      for (final genre in view.orderedGenres(rankedGenreIds))
+        if (genre.tracks.isNotEmpty) genre,
+    ];
 
     return ExploreFeed(
       scroll: scroll,
@@ -44,26 +51,19 @@ class MoodsGenresPage extends StatelessWidget {
       scope: 'moods-genres',
       title: s.moodsAndGenres,
       slivers: (_) => [
-        if (view.moods.isEmpty && orderedGenres.isEmpty)
+        if (moods.isEmpty && orderedGenres.isEmpty)
           MediaCollection.empty(message: s.exploreEmpty)
         else ...[
-          if (view.moods.isNotEmpty) ...[
+          if (moods.isNotEmpty) ...[
             MediaCollection.heading(title: s.moodsAndMoments, top: 6),
             MediaCollection.icons(
-              items: categoryCards(
-                view.moods,
-                s,
-                region,
-                'moods-genres',
-                onOpenCategory,
-                icons: true,
-              ),
+              items: categoryCards(moods, s, region, 'moods-genres', onOpenCategory, icons: true),
             ),
           ],
           if (orderedGenres.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.genresHeading,
-              top: view.moods.isNotEmpty ? AppSpace.sectionGap : 6,
+              top: moods.isNotEmpty ? AppSpace.sectionGap : 6,
             ),
             MediaCollection.tiles(
               items: categoryCards(

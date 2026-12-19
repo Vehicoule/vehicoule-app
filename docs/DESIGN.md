@@ -12,7 +12,7 @@ Zinc (light) and Graphite (dark) share neutral controls and let media supply col
 
 ## Compact direction
 
-Keep all three universes one tap away. Label the active one when space allows. Reserve frosted surfaces for controls floating over immersive artwork. The selector and actions share a monochrome tint at 70% opacity that turns solid as the artwork leaves. Keep the active pill, mini-player and navigation opaque. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
+Keep all three universes one tap away. Label the active one when space allows. Floating top-bar capsules use translucent monochrome surfaces over immersive artwork (Zinc 0.70, Graphite 0.78) and turn solid as the artwork leaves. Avoid `BackdropFilter` to keep offscreen blur passes at zero within the 120 Hz raster budget. Keep the active pill, mini-player and navigation opaque. Use continuous corners and inset the inner curve by the surrounding padding. Carry this relationship through the top and bottom scroll boundaries.
 
 Give the feature title the strongest weight and scale. Pair a wide discovery cover with a narrower one. Use quiet, grouped rows for familiar media and a monochrome surface for the persistent player. Reserve the strongest monochrome contrast for playback.
 
