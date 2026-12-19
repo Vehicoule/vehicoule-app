@@ -61,15 +61,8 @@ class ListeningFeed extends StatelessWidget {
         title: track.title,
         artworkAsset: track.artworkAsset,
         subtitle: [count, if (track.artist.isNotEmpty) track.artist].join(' · '),
-        badge: delta == null
-            ? rank
-            : '$rank  ${delta == 0
-                  ? '•'
-                  : delta > 0
-                  ? '↑ $delta'
-                  : '↓ ${-delta}'}',
+        badge: delta == null ? rank : '$rank  ${delta > 0 ? '+' : ''}$delta',
         semanticLabel: [
-          rank,
           track.title,
           track.artist,
           count,
@@ -139,7 +132,7 @@ class ListeningFeed extends StatelessWidget {
                           0,
                           AppSpace.headingBottom,
                         ),
-                        child: FeedHeadingBox(title: local.formatMediumDate(date(i))),
+                        child: FeedHeadingBox(title: local.formatFullDate(date(i))),
                       ),
                     Padding(
                       padding: const EdgeInsets.only(bottom: AppSpace.groupGap),

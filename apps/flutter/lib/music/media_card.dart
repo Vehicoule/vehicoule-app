@@ -329,20 +329,37 @@ class MediaCard extends StatelessWidget {
     final subtitle = item.subtitle;
     final hasSub = subtitle != null && subtitle.isNotEmpty;
 
+    final colors = Theme.of(context).colorScheme;
+    final fallback = item.artworkAsset == null;
     final titleStyle = (isHero ? text.titleLarge! : text.titleMedium!).copyWith(
-      color: Colors.white,
+      color: fallback ? colors.onSurface : Colors.white,
       fontWeight: FontWeight.w600,
     );
-    final subStyle = text.bodyMedium!.copyWith(color: Colors.white);
+    final subStyle = text.bodyMedium!.copyWith(
+      color: fallback ? colors.onSurfaceVariant : Colors.white,
+    );
 
     return ClipRSuperellipse(
       borderRadius: radius,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          RepaintBoundary(
-            child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
-          ),
+          if (fallback)
+            ColoredBox(
+              color: colors.surface,
+              child: Align(
+                alignment: AlignmentDirectional.topEnd,
+                child: Icon(
+                  Icons.album_rounded,
+                  size: isHero ? 144 : 100,
+                  color: colors.onSurface.withValues(alpha: .08),
+                ),
+              ),
+            )
+          else
+            RepaintBoundary(
+              child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
+            ),
           if (item.active) ActiveEqualizer(card: true),
           if (badge != null && badge.isNotEmpty) _badge(context, badge),
           Padding(

@@ -252,7 +252,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(requests, isEmpty);
       Future<void> tap(Finder finder) async {
-        await tester.ensureVisible(finder);
+        if (finder.hitTestable().evaluate().isEmpty) await tester.ensureVisible(finder);
         await tester.pumpAndSettle();
         await tester.tap(finder);
         await tester.pumpAndSettle();
