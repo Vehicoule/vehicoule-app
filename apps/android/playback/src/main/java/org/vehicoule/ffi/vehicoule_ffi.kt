@@ -981,6 +981,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_history(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection(
@@ -1216,6 +1218,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_playback_override(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`providerItemId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_history(`ptr`: Long,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_top_played(`ptr`: Long,`universe`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_collection(`ptr`: Long,`collection`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1606,6 +1610,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override() and 0xFFFF) != 464) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_history() and 0xFFFF) != 15404) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played() and 0xFFFF) != 62353) {
@@ -2752,6 +2759,8 @@ public interface VehicouleHostInterface {
     fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
     
     fun `setPlaybackOverride`(`mediaId`: kotlin.String, `pluginId`: kotlin.String, `providerItemId`: kotlin.String, `nowMs`: kotlin.Long)
+    
+    fun `shuffleHistory`(`excluded`: kotlin.String?): FfiListeningEntry?
     
     fun `topPlayed`(`universe`: FfiUniverse, `limit`: kotlin.UInt): List<FfiTopPlayedEntry>
     
@@ -4179,6 +4188,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `shuffleHistory`(`excluded`: kotlin.String?): FfiListeningEntry? {
+            return FfiConverterOptionalTypeFfiListeningEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_history(
+        it,
+        
+        FfiConverterOptionalString.lower(`excluded`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -7646,6 +7670,38 @@ public object FfiConverterOptionalTypeFfiCachedArtwork: FfiConverterRustBuffer<F
         } else {
             buf.put(1)
             FfiConverterTypeFfiCachedArtwork.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiListeningEntry: FfiConverterRustBuffer<FfiListeningEntry?> {
+    override fun read(buf: ByteBuffer): FfiListeningEntry? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiListeningEntry.read(buf)
+    }
+
+    override fun allocationSize(value: FfiListeningEntry?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiListeningEntry.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiListeningEntry?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiListeningEntry.write(value, buf)
         }
     }
 }

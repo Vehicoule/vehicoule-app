@@ -99,7 +99,7 @@ enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
-enum ListeningView { history, days30, months6, year }
+enum ListeningView { history, days30, months6, year, shuffleHistory }
 
 enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
@@ -747,7 +747,13 @@ class PlaybackApi {
     return pigeonVar_replyValue as MusicPage?;
   }
 
-  Future<MusicPage?> listeningPage(int revision, int offset, int limit, ListeningView view) async {
+  Future<MusicPage?> listeningPage(
+    int revision,
+    int offset,
+    int limit,
+    ListeningView view,
+    String? excluded,
+  ) async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.vehicoule.PlaybackApi.listeningPage$pigeonVar_messageChannelSuffix';
     final pigeonVar_channel = BasicMessageChannel<Object?>(
@@ -760,6 +766,7 @@ class PlaybackApi {
       offset,
       limit,
       view,
+      excluded,
     ]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(

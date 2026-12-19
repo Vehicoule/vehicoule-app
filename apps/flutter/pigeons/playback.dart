@@ -18,7 +18,7 @@ class Connection extends PlaybackEvent {
   bool ready;
 }
 
-enum ListeningView { history, days30, months6, year }
+enum ListeningView { history, days30, months6, year, shuffleHistory }
 
 class ListeningInfo {
   ListeningInfo(this.occurrence, this.startedAtMs, this.plays, this.delta);
@@ -122,7 +122,13 @@ abstract class PlaybackApi {
   MusicPage? musicPage(int revision, int offset, int limit);
 
   @async
-  MusicPage? listeningPage(int revision, int offset, int limit, ListeningView view);
+  MusicPage? listeningPage(
+    int revision,
+    int offset,
+    int limit,
+    ListeningView view,
+    String? excluded,
+  );
 }
 
 @EventChannelApi()

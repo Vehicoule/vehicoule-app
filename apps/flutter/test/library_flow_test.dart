@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/ui/top_bar.dart';
 import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -180,6 +181,7 @@ void main() {
         liked: true,
         imported: true,
       );
+      var liked = true;
       final delayed = Completer<void>();
       final requests = <ListeningView>[];
       messenger.setMockMessageHandler(
@@ -193,8 +195,25 @@ void main() {
       );
       messenger.setMockMessageHandler(activity, (data) async {
         final args = codec.decodeMessage(data) as List;
-        final view = args.last as ListeningView;
+        final view = args[3] as ListeningView;
         requests.add(view);
+        if (view == ListeningView.shuffleHistory) {
+          expect(args[2], 1);
+          expect(args[4], isNull);
+          return codec.encodeMessage([
+            MusicPage(
+              tracks: [
+                Track(
+                  id: 'older',
+                  title: 'Echo',
+                  artist: 'June',
+                  liked: false,
+                  listening: ListeningInfo(occurrence: 1, startedAtMs: 1, plays: 1),
+                ),
+              ],
+            ),
+          ]);
+        }
         if (view == ListeningView.months6) await delayed.future;
         final history = view == ListeningView.history;
         final tracks = List.generate(view == ListeningView.year ? 0 : 6, (i) {
@@ -203,7 +222,7 @@ void main() {
             id: '$id',
             title: ['Afterglow', 'Orion', 'Daybreak', 'Éclipse', 'Solstice', 'Distant Lights'][id],
             artist: ['Noor', 'June', 'Soleil', 'Ari', 'June', 'Ari'][id],
-            liked: id == 0,
+            liked: id == 0 && liked,
             listening: ListeningInfo(
               occurrence: history ? 100 - i : null,
               startedAtMs: history
@@ -232,7 +251,6 @@ void main() {
             events: events.stream,
             send: (command) async {
               commands.add(command);
-
               return null;
             },
           ),
@@ -242,7 +260,7 @@ void main() {
         Player(
           choices: [recent],
           track: recent,
-          selected: false,
+          selected: revision == 3,
           playing: false,
           seekable: false,
           libraryRevision: revision,
@@ -264,9 +282,26 @@ void main() {
       final back = find.byIcon(Icons.arrow_back_rounded);
       expect(find.ancestor(of: back, matching: find.byType(FloatingTopBar)), findsOneWidget);
       expect(find.text('Afterglow'), findsNWidgets(2));
+      await tap(find.byType(FavoriteButton).first);
+      expect(commands.single.action, PlaybackAction.favorite);
+      expect(commands.single.fromListening, isTrue);
+      liked = false;
+      snapshot(2);
+      await tester.pumpAndSettle();
+      final repeated = tester
+          .widgetList<FavoriteButton>(find.byType(FavoriteButton))
+          .where((b) => b.track.id == '0');
+      expect(repeated.length, 2);
+      expect(repeated.every((b) => !b.track.liked), isTrue);
+      commands.clear();
       await tap(find.text('Afterglow').last);
       expect(commands.single.fromListening, isTrue);
       expect(commands.single.mediaId, '0');
+      events.add(Connection(ready: true));
+      snapshot(3);
+      await tester.pumpAndSettle();
+      await tap(find.byKey(const ValueKey('top-bar-shuffle')));
+      expect(commands.last.mediaId, 'older');
       await tap(back);
       await tap(find.text(dark ? 'Mon Top 50' : 'My Top 50'));
       expect(find.byType(MediaPodium), findsOneWidget);
@@ -281,6 +316,9 @@ void main() {
       );
       expect(requests, [
         ListeningView.history,
+        ListeningView.history,
+        ListeningView.history,
+        ListeningView.shuffleHistory,
         ListeningView.days30,
         ListeningView.months6,
         ListeningView.year,

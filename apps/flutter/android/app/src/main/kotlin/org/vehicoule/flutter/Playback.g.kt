@@ -233,7 +233,8 @@ enum class ListeningView(val raw: Int) {
   HISTORY(0),
   DAYS30(1),
   MONTHS6(2),
-  YEAR(3);
+  YEAR(3),
+  SHUFFLE_HISTORY(4);
 
   companion object {
     private val pigeonValues = values()
@@ -811,7 +812,7 @@ val PlaybackPigeonMethodCodec = StandardMethodCodec(PlaybackPigeonCodec())
 interface PlaybackApi {
   suspend fun send(command: PlaybackCommand): PlaybackProblem?
   suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage?
-  suspend fun listeningPage(revision: Long, offset: Long, limit: Long, view: ListeningView): MusicPage?
+  suspend fun listeningPage(revision: Long, offset: Long, limit: Long, view: ListeningView, excluded: String?): MusicPage?
 
   companion object {
     /** The codec used by PlaybackApi. */
@@ -871,9 +872,10 @@ interface PlaybackApi {
             val offsetArg = args[1] as Long
             val limitArg = args[2] as Long
             val viewArg = args[3] as ListeningView
+            val excludedArg = args[4] as String?
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
-                listOf(api.listeningPage(revisionArg, offsetArg, limitArg, viewArg))
+                listOf(api.listeningPage(revisionArg, offsetArg, limitArg, viewArg, excludedArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

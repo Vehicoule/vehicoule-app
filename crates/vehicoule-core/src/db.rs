@@ -1142,19 +1142,32 @@ impl LibraryStore {
              ORDER BY h.started_at_ms DESC, h.id DESC LIMIT ?1 OFFSET ?2",
         )?;
         Ok(stmt
-            .query_map(params![limit, offset], |row| {
-                Ok(ListeningEntry {
-                    track: row_to_media_item(row)?,
-                    occurrence: Some(row.get(19)?),
-                    started_at_ms: Some(row.get(20)?),
-                    plays: 1,
-                    delta: None,
-                })
-            })?
+            .query_map(params![limit, offset], history_row)?
             .collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Rank both half-open windows in one snapshot, including previous ranks beyond 50.
+    /// Sample one listen across all pages, excluding every occurrence of the active track.
+    pub fn shuffle_history(
+        &self,
+        excluded: Option<&str>,
+    ) -> Result<Option<ListeningEntry>, CoreError> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms, h.id, h.started_at_ms
+             FROM play_history h JOIN media_items m ON m.id=h.media_id
+             WHERE m.universe='music' AND m.kind='track' AND m.id IS NOT ?1
+             ORDER BY RANDOM() LIMIT 1",
+                [excluded],
+                history_row,
+            )
+            .optional()?)
+    }
+
+    /// Rank both half-open windows in one snapshot, comparing only tracks present in both Top 50s.
     pub fn music_chart(
         &self,
         previous: i64,
@@ -1182,7 +1195,7 @@ impl LibraryStore {
                     m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
                     m.created_at_ms, m.updated_at_ms, r.plays, p.place-r.place
              FROM ranks r JOIN media_items m ON m.id=r.media_id
-             LEFT JOIN ranks p ON p.media_id=r.media_id AND p.recent=0
+             LEFT JOIN ranks p ON p.media_id=r.media_id AND p.recent=0 AND p.place<=50
              WHERE r.recent=1 AND r.place<=50 ORDER BY r.place",
         )?;
         Ok(stmt
@@ -2023,6 +2036,16 @@ fn sanitize_fts_query(raw: &str) -> Option<String> {
     }
 }
 
+fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ListeningEntry> {
+    Ok(ListeningEntry {
+        track: row_to_media_item(row)?,
+        occurrence: Some(row.get(19)?),
+        started_at_ms: Some(row.get(20)?),
+        plays: 1,
+        delta: None,
+    })
+}
+
 fn row_to_media_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
     let universe_raw: String = r.get(1)?;
     let kind_raw: String = r.get(2)?;
@@ -2114,6 +2137,32 @@ fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_shuffle_reaches_older_pages_and_excludes_all_active_repeats() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let old = sample_track("old", "A", Universe::Music, MediaKind::Track);
+        let active = sample_track("active", "B", Universe::Music, MediaKind::Track);
+        for item in [&old, &active] {
+            store.upsert_media_item(item).unwrap();
+        }
+        for time in 1..=50 {
+            store
+                .record_play_history(&active.id, time, 10, false)
+                .unwrap();
+        }
+        assert!(store.shuffle_history(Some(&active.id.0)).unwrap().is_none());
+        store.record_play_history(&old.id, 0, 10, false).unwrap();
+        assert_eq!(
+            store
+                .shuffle_history(Some(&active.id.0))
+                .unwrap()
+                .unwrap()
+                .track
+                .id,
+            old.id
+        );
+    }
 
     #[test]
     fn listening_pages_preserve_occurrences_and_compare_adjacent_windows() {

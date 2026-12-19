@@ -401,6 +401,7 @@ class LibraryFlowState extends State<LibraryFlow> {
     final visit = _visit;
     bool valid() => mounted && widget.isActive() && _detail && visit == _visit && reader == _reader;
     final total = _view == null ? _total ?? 0 : tracks.length;
+    final history = _view == ListeningView.history;
     final enabled = lead != null && reader != null && scope != null;
     return TopBarSpec.playable(
       s,
@@ -418,11 +419,17 @@ class LibraryFlowState extends State<LibraryFlow> {
               if (valid()) scope.command(reader, .start, lead);
             },
       shuffleAction:
-          !enabled || (active && total == tracks.length && tracks.every((t) => t.id == excluded))
+          !enabled ||
+              (active && !_more && total == tracks.length && tracks.every((t) => t.id == excluded))
           ? null
           : () async {
               if (!valid()) return;
-              // Draw from all liked tracks, including pages that have not been opened.
+              if (history) {
+                final pick = (await reader(0, 1, .shuffleHistory, excluded))?.tracks.firstOrNull;
+                if (valid() && pick != null) scope.command(reader, .start, pick);
+                return;
+              }
+              // Liked tracks may include pages that have not been opened.
               final index = math.Random().nextInt(total);
               final pick = index < tracks.length
                   ? tracks[index]

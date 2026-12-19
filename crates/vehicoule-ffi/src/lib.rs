@@ -714,6 +714,16 @@ impl VehicouleHost {
         Ok(self.store.heard_track(&MediaId(id))?)
     }
 
+    pub fn shuffle_history(
+        &self,
+        excluded: Option<String>,
+    ) -> Result<Option<FfiListeningEntry>, FfiError> {
+        Ok(self
+            .store
+            .shuffle_history(excluded.as_deref())?
+            .map(Into::into))
+    }
+
     pub fn music_history(
         &self,
         offset: u32,

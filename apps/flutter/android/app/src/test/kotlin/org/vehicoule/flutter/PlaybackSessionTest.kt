@@ -425,6 +425,15 @@ class PlaybackSessionTest {
                 assertEquals(PlaybackProblem.UNAVAILABLE, session.send(remove.copy(liked = false, fromLikedTracks = null)))
                 assertNull(session.send(remove.copy(liked = false)))
                 assertEquals(listOf(false, false, true), runtime.likeCalls.map { it.liked })
+                val heard = remove.copy(fromLikedTracks = null, fromListening = true)
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(heard))
+                runtime.heardIds = setOf(id)
+                assertNull(session.send(heard))
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(heard))
+                assertNull(session.send(heard.copy(action = PlaybackAction.START, liked = false)))
+                assertEquals(listOf(id), runtime.setQueueCalls.last().mediaIds)
+                assertNull(session.send(heard.copy(liked = false)))
+                assertEquals(listOf(false, true), runtime.likeCalls.takeLast(2).map { it.liked })
             } finally {
                 observer.cancelAndJoin()
             }
@@ -1347,7 +1356,7 @@ class PlaybackSessionTest {
 
         suspend fun history(revision: Long): MusicPage? =
             call("dev.flutter.pigeon.vehicoule.PlaybackApi.listeningPage",
-                listOf(revision, 0L, 40L, ListeningView.HISTORY)) as MusicPage?
+                listOf(revision, 0L, 40L, ListeningView.HISTORY, "")) as MusicPage?
 
         suspend fun musicPage(revision: Long, offset: Long = 0, limit: Long = 4): MusicPage? =
             call("dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage", listOf(revision, offset, limit)) as MusicPage?
@@ -1501,6 +1510,7 @@ class PlaybackSessionTest {
         override val io: CoroutineDispatcher = dispatcher,
     ) : PlaybackRuntime {
         override val changes = PlaybackChanges()
+        var heardIds = emptySet<String>()
         var imported = emptyList<String>()
         var importReads = 0
         override fun imports(): List<String> {
@@ -1534,6 +1544,7 @@ class PlaybackSessionTest {
         val likeCalls = mutableListOf<LikeCall>()
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
+            override fun heardTrack(id: String) = id in heardIds
             override fun musicHistory(offset: UInt, limit: UInt) =
                 listOf(42L, 41L).map { FfiListeningEntry(items.getValue("saved"), it, 123L, 1L, null) }
             override fun musicPage(offset: UInt, limit: UInt) = readMusic(offset, limit)

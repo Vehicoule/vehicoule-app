@@ -248,7 +248,7 @@ internal class PlaybackSession(
     }
 
     // A Pigeon call can outlive the STARTED session and a synchronous SQLite read.
-    suspend fun musicPage(revision: Long, offset: Long, limit: Long, view: ListeningView? = null): MusicPage? {
+    suspend fun musicPage(revision: Long, offset: Long, limit: Long, view: ListeningView? = null, excluded: String? = null): MusicPage? {
         if (!scope.isActive) return null
         if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
             return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
@@ -265,7 +265,9 @@ internal class PlaybackSession(
                         overview = page.overview?.let { MusicOverview(it.savedTracks, it.likedTracks, it.hasHistory) },
                     )
                 } else {
-                    val entries = if (view == ListeningView.HISTORY) {
+                    val entries = if (view == ListeningView.SHUFFLE_HISTORY) {
+                        listOfNotNull(host.shuffleHistory(excluded))
+                    } else if (view == ListeningView.HISTORY) {
                         host.musicHistory(offset.toUInt(), limit.toUInt())
                     } else {
                         val (previous, current, end) = view.windows(ZonedDateTime.now())
@@ -424,7 +426,7 @@ internal fun ListeningView.windows(end: ZonedDateTime): Triple<Long, Long, Long>
         ListeningView.DAYS30 -> end.minusDays(30 * n)
         ListeningView.MONTHS6 -> end.minusMonths(6 * n)
         ListeningView.YEAR -> end.minusYears(n)
-        ListeningView.HISTORY -> error("History has no comparison window")
+        ListeningView.SHUFFLE_HISTORY, ListeningView.HISTORY -> error("History has no comparison window")
     }.toInstant().toEpochMilli()
     return Triple(boundary(2), boundary(1), end.toInstant().toEpochMilli())
 }
