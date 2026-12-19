@@ -10,6 +10,7 @@ import 'track_actions.dart';
 
 class AudioImport extends StatefulWidget {
   const AudioImport({
+    required this.scroll,
     super.key,
     this.likedEntry,
     required this.header,
@@ -17,6 +18,7 @@ class AudioImport extends StatefulWidget {
     required this.actions,
   });
 
+  final ScrollController scroll;
   final Widget? likedEntry;
   final double header;
   final List<Track> tracks;
@@ -27,7 +29,6 @@ class AudioImport extends StatefulWidget {
 }
 
 class _AudioImportState extends State<AudioImport> {
-  final _scroll = ScrollController();
   bool _busy = false;
   AudioImportResult? _result;
 
@@ -51,12 +52,6 @@ class _AudioImportState extends State<AudioImport> {
   }
 
   @override
-  void dispose() {
-    _scroll.dispose();
-    super.dispose();
-  }
-
-  @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final theme = Theme.of(context);
@@ -68,16 +63,16 @@ class _AudioImportState extends State<AudioImport> {
       _ => null,
     };
     return Feed(
-      scroll: _scroll,
+      key: const PageStorageKey(('music', 'library', 'hub')),
+      scroll: widget.scroll,
       header: widget.header,
+      top: widget.header + 4,
       slivers: [
-        FeedInset(
-          top: 16,
-          bottom: 20,
-          sliver: SliverToBoxAdapter(child: Text(s.library, style: theme.textTheme.headlineLarge)),
-        ),
         if (widget.likedEntry case final entry?)
-          FeedInset(bottom: 12, sliver: SliverToBoxAdapter(child: entry)),
+          FeedInset(
+            bottom: tracks.isEmpty ? 12 : 0,
+            sliver: SliverToBoxAdapter(child: entry),
+          ),
         if (tracks.isEmpty)
           FeedInset(
             sliver: SliverToBoxAdapter(
@@ -119,7 +114,7 @@ class _AudioImportState extends State<AudioImport> {
         if (tracks.isNotEmpty) ...[
           MediaCollection.heading(
             title: s.recentImports,
-            top: 16,
+            top: 20,
             trailing: ExpressiveIconButton(
               tooltip: _busy ? s.importing : s.chooseAudio,
               background: colors.surfaceContainer,

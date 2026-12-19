@@ -283,26 +283,16 @@ class ExploreFlowState extends State<ExploreFlow> {
             final pick = _catalog.shuffleFrom(pool, excludingTrackId: excludedId);
             if (pick != null) play(pick)?.call();
           });
-    return TopBarSpec(
+    return TopBarSpec.playable(
+      s,
       onBack: guard.bind(pop),
-      trailingActions: [
-        TopBarIconAction(
-          key: const ValueKey('top-bar-play'),
-          tooltip: leadActive ? s.pause : s.listen,
-          icon: leadActive ? Icons.pause_rounded : Icons.play_arrow_rounded,
-          actionIdentity: lead != null
-              ? (playbackIdentity, 'top-bar-play', scope, lead.id, leadActive)
-              : (playbackIdentity, 'top-bar-play', scope),
-          onPressed: leadPlay,
-        ),
-        TopBarIconAction(
-          key: const ValueKey('top-bar-shuffle'),
-          tooltip: s.shufflePlay,
-          icon: Icons.shuffle_rounded,
-          actionIdentity: (playbackIdentity, 'top-bar-shuffle', scope, excludedId),
-          onPressed: shuffleAction,
-        ),
-      ],
+      playbackIdentity: playbackIdentity,
+      scope: scope,
+      leadId: lead?.id,
+      leadActive: leadActive,
+      excludedId: excludedId,
+      leadPlay: leadPlay,
+      shuffleAction: shuffleAction,
     );
   }
 

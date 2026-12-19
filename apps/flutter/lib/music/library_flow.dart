@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../music_library.dart';
@@ -5,14 +7,25 @@ import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/feed.dart';
 import '../ui/press.dart';
-import '../ui/tokens.dart';
+import '../ui/top_bar.dart';
 import 'audio_import.dart';
+import 'media_card.dart';
 import 'media_collection.dart';
+import 'media_row.dart';
 import 'track_actions.dart';
 
 class LibraryFlow extends StatefulWidget {
-  const LibraryFlow({super.key, required this.header, required this.tracks, required this.actions});
+  const LibraryFlow({
+    required this.builder,
+    required this.isActive,
+    super.key,
+    required this.header,
+    required this.tracks,
+    required this.actions,
+  });
 
+  final Widget Function(Widget, TopBarSpec?) builder;
+  final bool Function() isActive;
   final double header;
   final List<Track> tracks;
   final TrackActions actions;
@@ -23,6 +36,23 @@ class LibraryFlow extends StatefulWidget {
 
 class LibraryFlowState extends State<LibraryFlow> {
   final _scroll = ScrollController();
+  final _hub = ScrollController();
+  final _pointers = PagePointers();
+  bool _visited = false;
+  bool _active = false;
+
+  void cancelPointers() => _pointers.cancel();
+
+  void popToRootOrScrollTop() {
+    cancelPointers();
+    if (pop() || !_hub.hasClients || _hub.offset == 0) return;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _hub.jumpTo(0);
+    } else {
+      _hub.animateTo(0, duration: Durations.medium2, curve: Easing.standard);
+    }
+  }
+
   MusicReader? _reader;
   final _tracks = <Track>[];
   int? _total;
@@ -34,7 +64,8 @@ class LibraryFlowState extends State<LibraryFlow> {
   Track? _removed;
 
   bool pop() {
-    if (!_detail) return false;
+    if (!_detail || !widget.isActive()) return false;
+    cancelPointers();
     setState(() {
       _detail = false;
       _visit++;
@@ -46,6 +77,23 @@ class LibraryFlowState extends State<LibraryFlow> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _syncReader();
+  }
+
+  @override
+  void didUpdateWidget(LibraryFlow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_active != widget.isActive()) _syncReader();
+  }
+
+  void _syncReader() {
+    _active = widget.isActive();
+    if (!_active) {
+      _visit++;
+      _removed = null;
+      return;
+    }
+    _visited = true;
     final reader = MusicLibraryScope.of(context);
     if (identical(reader, _reader)) return;
     _reader = reader;
@@ -68,17 +116,24 @@ class LibraryFlowState extends State<LibraryFlow> {
       _failed = false;
     });
     final page = await reader(_tracks.length, 40);
-    if (!mounted || !identical(reader, _reader) || page == null) return;
+    if (!mounted || !identical(reader, _reader)) return;
     setState(() {
       _loading = false;
+      // Expired pages have no data. The next attachment starts again at zero.
+      if (page == null) return;
       final count = _total ?? page.overview?.likedTracks;
-      if (page.problem != null || count == null) {
+      if (page.problem != null ||
+          count == null ||
+          (_tracks.isEmpty && count > 0 && page.tracks.isEmpty)) {
         _failed = true;
         return;
       }
       // A removal can reach SQLite before the new revision reaches the shell.
       _total = page.tracks.isEmpty ? _tracks.length : count;
       _tracks.addAll(page.tracks);
+      if (_removed != null && page.tracks.any((item) => item.id == _removed!.id)) {
+        _removed = null;
+      }
     });
   }
 
@@ -93,21 +148,29 @@ class LibraryFlowState extends State<LibraryFlow> {
     setState(() {
       _saving = false;
       if (visit != _visit) return;
-      if (!track.liked || success) _removed = success && track.liked ? track : null;
+      if (!track.liked) {
+        _removed = null;
+      } else if (success) {
+        // The removal snapshot may arrive before the command reply. A newer
+        // page already containing this ID means it was liked again elsewhere.
+        final restored = reader != _reader && _tracks.any((item) => item.id == track.id);
+        _removed = restored || _reader == null ? null : track;
+      }
     });
   }
 
   @override
   void dispose() {
+    _hub.dispose();
     _scroll.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (!_visited) return widget.builder(const SizedBox.shrink(), null);
     final s = Strings.of(context);
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     final reader = _reader;
     final scope = MusicLibraryScope.scopeOf(context);
     final total = _total;
@@ -127,54 +190,42 @@ class LibraryFlowState extends State<LibraryFlow> {
           );
     final entry = total == null
         ? status
-        : ExpressivePillButton(
-            onPressed: () => setState(() => _detail = true),
-            background: colors.surfaceContainer,
-            foreground: colors.onSurface,
-            padding: const EdgeInsets.all(14),
-            restingRadius: AppRadius.hero,
-            child: Row(
-              children: [
-                Container(
-                  height: 60,
-                  width: 60,
-                  decoration: BoxDecoration(
-                    color: colors.onSurface,
-                    borderRadius: BorderRadius.circular(AppRadius.cover),
-                  ),
-                  child: Icon(Icons.favorite_rounded, color: colors.surface, size: 32),
-                ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(s.likedTracks, style: theme.textTheme.titleLarge),
-                      Text(
-                        s.trackCount(total),
-                        style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-                      ),
-                    ],
-                  ),
-                ),
-                const Icon(Icons.chevron_right_rounded),
-              ],
+        : TileMediaRow(
+            first: true,
+            last: true,
+            tileMinHeight: 64,
+            titleMaxLines: 2,
+            item: MediaCardItem(
+              title: s.likedTracks,
+              subtitle: s.trackCount(total),
+              semanticLabel: '${s.likedTracks}, ${s.trackCount(total)}',
+              icon: Icons.favorite_rounded,
+              pressIdentity: ('library-likes', reader),
+              onTap: () {
+                if (!widget.isActive() || _detail) return;
+                cancelPointers();
+                setState(() => _detail = true);
+              },
             ),
           );
-    return Stack(
+    final page = Stack(
       fit: StackFit.expand,
       children: [
         Offstage(
           offstage: _detail,
-          child: TickerMode(
-            enabled: !_detail,
-            child: AudioImport(
-              header: widget.header,
-              tracks: widget.tracks,
-              actions: widget.actions,
-              likedEntry: total == 0 && widget.tracks.every((t) => t.imported != true)
-                  ? null
-                  : entry,
+          child: ExcludeFocus(
+            excluding: _detail,
+            child: TickerMode(
+              enabled: !_detail,
+              child: AudioImport(
+                scroll: _hub,
+                header: widget.header,
+                tracks: widget.tracks,
+                actions: widget.actions,
+                likedEntry: total == 0 && widget.tracks.every((t) => t.imported != true)
+                    ? null
+                    : entry,
+              ),
             ),
           ),
         ),
@@ -185,24 +236,13 @@ class LibraryFlowState extends State<LibraryFlow> {
                 child: Feed(
                   scroll: _scroll,
                   header: widget.header,
+                  top: widget.header + 4,
+                  key: const PageStorageKey(('music', 'library', 'likes')),
                   slivers: [
-                    FeedInset(
-                      top: 16,
-                      bottom: 20,
-                      sliver: SliverToBoxAdapter(
-                        child: Row(
-                          children: [
-                            IconButton(
-                              tooltip: s.back,
-                              onPressed: pop,
-                              icon: const Icon(Icons.arrow_back_rounded),
-                            ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(s.likedTracks, style: theme.textTheme.headlineLarge),
-                            ),
-                          ],
-                        ),
+                    SliverToBoxAdapter(
+                      child: SubpageHeaderBar(
+                        title: s.likedTracks,
+                        subtitle: total == null ? null : s.trackCount(total),
                       ),
                     ),
                     if (total == 0) MediaCollection.empty(message: s.noLikes),
@@ -266,6 +306,51 @@ class LibraryFlowState extends State<LibraryFlow> {
             ],
           ),
       ],
+    );
+
+    return _pointers.listen(widget.builder(page, _active && _detail ? _bar(s, scope) : null));
+  }
+
+  TopBarSpec _bar(Strings s, MusicLibraryScope? scope) {
+    final lead = _tracks.firstOrNull;
+    final reader = _reader;
+    final actions = widget.actions;
+    final excluded = actions.playing ? actions.currentId : null;
+    final active = lead != null && lead.id == excluded;
+    final visit = _visit;
+    bool valid() => mounted && widget.isActive() && _detail && visit == _visit && reader == _reader;
+    final total = _total ?? 0;
+    final enabled = lead != null && reader != null && scope != null;
+    return TopBarSpec.playable(
+      s,
+      onBack: () {
+        if (valid()) pop();
+      },
+      playbackIdentity: actions.playbackIdentity,
+      scope: reader,
+      leadId: lead?.id,
+      leadActive: active,
+      excludedId: excluded,
+      leadPlay: !enabled
+          ? null
+          : () {
+              if (valid()) scope.command(reader, .start, lead);
+            },
+      shuffleAction: !enabled || (active && total == 1)
+          ? null
+          : () async {
+              if (!valid()) return;
+              // Draw from all liked tracks, including pages that have not been opened.
+              final index = math.Random().nextInt(total);
+              final pick = index < _tracks.length
+                  ? _tracks[index]
+                  : (await reader(index, 1))?.tracks.firstOrNull;
+              if (!valid() || pick == null) return;
+              final target = pick.id != excluded
+                  ? pick
+                  : _tracks.where((t) => t.id != excluded).firstOrNull;
+              if (target != null) scope.command(reader, .start, target);
+            },
     );
   }
 }
