@@ -10,14 +10,33 @@ The Android shell has a compact universe switcher with Home, Explore and Library
 | --- | --- |
 | Home | Offer a playable choice immediately, mix familiar favorites with discovery and attribute provider shelves. |
 | Explore | Browse genres, themes and charts, then search tracks, albums, artists, playlists or lyrics in one field across active sources. |
-| Library | Find liked tracks and albums, favorite artists, downloads, history, personal Top 50, local files and watched folders. Create, rename, edit or delete playlists. Open the same album, artist or playlist detail view as in Explore. |
+| Library | Open liked tracks, downloads, history or the personal Top 50. Browse playlists, albums, artists and local files. Find saved music through search, pins and recent additions. |
 | Player | Play, seek, like, view the effective queue and read synced or plain lyrics, including full-screen lyrics. |
+
+### Android Music Library delivery
+
+The [compact Library design](DESIGN.md#music-library) is a target. M2 remains open while the first Library slices exercise playback. M3 owns the complete Music experience.
+
+| Slice | Acceptance boundary |
+| --- | --- |
+| L0 · Reference | Record three comparable [profile runs](../apps/flutter/test/bench/README.md#library-baseline) before changing runtime behavior. Preserve failed attempts and report existing gate failures. |
+| L1 · Library reads | Read a bounded overview and track-only liked pages via the existing Android host. Test invalidation during a read and reattachment without interrupting playback. |
+| L2 · First local track | Import one user-selected audio document through SAF on a clean installation. Play, like, restart and restore it without preview IDs. |
+| L3 · Hub and liked tracks | Complete that path from the Library tab. Verify empty, sparse, populated and failed reads, including removal and undo. |
+| L4 · Listening activity | Preserve repeated plays in paged history. Compare personal Top 50 ranks over adjacent windows of 30 days, six months or one year. |
+| L5 · Albums and artists | Share details with Explore, including liked albums, favorite artists and multi-disc navigation. |
+| L6 · Playlists | Create, rename, edit, reorder and delete playlists. Preserve duplicate occurrences and reject stale edits atomically. |
+| L7 · Local files | Handle individual imports, tree grants, incremental rescans, revoked access and stopping folder tracking without deleting originals. |
+| L8 · Downloads | Share transfer management across universes. Distinguish partial files from playable copies. Removing an offline copy preserves the saved item. |
+| L9 · Integration | Recheck playback, lifecycle, large collections, localized layouts and performance against L0. Audit the consolidated diff. |
 
 ## 2. Sources and identity
 
 Local files require no provider. Every remote provider is a Wasm plugin. Keep the network idle until the user chooses to install a plugin. The planned first-run setup offers Install all or Not now, so users can continue offline. Catalog browsing, metadata, lyrics and stream resolution use capabilities defined in the sibling plugin contract (v1.1).
 
 A library item has one stable `MediaId`, universe and kind. Search ignores unknown kinds and hits outside the requested universe. Saving or restoring a conflicting identity fails atomically. Likes, playlists, history and progress attach to that ID. A `ProviderRef` identifies an item at a particular source. Remote search hits stay transient until saved. Catalog shelves keep their provider attribution.
+
+Library pins order saved destinations on the hub. They have no effect on provider selection or playback fallback.
 
 The core tries attached playback references on active providers directly, starting with user-pinned overrides in deterministic order. When no direct reference succeeds, fallback matching tries remaining eligible providers in deterministic plugin-ID order, ranks candidates using identifiers, metadata, edition and duration, and stops at the first successful resolution. Verification-only recovery candidates require a positive acoustic match. Compare against reference audio through policy-checked egress. A missing reference or inconclusive result leaves the item for review.
 

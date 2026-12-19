@@ -22,6 +22,7 @@ DEFAULT_UI_GATE_MS = 1.0
 DEFAULT_IDLE_MAX_FRAMES = 2
 DEFAULT_RASTER_GATE_MS = None  # None means derive from budget_us (raster must fit in one frame)
 DEFAULT_MAX_FRAME_MISSES = 0
+REFRESH_TOLERANCE_HZ = 0.5
 INTERACTIVE_PHASES = (
     "first",
     "warm1",
@@ -549,15 +550,49 @@ def _validate_phase_frames(name, phase):
             raise ValueError(f"{name}: leg window {window} has no frames (truncated leg)")
 
 
+def check_expected_refresh_hz(data, expected_hz):
+    """Fail unless every available refresh rate matches expected_hz within 0.5 Hz.
+
+    Checks the reported refresh_rate_hz and each per-phase refresh_hz sample
+    present under process_cpu, mirroring the per-phase stability tolerance in
+    validate_run. A missing or malformed rate fails closed.
+    """
+    if not math.isfinite(expected_hz) or expected_hz <= 0:
+        raise ValueError("expected_refresh_hz must be a positive finite number")
+
+    def check(label, rate):
+        if (isinstance(rate, bool) or not isinstance(rate, (int, float))
+                or not math.isfinite(rate) or abs(rate - expected_hz) > REFRESH_TOLERANCE_HZ):
+            raise ValueError(f"{label}: refresh rate mismatch: expected {expected_hz} Hz, got {rate!r}")
+
+    check("refresh_rate_hz", data.get("refresh_rate_hz"))
+    # Legacy reports have no phase readings. Schema 2 must supply both endpoints.
+    cpu = data.get("process_cpu")
+    if cpu is None and data.get("schema") == 1:
+        return
+    phases = cpu.get("phases") if isinstance(cpu, dict) else None
+    if not isinstance(phases, dict) or not (PHASES | {"idle_playing"}).issubset(phases):
+        raise ValueError("Missing refresh rate phases")
+    for name, row in phases.items():
+        rates = row.get("refresh_hz") if isinstance(row, dict) else None
+        if not isinstance(rates, list) or len(rates) != 2:
+            raise ValueError(f"{name}: missing refresh rate samples")
+        for rate in rates:
+            check(name, rate)
+
+
 def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT_IDLE_MAX_FRAMES,
                  raster_gate_ms=DEFAULT_RASTER_GATE_MS,
-                 max_frame_misses=DEFAULT_MAX_FRAME_MISSES):
+                 max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
+                 expected_refresh_hz=None):
     if data.get("schema") != 2 or data.get("mode") != DEFAULT_MODE:
         raise ValueError("Expected a schema 2 profile benchmark")
     hz = data.get("refresh_rate_hz", 0)
     if not math.isfinite(hz) or hz <= 1 or not math.isclose(
             data.get("budget_us", 0), 1_000_000 / hz, abs_tol=.01):
         raise ValueError("Missing or inconsistent refresh rate")
+    if expected_refresh_hz is not None:
+        check_expected_refresh_hz(data, expected_refresh_hz)
     phases = data.get("phases", {})
     if set(phases) != PHASES:
         raise ValueError("Incomplete benchmark phases")
@@ -615,7 +650,7 @@ def validate_run(data, *, ui_gate_ms=DEFAULT_UI_GATE_MS, idle_max_frames=DEFAULT
     for name, row in cpu["phases"].items():
         rates = row.get("refresh_hz", [])
         playing = name not in ("paused", "idle_paused")
-        if (len(rates) != 2 or not all(math.isclose(rate, hz, abs_tol=.5) for rate in rates)
+        if (len(rates) != 2 or not all(math.isclose(rate, hz, rel_tol=0, abs_tol=REFRESH_TOLERANCE_HZ) for rate in rates)
                 or row.get("playing") is not playing or not row.get("track_id")
                 or row.get("load_id") is None):
             raise ValueError(f"{name}: unstable refresh rate or invalid playback metadata")
@@ -668,6 +703,7 @@ def run_profile(
     raster_gate_ms=DEFAULT_RASTER_GATE_MS,
     max_frame_misses=DEFAULT_MAX_FRAME_MISSES,
     allow_emulator=False,
+    expected_refresh_hz=None,
 ):
     check_profile_sdk()
     source = evidence.source_info()
@@ -709,7 +745,8 @@ def run_profile(
     )
     raw = json.loads((run_dir / "scroll_raw.json").read_text())
     validate_run(raw, ui_gate_ms=ui_gate_ms, idle_max_frames=idle_max_frames,
-                 raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses)
+                 raster_gate_ms=raster_gate_ms, max_frame_misses=max_frame_misses,
+                 expected_refresh_hz=expected_refresh_hz)
     result = enrich_report(raw, device=device, git_info=source, recorded_at=utc_now())
     result["apk"] = attempt["apk"]
     result["staged_lock_sha256"] = attempt["staged_lock_sha256"]
@@ -733,6 +770,10 @@ def main(argv=None):
                         help=f"Maximum frames over budget allowed per phase (default: {DEFAULT_MAX_FRAME_MISSES})")
     parser.add_argument("--idle-max-frames", type=int, default=DEFAULT_IDLE_MAX_FRAMES,
                         help=f"Maximum stray frames allowed during idle_paused (default: {DEFAULT_IDLE_MAX_FRAMES})")
+    parser.add_argument("--expected-refresh-hz", type=float, metavar="HZ", default=None,
+                        help="Fail unless the reported refresh rate and every available "
+                             "per-phase sample are within 0.5 Hz of HZ (device and --summarize; "
+                             "incompatible with --stage-check)")
     parser.add_argument("--allow-emulator", action="store_true",
                         help="Allow benchmarking on an emulator device (not representative)")
     parser.add_argument("--json", action="store_true",
@@ -740,8 +781,15 @@ def main(argv=None):
     parser.add_argument("--fail-on-gate", action="store_true",
                         help="Exit with code 1 when any phase fails the UI or idle_paused gate")
     args = parser.parse_args(argv)
+    if args.expected_refresh_hz is not None:
+        if args.stage_check:
+            parser.error("--expected-refresh-hz cannot be combined with --stage-check")
+        if not math.isfinite(args.expected_refresh_hz) or args.expected_refresh_hz <= 0:
+            parser.error("--expected-refresh-hz must be a positive finite number")
     if args.summarize is not None:
         data = json.loads(args.summarize.read_text())
+        if args.expected_refresh_hz is not None:
+            check_expected_refresh_hz(data, args.expected_refresh_hz)
         gates = evaluate_gates(data, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames,
                                raster_gate_ms=args.raster_gate_ms,
                                max_frame_misses=args.max_frame_misses,
@@ -785,6 +833,7 @@ def main(argv=None):
                 raster_gate_ms=args.raster_gate_ms,
                 max_frame_misses=args.max_frame_misses,
                 allow_emulator=args.allow_emulator,
+                expected_refresh_hz=args.expected_refresh_hz,
             )
             summary = format_summary(
                 result, ui_gate_ms=args.ui_gate_ms, idle_max_frames=args.idle_max_frames,
