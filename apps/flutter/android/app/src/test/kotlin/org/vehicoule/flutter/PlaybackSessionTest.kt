@@ -407,6 +407,7 @@ class PlaybackSessionTest {
                 val player = events.receive() as Player
                 assertEquals(id, player.track?.id)
                 assertEquals(true, player.choices?.single()?.imported)
+                val reads = runtime.importReads
                 assertNull(session.send(PlaybackCommand(PlaybackAction.FAVORITE, id, null, null, false, false)))
                 assertTrue(runtime.likeCalls.single().liked)
                 val start = async { session.send(PlaybackCommand(PlaybackAction.START, id, null, null, false, true)) }
@@ -414,6 +415,7 @@ class PlaybackSessionTest {
                 runtime.connections.receive().connect()
                 assertNull(start.await())
                 assertEquals(listOf(id), runtime.setQueueCalls.single().mediaIds)
+                assertEquals(reads, runtime.importReads)
             } finally {
                 observer.cancelAndJoin()
             }
@@ -1450,7 +1452,11 @@ class PlaybackSessionTest {
     ) : PlaybackRuntime {
         override val changes = PlaybackChanges()
         var imported = emptyList<String>()
-        override fun imports() = imported
+        var importReads = 0
+        override fun imports(): List<String> {
+            importReads++
+            return imported
+        }
         override var preview: List<String> = listOf("a", "b")
         @Volatile override var playbackGeneration: Any? = null
 

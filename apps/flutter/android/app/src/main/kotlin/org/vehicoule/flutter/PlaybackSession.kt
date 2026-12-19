@@ -133,6 +133,9 @@ internal class PlaybackSession(
     private var connection: Job? = null
     private var startGeneration = 0L
     private var selected = false
+    // Only IDs already projected to this session can start playback. Never query
+    // the recent list on the FIFO dispatcher. Rust rechecks the item on admission.
+    @Volatile private var importedIds: Set<String> = emptySet()
     // The session and Pigeon handlers share the main dispatcher.
     private var libraryChanges: MutableStateFlow<Long>? = null
 
@@ -203,6 +206,7 @@ internal class PlaybackSession(
                         }
                         item to choices
                     }
+                    if (choices != null) importedIds = imports.toSet()
                     sentLibrary = library
                     val wasSelected = selected
                     selected = current != null
@@ -296,7 +300,7 @@ internal class PlaybackSession(
             val id = command.mediaId
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in runtime.imports()) return PlaybackProblem.UNAVAILABLE
+                    if (id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
                         return PlaybackProblem.UNAVAILABLE
@@ -316,7 +320,7 @@ internal class PlaybackSession(
                     }
                 }
                 PlaybackAction.FAVORITE -> {
-                    if (id != command.selectedId && id !in runtime.preview && id !in runtime.imports()) return PlaybackProblem.UNAVAILABLE
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())

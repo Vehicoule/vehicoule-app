@@ -639,6 +639,14 @@ impl VehicouleHost {
         Ok(())
     }
 
+    /// Android stages private copies here. This path stays on the native side of Pigeon.
+    pub fn audio_import_directory(&self) -> Result<String, FfiError> {
+        self.audio_imports
+            .to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()).into())
+    }
+
     /// Register a complete, app-private copy. The document name is never a path component.
     pub fn import_audio(
         &self,
@@ -699,7 +707,7 @@ impl VehicouleHost {
     pub fn recent_audio_imports(&self) -> Result<Vec<String>, FfiError> {
         Ok(self
             .store
-            .recent_audio_imports(&format!("{}/", self.audio_imports.display()))?)
+            .recent_audio_imports(&format!("{}/", self.audio_import_directory()?))?)
     }
 
     /// Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
@@ -2015,8 +2023,9 @@ mod tests {
                     .is_err()
             );
         }
-        std::fs::create_dir_all(&host.audio_imports).unwrap();
-        let local = host.audio_imports.join(&digest);
+        let directory = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&directory).unwrap();
+        let local = directory.join(&digest);
         std::fs::write(&local, b"platform playback fixture").unwrap();
         let import = || {
             host.import_audio(digest.clone(), "Platform track".into(), None, 60_000)

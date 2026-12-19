@@ -90,7 +90,7 @@ internal suspend fun FlutterPlaybackApplication.importDocument(uri: Uri): AudioI
         }
         ?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
     return checkNotNull(contentResolver.openInputStream(uri)).use { input ->
-        copyAudio(input, File(filesDir.canonicalFile, "downloads/imports"), { tags(it, name) }) { digest, tag ->
+        copyAudio(input, File(host.audioImportDirectory()), { tags(it, name) }) { digest, tag ->
             host.importAudio(digest, tag.title, tag.artist, tag.duration)
         }
     }
