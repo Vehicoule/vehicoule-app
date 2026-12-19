@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../explore/explore_flow.dart';
 import '../home/banner_progress.dart';
 import '../home/music_home.dart' show MusicHome;
-import '../music/audio_import.dart';
+import '../music/library_flow.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -53,6 +53,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
+  final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   bool _visitedExplore = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
@@ -68,6 +69,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   double _fadeTarget = 1;
 
   bool get _isHome => _world == 0 && _tab == 0;
+  bool get _isLibrary => _world == 0 && _tab == 2;
   bool get _isExplore => _world == 0 && _tab == 1;
 
   @override
@@ -86,7 +88,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   void _syncHomeFade() {
     final target = _isHome ? 1.0 : 0.0;
-    if (_reduced || _isExplore) {
+    if (_reduced || _isExplore || _isLibrary) {
       if (_homeFade.isAnimating || _homeFade.value != target) _homeFade.value = target;
     } else if (_fadeTarget != target) {
       _homeFade.animateTo(target);
@@ -107,10 +109,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _headerPointers.cancel();
     _homePointers.cancel();
     _explore.currentState?.cancelPointers();
+    _library.currentState?.cancelPointers();
   }
 
   void _navigate(int index) {
     if (index == _tab) {
+      if (_isLibrary) _library.currentState?.popToRootOrScrollTop();
       if (_isExplore) _explore.currentState?.popToRootOrScrollTop();
       return;
     }
@@ -223,58 +227,76 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       );
     }
 
-    Widget overlay(Widget navigator, TopBarSpec? spec) => Stack(
-      fit: StackFit.expand,
-      children: [
-        _Destination(
-          visible: _isExplore,
-          interactive: _isExplore,
-          child: ColoredBox(color: canvas, child: navigator),
-        ),
-        ValueListenableBuilder<({bool darkIcons, bool shield})>(
-          valueListenable: _banner.flags,
-          builder: (_, flags, _) {
-            return AnnotatedRegion<SystemUiOverlayStyle>(
-              value:
-                  (dark || !flags.darkIcons
-                          ? SystemUiOverlayStyle.light
-                          : SystemUiOverlayStyle.dark)
-                      .copyWith(
-                        statusBarColor: Colors.transparent,
-                        systemNavigationBarColor: Colors.transparent,
-                        systemNavigationBarIconBrightness: dark
-                            ? Brightness.light
-                            : Brightness.dark,
-                      ),
-              child: flags.shield
-                  ? Align(
-                      alignment: Alignment.topCenter,
-                      child: SizedBox(
-                        height: header,
-                        width: double.infinity,
-                        child: const AbsorbPointer(child: SizedBox.expand()),
-                      ),
-                    )
-                  : const SizedBox.shrink(),
-            );
-          },
-        ),
-        Positioned(
-          top: top,
-          left: gutter,
-          right: gutter,
-          child: _headerPointers.listen(
-            _headerRow(
-              context,
-              s,
-              colors,
-              extra,
-              spec: spec,
-              showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+    Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
+      key: _library,
+      header: header,
+      isActive: () => _isLibrary,
+      tracks: widget.tracks,
+      actions: TrackActions(
+        current: widget.current,
+        playbackIdentity: widget.playbackIdentity,
+        playing: widget.playing,
+        play: widget.play,
+        favorite: widget.favorite,
+      ),
+      builder: (library, libraryBar) => Stack(
+        fit: StackFit.expand,
+        children: [
+          _Destination(
+            visible: _isExplore,
+            interactive: _isExplore,
+            child: ColoredBox(color: canvas, child: navigator),
+          ),
+          _Destination(
+            visible: _isLibrary,
+            interactive: _isLibrary,
+            child: ColoredBox(color: canvas, child: library),
+          ),
+          ValueListenableBuilder<({bool darkIcons, bool shield})>(
+            valueListenable: _banner.flags,
+            builder: (_, flags, _) {
+              return AnnotatedRegion<SystemUiOverlayStyle>(
+                value:
+                    (dark || !flags.darkIcons
+                            ? SystemUiOverlayStyle.light
+                            : SystemUiOverlayStyle.dark)
+                        .copyWith(
+                          statusBarColor: Colors.transparent,
+                          systemNavigationBarColor: Colors.transparent,
+                          systemNavigationBarIconBrightness: dark
+                              ? Brightness.light
+                              : Brightness.dark,
+                        ),
+                child: flags.shield
+                    ? Align(
+                        alignment: Alignment.topCenter,
+                        child: SizedBox(
+                          height: header,
+                          width: double.infinity,
+                          child: const AbsorbPointer(child: SizedBox.expand()),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              );
+            },
+          ),
+          Positioned(
+            top: top,
+            left: gutter,
+            right: gutter,
+            child: _headerPointers.listen(
+              _headerRow(
+                context,
+                s,
+                colors,
+                extra,
+                spec: libraryBar ?? spec,
+                showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
@@ -283,6 +305,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (_isLibrary && _library.currentState?.pop() == true) return;
         if (_isExplore && _explore.currentState?.pop() == true) return;
         _navigate(0);
       },
@@ -307,21 +330,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         IgnorePointer(
                           child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
                         ),
-                      if (_world == 0 && _tab == 2 && amount < .5)
-                        _homePointers.listen(
-                          AudioImport(
-                            header: header,
-                            tracks: widget.tracks,
-                            actions: TrackActions(
-                              current: widget.current,
-                              playbackIdentity: widget.playbackIdentity,
-                              playing: widget.playing,
-                              play: widget.play,
-                              favorite: widget.favorite,
-                            ),
-                          ),
-                        )
-                      else if (_world != 0 && amount < .5)
+                      if (_world != 0 && amount < .5)
                         Center(
                           child: Text(
                             s.noContent,

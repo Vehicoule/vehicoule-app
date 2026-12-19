@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
+import '../strings.dart';
 import '../theme.dart';
 import 'press.dart';
 
@@ -98,6 +99,40 @@ final class TopBarIconAction {
 @immutable
 final class TopBarSpec {
   const TopBarSpec({required this.onBack, this.trailingActions});
+
+  factory TopBarSpec.playable(
+    Strings s, {
+    required VoidCallback onBack,
+    required Object? playbackIdentity,
+    required Object? scope,
+    required String? leadId,
+    required bool leadActive,
+    required String? excludedId,
+    required VoidCallback? leadPlay,
+    required VoidCallback? shuffleAction,
+  }) {
+    return TopBarSpec(
+      onBack: onBack,
+      trailingActions: [
+        TopBarIconAction(
+          key: const ValueKey('top-bar-play'),
+          tooltip: leadActive ? s.pause : s.listen,
+          icon: leadActive ? Icons.pause_rounded : Icons.play_arrow_rounded,
+          actionIdentity: leadId != null
+              ? (playbackIdentity, 'top-bar-play', scope, leadId, leadActive)
+              : (playbackIdentity, 'top-bar-play', scope),
+          onPressed: leadPlay,
+        ),
+        TopBarIconAction(
+          key: const ValueKey('top-bar-shuffle'),
+          tooltip: s.shufflePlay,
+          icon: Icons.shuffle_rounded,
+          actionIdentity: (playbackIdentity, 'top-bar-shuffle', scope, excludedId),
+          onPressed: shuffleAction,
+        ),
+      ],
+    );
+  }
 
   final VoidCallback onBack;
   final List<TopBarIconAction>? trailingActions;

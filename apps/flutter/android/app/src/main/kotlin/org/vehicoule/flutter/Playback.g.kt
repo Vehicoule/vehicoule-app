@@ -465,7 +465,8 @@ data class PlaybackCommand (
   val loadId: Long? = null,
   val playing: Boolean,
   val liked: Boolean,
-  val positionMs: Long? = null
+  val positionMs: Long? = null,
+  val fromLikedTracks: Boolean? = null
 )
  {
   companion object {
@@ -477,7 +478,8 @@ data class PlaybackCommand (
       val playing = pigeonVar_list[4] as Boolean
       val liked = pigeonVar_list[5] as Boolean
       val positionMs = pigeonVar_list[6] as Long?
-      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked, positionMs)
+      val fromLikedTracks = pigeonVar_list[7] as Boolean?
+      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked, positionMs, fromLikedTracks)
     }
   }
   fun toList(): List<Any?> {
@@ -489,6 +491,7 @@ data class PlaybackCommand (
       playing,
       liked,
       positionMs,
+      fromLikedTracks,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -499,7 +502,7 @@ data class PlaybackCommand (
       return true
     }
     val other = other as PlaybackCommand
-    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs)
+    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs) && PlaybackPigeonUtils.deepEquals(this.fromLikedTracks, other.fromLikedTracks)
   }
 
   override fun hashCode(): Int {
@@ -511,10 +514,11 @@ data class PlaybackCommand (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playing)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.liked)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.positionMs)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.fromLikedTracks)
     return result
   }
   override fun toString(): String {
-    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs)"
+    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs, fromLikedTracks=$fromLikedTracks)"
   }
 }
 

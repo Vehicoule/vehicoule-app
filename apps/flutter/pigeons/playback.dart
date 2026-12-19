@@ -66,6 +66,7 @@ class PlaybackCommand {
     this.playing,
     this.liked,
     this.positionMs,
+    this.fromLikedTracks,
   );
   PlaybackAction action;
   String mediaId;
@@ -74,6 +75,7 @@ class PlaybackCommand {
   bool playing;
   bool liked;
   int? positionMs;
+  bool? fromLikedTracks;
 }
 
 class MusicOverview {

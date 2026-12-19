@@ -77,7 +77,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       if (dark) {
-        await tester.drag(pick, const Offset(0, -450));
+        await tester.drag(find.byIcon(Icons.add_rounded), const Offset(0, -300));
         await tester.pumpAndSettle();
       }
       final title = find.text('Afterglow');
