@@ -63,28 +63,24 @@ class LibraryFlowState extends State<LibraryFlow> {
       _failed = false;
     });
     final page = await reader(_tracks.length, 40);
-    if (!mounted || !identical(reader, _reader)) return;
+    if (!mounted || !identical(reader, _reader) || page == null) return;
     setState(() {
       _loading = false;
-      if (page == null) {
-        _failed = true;
-        return;
-      }
       final count = _total ?? page.overview?.likedTracks;
-      if (page.problem != null ||
-          count == null ||
-          (page.tracks.isEmpty && _tracks.length < count)) {
+      if (page.problem != null || count == null) {
         _failed = true;
         return;
       }
-      _total = count;
+      // A removal can reach SQLite before the new revision reaches the shell.
+      _total = page.tracks.isEmpty ? _tracks.length : count;
       _tracks.addAll(page.tracks);
     });
   }
 
   Future<void> _favorite(MusicReader reader, Track track) async {
     if (_saving) return;
-    final scope = MusicLibraryScope.scopeOf(context)!;
+    final scope = MusicLibraryScope.scopeOf(context);
+    if (scope == null || !identical(reader, _reader)) return;
     setState(() => _saving = true);
     final success = await scope.command(reader, .favorite, track);
     if (!mounted) return;

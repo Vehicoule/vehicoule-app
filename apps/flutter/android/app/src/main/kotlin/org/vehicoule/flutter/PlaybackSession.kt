@@ -140,7 +140,7 @@ internal class PlaybackSession(
     private var selected = false
     // Only IDs already projected to this session can start playback. Never query
     // the recent list on the FIFO dispatcher. Rust rechecks the item on admission.
-    // Confined to the command executor. Only the most recent removal can be undone.
+    // Confined to the command executor. Only the last removal from Liked tracks has an undo action.
     private var removedId: String? = null
     @Volatile private var importedIds: Set<String> = emptySet()
     // The session and Pigeon handlers share the main dispatcher.
@@ -307,7 +307,9 @@ internal class PlaybackSession(
             val id = command.mediaId
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds && host.getMediaItem(id)?.isLikedTrack() != true) {
+                    if (id !in runtime.preview && id !in importedIds &&
+                        (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
+                    ) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
@@ -331,13 +333,14 @@ internal class PlaybackSession(
                 PlaybackAction.FAVORITE -> {
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    val undo = id == removedId && !command.liked
+                    val undo = command.fromLikedTracks == true && id == removedId && !command.liked
                     if (id != command.selectedId && id !in runtime.preview && id !in importedIds &&
-                        !item.isLikedTrack() && !undo
+                        (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {
                         host.setLiked(id, !command.liked, System.currentTimeMillis())
-                        if (item.isLikedTrack()) removedId = id else if (undo) removedId = null
+                        if (item.isLikedTrack() && command.fromLikedTracks == true) removedId = id
+                        if (!command.liked && id == removedId) removedId = null
                     }
                 }
             }

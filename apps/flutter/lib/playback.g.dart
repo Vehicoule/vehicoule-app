@@ -359,6 +359,7 @@ class PlaybackCommand {
     required this.playing,
     required this.liked,
     this.positionMs,
+    this.fromLikedTracks,
   });
 
   PlaybackAction action;
@@ -375,8 +376,19 @@ class PlaybackCommand {
 
   int? positionMs;
 
+  bool? fromLikedTracks;
+
   List<Object?> _toList() {
-    return <Object?>[action, mediaId, selectedId, loadId, playing, liked, positionMs];
+    return <Object?>[
+      action,
+      mediaId,
+      selectedId,
+      loadId,
+      playing,
+      liked,
+      positionMs,
+      fromLikedTracks,
+    ];
   }
 
   Object encode() {
@@ -393,6 +405,7 @@ class PlaybackCommand {
       playing: result[4]! as bool,
       liked: result[5]! as bool,
       positionMs: result[6] as int?,
+      fromLikedTracks: result[7] as bool?,
     );
   }
 
@@ -411,7 +424,8 @@ class PlaybackCommand {
         _deepEquals(loadId, other.loadId) &&
         _deepEquals(playing, other.playing) &&
         _deepEquals(liked, other.liked) &&
-        _deepEquals(positionMs, other.positionMs);
+        _deepEquals(positionMs, other.positionMs) &&
+        _deepEquals(fromLikedTracks, other.fromLikedTracks);
   }
 
   @override
@@ -420,7 +434,7 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks)';
   }
 }
 

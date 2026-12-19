@@ -253,6 +253,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           playing: displayed.playing,
           liked: item.liked,
           positionMs: seek?.positionMs,
+          fromLikedTracks: library ? true : null,
         ),
       );
     } on PlatformException {
@@ -265,7 +266,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final fresh = token != null
         ? _start?.token == token
         : snapshot == _snapshots && session == _session;
-    if (problem == null) return mounted;
+    if (problem == null) return mounted && session == _session;
     if (!mounted) return false;
     if (seek != null && !seek.reject()) return false;
     if (!fresh) return false;
