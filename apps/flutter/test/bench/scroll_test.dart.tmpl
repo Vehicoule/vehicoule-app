@@ -567,19 +567,21 @@ void main() {
         body: (windows) async {
           for (final (from, to) in tabSwitchLegs) {
             expect(selectedTab(tester), from);
+            final incoming = tabIndicator(tester, to);
+            final outgoing = tabIndicator(tester, from);
             final start = nowUs();
             await tapTab(tester, to);
-            // Measure through the final motion frame: the NavigationBar indicator
-            // and content fade settle when the destination tab is selected and
-            // its scroller is mounted, confirmed stable by MotionSettleTracker.
+            // Selection and mounting can precede the final indicator frame.
             final end = await settleMotion(
               what: 'tab switch $from to $to',
               target: () =>
+                  incoming.isCompleted &&
+                  outgoing.isDismissed &&
                   selectedTab(tester) == to &&
                   (to == 1
                       ? exploreScroller.evaluate().isNotEmpty
                       : homeScroller.evaluate().isNotEmpty),
-              value: () => 0.0,
+              value: () => incoming.value,
             );
             windows.add((start, end));
             expectContinuity();

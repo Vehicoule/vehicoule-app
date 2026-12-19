@@ -38,6 +38,15 @@ int? selectedTab(WidgetTester tester) {
   return tester.widget<NavigationBar>(bar).selectedIndex;
 }
 
+/// Capture the live animation before the tap, outside the measured window.
+Animation<double> tabIndicator(WidgetTester tester, int index) {
+  final indicators = find.descendant(
+    of: find.byType(NavigationBar),
+    matching: find.byType(NavigationIndicator),
+  );
+  return tester.widget<NavigationIndicator>(indicators.at(index)).animation;
+}
+
 Finder tabDestination(int index) {
   final (idle, active) = _tabIcons[index];
   return find.descendant(
