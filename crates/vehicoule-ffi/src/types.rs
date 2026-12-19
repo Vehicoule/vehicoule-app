@@ -738,6 +738,18 @@ pub struct FfiHistoryEntryWithItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMusicOverview {
+    pub saved_tracks: i64,
+    pub liked_tracks: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMusicPage {
+    pub tracks: Vec<FfiMediaItem>,
+    pub overview: Option<FfiMusicOverview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiLibrarySnapshot {
     pub universe: FfiUniverse,
     pub liked_items: Vec<FfiMediaItem>,

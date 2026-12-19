@@ -36,6 +36,7 @@ class Player extends PlaybackEvent {
     this.selected,
     this.choices,
     this.seekable,
+    this.libraryRevision,
   );
   List<Track>? choices;
   Track? track;
@@ -44,6 +45,7 @@ class Player extends PlaybackEvent {
   bool selected;
   PlaybackProblem? problem;
   bool seekable;
+  int? libraryRevision;
 }
 
 class Position extends PlaybackEvent {
@@ -73,10 +75,26 @@ class PlaybackCommand {
   int? positionMs;
 }
 
+class MusicOverview {
+  MusicOverview(this.savedTracks, this.likedTracks);
+  int savedTracks;
+  int likedTracks;
+}
+
+class MusicPage {
+  MusicPage(this.tracks, this.overview, this.problem);
+  List<Track> tracks;
+  MusicOverview? overview;
+  PlaybackProblem? problem;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
   PlaybackProblem? send(PlaybackCommand command);
+
+  @async
+  MusicPage? musicPage(int revision, int offset, int limit);
 }
 
 @EventChannelApi()

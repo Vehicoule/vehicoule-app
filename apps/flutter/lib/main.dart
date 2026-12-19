@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'music_library.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'player/player_sheet.dart';
@@ -48,6 +49,7 @@ class PlaybackShell extends StatefulWidget {
 enum _Link { idle, ready, lost }
 
 class _PlaybackShellState extends State<PlaybackShell> {
+  final _library = MusicLibrary(PlaybackApi());
   final _progress = ValueNotifier<Position?>(null);
   late StreamSubscription<PlaybackEvent> _subscription;
   _Link _link = .idle;
@@ -78,6 +80,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.didUpdateWidget(oldWidget);
     if (widget.events == oldWidget.events) return;
     _subscription.cancel();
+    _library.value = null;
     _session++;
     _inputEpoch++;
     _seekEpoch++;
@@ -100,6 +103,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
 
   void _setLink(_Link next) {
     if (!mounted) return;
+    if (next == .lost) _library.value = null;
     setState(() {
       if (next == .idle) {
         // A new activity starts disconnected, even if the old one never connected.
@@ -140,6 +144,11 @@ class _PlaybackShellState extends State<PlaybackShell> {
       case Connection(:final ready):
         _setLink(ready ? .ready : .idle);
       case Player():
+        if (event.libraryRevision case final revision?) {
+          _library.attach(revision);
+        } else if (event.choices != null) {
+          _library.value = null;
+        }
         final prev = _player;
         // Even a duplicate snapshot supersedes pending command replies.
         _snapshots++;
@@ -164,6 +173,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
   @override
   void dispose() {
     _subscription.cancel();
+    _library.dispose();
     _progress.dispose();
     super.dispose();
   }
@@ -290,25 +300,28 @@ class _PlaybackShellState extends State<PlaybackShell> {
       .unavailable => strings.unavailable,
       .failed => strings.failed,
     };
-    return PlayerSheet(
-      tracks: choices.isNotEmpty ? choices : [?track],
-      current: selected ? track : null,
-      loadId: selected ? player?.loadId : null,
-      inputEpoch: inputEpoch,
-      playing: player?.playing == true,
-      message: message,
-      play: (item) =>
-          toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
-      favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
-      progress: _progress,
-      onToggle: toggle,
-      onLike: selected ? bind(.favorite) : null,
-      seekEpoch: seekEpoch,
-      onSeek: canCommand && selected && player.seekable
-          ? (seek) {
-              if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
-            }
-          : null,
+    return MusicLibraryScope(
+      notifier: _library,
+      child: PlayerSheet(
+        tracks: choices.isNotEmpty ? choices : [?track],
+        current: selected ? track : null,
+        loadId: selected ? player?.loadId : null,
+        inputEpoch: inputEpoch,
+        playing: player?.playing == true,
+        message: message,
+        play: (item) =>
+            toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
+        favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
+        progress: _progress,
+        onToggle: toggle,
+        onLike: selected ? bind(.favorite) : null,
+        seekEpoch: seekEpoch,
+        onSeek: canCommand && selected && player.seekable
+            ? (seek) {
+                if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
+              }
+            : null,
+      ),
     );
   }
 }

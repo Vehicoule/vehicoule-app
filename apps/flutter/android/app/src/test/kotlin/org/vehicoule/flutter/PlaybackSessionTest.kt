@@ -35,6 +35,8 @@ import org.vehicoule.ffi.FfiAccentSeed
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
+import org.vehicoule.ffi.FfiMusicOverview
+import org.vehicoule.ffi.FfiMusicPage
 import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayerSnapshot
@@ -1155,6 +1157,86 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun libraryReadsExpireOnInvalidationAndReattachmentWhilePlaybackContinues() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val item = mediaItem("saved", liked = true)
+                runtime.preview = emptyList()
+                runtime.items[item.id] = item
+                runtime.snapshot = snapshotOf(
+                    currentItem = item, loadId = 7uL, state = FfiPlaybackState.PLAYING, toggleWillPause = true,
+                )
+                runtime.playhead = FfiPlayheadSnapshot(7uL, 4_000uL, 60_000uL, 0uL, true, 0)
+                runtime.playbackGeneration = Any()
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val invalidated = BlockingGate()
+                val detached = BlockingGate()
+                suspend fun listen(position: Long, revision: Long): ConnectionAttempt {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    val player = messenger.events.receive() as Player
+                    assertEquals(revision, player.libraryRevision)
+                    assertEquals(7L, player.loadId)
+                    assertEquals(item.id, player.track?.id)
+                    assertTrue(player.playing)
+                    assertEquals(Position(7L, position, 60_000L, true), messenger.events.receive())
+                    val connection = runtime.connections.receive()
+                    connection.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    return connection
+                }
+                bridge.attach(messenger)
+                try {
+                    val first = listen(4_000L, 0L)
+                    val page = FfiMusicPage(listOf(item), FfiMusicOverview(2, 1))
+                    runtime.readMusic = { offset, limit ->
+                        assertEquals(0u, offset)
+                        assertEquals(4u, limit)
+                        invalidated.block()
+                        page
+                    }
+                    val stale = async { messenger.musicPage(0) }
+                    invalidated.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    invalidated.release()
+                    assertNull(stale.await())
+                    assertNull(messenger.musicPage(0))
+                    assertFalse(first.cancelled.isCompleted)
+                    runtime.readMusic = { _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.musicPage(1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.musicPage(1, -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.musicPage(1, 0, 101)?.problem)
+                    runtime.readMusic = { _, _ -> detached.block(); page }
+                    val old = async { messenger.musicPage(1) }
+                    detached.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    first.cancelled.await()
+                    runtime.playhead = runtime.playhead.copy(positionMs = 8_000uL)
+                    runtime.readMusic = { _, _ -> page }
+                    listen(8_000L, 1L)
+                    detached.release()
+                    assertNull(old.await())
+                    val fresh = requireNotNull(messenger.musicPage(1))
+                    assertEquals(MusicOverview(2, 1), fresh.overview)
+                    assertEquals(item.id, fresh.tracks.single().id)
+                    assertTrue(runtime.toggleCalls.isEmpty())
+                    assertTrue(runtime.setQueueCalls.isEmpty())
+                } finally {
+                    invalidated.release()
+                    detached.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
         override val lifecycle: Lifecycle get() = registry
@@ -1181,8 +1263,15 @@ class PlaybackSessionTest {
         }
 
         suspend fun sendCommand(command: PlaybackCommand): PlaybackProblem? {
-            val handler = requireNotNull(handlers[SEND_CHANNEL]) { "No handler for $SEND_CHANNEL" }
-            val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(listOf(command)))
+            return call(SEND_CHANNEL, listOf(command)) as PlaybackProblem?
+        }
+
+        suspend fun musicPage(revision: Long, offset: Long = 0, limit: Long = 4): MusicPage? =
+            call("dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage", listOf(revision, offset, limit)) as MusicPage?
+
+        private suspend fun call(channel: String, args: List<Any>): Any? {
+            val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
+            val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(args))
             encoded.rewind()
             val reply = CompletableDeferred<ByteBuffer?>()
             handler.onMessage(encoded) { response -> reply.complete(response) }
@@ -1191,7 +1280,7 @@ class PlaybackSessionTest {
             @Suppress("UNCHECKED_CAST")
             val wrapped = PlaybackApi.codec.decodeMessage(response) as List<Any?>
             assertEquals(1, wrapped.size)
-            return wrapped[0] as PlaybackProblem?
+            return wrapped[0]
         }
 
         fun invokeEventChannel(method: String) {
@@ -1341,6 +1430,7 @@ class PlaybackSessionTest {
         var snapshot: FfiPlayerSnapshot = snapshotOf()
         var playhead: FfiPlayheadSnapshot = FfiPlayheadSnapshot(0uL, 0uL, 0uL, 0uL, false, 0)
 
+        @Volatile var readMusic: (UInt, UInt) -> FfiMusicPage = { _, _ -> error("Unexpected library read") }
         var playerSnapshotHook: (() -> FfiPlayerSnapshot)? = null
         var setQueueHandler: (List<String>, ULong, String?, ULong?) -> Boolean = { _, _, _, _ -> true }
         var toggleHandler: (String, ULong?, Boolean) -> Boolean = { _, _, _ -> true }
@@ -1355,6 +1445,8 @@ class PlaybackSessionTest {
         val likeCalls = mutableListOf<LikeCall>()
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
+            override fun musicPage(offset: UInt, limit: UInt) = readMusic(offset, limit)
+
             override fun playerSnapshot(): FfiPlayerSnapshot =
                 playerSnapshotHook?.invoke() ?: snapshot
 

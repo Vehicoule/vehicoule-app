@@ -429,6 +429,14 @@ impl SnapshotHub {
             .map_err(|e| CoreError::Storage(format!("library refresh task failed: {e}")))?
     }
 
+    /// Notify readers of an unliked track write without materializing collections or downloads.
+    pub fn invalidate_music_overview(&self) {
+        let _write = self.inner.library_write.lock().unwrap();
+        self.inner
+            .library_tx
+            .send_modify(|current| current.version += 1);
+    }
+
     /// Rebuild the displayed universe after a committed mutation without starting
     /// a navigation request. A pending switch will read the same committed data.
     pub fn refresh_active_library(&self, store: &LibraryStore) {
