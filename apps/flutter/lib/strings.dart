@@ -12,6 +12,7 @@ final class Strings {
   String get explore => _fr ? 'Explorer' : 'Explore';
   String get library => _fr ? 'Bibliothèque' : 'Library';
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
+  String get libraryReadFailed => _fr ? 'Titres aimés indisponibles' : 'Liked tracks unavailable';
   String get loadingLibrary => _fr ? 'Chargement de la bibliothèque…' : 'Loading library…';
   String get likedTracks => _fr ? 'Titres aimés' : 'Liked tracks';
   String get noLikes => _fr

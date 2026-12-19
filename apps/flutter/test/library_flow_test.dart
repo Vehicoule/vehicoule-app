@@ -16,6 +16,7 @@ void main() {
       addTearDown(tester.view.reset);
       final events = StreamController<PlaybackEvent>.broadcast(sync: true);
       addTearDown(events.close);
+      var rejectUndo = false;
       final commands = <PlaybackCommand>[];
       const channel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage';
       final messenger = tester.binding.defaultBinaryMessenger;
@@ -57,6 +58,7 @@ void main() {
             events: events.stream,
             send: (command) async {
               commands.add(command);
+              if (rejectUndo) return PlaybackProblem.storage;
               return null;
             },
           ),
@@ -120,7 +122,13 @@ void main() {
       snapshot(3);
       await tester.pumpAndSettle();
       expect(find.textContaining(dark ? 'Touche le cœur' : 'Tap the heart'), findsOneWidget);
-      await tap(find.text(dark ? 'Annuler' : 'Undo'));
+      rejectUndo = true;
+      final undo = find.text(dark ? 'Annuler' : 'Undo');
+      await tap(undo);
+      expect(undo, findsOneWidget);
+      rejectUndo = false;
+      await tap(undo);
+      expect(undo, findsNothing);
       expect(commands.last.mediaId, 'old');
       expect(commands.last.liked, isFalse);
       expect(commands.last.fromLikedTracks, isTrue);

@@ -120,7 +120,10 @@ class LibraryFlowState extends State<LibraryFlow> {
     setState(() {
       _loading = false;
       // Expired pages have no data. The next attachment starts again at zero.
-      if (page == null) return;
+      if (page == null) {
+        _failed = true;
+        return;
+      }
       final count = _total ?? page.overview?.likedTracks;
       if (page.problem != null ||
           count == null ||
@@ -149,7 +152,7 @@ class LibraryFlowState extends State<LibraryFlow> {
       _saving = false;
       if (visit != _visit) return;
       if (!track.liked) {
-        _removed = null;
+        if (success) _removed = null;
       } else if (success) {
         // The removal snapshot may arrive before the command reply. A newer
         // page already containing this ID means it was liked again elsewhere.
@@ -180,7 +183,7 @@ class LibraryFlowState extends State<LibraryFlow> {
             alignment: WrapAlignment.spaceBetween,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text(s.storage),
+              Text(s.libraryReadFailed),
               TextButton(onPressed: _load, child: Text(s.retry)),
             ],
           )
