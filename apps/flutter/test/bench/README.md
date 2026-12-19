@@ -121,8 +121,10 @@ and run from `apps/flutter` in the Flutter shell:
 
 The requested rate checks the reported rate and available phase readings
 within 0.5 Hz. It does not configure the phone.
-Use a separate series for each refresh mode. Check an existing attempt with
+Use a separate series for each refresh mode. Check a completed run with
 `python3 test/bench/scroll.py --summarize <path>/scroll_frames.json --expected-refresh-hz 120`.
+On a rate mismatch, inspect `attempt.json` and use the same command with
+`scroll_raw.json`. An interrupted run may lack a complete raw report.
 Keep mismatches and interrupted attempts out of the three comparable runs.
 Retain complete runs that fail a performance gate and report those failures.
 

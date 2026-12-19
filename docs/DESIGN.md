@@ -16,7 +16,7 @@ Keep all three universes one tap away. Label the active one when space allows. F
 
 Give the feature title the strongest weight and scale. Pair a wide discovery cover with a narrower one. Use quiet, grouped rows for familiar media and a monochrome surface for the persistent player. Reserve the strongest monochrome contrast for playback.
 
-Music resumption after video remains open.
+The exact curves, Explore layouts and music resumption after video remain open.
 
 ## Music Library
 

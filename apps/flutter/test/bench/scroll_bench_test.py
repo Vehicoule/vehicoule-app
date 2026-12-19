@@ -510,8 +510,12 @@ class CliAndTemplateTests(unittest.TestCase):
             with self.subTest(samples=samples), self.assertRaises(ValueError):
                 scroll.check_expected_refresh_hz(report, 120)
         report = live_report()
-        del report["process_cpu"]["phases"]["idle_playing"]
-        with self.assertRaisesRegex(ValueError, "Missing refresh"):
+        phases = report["process_cpu"]["phases"]
+        phases["unexpected"] = phases["idle_playing"]
+        with self.assertRaisesRegex(ValueError, "Unexpected or missing refresh"):
+            scroll.check_expected_refresh_hz(report, 120)
+        del phases["unexpected"], phases["idle_playing"]
+        with self.assertRaisesRegex(ValueError, "Unexpected or missing refresh"):
             scroll.check_expected_refresh_hz(report, 120)
 
     def test_check_expected_refresh_hz_guard_and_validate_run_integration(self):

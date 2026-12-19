@@ -571,8 +571,8 @@ def check_expected_refresh_hz(data, expected_hz):
     if cpu is None and data.get("schema") == 1:
         return
     phases = cpu.get("phases") if isinstance(cpu, dict) else None
-    if not isinstance(phases, dict) or not (PHASES | {"idle_playing"}).issubset(phases):
-        raise ValueError("Missing refresh rate phases")
+    if not isinstance(phases, dict) or set(phases) != PHASES | {"idle_playing"}:
+        raise ValueError("Unexpected or missing refresh rate phases")
     for name, row in phases.items():
         rates = row.get("refresh_hz") if isinstance(row, dict) else None
         if not isinstance(rates, list) or len(rates) != 2:
