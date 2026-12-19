@@ -308,8 +308,8 @@ class EvidenceTest(unittest.TestCase):
                     report = self.inspect(variant)
                 self.assertEqual(report["aot_debug_explore_symbols"], [])
 
-        # Contaminated AOT variants: each forbidden marker fails with a clear error.
-        for marker in (b"LocalDebugExploreSource", b"debug_catalog.dart", b"_editorialOrder"):
+        # Contaminated AOT variants: code symbols fail in both profile and release.
+        for marker in (b"LocalDebugExploreSource", b"_editorialOrder"):
             for variant in ("flutter-profile", "flutter-release"):
                 with self.subTest(variant=variant, marker=marker):
                     self.archive(
@@ -322,6 +322,21 @@ class EvidenceTest(unittest.TestCase):
                         self.assertRaisesRegex(ValueError, "debug-explore"),
                     ):
                         self.inspect(variant)
+
+        # Profile snapshots retain part-file script URIs for the VM service even when
+        # all code symbols are tree-shaken; release must still exclude the URI string.
+        self.archive(
+            [(evidence.ENTRY, RAW),
+             ("lib/arm64-v8a/libapp.so", clean_libapp + b"debug_catalog.dart")],
+            fixtures=False,
+        )
+        with patch.object(evidence, "verify_bindings"):
+            self.assertEqual(self.inspect("flutter-profile")["aot_debug_explore_symbols"], [])
+        with (
+            patch.object(evidence, "verify_bindings"),
+            self.assertRaisesRegex(ValueError, "debug_catalog.dart"),
+        ):
+            self.inspect("flutter-release")
 
         # Multiple forbidden markers are all reported.
         self.archive(

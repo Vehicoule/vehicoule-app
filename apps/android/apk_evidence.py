@@ -26,12 +26,20 @@ LOCKS = (
 VARIANTS = ("compose-debug", "flutter-debug", "flutter-profile", "flutter-release")
 # AOT variants that must never embed debug-only Explore fixtures (benchmark-profile
 # intentionally passes VEHICOULE_LOCAL_EXPLORE=true for scroll.py).
-AOT_VARIANTS = frozenset({"flutter-profile", "flutter-release"})
+# Profile snapshots keep script URI metadata (`package:`/`file:///`) for part files
+# in VM service tables even when every symbol is tree-shaken; release strips those too.
 FORBIDDEN_AOT_SYMBOLS = (
     b"LocalDebugExploreSource",
     b"debug_catalog.dart",
     b"_editorialOrder",
 )
+AOT_VARIANT_SYMBOLS = {
+    "flutter-profile": (
+        b"LocalDebugExploreSource",
+        b"_editorialOrder",
+    ),
+    "flutter-release": FORBIDDEN_AOT_SYMBOLS,
+}
 
 
 def sha256(data):
@@ -182,14 +190,15 @@ def check_aot_symbols(archive, variant):
     Returns the sorted list of forbidden markers found (empty when clean).
     Raises ValueError when any forbidden symbol appears in the AOT binary.
     """
-    if variant not in AOT_VARIANTS:
+    markers = AOT_VARIANT_SYMBOLS.get(variant)
+    if not markers:
         return []
     found = set()
     for name in archive.namelist():
         if not (name.startswith("lib/") and name.endswith("/libapp.so")):
             continue
         data = archive.read(name)
-        for marker in FORBIDDEN_AOT_SYMBOLS:
+        for marker in markers:
             if marker in data:
                 found.add(marker.decode())
     if found:
