@@ -6,7 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../explore/explore_flow.dart';
 import '../home/banner_progress.dart';
 import '../home/music_home.dart' show MusicHome;
-import '../music/audio_import.dart';
+import '../music/library_flow.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -53,6 +53,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
+  final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   bool _visitedExplore = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
@@ -283,6 +284,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (_library.currentState?.pop() == true) return;
         if (_isExplore && _explore.currentState?.pop() == true) return;
         _navigate(0);
       },
@@ -309,7 +311,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         ),
                       if (_world == 0 && _tab == 2 && amount < .5)
                         _homePointers.listen(
-                          AudioImport(
+                          LibraryFlow(
+                            key: _library,
                             header: header,
                             tracks: widget.tracks,
                             actions: TrackActions(

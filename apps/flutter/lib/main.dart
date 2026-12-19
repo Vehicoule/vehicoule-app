@@ -63,10 +63,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
   List<Track> _choices = const [];
   ({PlaybackAction action, PlaybackProblem problem})? _failure;
 
-  bool _canCommand(Player player) {
+  bool _canCommand(Player player, {bool library = false}) {
     if (_link == .lost) return false;
     if (player.selected) return _link == .ready && player.track != null;
-    return player.track != null || _choices.isNotEmpty;
+    return library || player.track != null || _choices.isNotEmpty;
   }
 
   @override
@@ -184,12 +184,18 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Player displayed,
     Track item, {
     required bool targeted,
+    required bool library,
     PlaybackSeek? seek,
   }) {
     // Events can replace the selection before Flutter rebuilds the controls.
     final player = _player;
-    if (!mounted || session != _session || player == null || !_canCommand(player)) return false;
-    if (targeted && !_choices.contains(item)) return false;
+    if (!mounted ||
+        session != _session ||
+        player == null ||
+        !_canCommand(player, library: library)) {
+      return false;
+    }
+    if (targeted && !library && !_choices.contains(item)) return false;
     if (player.track?.id != displayed.track?.id ||
         player.loadId != displayed.loadId ||
         player.selected != displayed.selected) {
@@ -209,22 +215,31 @@ class _PlaybackShellState extends State<PlaybackShell> {
     };
   }
 
-  Future<void> _send(
+  Future<bool> _send(
     int session,
     PlaybackAction action,
     Player displayed, {
     Track? target,
+    bool library = false,
     PlaybackSeek? seek,
   }) async {
     final item = target ?? displayed.track;
     if (item == null ||
-        !_allows(session, action, displayed, item, targeted: target != null, seek: seek)) {
-      return;
+        !_allows(
+          session,
+          action,
+          displayed,
+          item,
+          targeted: target != null,
+          library: library,
+          seek: seek,
+        )) {
+      return false;
     }
     final previewStart = action == .start && !displayed.selected;
     final snapshot = _snapshots;
     seek?.admit();
-    if (seek != null && !seek.admitted) return;
+    if (seek != null && !seek.admitted) return false;
     final token = previewStart ? Object() : null;
     if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
     PlaybackProblem? problem;
@@ -250,14 +265,16 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final fresh = token != null
         ? _start?.token == token
         : snapshot == _snapshots && session == _session;
-    if (!mounted || problem == null) return;
-    if (seek != null && !seek.reject()) return;
-    if (!fresh) return;
+    if (problem == null) return mounted;
+    if (!mounted) return false;
+    if (seek != null && !seek.reject()) return false;
+    if (!fresh) return false;
     final failure = (action: action, problem: problem);
     setState(() {
       if (token != null) _start = null;
       _failure = failure;
     });
+    return false;
   }
 
   @override
@@ -302,6 +319,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
     };
     return MusicLibraryScope(
       notifier: _library,
+      command: (reader, action, item) async {
+        if (player == null || inputEpoch != _inputEpoch || !identical(reader, _library.value)) {
+          return false;
+        }
+        if (action == .start && selected && item.id == track?.id) {
+          return _send(session, .toggle, player);
+        }
+        return _send(session, action, player, target: item, library: true);
+      },
       child: PlayerSheet(
         tracks: choices.isNotEmpty ? choices : [?track],
         current: selected ? track : null,

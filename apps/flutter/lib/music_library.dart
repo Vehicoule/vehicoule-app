@@ -38,7 +38,17 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
 }
 
 class MusicLibraryScope extends InheritedNotifier<MusicLibrary> {
-  const MusicLibraryScope({super.key, required super.notifier, required super.child});
+  const MusicLibraryScope({
+    super.key,
+    required this.command,
+    required super.notifier,
+    required super.child,
+  });
+
+  final Future<bool> Function(MusicReader, PlaybackAction, Track) command;
+
+  static MusicLibraryScope? scopeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<MusicLibraryScope>();
 
   static MusicReader? of(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MusicLibraryScope>()?.notifier?.value;

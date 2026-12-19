@@ -23,6 +23,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiMediaItem
+import org.vehicoule.ffi.FfiMediaKind
+import org.vehicoule.ffi.FfiUniverse
 import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayheadSnapshot
@@ -34,6 +36,9 @@ import org.vehicoule.maintainPlaybackConnection
 internal data class Sampling(val id: String, val load: Long?, val playing: Boolean, val duration: ULong?)
 
 private fun FfiMediaItem.track() = Track(id, title, artists.joinToString(", "), liked, artworkAsset(id))
+
+private fun FfiMediaItem.isLikedTrack() =
+    liked && universe == FfiUniverse.MUSIC && kind == FfiMediaKind.TRACK
 
 internal class PlaybackChanges : SnapshotObserver {
     val player = MutableStateFlow(0L)
@@ -135,6 +140,8 @@ internal class PlaybackSession(
     private var selected = false
     // Only IDs already projected to this session can start playback. Never query
     // the recent list on the FIFO dispatcher. Rust rechecks the item on admission.
+    // Confined to the command executor. Only the most recent removal can be undone.
+    private var removedId: String? = null
     @Volatile private var importedIds: Set<String> = emptySet()
     // The session and Pigeon handlers share the main dispatcher.
     private var libraryChanges: MutableStateFlow<Long>? = null
@@ -300,7 +307,9 @@ internal class PlaybackSession(
             val id = command.mediaId
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
+                    if (id !in runtime.preview && id !in importedIds && host.getMediaItem(id)?.isLikedTrack() != true) {
+                        return PlaybackProblem.UNAVAILABLE
+                    }
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
                         return PlaybackProblem.UNAVAILABLE
@@ -320,10 +329,16 @@ internal class PlaybackSession(
                     }
                 }
                 PlaybackAction.FAVORITE -> {
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())
+                    val undo = id == removedId && !command.liked
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds &&
+                        !item.isLikedTrack() && !undo
+                    ) return PlaybackProblem.UNAVAILABLE
+                    if (item.liked == command.liked) {
+                        host.setLiked(id, !command.liked, System.currentTimeMillis())
+                        if (item.isLikedTrack()) removedId = id else if (undo) removedId = null
+                    }
                 }
             }
             null

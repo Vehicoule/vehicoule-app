@@ -390,6 +390,31 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun olderLikesAllowPlaybackRemovalAndUndoWithoutRecentImports() = runBlocking {
+        withTimeout(3_000) {
+            val runtime = FakePlaybackRuntime(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+            runtime.preview = emptyList()
+            val id = "older"
+            runtime.items[id] = mediaItem(id).copy(liked = true)
+            val session = PlaybackSession(runtime, this, {})
+            val observer = launch { session.observe() }
+            try {
+                val start = async { session.send(PlaybackCommand(PlaybackAction.START, id, null, null, false, true)) }
+                runtime.playbackGeneration = Any()
+                runtime.connections.receive().connect()
+                assertNull(start.await())
+                assertEquals(listOf(id), runtime.setQueueCalls.single().mediaIds)
+                val remove = PlaybackCommand(PlaybackAction.FAVORITE, id, null, null, false, true)
+                assertNull(session.send(remove))
+                assertNull(session.send(remove.copy(liked = false)))
+                assertEquals(listOf(false, true), runtime.likeCalls.map { it.liked })
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun firstImportBecomesPlayableAndLikeableWithoutPreviewIds() = runBlocking {
         withTimeout(3_000) {
             val runtime = FakePlaybackRuntime(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
