@@ -743,8 +743,12 @@ impl LibraryStore {
         let tx = conn.transaction()?;
         let overview = if offset == 0 {
             Some(tx.query_row(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE liked = 1)
-                 FROM media_items WHERE universe = 'music' AND kind = 'track'",
+                // Separate aggregates let SQLite use covering indexes for both counts.
+                "SELECT
+                    (SELECT COUNT(*) FROM media_items
+                     WHERE universe = 'music' AND kind = 'track'),
+                    (SELECT COUNT(*) FROM media_items
+                     WHERE universe = 'music' AND kind = 'track' AND liked = 1)",
                 [],
                 |row| {
                     Ok(MusicOverview {
