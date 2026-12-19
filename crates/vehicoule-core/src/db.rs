@@ -583,6 +583,21 @@ impl LibraryStore {
         Ok(persisted)
     }
 
+    /// Bounded selection for the Android local import surface. Preview refs are not pinned.
+    pub fn recent_audio_imports(&self, directory: &str) -> Result<Vec<String>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT r.media_id FROM provider_refs r JOIN media_items m ON m.id = r.media_id
+             WHERE r.plugin_id = 'local' AND r.role = 'local_file' AND r.pinned_by_user = 1
+               AND m.universe = 'music' AND m.kind = 'track'
+               AND substr(r.provider_item_id, 1, length(?1)) = ?1
+             GROUP BY r.media_id ORDER BY MAX(r.updated_at_ms) DESC, r.media_id LIMIT 10",
+        )?;
+        Ok(stmt
+            .query_map([directory], |row| row.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Pins a user-chosen playback override for `media_id` and `plugin_id`.
     pub fn set_playback_override(
         &self,

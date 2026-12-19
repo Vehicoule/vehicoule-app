@@ -229,6 +229,21 @@ enum class PlaybackProblem(val raw: Int) {
   }
 }
 
+enum class AudioImportResult(val raw: Int) {
+  IMPORTED(0),
+  CANCELLED(1),
+  INVALID_AUDIO(2),
+  FAILED(3);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): AudioImportResult? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /**
  * Generated class from Pigeon that represents data sent in messages.
  * This class should not be extended by any user class outside of the generated file.
@@ -277,7 +292,8 @@ data class Track (
   val title: String,
   val artist: String,
   val liked: Boolean,
-  val artworkAsset: String? = null
+  val artworkAsset: String? = null,
+  val imported: Boolean? = null
 )
  {
   companion object {
@@ -287,7 +303,8 @@ data class Track (
       val artist = pigeonVar_list[2] as String
       val liked = pigeonVar_list[3] as Boolean
       val artworkAsset = pigeonVar_list[4] as String?
-      return Track(id, title, artist, liked, artworkAsset)
+      val imported = pigeonVar_list[5] as Boolean?
+      return Track(id, title, artist, liked, artworkAsset, imported)
     }
   }
   fun toList(): List<Any?> {
@@ -297,6 +314,7 @@ data class Track (
       artist,
       liked,
       artworkAsset,
+      imported,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -307,7 +325,7 @@ data class Track (
       return true
     }
     val other = other as Track
-    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.artist, other.artist) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.artworkAsset, other.artworkAsset)
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.artist, other.artist) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.artworkAsset, other.artworkAsset) && PlaybackPigeonUtils.deepEquals(this.imported, other.imported)
   }
 
   override fun hashCode(): Int {
@@ -317,10 +335,11 @@ data class Track (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.artist)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.liked)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.artworkAsset)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.imported)
     return result
   }
   override fun toString(): String {
-    return "Track(id=$id, title=$title, artist=$artist, liked=$liked, artworkAsset=$artworkAsset)"
+    return "Track(id=$id, title=$title, artist=$artist, liked=$liked, artworkAsset=$artworkAsset, imported=$imported)"
   }
 }
 
@@ -598,36 +617,41 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         }
       }
       131.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          Connection.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          AudioImportResult.ofRaw(it.toInt())
         }
       }
       132.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Track.fromList(it)
+          Connection.fromList(it)
         }
       }
       133.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Player.fromList(it)
+          Track.fromList(it)
         }
       }
       134.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Position.fromList(it)
+          Player.fromList(it)
         }
       }
       135.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaybackCommand.fromList(it)
+          Position.fromList(it)
         }
       }
       136.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicOverview.fromList(it)
+          PlaybackCommand.fromList(it)
         }
       }
       137.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          MusicOverview.fromList(it)
+        }
+      }
+      138.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
           MusicPage.fromList(it)
         }
@@ -645,32 +669,36 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(130)
         writeValue(stream, value.raw.toLong())
       }
-      is Connection -> {
+      is AudioImportResult -> {
         stream.write(131)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is Track -> {
+      is Connection -> {
         stream.write(132)
         writeValue(stream, value.toList())
       }
-      is Player -> {
+      is Track -> {
         stream.write(133)
         writeValue(stream, value.toList())
       }
-      is Position -> {
+      is Player -> {
         stream.write(134)
         writeValue(stream, value.toList())
       }
-      is PlaybackCommand -> {
+      is Position -> {
         stream.write(135)
         writeValue(stream, value.toList())
       }
-      is MusicOverview -> {
+      is PlaybackCommand -> {
         stream.write(136)
         writeValue(stream, value.toList())
       }
-      is MusicPage -> {
+      is MusicOverview -> {
         stream.write(137)
+        writeValue(stream, value.toList())
+      }
+      is MusicPage -> {
+        stream.write(138)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -818,4 +846,38 @@ abstract class PlaybackEventsStreamHandler : PlaybackPigeonEventChannelWrapper<P
   override fun onListen(p0: Any?, sink: PigeonEventSink<PlaybackEvent>) {}
 
   override fun onCancel(p0: Any?) {}
+}
+
+/** Generated interface from Pigeon that represents a handler of messages from Flutter. */
+interface AudioImportApi {
+  suspend fun pickAudio(): AudioImportResult
+
+  companion object {
+    /** The codec used by AudioImportApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      PlaybackPigeonCodec()
+    }
+    /** Sets up an instance of `AudioImportApi` to handle messages through the `binaryMessenger`. */
+    @JvmOverloads
+    fun setUp(binaryMessenger: BinaryMessenger, api: AudioImportApi?, messageChannelSuffix: String = "") {
+      val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.AudioImportApi.pickAudio$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.pickAudio())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+    }
+  }
 }

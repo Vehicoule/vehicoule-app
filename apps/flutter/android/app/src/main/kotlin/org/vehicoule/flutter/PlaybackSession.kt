@@ -95,6 +95,7 @@ internal interface PlaybackRuntime {
     val executor: CoroutineDispatcher
     val io: CoroutineDispatcher get() = Dispatchers.IO
     val changes: PlaybackChanges
+    fun imports(): List<String> = emptyList()
     val preview: List<String>
     val playbackGeneration: Any?
 
@@ -105,6 +106,7 @@ internal class AppPlaybackRuntime(private val app: FlutterPlaybackApplication) :
     override val host: VehicouleHostInterface get() = app.host
     override val executor: CoroutineDispatcher = app.playbackExecutor.asCoroutineDispatcher()
     override val changes: PlaybackChanges get() = app.changes
+    override fun imports() = host.recentAudioImports()
     override val preview: List<String> get() = app.preview
     override val playbackGeneration: Any? get() = app.playbackGeneration
 
@@ -131,6 +133,9 @@ internal class PlaybackSession(
     private var connection: Job? = null
     private var startGeneration = 0L
     private var selected = false
+    // Only IDs already projected to this session can start playback. Never query
+    // the recent list on the FIFO dispatcher. Rust rechecks the item on admission.
+    @Volatile private var importedIds: Set<String> = emptySet()
     // The session and Pigeon handlers share the main dispatcher.
     private var libraryChanges: MutableStateFlow<Long>? = null
 
@@ -172,7 +177,8 @@ internal class PlaybackSession(
 
     suspend fun observe() {
         emit(Connection(false))
-        val ids = withContext(runtime.io) { runtime.preview }
+        val samples = withContext(runtime.io) { runtime.preview }
+        var imports = emptyList<String>()
         val changes = withContext(runtime.executor) { runtime.changes }
         libraryChanges = changes.library
         var sentLibrary: Long? = null
@@ -185,14 +191,22 @@ internal class PlaybackSession(
                         val host = runtime.host
                         // Reuse even a missing result; the selection and choices must agree
                         // on the same library read without caching across emissions.
+                        if (library != sentLibrary) imports = runtime.imports()
+                        val ids = imports.ifEmpty { samples }
                         val preview = if (library == sentLibrary) null
                             else ids.toSet().associateWith(host::getMediaItem)
                         val item = resolveItem(current, ids.firstOrNull()) { id ->
                             if (preview != null && id in preview) preview[id] else host.getMediaItem(id)
                         }
-                        val choices = preview?.let { byId -> ids.mapNotNull { byId[it]?.track() } }
+                        val choices = preview?.let { byId ->
+                            ids.mapNotNull { id ->
+                                val track = byId[id]?.track() ?: return@mapNotNull null
+                                if (id in imports) track.copy(imported = true) else track
+                            }
+                        }
                         item to choices
                     }
+                    if (choices != null) importedIds = imports.toSet()
                     sentLibrary = library
                     val wasSelected = selected
                     selected = current != null
@@ -286,7 +300,7 @@ internal class PlaybackSession(
             val id = command.mediaId
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
+                    if (id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (!host.playbackSetQueueForSelection(listOf(id), 0uL, command.selectedId, snapshot.loadId)) {
                         return PlaybackProblem.UNAVAILABLE
@@ -306,7 +320,7 @@ internal class PlaybackSession(
                     }
                 }
                 PlaybackAction.FAVORITE -> {
-                    if (id != command.selectedId && id !in runtime.preview) return PlaybackProblem.UNAVAILABLE
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds) return PlaybackProblem.UNAVAILABLE
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     if (item.liked == command.liked) host.setLiked(id, !command.liked, System.currentTimeMillis())

@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import '../explore/explore_flow.dart';
 import '../home/banner_progress.dart';
 import '../home/music_home.dart' show MusicHome;
+import '../music/audio_import.dart';
+import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../theme.dart';
@@ -305,7 +307,21 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         IgnorePointer(
                           child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
                         ),
-                      if (!_isHome && !_isExplore && amount < .5)
+                      if (_world == 0 && _tab == 2 && amount < .5)
+                        _homePointers.listen(
+                          AudioImport(
+                            header: header,
+                            tracks: widget.tracks,
+                            actions: TrackActions(
+                              current: widget.current,
+                              playbackIdentity: widget.playbackIdentity,
+                              playing: widget.playing,
+                              play: widget.play,
+                              favorite: widget.favorite,
+                            ),
+                          ),
+                        )
+                      else if (_world != 0 && amount < .5)
                         Center(
                           child: Text(
                             s.noContent,
@@ -343,7 +359,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.message != null)
+              if (widget.message != null &&
+                  !(_world == 0 && _tab == 2 && widget.message == s.empty))
                 Semantics(
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),

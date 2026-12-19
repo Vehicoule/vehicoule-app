@@ -1,5 +1,7 @@
 package org.vehicoule.flutter
 
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -7,7 +9,12 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -20,6 +27,7 @@ import org.vehicoule.PlaybackApplication
 class FlutterPlaybackApplication : PlaybackApplication() {
     // One observer for the process. No UI, controller or sampling job is retained here.
     internal val changes by lazy { PlaybackChanges().also { host.attachSnapshotObserver(it) } }
+    internal val importLock = Mutex()
     internal val preview by lazy { installPreview() }
 }
 
@@ -105,13 +113,50 @@ internal class PlaybackBridge(
     }
 }
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterActivity(), AudioImportApi {
+    private val requestAudio = 0x5641
+    private var picker: CompletableDeferred<Uri?>? = null
+
+    override suspend fun pickAudio(): AudioImportResult {
+        if (picker != null || isFinishing || isDestroyed) return AudioImportResult.FAILED
+        val pending = CompletableDeferred<Uri?>()
+        picker = pending
+        val app = application as FlutterPlaybackApplication
+        return try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "audio/*"
+                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            }
+            startActivityForResult(intent, requestAudio)
+            val uri = pending.await() ?: return AudioImportResult.CANCELLED
+            withContext(Dispatchers.IO) {
+                app.importLock.withLock { app.importDocument(uri) }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            AudioImportResult.FAILED
+        } finally {
+            if (picker === pending) picker = null
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == requestAudio) {
+            picker?.complete(if (resultCode == RESULT_OK) data?.data else null)
+        } else {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
+    }
+
     private var bridge: PlaybackBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val app = application as FlutterPlaybackApplication
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        AudioImportApi.setUp(messenger, this)
         bridge?.detach(messenger)
         bridge = PlaybackBridge(AppPlaybackRuntime(app), lifecycleScope, lifecycle).also {
             it.attach(messenger)
@@ -119,6 +164,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        picker?.complete(null)
+        AudioImportApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridge?.detach(flutterEngine.dartExecutor.binaryMessenger)
         bridge = null
         super.cleanUpFlutterEngine(flutterEngine)

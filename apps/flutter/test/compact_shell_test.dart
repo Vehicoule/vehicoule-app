@@ -443,7 +443,7 @@ void main() {
     expect(find.text('Charts'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.library_books_outlined));
     await tester.pumpAndSettle();
-    expect(find.text('No content yet'), findsOneWidget);
+    expect(find.text('Choose an audio file'), findsOneWidget);
     expect(tester.getCenter(find.text('Transport')), transport);
     await tester.tap(find.byIcon(Icons.home_outlined));
     await tester.pumpAndSettle();
