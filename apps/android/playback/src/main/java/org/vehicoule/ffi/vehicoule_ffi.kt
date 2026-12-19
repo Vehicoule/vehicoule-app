@@ -865,6 +865,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_audio(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin(
@@ -940,6 +942,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_plugin_count(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_queue_snapshot(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_recent_audio_imports(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home(
     ): Int
@@ -1088,6 +1092,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_home_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_audio(`ptr`: Long,`digest`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`durationMs`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_backup_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_signed_plugin(`ptr`: Long,`rootKeysChain`: RustBuffer.ByValue,`indexJson`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`wasmBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1163,6 +1169,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_plugin_count(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_queue_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_recent_audio_imports(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_refresh_home(`ptr`: Long,`universe`: RustBuffer.ByValue,`locale`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1410,6 +1418,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot() and 0xFFFF) != 60597) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_audio() and 0xFFFF) != 46575) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json() and 0xFFFF) != 25641) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1522,6 +1533,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_queue_snapshot() and 0xFFFF) != 8636) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_recent_audio_imports() and 0xFFFF) != 23399) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_refresh_home() and 0xFFFF) != 57051) {
@@ -2559,6 +2573,11 @@ public interface VehicouleHostInterface {
     
     fun `homeSnapshot`(): FfiHomeSnapshot
     
+    /**
+     * Register a complete, app-private copy. The document name is never a path component.
+     */
+    fun `importAudio`(`digest`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String?, `durationMs`: kotlin.ULong): kotlin.String
+    
     fun `importBackupJson`(`json`: kotlin.String): FfiBackupImportStats
     
     /**
@@ -2660,6 +2679,8 @@ public interface VehicouleHostInterface {
     fun `pluginCount`(): kotlin.UInt
     
     fun `queueSnapshot`(): FfiQueueSnapshot
+    
+    fun `recentAudioImports`(): List<kotlin.String>
     
     /**
      * Rebuilds and publishes `HomeSnapshot` combining local SQLite sections with shelves
@@ -3216,6 +3237,27 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_home_snapshot(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Register a complete, app-private copy. The document name is never a path component.
+     */
+    @Throws(FfiException::class)override fun `importAudio`(`digest`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String?, `durationMs`: kotlin.ULong): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_audio(
+        it,
+        
+        FfiConverterString.lower(`digest`),
+        FfiConverterString.lower(`title`),
+        FfiConverterOptionalString.lower(`artist`),
+        FfiConverterULong.lower(`durationMs`),_status)
 }
     }
     )
@@ -3793,6 +3835,20 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_queue_snapshot(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `recentAudioImports`(): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_recent_audio_imports(
         it,
         _status)
 }

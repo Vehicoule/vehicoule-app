@@ -174,6 +174,7 @@ pub struct VehicouleHost {
     playhead_rx: watch::Receiver<PlayheadSnapshot>,
     artwork: ArtworkCache,
     downloads: DownloadManager,
+    audio_imports: PathBuf,
     ephemeral_root: Option<PathBuf>,
     // Declared last so the observer, playback backend, coordinator, and gateway drop
     // and join dispatcher threads before the Tokio runtime shuts down.
@@ -258,6 +259,9 @@ impl VehicouleHost {
         let catalog = CatalogService::new(store.clone(), gateway.clone());
         let artwork = ArtworkCache::new(artwork_dir, DEFAULT_ARTWORK_CACHE_BYTES)?;
         let downloads = DownloadManager::new(store.clone(), &downloads_dir)?;
+        let audio_imports = std::fs::canonicalize(&downloads_dir)
+            .map_err(CoreError::from)?
+            .join("imports");
         let (coordinator, platform_player) = match player {
             HostPlayer::PlatformBridge => {
                 let bridge = Arc::new(FfiPlaybackBackend::new());
@@ -305,6 +309,7 @@ impl VehicouleHost {
             playhead_rx,
             artwork,
             downloads,
+            audio_imports,
             ephemeral_root,
             tokio,
         }))
@@ -632,6 +637,69 @@ impl VehicouleHost {
         self.snapshots
             .set_liked(&self.store, &MediaId(media_id), liked, now_ms)?;
         Ok(())
+    }
+
+    /// Register a complete, app-private copy. The document name is never a path component.
+    pub fn import_audio(
+        &self,
+        digest: String,
+        title: String,
+        artist: Option<String>,
+        duration_ms: u64,
+    ) -> Result<String, FfiError> {
+        if digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            || title.trim().is_empty()
+            || duration_ms == 0
+        {
+            return Err(CoreError::InvalidInput("invalid audio import".into()).into());
+        }
+        let path = self.audio_imports.join(digest);
+        if std::fs::canonicalize(&path).ok().as_ref() != Some(&path) || !path.is_file() {
+            return Err(CoreError::InvalidInput("missing private audio copy".into()).into());
+        }
+        let path = path
+            .to_str()
+            .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()))?;
+        let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let item = self.store.ingest_local_file_item(
+            path,
+            MediaItem {
+                id: MediaId::new(),
+                universe: vehicoule_core::Universe::Music,
+                kind: vehicoule_core::MediaKind::Track,
+                title: title.trim().to_owned(),
+                artists: artist.into_iter().collect(),
+                duration_ms: Some(duration_ms),
+                subtitle: None,
+                album: None,
+                album_id: None,
+                track_number: None,
+                disc_number: None,
+                isrc: None,
+                artwork_url: None,
+                artwork_plugin_id: None,
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: now,
+                updated_at_ms: now,
+            },
+        )?;
+        if item.liked {
+            self.snapshots.refresh_active_library(&self.store);
+        } else {
+            self.snapshots.invalidate_music_overview();
+        }
+        Ok(item.id.0)
+    }
+
+    pub fn recent_audio_imports(&self) -> Result<Vec<String>, FfiError> {
+        Ok(self
+            .store
+            .recent_audio_imports(&format!("{}/", self.audio_imports.display()))?)
     }
 
     /// Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
@@ -1939,13 +2007,26 @@ mod tests {
             cache.to_str().unwrap().into(),
         )
         .unwrap();
-        let local = data.join("downloads").join("track.opus");
+        let digest = "a".repeat(64);
+        assert!(host.recent_audio_imports().unwrap().is_empty());
+        for invalid in ["../track".to_owned(), digest.clone()] {
+            assert!(
+                host.import_audio(invalid, "Track".into(), None, 60_000)
+                    .is_err()
+            );
+        }
+        std::fs::create_dir_all(&host.audio_imports).unwrap();
+        let local = host.audio_imports.join(&digest);
         std::fs::write(&local, b"platform playback fixture").unwrap();
-        let local = std::fs::canonicalize(local).unwrap();
-        let track = sample_ffi_item("platform-track", "Platform track");
-        host.store
-            .ingest_local_file_item(local.to_str().unwrap(), track.clone().into())
-            .unwrap();
+        let import = || {
+            host.import_audio(digest.clone(), "Platform track".into(), None, 60_000)
+                .unwrap()
+        };
+        let id = import();
+        host.set_liked(id.clone(), true, 42).unwrap();
+        assert_eq!(import(), id);
+        let track = host.get_media_item(id).unwrap().unwrap();
+        assert!(track.liked);
 
         let (load_tx, load_rx) = mpsc::channel();
         host.attach_player_bridge(Box::new(LoadBridge(load_tx)));
@@ -2058,6 +2139,11 @@ mod tests {
             cache.to_str().unwrap().into(),
         )
         .unwrap();
+        assert_eq!(
+            reopened.recent_audio_imports().unwrap(),
+            vec![track.id.clone()]
+        );
+        assert_eq!(reopened.music_page(0, 4).unwrap().tracks[0].id, track.id);
         assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(
             reopened.player_snapshot().current_item.unwrap().id,

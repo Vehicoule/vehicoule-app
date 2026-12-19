@@ -390,6 +390,37 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun firstImportBecomesPlayableAndLikeableWithoutPreviewIds() = runBlocking {
+        withTimeout(3_000) {
+            val runtime = FakePlaybackRuntime(coroutineContext[ContinuationInterceptor] as CoroutineDispatcher)
+            runtime.preview = emptyList()
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend)
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertNull((events.receive() as Player).track)
+                val id = "import"
+                runtime.items[id] = mediaItem(id)
+                runtime.imported = listOf(id)
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                val player = events.receive() as Player
+                assertEquals(id, player.track?.id)
+                assertEquals(true, player.choices?.single()?.imported)
+                assertNull(session.send(PlaybackCommand(PlaybackAction.FAVORITE, id, null, null, false, false)))
+                assertTrue(runtime.likeCalls.single().liked)
+                val start = async { session.send(PlaybackCommand(PlaybackAction.START, id, null, null, false, true)) }
+                runtime.playbackGeneration = Any()
+                runtime.connections.receive().connect()
+                assertNull(start.await())
+                assertEquals(listOf(id), runtime.setQueueCalls.single().mediaIds)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun favoriteWorksDisconnectedWhenUnselectedAndRequiresConnectionWhenSelected() = runBlocking {
         withTimeout(2_000) {
             val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
@@ -1418,6 +1449,8 @@ class PlaybackSessionTest {
         override val io: CoroutineDispatcher = dispatcher,
     ) : PlaybackRuntime {
         override val changes = PlaybackChanges()
+        var imported = emptyList<String>()
+        override fun imports() = imported
         override var preview: List<String> = listOf("a", "b")
         @Volatile override var playbackGeneration: Any? = null
 

@@ -54,7 +54,7 @@ Allowed production dependencies within this workspace are listed below. Names om
 | `desktop` | Composes the desktop Rust host and its playback backend | core, plugins-host, plugin-gateway, playback-desktop | — |
 | `ffi` | UniFFI host API, scoped observations, platform callbacks, stream handles and desktop player assembly | core, plugins-host, plugin-gateway, egress, playback-desktop (desktop targets) | — |
 
-Flutter is the target UI for Android and desktop. The [Android compact shell](../apps/flutter/README.md) previews Home, Explore and Library with debug-only local music, persistent playback controls and paused selection restoration. macOS has a launch check only. See [architecture](ARCHITECTURE.md) for the transition from Compose and existing host contracts.
+Flutter is the target UI for Android and desktop. The [Android compact shell](../apps/flutter/README.md) supports individual local audio imports, playback, favorites and paused selection restoration. Debug builds include preview music before the first import. macOS has a launch check only. See [architecture](ARCHITECTURE.md) for the transition from Compose and existing host contracts.
 
 ## 4. Security invariants
 

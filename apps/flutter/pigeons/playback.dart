@@ -19,12 +19,13 @@ class Connection extends PlaybackEvent {
 }
 
 class Track {
-  Track(this.id, this.title, this.artist, this.liked, this.artworkAsset);
+  Track(this.id, this.title, this.artist, this.liked, this.artworkAsset, this.imported);
   String id;
   String title;
   String artist;
   bool liked;
   String? artworkAsset;
+  bool? imported;
 }
 
 class Player extends PlaybackEvent {
@@ -100,4 +101,12 @@ abstract class PlaybackApi {
 @EventChannelApi()
 abstract class PlaybackEvents {
   PlaybackEvent playbackEvents();
+}
+
+enum AudioImportResult { imported, cancelled, invalidAudio, failed }
+
+@HostApi()
+abstract class AudioImportApi {
+  @async
+  AudioImportResult pickAudio();
 }

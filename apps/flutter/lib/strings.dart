@@ -12,6 +12,18 @@ final class Strings {
   String get explore => _fr ? 'Explorer' : 'Explore';
   String get library => _fr ? 'Bibliothèque' : 'Library';
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
+  String get localAudio => _fr ? 'Musique locale' : 'Local music';
+  String get audioCopy => _fr
+      ? 'Une copie sera enregistrée dans l’application. Le fichier original restera intact.'
+      : 'A copy will be saved in the app. Your original file stays untouched.';
+  String get chooseAudio => _fr ? 'Choisir un fichier audio' : 'Choose an audio file';
+  String get importing => _fr ? 'Import en cours…' : 'Importing…';
+  String get recentImports => _fr ? 'Imports récents' : 'Recent imports';
+  String get invalidAudio =>
+      _fr ? 'Choisis un fichier audio lisible.' : 'Choose a playable audio file.';
+  String get importFailed => _fr
+      ? 'Import impossible. Vérifie le fichier et l’espace disponible.'
+      : 'Import failed. Check the file and available storage.';
   String get search => _fr ? 'Rechercher' : 'Search';
   String get settings => _fr ? 'Réglages' : 'Settings';
   String get listen => _fr ? 'Écouter' : 'Listen';

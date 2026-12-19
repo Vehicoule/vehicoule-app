@@ -1,0 +1,41 @@
+package org.vehicoule.flutter
+
+import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class AudioImportTest {
+    @Test
+    fun onlyCompleteValidatedCopiesSurviveAndDuplicatesShareOneFile() = runBlocking {
+        withTimeout(5_000) {
+            val root = Files.createTempDirectory("audio").toFile().canonicalFile
+            try {
+                val tags = AudioTags("Title", "Artist", 123uL)
+                val bytes = byteArrayOf(1, 2, 3)
+                val ids = mutableListOf<String>()
+                suspend fun copy(limit: Long = 3, valid: Boolean = true, fail: Boolean = false) =
+                    copyAudio(bytes.inputStream(), root, { tags.takeIf { valid } }, limit) { id, metadata ->
+                        assertEquals(tags, metadata)
+                        assertTrue(File(root, id).readBytes().contentEquals(bytes))
+                        if (fail) throw IOException("registration")
+                        ids.add(id)
+                    }
+                assertEquals(AudioImportResult.FAILED, copy(limit = 2))
+                assertEquals(AudioImportResult.INVALID_AUDIO, copy(valid = false))
+                assertTrue(runCatching { copy(fail = true) }.exceptionOrNull() is IOException)
+                assertTrue(root.list()!!.isEmpty())
+                repeat(2) { assertEquals(AudioImportResult.IMPORTED, copy()) }
+                assertTrue(runCatching { copy(fail = true) }.exceptionOrNull() is IOException)
+                assertEquals(ids.first(), ids.last())
+                assertEquals(ids.first(), root.list()!!.single())
+            } finally {
+                root.deleteRecursively()
+            }
+        }
+    }
+}

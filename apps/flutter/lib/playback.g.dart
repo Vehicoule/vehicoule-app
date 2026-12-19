@@ -99,6 +99,8 @@ enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
+enum AudioImportResult { imported, cancelled, invalidAudio, failed }
+
 sealed class PlaybackEvent {}
 
 class Connection extends PlaybackEvent {
@@ -148,6 +150,7 @@ class Track {
     required this.artist,
     required this.liked,
     this.artworkAsset,
+    this.imported,
   });
 
   String id;
@@ -160,8 +163,10 @@ class Track {
 
   String? artworkAsset;
 
+  bool? imported;
+
   List<Object?> _toList() {
-    return <Object?>[id, title, artist, liked, artworkAsset];
+    return <Object?>[id, title, artist, liked, artworkAsset, imported];
   }
 
   Object encode() {
@@ -176,6 +181,7 @@ class Track {
       artist: result[2]! as String,
       liked: result[3]! as bool,
       artworkAsset: result[4] as String?,
+      imported: result[5] as bool?,
     );
   }
 
@@ -192,7 +198,8 @@ class Track {
         _deepEquals(title, other.title) &&
         _deepEquals(artist, other.artist) &&
         _deepEquals(liked, other.liked) &&
-        _deepEquals(artworkAsset, other.artworkAsset);
+        _deepEquals(artworkAsset, other.artworkAsset) &&
+        _deepEquals(imported, other.imported);
   }
 
   @override
@@ -201,7 +208,7 @@ class Track {
 
   @override
   String toString() {
-    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset)';
+    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported)';
   }
 }
 
@@ -523,26 +530,29 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is PlaybackProblem) {
       buffer.putUint8(130);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is AudioImportResult) {
       buffer.putUint8(131);
-      writeValue(buffer, value.encode());
-    } else if (value is Track) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(132);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is Track) {
       buffer.putUint8(133);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Player) {
       buffer.putUint8(134);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Position) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(137);
+      writeValue(buffer, value.encode());
+    } else if (value is MusicPage) {
+      buffer.putUint8(138);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -559,18 +569,21 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : PlaybackProblem.values[value];
       case 131:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : AudioImportResult.values[value];
       case 132:
-        return Track.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 133:
-        return Player.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 134:
-        return Position.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 135:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 136:
-        return MusicOverview.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 137:
+        return MusicOverview.decode(readValue(buffer)!);
+      case 138:
         return MusicPage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -653,4 +666,38 @@ Stream<PlaybackEvent> playbackEvents({String instanceName = ''}) {
   return playbackEventsChannel.receiveBroadcastStream().map((dynamic event) {
     return event as PlaybackEvent;
   });
+}
+
+class AudioImportApi {
+  /// Constructor for [AudioImportApi]. The [binaryMessenger] named argument is
+  /// available for dependency injection. If it is left null, the default
+  /// BinaryMessenger will be used which routes to the host platform.
+  AudioImportApi({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
+    : pigeonVar_binaryMessenger = binaryMessenger,
+      pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty
+          ? '.$messageChannelSuffix'
+          : '';
+
+  final BinaryMessenger? pigeonVar_binaryMessenger;
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  final String pigeonVar_messageChannelSuffix;
+
+  Future<AudioImportResult> pickAudio() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.AudioImportApi.pickAudio$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as AudioImportResult;
+  }
 }
