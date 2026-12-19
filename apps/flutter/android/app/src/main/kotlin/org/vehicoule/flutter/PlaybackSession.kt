@@ -131,6 +131,7 @@ internal class PlaybackSession(
     private var connection: Job? = null
     private var startGeneration = 0L
     private var selected = false
+    // The session and Pigeon handlers share the main dispatcher.
     private var libraryChanges: MutableStateFlow<Long>? = null
 
     private fun connect(): Job {
@@ -228,7 +229,7 @@ internal class PlaybackSession(
     suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage? {
         if (!scope.isActive) return null
         if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
-            return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+            return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
         }
         val changes = libraryChanges ?: return null
         if (changes.value != revision) return null

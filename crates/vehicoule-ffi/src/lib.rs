@@ -195,6 +195,22 @@ enum HostPlayer {
 }
 
 impl VehicouleHost {
+    // Catalog detail calls commit one track at a time. Even an error may follow
+    // a committed change to the metadata or ordering of an existing like.
+    fn finish_catalog_tracks<T>(
+        &self,
+        result: Result<(T, Vec<MediaItem>), CoreError>,
+    ) -> Result<(T, Vec<MediaItem>), CoreError> {
+        match &result {
+            Ok((_, tracks)) if tracks.is_empty() => {}
+            Ok((_, tracks)) if tracks.iter().all(|track| !track.liked) => {
+                self.snapshots.invalidate_music_overview();
+            }
+            _ => self.snapshots.refresh_active_library(&self.store),
+        }
+        result
+    }
+
     // Hold through the actor send so a concurrent delete cannot pass a pending admission.
     fn lock_queue_admission(&self) -> std::sync::MutexGuard<'_, ()> {
         #[cfg(test)]
@@ -831,12 +847,13 @@ impl VehicouleHost {
         provider_album_id: String,
         locale: Option<String>,
     ) -> Result<FfiCatalogCollectionPage, FfiError> {
-        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_album(
-            plugin_id.as_deref(),
-            &provider_album_id,
-            locale,
-            CallCancel::new(),
-        ))?;
+        let (out, tracks) =
+            self.finish_catalog_tracks(self.tokio.block_on(self.catalog.catalog_album(
+                plugin_id.as_deref(),
+                &provider_album_id,
+                locale,
+                CallCancel::new(),
+            )))?;
         let subtitle = if out.artists.is_empty() {
             None
         } else {
@@ -861,12 +878,13 @@ impl VehicouleHost {
         provider_artist_id: String,
         locale: Option<String>,
     ) -> Result<FfiCatalogCollectionPage, FfiError> {
-        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_artist(
-            plugin_id.as_deref(),
-            &provider_artist_id,
-            locale,
-            CallCancel::new(),
-        ))?;
+        let (out, tracks) =
+            self.finish_catalog_tracks(self.tokio.block_on(self.catalog.catalog_artist(
+                plugin_id.as_deref(),
+                &provider_artist_id,
+                locale,
+                CallCancel::new(),
+            )))?;
         Ok(FfiCatalogCollectionPage {
             provider_id: out.provider_id,
             title: out.name,
@@ -887,13 +905,14 @@ impl VehicouleHost {
         locale: Option<String>,
         continuation: Option<String>,
     ) -> Result<FfiCatalogCollectionPage, FfiError> {
-        let (out, tracks) = self.tokio.block_on(self.catalog.catalog_playlist(
-            plugin_id.as_deref(),
-            &provider_playlist_id,
-            locale,
-            continuation,
-            CallCancel::new(),
-        ))?;
+        let (out, tracks) =
+            self.finish_catalog_tracks(self.tokio.block_on(self.catalog.catalog_playlist(
+                plugin_id.as_deref(),
+                &provider_playlist_id,
+                locale,
+                continuation,
+                CallCancel::new(),
+            )))?;
         Ok(FfiCatalogCollectionPage {
             provider_id: out.provider_id,
             title: out.title,
@@ -1582,6 +1601,33 @@ mod tests {
         edited.updated_at_ms = 80;
         host.upsert_media_item(edited).unwrap();
         verify("track-100", 1);
+    }
+
+    #[test]
+    fn catalog_batches_invalidate_counts_and_refresh_likes_after_partial_failure() {
+        let host = VehicouleHost::new().unwrap();
+        let track: MediaItem = sample_ffi_item("catalog", "First").into();
+        host.store.upsert_media_item(&track).unwrap();
+        let before = host.library_snapshot().version;
+        host.finish_catalog_tracks(Ok(((), vec![track.clone()])))
+            .unwrap();
+        assert!(host.library_snapshot().version > before);
+        assert_eq!(
+            host.music_page(0, 4)
+                .unwrap()
+                .overview
+                .unwrap()
+                .saved_tracks,
+            1
+        );
+
+        host.set_liked("catalog".into(), true, 42).unwrap();
+        let mut edited = track;
+        edited.title = "Updated".into();
+        host.store.upsert_media_item(&edited).unwrap();
+        let error = CoreError::InvalidInput("later track failed".into());
+        assert!(host.finish_catalog_tracks::<()>(Err(error)).is_err());
+        assert_eq!(host.library_snapshot().liked_items[0].title, "Updated");
     }
 
     #[test]

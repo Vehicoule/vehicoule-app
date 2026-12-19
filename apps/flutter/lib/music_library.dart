@@ -18,8 +18,11 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
       MusicPage? page;
       try {
         page = await _api.musicPage(revision, offset, limit);
-      } on PlatformException {
-        page = MusicPage(tracks: [], problem: .disconnected);
+      } on PlatformException catch (error) {
+        page = MusicPage(
+          tracks: [],
+          problem: error.code == 'channel-error' ? .disconnected : .failed,
+        );
       }
       return identical(value, read) ? page : null;
     }

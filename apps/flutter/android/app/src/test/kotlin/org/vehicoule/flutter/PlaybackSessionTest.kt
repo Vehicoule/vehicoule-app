@@ -1211,8 +1211,8 @@ class PlaybackSessionTest {
                     assertFalse(first.cancelled.isCompleted)
                     runtime.readMusic = { _, _ -> throw FfiException.Storage("disk") }
                     assertEquals(PlaybackProblem.STORAGE, messenger.musicPage(1)?.problem)
-                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.musicPage(1, -1)?.problem)
-                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.musicPage(1, 0, 101)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.musicPage(1, -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.musicPage(1, 0, 101)?.problem)
                     runtime.readMusic = { _, _ -> detached.block(); page }
                     val old = async { messenger.musicPage(1) }
                     detached.entered.await()

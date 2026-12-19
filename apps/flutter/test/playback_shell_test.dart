@@ -87,6 +87,13 @@ void main() {
     expect(await current(4, 50), isNull);
     final restored = reader()!;
     expect(await restored(0, 4), page);
+    messenger.setMockMessageHandler(
+      channel,
+      (_) async => codec.encodeMessage(['host', 'error', null]),
+    );
+    expect((await restored(0, 4))?.problem, PlaybackProblem.failed);
+    messenger.setMockMessageHandler(channel, (_) async => null);
+    expect((await restored(0, 4))?.problem, PlaybackProblem.disconnected);
     await tester.pumpWidget(const SizedBox());
     expect(await restored(4, 50), isNull);
     expect(requests, [
