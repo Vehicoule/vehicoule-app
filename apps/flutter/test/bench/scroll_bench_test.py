@@ -425,7 +425,110 @@ class CliAndTemplateTests(unittest.TestCase):
         self.assertIn("time=2026-12-16T18:30:00Z", out)
         self.assertIn("warm", out)
 
-    def exercise_device(self, root, *, raw=None, failure=None, source_changed=False):
+    def test_cli_summarize_expected_refresh_hz_tolerance_boundaries(self):
+        report = make_report()  # reported 120.0 Hz, no per-phase samples
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scroll_frames.json"
+            path.write_text(json.dumps(report))
+            for expected in ("120", "119.5", "120.5"):
+                with self.subTest(expected=expected):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = scroll.main(
+                            ["--summarize", str(path), "--expected-refresh-hz", expected]
+                        )
+                    self.assertEqual(rc, 0)
+                    self.assertIn("Flutter timings at 120.0 Hz", buf.getvalue())
+            for expected in ("119", "121", "60"):
+                with self.subTest(expected=expected):
+                    with self.assertRaisesRegex(ValueError, "mismatch"):
+                        scroll.main(["--summarize", str(path), "--expected-refresh-hz", expected])
+            # A report without a reported rate cannot verify the expectation.
+            del report["refresh_rate_hz"]
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                scroll.main(["--summarize", str(path), "--expected-refresh-hz", "120"])
+
+    def test_cli_summarize_expected_refresh_hz_checks_per_phase_samples(self):
+        report = live_report()  # reported 120.0 Hz, per-phase samples [120.0, 119.9]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scroll_frames.json"
+            path.write_text(json.dumps(report))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = scroll.main(["--summarize", str(path), "--expected-refresh-hz", "120"])
+            self.assertEqual(rc, 0)
+
+            # A sample exactly 0.5 Hz from the expected rate still passes.
+            report["process_cpu"]["phases"]["fling"]["refresh_hz"] = [120.0, 119.5]
+            path.write_text(json.dumps(report))
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = scroll.main(["--summarize", str(path), "--expected-refresh-hz", "120"])
+            self.assertEqual(rc, 0)
+
+            # Beyond 0.5 Hz the sample fails even though the reported rate matches.
+            report["process_cpu"]["phases"]["fling"]["refresh_hz"] = [120.0, 119.4]
+            path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "fling"):
+                scroll.main(["--summarize", str(path), "--expected-refresh-hz", "120"])
+
+    def test_cli_summarize_without_expected_refresh_hz_keeps_default_behavior(self):
+        # Without the flag, offline summarize never inspected refresh rates.
+        report = live_report()
+        report["refresh_rate_hz"] = 90.0
+        report["budget_us"] = 1_000_000 / 90.0
+        report["process_cpu"]["phases"]["fling"]["refresh_hz"] = [120.0, 60.0]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scroll_frames.json"
+            path.write_text(json.dumps(report))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = scroll.main(["--summarize", str(path)])
+        self.assertEqual(rc, 0)
+        self.assertIn("Flutter timings at 90.0 Hz", buf.getvalue())
+
+    def test_cli_expected_refresh_hz_rejects_invalid_values_and_stage_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "scroll_frames.json"
+            path.write_text(json.dumps(make_report()))
+            for argv in (
+                ["--summarize", str(path), "--expected-refresh-hz", "0"],
+                ["--summarize", str(path), "--expected-refresh-hz", "-1"],
+                ["--summarize", str(path), "--expected-refresh-hz", "nan"],
+                ["--summarize", str(path), "--expected-refresh-hz", "inf"],
+                ["-d", "DEV-42", "--expected-refresh-hz", "nan"],
+                ["--stage-check", "--expected-refresh-hz", "120"],
+            ):
+                with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        scroll.main(argv)
+                    self.assertEqual(cm.exception.code, 2)
+
+    def test_expected_refresh_hz_rejects_incomplete_schema_two(self):
+        for samples in (None, [], [120], [120, None], [120, float("nan")]):
+            report = live_report()
+            report["process_cpu"]["phases"]["fling"]["refresh_hz"] = samples
+            with self.subTest(samples=samples), self.assertRaises(ValueError):
+                scroll.check_expected_refresh_hz(report, 120)
+        report = live_report()
+        phases = report["process_cpu"]["phases"]
+        phases["unexpected"] = phases["idle_playing"]
+        with self.assertRaisesRegex(ValueError, "Unexpected or missing refresh"):
+            scroll.check_expected_refresh_hz(report, 120)
+        del phases["unexpected"], phases["idle_playing"]
+        with self.assertRaisesRegex(ValueError, "Unexpected or missing refresh"):
+            scroll.check_expected_refresh_hz(report, 120)
+
+    def test_check_expected_refresh_hz_guard_and_validate_run_integration(self):
+        data = live_report()
+        scroll.check_expected_refresh_hz(data, 120.0)
+        for bad in (0, -1.0, float("nan"), float("inf")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                scroll.check_expected_refresh_hz(data, bad)
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            scroll.validate_run(live_report(), expected_refresh_hz=60.0)
+
+    def exercise_device(self, root, *, raw=None, failure=None, source_changed=False,
+                        extra_args=()):
         stage_app = root / "staged"
         stage_app.mkdir(exist_ok=True)
         (stage_app / "pubspec.lock").write_text("staged lock")
@@ -464,7 +567,7 @@ class CliAndTemplateTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO()) as buf,
         ):
             try:
-                self.assertEqual(scroll.main(["-d", "DEV-42"]), 0)
+                self.assertEqual(scroll.main(["-d", "DEV-42", *extra_args]), 0)
             finally:
                 self.assertEqual(len(drives), int(not source_changed))
         self.assertIn("sha=5d35f29", buf.getvalue())
@@ -511,6 +614,48 @@ class CliAndTemplateTests(unittest.TestCase):
             with self.subTest(override=override), tempfile.TemporaryDirectory() as tmp:
                 with self.assertRaises(ValueError):
                     self.exercise_device(Path(tmp), raw={**live_report(), **override})
+
+    def test_device_run_with_matching_expected_refresh_hz_completes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.exercise_device(root, extra_args=["--expected-refresh-hz", "120"])
+            run, = (root / "build/bench/runs").iterdir()
+            self.assertEqual(json.loads((run / "attempt.json").read_text())["status"], "complete")
+            self.assertTrue((run / "scroll_frames.json").is_file())
+
+    def test_device_run_fails_before_complete_on_expected_refresh_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                self.exercise_device(root, extra_args=["--expected-refresh-hz", "60"])
+            run, = (root / "build/bench/runs").iterdir()
+            self.assertFalse((run / "scroll_frames.json").exists())
+            self.assertTrue((run / "scroll_raw.json").is_file())
+            attempt = json.loads((run / "attempt.json").read_text())
+            self.assertEqual(attempt["status"], "failed")
+            self.assertIn("mismatch", attempt["error"])
+            # Evidence recorded before the failure is preserved.
+            self.assertEqual(attempt["apk"]["apk_sha256"], "a" * 64)
+            self.assertEqual(attempt["device"]["id"], "DEV-42")
+            self.assertRegex(attempt["staged_lock_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_device_run_checks_per_phase_samples_against_expected_rate(self):
+        # 119.6 Hz samples are stable against the reported 120.0 Hz (the existing
+        # check) but 0.8 Hz from the expected 120.4 Hz, so only the new check
+        # can reject this run.
+        raw = live_report()
+        for row in raw["process_cpu"]["phases"].values():
+            row["refresh_hz"] = [120.0, 119.6]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                self.exercise_device(root, raw=raw,
+                                     extra_args=["--expected-refresh-hz", "120.4"])
+            run, = (root / "build/bench/runs").iterdir()
+            attempt = json.loads((run / "attempt.json").read_text())
+            self.assertEqual(attempt["status"], "failed")
+            self.assertIn("119.6", attempt["error"])
+            self.assertFalse((run / "scroll_frames.json").exists())
 
     def test_stage_copies_window_helper_and_rewrites_gradle(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -101,6 +101,41 @@ It also prints a per-phase gate table (`frames`, `ui_mean_ms`, `ui_p95_ms`,
 These timings describe pipeline work, not CPU, display presentation, cold
 launch or physical touch latency.
 
+## Library baseline
+
+Before changing the runtime, run the existing Home, Explore and player
+workload three times from one clean commit on the same physical phone.
+Keep the SDK, fixture set, playback volume and display mode fixed. Use the
+debug APK and stage check above. Set `ANDROID_SERIAL` to the phone's serial
+and run from `apps/flutter` in the Flutter shell:
+
+```sh
+(
+  set -eu
+  for pass in 1 2 3; do
+    echo "Baseline run $pass of 3"
+    python3 test/bench/scroll.py -d "${ANDROID_SERIAL:?}" --expected-refresh-hz 120
+  done
+)
+```
+
+The requested rate checks the reported rate and available phase readings
+within 0.5 Hz. It does not configure the phone.
+Use a separate series for each refresh mode. Check a completed run with
+`python3 test/bench/scroll.py --summarize <path>/scroll_frames.json --expected-refresh-hz 120`.
+On a rate mismatch, inspect `attempt.json` and use the same command with
+`scroll_raw.json`. An interrupted run may lack a complete raw report.
+Keep mismatches and interrupted attempts out of the three comparable runs.
+Retain complete runs that fail a performance gate and report those failures.
+
+Record commit, device model, reported Hz, sample counts, UI and raster p95
+and p99, stage misses, process CPU and paused idle frames per phase. Keep
+each run visible and compare medians across runs with the same phase names.
+Separate first visits from warm repetitions. A Home result cannot establish
+Library performance. Add Library scenarios when their interactions exist,
+including empty, sparse and large collections, density changes and a
+concurrent update. Track first content latency and retained memory separately.
+
 ## Process CPU (schema 2)
 
 An Android ARM64 test-only isolate reads Bionic
