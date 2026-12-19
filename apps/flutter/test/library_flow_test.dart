@@ -162,5 +162,130 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text(dark ? 'Imports récents' : 'Recent imports'), findsOneWidget);
     });
+    testWidgets('history occurrences and stale chart periods ($dark)', (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = Size(dark ? 320 : 780, 850);
+      addTearDown(tester.view.reset);
+      final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+      addTearDown(events.close);
+      final commands = <PlaybackCommand>[];
+      const channel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage';
+      const activity = 'dev.flutter.pigeon.vehicoule.PlaybackApi.listeningPage';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final codec = PlaybackApi.pigeonChannelCodec;
+      final recent = Track(
+        id: '0',
+        title: 'Afterglow',
+        artist: 'Noor',
+        liked: true,
+        imported: true,
+      );
+      final delayed = Completer<void>();
+      final requests = <ListeningView>[];
+      messenger.setMockMessageHandler(
+        channel,
+        (_) async => codec.encodeMessage([
+          MusicPage(
+            tracks: [recent],
+            overview: MusicOverview(savedTracks: 5, likedTracks: 1, hasHistory: true),
+          ),
+        ]),
+      );
+      messenger.setMockMessageHandler(activity, (data) async {
+        final args = codec.decodeMessage(data) as List;
+        final view = args.last as ListeningView;
+        requests.add(view);
+        if (view == ListeningView.months6) await delayed.future;
+        final history = view == ListeningView.history;
+        final tracks = List.generate(view == ListeningView.year ? 0 : 6, (i) {
+          final id = history && i == 2 ? 0 : i;
+          return Track(
+            id: '$id',
+            title: ['Afterglow', 'Orion', 'Daybreak', 'Éclipse', 'Solstice', 'Distant Lights'][id],
+            artist: ['Noor', 'June', 'Soleil', 'Ari', 'June', 'Ari'][id],
+            liked: id == 0,
+            listening: ListeningInfo(
+              occurrence: history ? 100 - i : null,
+              startedAtMs: history
+                  ? DateTime(2026, 12, 20 - i ~/ 3, 17 - i, 12).millisecondsSinceEpoch
+                  : null,
+              plays: history ? 1 : 24 - i * 3,
+              delta: history ? null : [2, -1, null, 0, 1, -2][i],
+            ),
+          );
+        });
+        return codec.encodeMessage([MusicPage(tracks: tracks)]);
+      });
+      addTearDown(() {
+        messenger.setMockMessageHandler(channel, null);
+        messenger.setMockMessageHandler(activity, null);
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: Locale(dark ? 'fr' : 'en'),
+          supportedLocales: const [Locale('en'), Locale('fr')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          theme: playerTheme(dark ? Brightness.dark : Brightness.light),
+          builder: (_, child) =>
+              MediaQuery.withClampedTextScaling(minScaleFactor: dark ? 1.8 : 1, child: child!),
+          home: PlaybackShell(
+            events: events.stream,
+            send: (command) async {
+              commands.add(command);
+
+              return null;
+            },
+          ),
+        ),
+      );
+      void snapshot(int revision) => events.add(
+        Player(
+          choices: [recent],
+          track: recent,
+          selected: false,
+          playing: false,
+          seekable: false,
+          libraryRevision: revision,
+        ),
+      );
+      snapshot(1);
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      Future<void> tap(Finder finder) async {
+        await tester.ensureVisible(finder);
+        await tester.pumpAndSettle();
+        await tester.tap(finder);
+        await tester.pumpAndSettle();
+      }
+
+      await tap(find.byIcon(Icons.library_books_outlined));
+
+      await tap(find.text(dark ? 'Historique' : 'History'));
+      final back = find.byIcon(Icons.arrow_back_rounded);
+      expect(find.ancestor(of: back, matching: find.byType(FloatingTopBar)), findsOneWidget);
+      expect(find.text('Afterglow'), findsNWidgets(2));
+      await tap(find.text('Afterglow').last);
+      expect(commands.single.fromListening, isTrue);
+      expect(commands.single.mediaId, '0');
+      await tap(back);
+      await tap(find.text(dark ? 'Mon Top 50' : 'My Top 50'));
+      expect(find.byType(MediaPodium), findsOneWidget);
+      await tap(find.text(dark ? '6 mois' : '6 months'));
+      await tap(find.text(dark ? '1 an' : '1 year'));
+      delayed.complete();
+      await tester.pumpAndSettle();
+      expect(find.byType(MediaPodium), findsNothing);
+      expect(
+        find.text(dark ? 'Aucune écoute sur cette période.' : 'No plays in this period.'),
+        findsOneWidget,
+      );
+      expect(requests, [
+        ListeningView.history,
+        ListeningView.days30,
+        ListeningView.months6,
+        ListeningView.year,
+      ]);
+      await tap(back);
+    });
   }
 }

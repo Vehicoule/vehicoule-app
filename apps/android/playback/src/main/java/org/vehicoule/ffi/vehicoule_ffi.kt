@@ -865,6 +865,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_heard_track(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_audio(
@@ -878,6 +880,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_chart(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_history(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page(
     ): Int
@@ -1094,6 +1100,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_get_media_item(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_heard_track(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_home_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_audio(`ptr`: Long,`digest`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`durationMs`: Long,uniffi_out_err: Pointer, 
@@ -1107,6 +1115,10 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_chart(`ptr`: Long,`previous`: Long,`current`: Long,`end`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_history(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_page(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1422,6 +1434,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item() and 0xFFFF) != 15846) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_heard_track() and 0xFFFF) != 56133) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot() and 0xFFFF) != 60597) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1441,6 +1456,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_chart() and 0xFFFF) != 40085) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_history() and 0xFFFF) != 8866) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page() and 0xFFFF) != 29262) {
@@ -2583,6 +2604,8 @@ public interface VehicouleHostInterface {
     
     fun `getMediaItem`(`mediaId`: kotlin.String): FfiMediaItem?
     
+    fun `heardTrack`(`id`: kotlin.String): kotlin.Boolean
+    
     fun `homeSnapshot`(): FfiHomeSnapshot
     
     /**
@@ -2606,6 +2629,10 @@ public interface VehicouleHostInterface {
      * Fetch up to 100 liked items. Restart at offset zero when Library changes.
      */
     fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    fun `musicChart`(`previous`: kotlin.Long, `current`: kotlin.Long, `end`: kotlin.Long): List<FfiListeningEntry>
+    
+    fun `musicHistory`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiListeningEntry>
     
     /**
      * Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
@@ -3259,6 +3286,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     }
     
 
+    
+    @Throws(FfiException::class)override fun `heardTrack`(`id`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_heard_track(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `homeSnapshot`(): FfiHomeSnapshot {
             return FfiConverterTypeFfiHomeSnapshot.lift(
     callWithHandle {
@@ -3371,6 +3413,39 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `musicChart`(`previous`: kotlin.Long, `current`: kotlin.Long, `end`: kotlin.Long): List<FfiListeningEntry> {
+            return FfiConverterSequenceTypeFfiListeningEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_chart(
+        it,
+        
+        FfiConverterLong.lower(`previous`),
+        FfiConverterLong.lower(`current`),
+        FfiConverterLong.lower(`end`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `musicHistory`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiListeningEntry> {
+            return FfiConverterSequenceTypeFfiListeningEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_history(
+        it,
+        
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
 }
@@ -5058,6 +5133,59 @@ public object FfiConverterTypeFfiLibrarySnapshot: FfiConverterRustBuffer<FfiLibr
 
 
 
+data class FfiListeningEntry (
+    var `track`: FfiMediaItem
+    , 
+    var `occurrence`: kotlin.Long?
+    , 
+    var `startedAtMs`: kotlin.Long?
+    , 
+    var `plays`: kotlin.Long
+    , 
+    var `delta`: kotlin.Long?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiListeningEntry: FfiConverterRustBuffer<FfiListeningEntry> {
+    override fun read(buf: ByteBuffer): FfiListeningEntry {
+        return FfiListeningEntry(
+            FfiConverterTypeFfiMediaItem.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterOptionalLong.read(buf),
+            FfiConverterLong.read(buf),
+            FfiConverterOptionalLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiListeningEntry) = (
+            FfiConverterTypeFfiMediaItem.allocationSize(value.`track`) +
+            FfiConverterOptionalLong.allocationSize(value.`occurrence`) +
+            FfiConverterOptionalLong.allocationSize(value.`startedAtMs`) +
+            FfiConverterLong.allocationSize(value.`plays`) +
+            FfiConverterOptionalLong.allocationSize(value.`delta`)
+    )
+
+    override fun write(value: FfiListeningEntry, buf: ByteBuffer) {
+            FfiConverterTypeFfiMediaItem.write(value.`track`, buf)
+            FfiConverterOptionalLong.write(value.`occurrence`, buf)
+            FfiConverterOptionalLong.write(value.`startedAtMs`, buf)
+            FfiConverterLong.write(value.`plays`, buf)
+            FfiConverterOptionalLong.write(value.`delta`, buf)
+    }
+}
+
+
+
 data class FfiLyricMatch (
     var `pluginId`: kotlin.String
     , 
@@ -5321,6 +5449,8 @@ data class FfiMusicOverview (
     var `savedTracks`: kotlin.Long
     , 
     var `likedTracks`: kotlin.Long
+    , 
+    var `hasHistory`: kotlin.Boolean
     
 ){
     
@@ -5339,17 +5469,20 @@ public object FfiConverterTypeFfiMusicOverview: FfiConverterRustBuffer<FfiMusicO
         return FfiMusicOverview(
             FfiConverterLong.read(buf),
             FfiConverterLong.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiMusicOverview) = (
             FfiConverterLong.allocationSize(value.`savedTracks`) +
-            FfiConverterLong.allocationSize(value.`likedTracks`)
+            FfiConverterLong.allocationSize(value.`likedTracks`) +
+            FfiConverterBoolean.allocationSize(value.`hasHistory`)
     )
 
     override fun write(value: FfiMusicOverview, buf: ByteBuffer) {
             FfiConverterLong.write(value.`savedTracks`, buf)
             FfiConverterLong.write(value.`likedTracks`, buf)
+            FfiConverterBoolean.write(value.`hasHistory`, buf)
     }
 }
 
@@ -7929,6 +8062,34 @@ public object FfiConverterSequenceTypeFfiHomeResumeEntry: FfiConverterRustBuffer
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiHomeResumeEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiListeningEntry: FfiConverterRustBuffer<List<FfiListeningEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiListeningEntry> {
+        val len = buf.getInt()
+        return List<FfiListeningEntry>(len) {
+            FfiConverterTypeFfiListeningEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiListeningEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiListeningEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiListeningEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiListeningEntry.write(it, buf)
         }
     }
 }

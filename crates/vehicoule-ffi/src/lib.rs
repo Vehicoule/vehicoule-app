@@ -28,12 +28,12 @@ pub use types::{
     FfiAccentSeed, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
-    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot, FfiLyricMatch,
-    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiPlayHistoryEntry,
-    FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot,
-    FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode,
-    FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
-    StreamIdentity,
+    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
+    FfiListeningEntry, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview,
+    FfiMusicPage, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
+    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot,
+    FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults,
+    FfiUniverse, PluginSummary, StreamIdentity,
 };
 
 use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
@@ -710,6 +710,37 @@ impl VehicouleHost {
             .recent_audio_imports(&format!("{}/", self.audio_import_directory()?))?)
     }
 
+    pub fn heard_track(&self, id: String) -> Result<bool, FfiError> {
+        Ok(self.store.heard_track(&MediaId(id))?)
+    }
+
+    pub fn music_history(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiListeningEntry>, FfiError> {
+        Ok(self
+            .store
+            .music_history(offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn music_chart(
+        &self,
+        previous: i64,
+        current: i64,
+        end: i64,
+    ) -> Result<Vec<FfiListeningEntry>, FfiError> {
+        Ok(self
+            .store
+            .music_chart(previous, current, end)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
     pub fn music_page(&self, offset: u32, limit: u32) -> Result<FfiMusicPage, FfiError> {
         let page = self.store.music_page(offset, limit)?;
@@ -718,6 +749,7 @@ impl VehicouleHost {
             overview: page.overview.map(|counts| FfiMusicOverview {
                 saved_tracks: counts.saved_tracks,
                 liked_tracks: counts.liked_tracks,
+                has_history: counts.has_history,
             }),
         })
     }
@@ -1751,7 +1783,8 @@ mod tests {
             first.overview,
             Some(FfiMusicOverview {
                 saved_tracks: 102,
-                liked_tracks: 101
+                liked_tracks: 101,
+                has_history: false,
             })
         );
         assert_eq!(first.tracks.len(), 100);

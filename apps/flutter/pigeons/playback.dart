@@ -18,14 +18,33 @@ class Connection extends PlaybackEvent {
   bool ready;
 }
 
+enum ListeningView { history, days30, months6, year }
+
+class ListeningInfo {
+  ListeningInfo(this.occurrence, this.startedAtMs, this.plays, this.delta);
+  int? occurrence;
+  int? startedAtMs;
+  int plays;
+  int? delta;
+}
+
 class Track {
-  Track(this.id, this.title, this.artist, this.liked, this.artworkAsset, this.imported);
+  Track(
+    this.id,
+    this.title,
+    this.artist,
+    this.liked,
+    this.artworkAsset,
+    this.imported,
+    this.listening,
+  );
   String id;
   String title;
   String artist;
   bool liked;
   String? artworkAsset;
   bool? imported;
+  ListeningInfo? listening;
 }
 
 class Player extends PlaybackEvent {
@@ -67,6 +86,7 @@ class PlaybackCommand {
     this.liked,
     this.positionMs,
     this.fromLikedTracks,
+    this.fromListening,
   );
   PlaybackAction action;
   String mediaId;
@@ -76,12 +96,14 @@ class PlaybackCommand {
   bool liked;
   int? positionMs;
   bool? fromLikedTracks;
+  bool? fromListening;
 }
 
 class MusicOverview {
-  MusicOverview(this.savedTracks, this.likedTracks);
+  MusicOverview(this.savedTracks, this.likedTracks, this.hasHistory);
   int savedTracks;
   int likedTracks;
+  bool? hasHistory;
 }
 
 class MusicPage {
@@ -98,6 +120,9 @@ abstract class PlaybackApi {
 
   @async
   MusicPage? musicPage(int revision, int offset, int limit);
+
+  @async
+  MusicPage? listeningPage(int revision, int offset, int limit, ListeningView view);
 }
 
 @EventChannelApi()

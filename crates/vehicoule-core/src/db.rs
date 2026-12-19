@@ -194,6 +194,14 @@ pub struct LibraryStore {
     conn: Arc<Mutex<Connection>>,
 }
 
+pub struct ListeningEntry {
+    pub track: MediaItem,
+    pub occurrence: Option<i64>,
+    pub started_at_ms: Option<i64>,
+    pub plays: i64,
+    pub delta: Option<i64>,
+}
+
 pub struct MusicPage {
     pub tracks: Vec<MediaItem>,
     pub overview: Option<MusicOverview>,
@@ -202,6 +210,7 @@ pub struct MusicPage {
 pub struct MusicOverview {
     pub saved_tracks: i64,
     pub liked_tracks: i64,
+    pub has_history: bool,
 }
 
 pub(crate) struct StoredPlaybackSession {
@@ -763,12 +772,15 @@ impl LibraryStore {
                     (SELECT COUNT(*) FROM media_items
                      WHERE universe = 'music' AND kind = 'track'),
                     (SELECT COUNT(*) FROM media_items
-                     WHERE universe = 'music' AND kind = 'track' AND liked = 1)",
+                     WHERE universe = 'music' AND kind = 'track' AND liked = 1),
+                    EXISTS(SELECT 1 FROM play_history h JOIN media_items m ON m.id=h.media_id
+                           WHERE m.universe='music' AND m.kind='track')",
                 [],
                 |row| {
                     Ok(MusicOverview {
                         saved_tracks: row.get(0)?,
                         liked_tracks: row.get(1)?,
+                        has_history: row.get(2)?,
                     })
                 },
             )?)
@@ -1103,6 +1115,87 @@ impl LibraryStore {
             Ok((entry, item))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub fn heard_track(&self, id: &MediaId) -> Result<bool, CoreError> {
+        Ok(self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM play_history h JOIN media_items m ON m.id=h.media_id
+              WHERE h.media_id=?1 AND m.universe='music' AND m.kind='track')",
+            [&id.0],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The history row ID disambiguates repeated listens at the same instant.
+    pub fn music_history(&self, offset: u32, limit: u32) -> Result<Vec<ListeningEntry>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput("invalid history page size".into()));
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms, h.id, h.started_at_ms
+             FROM play_history h JOIN media_items m ON m.id=h.media_id
+             WHERE m.universe='music' AND m.kind='track'
+             ORDER BY h.started_at_ms DESC, h.id DESC LIMIT ?1 OFFSET ?2",
+        )?;
+        Ok(stmt
+            .query_map(params![limit, offset], |row| {
+                Ok(ListeningEntry {
+                    track: row_to_media_item(row)?,
+                    occurrence: Some(row.get(19)?),
+                    started_at_ms: Some(row.get(20)?),
+                    plays: 1,
+                    delta: None,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Rank both half-open windows in one snapshot, including previous ranks beyond 50.
+    pub fn music_chart(
+        &self,
+        previous: i64,
+        current: i64,
+        end: i64,
+    ) -> Result<Vec<ListeningEntry>, CoreError> {
+        if previous >= current || current >= end {
+            return Err(CoreError::InvalidInput("invalid chart windows".into()));
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "WITH counts AS (
+                SELECT h.media_id, h.started_at_ms >= ?2 AS recent, COUNT(*) AS plays,
+                       TOTAL(h.played_ms) AS duration, MAX(h.started_at_ms) AS latest
+                FROM play_history h JOIN media_items m ON m.id=h.media_id
+                WHERE h.started_at_ms >= ?1 AND h.started_at_ms < ?3
+                  AND m.universe='music' AND m.kind='track'
+                GROUP BY h.media_id, recent
+             ), ranks AS (
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY recent
+                    ORDER BY plays DESC, duration DESC, latest DESC, media_id) AS place FROM counts
+             )
+             SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms, r.plays, p.place-r.place
+             FROM ranks r JOIN media_items m ON m.id=r.media_id
+             LEFT JOIN ranks p ON p.media_id=r.media_id AND p.recent=0
+             WHERE r.recent=1 AND r.place<=50 ORDER BY r.place",
+        )?;
+        Ok(stmt
+            .query_map(params![previous, current, end], |row| {
+                Ok(ListeningEntry {
+                    track: row_to_media_item(row)?,
+                    occurrence: None,
+                    started_at_ms: None,
+                    plays: row.get(19)?,
+                    delta: row.get(20)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Lists top-played items for a universe ordered by play count, total played duration,
@@ -2021,6 +2114,50 @@ fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_pages_preserve_occurrences_and_compare_adjacent_windows() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        for (id, kind, times) in [
+            ("a", MediaKind::Track, vec![0, 10, 10, 20]),
+            ("b", MediaKind::Track, vec![1, 2, 11]),
+            ("c", MediaKind::Track, vec![12]),
+            ("d", MediaKind::Album, vec![12, 13, 14]),
+        ] {
+            let mut item = sample_track(id, "artist", Universe::Music, kind);
+            item.id = MediaId(id.into());
+            store.upsert_media_item(&item).unwrap();
+            for time in times {
+                store
+                    .record_play_history(&item.id, time, 100, false)
+                    .unwrap();
+            }
+        }
+        assert!(
+            store
+                .music_page(0, 1)
+                .unwrap()
+                .overview
+                .unwrap()
+                .has_history
+        );
+        let first = store.music_history(0, 4).unwrap();
+        let next = store.music_history(4, 4).unwrap();
+        assert_eq!(first.len() + next.len(), 8);
+        assert_eq!(first[3].started_at_ms, Some(10));
+        assert_eq!(next[0].started_at_ms, Some(10));
+        assert!(first[3].occurrence > next[0].occurrence);
+        assert!(store.music_history(0, 101).is_err());
+        assert!(store.music_chart(0, 0, 20).is_err());
+        let chart = store.music_chart(0, 10, 20).unwrap();
+        assert_eq!(
+            chart
+                .iter()
+                .map(|r| (r.track.id.0.as_str(), r.plays, r.delta))
+                .collect::<Vec<_>>(),
+            [("a", 2, Some(1)), ("c", 1, None), ("b", 1, Some(-2))]
+        );
+    }
 
     fn sample_track(title: &str, artist: &str, universe: Universe, kind: MediaKind) -> MediaItem {
         MediaItem {

@@ -103,6 +103,9 @@ internal class PlaybackBridge(
     override suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage? =
         active?.musicPage(revision, offset, limit)
 
+    override suspend fun listeningPage(revision: Long, offset: Long, limit: Long, view: ListeningView): MusicPage? =
+        active?.musicPage(revision, offset, limit, view)
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

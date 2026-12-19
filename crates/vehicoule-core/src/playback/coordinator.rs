@@ -229,6 +229,7 @@ impl PlaybackCoordinator {
 
         spawn_persistence_worker(
             actor.store.clone(),
+            snapshots.clone(),
             persist_rx,
             actor.session_tx.subscribe(),
         );
@@ -1781,6 +1782,7 @@ fn write_session_checkpoint(
 
 fn spawn_persistence_worker(
     store: LibraryStore,
+    snapshots: SnapshotHub,
     mut rx: mpsc::Receiver<PersistOp>,
     mut sessions: watch::Receiver<Option<SessionCheckpoint>>,
 ) {
@@ -1799,6 +1801,7 @@ fn spawn_persistence_worker(
             let checkpoint = sessions.borrow_and_update().clone();
             let store_clone = store.clone();
             let writes = std::mem::take(&mut batch);
+            let hub = snapshots.clone();
             (first_error, written_session) = tokio::task::spawn_blocking(move || {
                 if let Some(checkpoint) = checkpoint
                     && let Err(error) =
@@ -1811,7 +1814,14 @@ fn spawn_persistence_worker(
                         PersistOp::Playback {
                             progress,
                             history_started_at_ms,
-                        } => store_clone.persist_playback(&progress, history_started_at_ms),
+                        } => {
+                            let result =
+                                store_clone.persist_playback(&progress, history_started_at_ms);
+                            if history_started_at_ms.is_some() && result.is_ok() {
+                                hub.refresh_active_library(&store_clone);
+                            }
+                            result
+                        }
                         PersistOp::AttachPlaybackRef(pref, grant) if !grant.is_revoked() => {
                             store_clone.attach_provider_ref(&pref)
                         }
@@ -1887,7 +1897,12 @@ mod session_tests {
         // Several positions arrive before the writer starts consuming the watch value.
         publish(1_000);
         publish(2_000);
-        spawn_persistence_worker(store.clone(), operations_rx, checkpoint_rx);
+        spawn_persistence_worker(
+            store.clone(),
+            SnapshotHub::new(),
+            operations_rx,
+            checkpoint_rx,
+        );
         fence(&operations).await;
         let saved = store.load_playback_session().unwrap().unwrap();
         assert_eq!(saved.queue, *queue);

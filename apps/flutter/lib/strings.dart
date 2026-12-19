@@ -14,6 +14,15 @@ final class Strings {
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
   String get libraryReadFailed => _fr ? 'Titres aimés indisponibles' : 'Liked tracks unavailable';
   String get loadingLibrary => _fr ? 'Chargement de la bibliothèque…' : 'Loading library…';
+  String get listeningHistory => _fr ? 'Historique' : 'History';
+  String get myTop => _fr ? 'Mon Top 50' : 'My Top 50';
+  String get noListening => _fr ? 'Aucune écoute sur cette période.' : 'No plays in this period.';
+  String get listeningFailed => _fr ? 'Écoutes indisponibles' : 'Listening activity unavailable';
+  String get days30 => _fr ? '30 jours' : '30 days';
+  String get months6 => _fr ? '6 mois' : '6 months';
+  String get year => _fr ? '1 an' : '1 year';
+  String playCount(int count) =>
+      _fr ? (count == 1 ? '1 écoute' : '$count écoutes') : (count == 1 ? '1 play' : '$count plays');
   String get likedTracks => _fr ? 'Titres aimés' : 'Liked tracks';
   String get noLikes => _fr
       ? 'Touche le cœur d’un titre pour le retrouver ici.'

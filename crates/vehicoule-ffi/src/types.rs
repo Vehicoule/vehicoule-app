@@ -741,6 +741,28 @@ pub struct FfiHistoryEntryWithItem {
 pub struct FfiMusicOverview {
     pub saved_tracks: i64,
     pub liked_tracks: i64,
+    pub has_history: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiListeningEntry {
+    pub track: FfiMediaItem,
+    pub occurrence: Option<i64>,
+    pub started_at_ms: Option<i64>,
+    pub plays: i64,
+    pub delta: Option<i64>,
+}
+
+impl From<vehicoule_core::db::ListeningEntry> for FfiListeningEntry {
+    fn from(entry: vehicoule_core::db::ListeningEntry) -> Self {
+        Self {
+            track: entry.track.into(),
+            occurrence: entry.occurrence,
+            started_at_ms: entry.started_at_ms,
+            plays: entry.plays,
+            delta: entry.delta,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

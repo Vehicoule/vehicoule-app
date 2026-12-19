@@ -75,6 +75,7 @@ class TrackMediaRow extends MediaRow {
     this.rank,
     this.rankDelta,
     this.deltaSemanticLabel,
+    this.subtitle,
   });
 
   final Track track;
@@ -84,6 +85,7 @@ class TrackMediaRow extends MediaRow {
   final int? rank;
   final int? rankDelta;
   final String? deltaSemanticLabel;
+  final String? subtitle;
 
   // Cancel both recognizers together so a canceled heart cannot trigger playback.
   @override
@@ -188,7 +190,7 @@ class TrackMediaRow extends MediaRow {
         value: active ? s.playing : null,
         child: ellipsizedText(track.title, text.titleMedium),
       ),
-      subtitle: ellipsizedText(track.artist, text.bodyMedium),
+      subtitle: ellipsizedText(subtitle ?? track.artist, text.bodyMedium),
       enabled: onPlay != null,
       onTap: onPlay,
       trailing: FavoriteButton(track: track, onPressed: onFavorite),

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
+import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
@@ -364,3 +365,26 @@ class MediaCard extends StatelessWidget {
     );
   }
 }
+
+MediaCardItem playableMediaCard(
+  TrackActions actions,
+  Track? track, {
+  required Object scope,
+  required String title,
+  required String? artworkAsset,
+  String? subtitle,
+  String? badge,
+  String? semanticLabel,
+}) => MediaCardItem(
+  title: title,
+  subtitle: subtitle,
+  artworkAsset: artworkAsset,
+  badge: badge,
+  semanticLabel: semanticLabel,
+  pressIdentity: track == null
+      ? (actions.playbackIdentity, scope)
+      : actions.playIdentity(track, scope),
+  onTap: track == null ? null : actions.play(track),
+  selected: track != null && actions.isSelected(track),
+  active: track != null && actions.isActive(track),
+);
