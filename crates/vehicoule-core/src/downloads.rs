@@ -630,11 +630,10 @@ impl DownloadManager {
             ));
         }
         let providers = gateway.active_providers();
-        // Snapshot active reservations under a short lock so SQLite reads and
-        // filesystem alias scans never block cancellations, reservations, or
-        // finalization commits. Destructive actions re-validate under live locks.
-        let active = self.snapshot_active();
         self.store.with_download_read_tx(|tx| {
+            // Wait for pending retry transactions to commit or roll back before
+            // sampling reservations. Release the active lock before scanning files.
+            let active = self.snapshot_active();
             if !transfers {
                 let mut selected: Vec<(DownloadRecord, MediaItem, u64)> =
                     Vec::with_capacity(limit as usize);
