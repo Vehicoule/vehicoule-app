@@ -9,7 +9,6 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -189,6 +188,19 @@ internal class PlaybackBridge(
         edit: PlaylistEdit,
     ): PlaylistResult? = active?.editPlaylist(revision, edit)
 
+    override suspend fun localFolders(
+        revision: Long,
+        offset: Long,
+        limit: Long,
+    ): FolderPage? = active?.localFolders(revision, offset, limit)
+
+    override suspend fun localTracks(
+        revision: Long,
+        folderId: String?,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? = active?.localTracks(revision, folderId, offset, limit)
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null
@@ -200,22 +212,23 @@ internal class PlaybackBridge(
 }
 
 class MainActivity : FlutterActivity(), AudioImportApi {
-    private val requestAudio = 0x5641
-    private var picker: CompletableDeferred<Uri?>? = null
+    private val picker = DocumentPickerSlot<Uri>()
+    private var folderImport: FolderImportManager? = null
+    private var bridge: PlaybackBridge? = null
 
     override suspend fun pickAudio(): AudioImportResult {
-        if (picker != null || isFinishing || isDestroyed) return AudioImportResult.FAILED
-        val pending = CompletableDeferred<Uri?>()
-        picker = pending
+        val outcome = picker.pick(
+            request = PickerRequest.AUDIO,
+            canLaunch = { !isFinishing && !isDestroyed },
+            launch = { request -> startActivityForResult(audioPickerIntent(), request.code) },
+        )
+        val uri = when (outcome) {
+            PickerOutcome.Cancelled -> return AudioImportResult.CANCELLED
+            PickerOutcome.Failed -> return AudioImportResult.FAILED
+            is PickerOutcome.Selected -> outcome.value
+        }
         val app = application as FlutterPlaybackApplication
         return try {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "audio/*"
-                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-            }
-            startActivityForResult(intent, requestAudio)
-            val uri = pending.await() ?: return AudioImportResult.CANCELLED
             withContext(Dispatchers.IO) {
                 app.importLock.withLock { app.importDocument(uri) }
             }
@@ -223,25 +236,50 @@ class MainActivity : FlutterActivity(), AudioImportApi {
             throw cancelled
         } catch (_: Exception) {
             AudioImportResult.FAILED
-        } finally {
-            if (picker === pending) picker = null
         }
+    }
+
+    override suspend fun pickFolder(): FolderResult {
+        val manager = folderImport ?: return FolderResult.FAILED
+        val outcome = picker.pick(
+            request = PickerRequest.FOLDER,
+            canLaunch = { !isFinishing && !isDestroyed },
+            launch = { request -> startActivityForResult(folderPickerIntent(), request.code) },
+        )
+        val uri = when (outcome) {
+            PickerOutcome.Cancelled -> return FolderResult.CANCELLED
+            PickerOutcome.Failed -> return FolderResult.FAILED
+            is PickerOutcome.Selected -> outcome.value
+        }
+        return manager.trackAndScan(uri.toString())
+    }
+
+    override suspend fun rescanFolder(id: String): FolderResult {
+        val manager = folderImport ?: return FolderResult.FAILED
+        return manager.rescanFolder(id)
+    }
+
+    override suspend fun stopFolder(id: String): FolderResult {
+        val manager = folderImport ?: return FolderResult.FAILED
+        return manager.stopFolder(id)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode == requestAudio) {
-            picker?.complete(if (resultCode == RESULT_OK) data?.data else null)
-        } else {
+        if (!picker.onResult(requestCode, resultCode == RESULT_OK, data?.data)) {
             super.onActivityResult(requestCode, resultCode, data)
         }
     }
-
-    private var bridge: PlaybackBridge? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val app = application as FlutterPlaybackApplication
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        folderImport?.cancelActive()
+        folderImport = FolderImportManager(
+            store = HostFolderStore(app.host),
+            documents = AndroidDocumentTreeAccess(applicationContext.contentResolver),
+            importLock = app.importLock,
+        )
         AudioImportApi.setUp(messenger, this)
         bridge?.detach(messenger)
         bridge = PlaybackBridge(AppPlaybackRuntime(app), lifecycleScope, lifecycle).also {
@@ -250,10 +288,19 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        picker?.complete(null)
+        picker.cancel()
+        folderImport?.cancelActive()
+        folderImport = null
         AudioImportApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
         bridge?.detach(flutterEngine.dartExecutor.binaryMessenger)
         bridge = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        picker.cancel()
+        folderImport?.cancelActive()
+        folderImport = null
+        super.onDestroy()
     }
 }

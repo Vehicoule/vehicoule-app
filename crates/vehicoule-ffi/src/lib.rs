@@ -6,7 +6,7 @@
 mod bridge;
 mod types;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,12 +29,12 @@ pub use types::{
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
     FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
-    FfiListeningEntry, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview,
-    FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiPlayHistoryEntry, FfiPlaybackProgress,
-    FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot,
-    FfiPlaylistAction, FfiPlaylistEdit, FfiPlaylistResult, FfiQueueEntry, FfiQueueSnapshot,
-    FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults,
-    FfiUniverse, PluginSummary, StreamIdentity,
+    FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind,
+    FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiPlayHistoryEntry,
+    FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot,
+    FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit, FfiPlaylistResult, FfiQueueEntry,
+    FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry,
+    FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
 };
 
 use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
@@ -411,6 +411,83 @@ impl VehicouleHost {
                 .invalidate_revoked_plugin(plugin_id.to_string()),
         );
     }
+
+    fn is_complete_audio_copy(&self, path: &str) -> bool {
+        let candidate = Path::new(path);
+        let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
+            return false;
+        };
+        if !is_sha256_hex(name) {
+            return false;
+        }
+        let expected = self.audio_imports.join(name);
+        if candidate != expected {
+            return false;
+        }
+        Self::is_complete_audio_copy_path(&expected)
+    }
+
+    fn is_complete_audio_copy_path(path: &Path) -> bool {
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        if canonical != path {
+            return false;
+        }
+        std::fs::metadata(&canonical).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    }
+
+    fn prepare_audio_import(
+        &self,
+        digest: String,
+        tags: FfiAudioTags,
+    ) -> Result<(String, Option<String>, MediaItem), FfiError> {
+        if !is_sha256_hex(&digest) || tags.title.trim().is_empty() || tags.duration_ms == 0 {
+            return Err(CoreError::InvalidInput("invalid audio import".into()).into());
+        }
+        let path = self.audio_imports.join(digest);
+        if !Self::is_complete_audio_copy_path(&path) {
+            return Err(CoreError::InvalidInput("missing private audio copy".into()).into());
+        }
+        let path = path
+            .to_str()
+            .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()))?
+            .to_owned();
+        let now = now_unix_ms();
+        let item = MediaItem {
+            id: MediaId::new(),
+            universe: vehicoule_core::Universe::Music,
+            kind: vehicoule_core::MediaKind::Track,
+            title: tags.title.trim().to_owned(),
+            artists: tags.artist.into_iter().collect(),
+            duration_ms: Some(tags.duration_ms),
+            subtitle: None,
+            album: tags.album,
+            album_id: None,
+            track_number: tags.track_number.filter(|n| *n > 0),
+            disc_number: tags.disc_number.filter(|n| *n > 0),
+            isrc: None,
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        Ok((path, tags.album_artist, item))
+    }
+}
+
+fn now_unix_ms() -> i64 {
+    (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 impl Drop for VehicouleHost {
@@ -654,54 +731,143 @@ impl VehicouleHost {
 
     /// Register a complete, app-private copy. The document name is never a path component.
     pub fn import_audio(&self, digest: String, tags: FfiAudioTags) -> Result<String, FfiError> {
-        if digest.len() != 64
-            || !digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            || tags.title.trim().is_empty()
-            || tags.duration_ms == 0
-        {
-            return Err(CoreError::InvalidInput("invalid audio import".into()).into());
-        }
-        let path = self.audio_imports.join(digest);
-        if std::fs::canonicalize(&path).ok().as_ref() != Some(&path) || !path.is_file() {
-            return Err(CoreError::InvalidInput("missing private audio copy".into()).into());
-        }
-        let path = path
-            .to_str()
-            .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()))?;
-        let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-        let item = self.store.ingest_audio_import(
-            path,
-            tags.album_artist.as_deref(),
-            MediaItem {
-                id: MediaId::new(),
-                universe: vehicoule_core::Universe::Music,
-                kind: vehicoule_core::MediaKind::Track,
-                title: tags.title.trim().to_owned(),
-                artists: tags.artist.into_iter().collect(),
-                duration_ms: Some(tags.duration_ms),
-                subtitle: None,
-                album: tags.album,
-                album_id: None,
-                track_number: tags.track_number.filter(|n| *n > 0),
-                disc_number: tags.disc_number.filter(|n| *n > 0),
-                isrc: None,
-                artwork_url: None,
-                artwork_plugin_id: None,
-                explicit: false,
-                liked: false,
-                liked_at_ms: None,
-                created_at_ms: now,
-                updated_at_ms: now,
-            },
-        )?;
+        let (path, album_artist, item) = self.prepare_audio_import(digest, tags)?;
+        let item = self
+            .store
+            .ingest_audio_import(&path, album_artist.as_deref(), item)?;
         if item.liked {
             self.snapshots.refresh_active_library(&self.store);
         } else {
             self.snapshots.invalidate_music_overview();
         }
         Ok(item.id.0)
+    }
+
+    /// Lists up to 100 tracked local folders in deterministic title order.
+    pub fn local_folders(&self, offset: u32, limit: u32) -> Result<Vec<FfiLocalFolder>, FfiError> {
+        Ok(self
+            .store
+            .local_folders(offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Fetches one tracked local folder by opaque ID.
+    pub fn local_folder(&self, id: String) -> Result<Option<FfiLocalFolder>, FfiError> {
+        Ok(self.store.local_folder(&id)?.map(Into::into))
+    }
+
+    /// Persists a tracked local folder URI idempotently and clears revoked/failed state on recovery.
+    pub fn track_folder(&self, uri: String, title: String) -> Result<FfiLocalFolder, FfiError> {
+        let (folder, mutated) = self.store.track_folder(&uri, &title, now_unix_ms())?;
+        if mutated {
+            self.snapshots.invalidate_music_overview();
+        }
+        Ok(folder.into())
+    }
+
+    /// Stops tracking a local folder without deleting originals or imported private copies.
+    pub fn stop_folder(&self, id: String) -> Result<bool, FfiError> {
+        let stopped = self.store.stop_folder(&id)?;
+        if stopped {
+            self.snapshots.invalidate_music_overview();
+        }
+        Ok(stopped)
+    }
+
+    /// Starts a new opaque scan generation for tracked folder `id`, fencing earlier scans.
+    pub fn begin_folder_scan(&self, id: String) -> Result<String, FfiError> {
+        Ok(self.store.begin_folder_scan(&id)?)
+    }
+
+    /// Marks `(id, document)` seen in `scan` and returns `true` iff `stamp` is non-empty,
+    /// unchanged, and the existing app-private copy is complete on disk.
+    pub fn touch_folder_document(
+        &self,
+        id: String,
+        scan: String,
+        document: String,
+        stamp: String,
+    ) -> Result<bool, FfiError> {
+        Ok(self.store.touch_folder_document(
+            &id,
+            &scan,
+            &document,
+            &stamp,
+            now_unix_ms(),
+            |path| self.is_complete_audio_copy(path),
+        )?)
+    }
+
+    /// Atomically validates `scan`, registers a complete app-private copy with L5 tags, and
+    /// records folder-document provenance without emitting per-file UI notifications.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_folder_audio(
+        &self,
+        id: String,
+        scan: String,
+        document: String,
+        stamp: String,
+        digest: String,
+        tags: FfiAudioTags,
+    ) -> Result<String, FfiError> {
+        let (path, album_artist, item) = self.prepare_audio_import(digest, tags)?;
+        let item = self.store.ingest_folder_audio(
+            &id,
+            &scan,
+            &document,
+            &stamp,
+            &path,
+            album_artist.as_deref(),
+            item,
+        )?;
+        Ok(item.id.0)
+    }
+
+    /// Commits a folder scan, pruning unseen associations only when `!revoked && !failed`.
+    /// Stale or stopped scans are fenced into a no-op; committed scans emit one Library refresh.
+    pub fn finish_folder_scan(
+        &self,
+        id: String,
+        scan: String,
+        revoked: bool,
+        failed: bool,
+    ) -> Result<(), FfiError> {
+        if self
+            .store
+            .finish_folder_scan(&id, &scan, revoked, failed, now_unix_ms())?
+        {
+            self.snapshots.refresh_active_library(&self.store);
+        }
+        Ok(())
+    }
+
+    /// Lists up to 100 local Music tracks for `folder_id`, or individual imports plus retained
+    /// copies no longer tracked by any folder when `folder_id` is `None`.
+    pub fn local_tracks(
+        &self,
+        folder_id: Option<String>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .local_tracks(folder_id.as_deref(), offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Checks whether `media_id` belongs to `folder_id` (or individual/retained copies when `None`).
+    pub fn local_track_member(
+        &self,
+        folder_id: Option<String>,
+        media_id: String,
+    ) -> Result<bool, FfiError> {
+        Ok(self
+            .store
+            .local_track_member(folder_id.as_deref(), &MediaId(media_id))?)
     }
 
     pub fn recent_audio_imports(&self) -> Result<Vec<String>, FfiError> {
@@ -5048,5 +5214,385 @@ mod tests {
             assert_eq!(after.playlist.count, 1);
             assert_eq!(after.tracks[0].id, t2.id);
         }
+    }
+
+    #[test]
+    fn ffi_local_folders_scan_notifications_copy_validation_and_tags() {
+        let dir = TempDirGuard::new("ffi-local-folders-l7");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let import_dir = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&import_dir).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(tx)));
+        let recv_library = |min_ver: u64| -> u64 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let ver = rx
+                    .recv_timeout(remaining)
+                    .expect("expected Library notification");
+                if ver > min_ver {
+                    return ver;
+                }
+            }
+        };
+
+        let mut last_ver = host.library_snapshot().version;
+
+        // 1. track_folder emits once on creation, zero times on identical repeat.
+        let folder = host
+            .track_folder("content://tree/primary:Music".into(), "Music".into())
+            .unwrap();
+        last_ver = recv_library(last_ver);
+        let repeat = host
+            .track_folder("content://tree/primary:Music".into(), "Music".into())
+            .unwrap();
+        assert_eq!(repeat.id, folder.id);
+        assert_eq!(host.library_snapshot().version, last_ver);
+
+        // 2. Multi-file scan emits ZERO notifications during begin/touch/import (no per-file storm)
+        //    and EXACTLY ONE Library notification on finish_folder_scan.
+        let scan1 = host.begin_folder_scan(folder.id.clone()).unwrap();
+        let mut digests = Vec::new();
+        let mut ids = Vec::new();
+        for i in 1..=5u32 {
+            let digest = format!("{i:064x}");
+            std::fs::write(import_dir.join(&digest), format!("audio-bytes-{i}")).unwrap();
+            let track_id = host
+                .import_folder_audio(
+                    folder.id.clone(),
+                    scan1.clone(),
+                    format!("doc-{i}"),
+                    format!("1000:{i}"),
+                    digest.clone(),
+                    FfiAudioTags {
+                        title: format!("Folder Song {i}"),
+                        artist: Some("Folder Artist".into()),
+                        duration_ms: 90_000,
+                        album: Some("Folder Album".into()),
+                        album_artist: Some("Folder Band".into()),
+                        disc_number: Some(1),
+                        track_number: Some(i),
+                    },
+                )
+                .unwrap();
+            digests.push(digest);
+            ids.push(track_id);
+        }
+        // Still zero Library notifications before finish_folder_scan!
+        assert_eq!(host.library_snapshot().version, last_ver);
+        assert!(rx.try_recv().is_err());
+
+        host.finish_folder_scan(folder.id.clone(), scan1.clone(), false, false)
+            .unwrap();
+        last_ver = recv_library(last_ver);
+        assert!(rx.try_recv().is_err());
+
+        // Stale finish_folder_scan is fenced into a no-op with ZERO notifications.
+        host.finish_folder_scan(folder.id.clone(), scan1, true, true)
+            .unwrap();
+        assert_eq!(host.library_snapshot().version, last_ver);
+        assert!(rx.try_recv().is_err());
+
+        // Verify folder state, L5 album/artist tags, and track separation.
+        let listed = host.local_folders(0, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].count, 5);
+        assert!(!listed[0].revoked && !listed[0].failed);
+        assert_eq!(
+            host.local_tracks(Some(folder.id.clone()), 0, 10)
+                .unwrap()
+                .len(),
+            5
+        );
+        assert!(host.local_tracks(None, 0, 10).unwrap().is_empty());
+        assert!(
+            host.local_track_member(Some(folder.id.clone()), ids[0].clone())
+                .unwrap()
+        );
+        assert!(!host.local_track_member(None, ids[0].clone()).unwrap());
+
+        let albums = host.music_directory(false, false, 0, 10).unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].title, "Folder Album");
+        assert_eq!(
+            host.music_detail(albums[0].id.clone(), 0, 10)
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // 3. Complete-copy validation on disk:
+        //    - doc-1: valid non-empty copy -> touch returns true
+        //    - doc-2: truncated to 0 bytes -> touch returns false, import fails
+        //    - doc-3: deleted file -> touch returns false, import fails
+        //    - doc-4: replaced with symlink -> touch returns false, import fails (unix)
+        //    - doc-5: empty stamp -> touch returns false even though copy is intact
+        std::fs::write(import_dir.join(&digests[1]), b"").unwrap();
+        std::fs::remove_file(import_dir.join(&digests[2])).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-audio");
+            std::fs::write(&outside, b"outside").unwrap();
+            std::fs::remove_file(import_dir.join(&digests[3])).unwrap();
+            std::os::unix::fs::symlink(&outside, import_dir.join(&digests[3])).unwrap();
+        }
+
+        let scan2 = host.begin_folder_scan(folder.id.clone()).unwrap();
+        assert!(
+            host.touch_folder_document(
+                folder.id.clone(),
+                scan2.clone(),
+                "doc-1".into(),
+                "1000:1".into(),
+            )
+            .unwrap()
+        );
+        assert!(
+            !host
+                .touch_folder_document(
+                    folder.id.clone(),
+                    scan2.clone(),
+                    "doc-2".into(),
+                    "1000:2".into(),
+                )
+                .unwrap()
+        );
+        assert!(
+            !host
+                .touch_folder_document(
+                    folder.id.clone(),
+                    scan2.clone(),
+                    "doc-3".into(),
+                    "1000:3".into(),
+                )
+                .unwrap()
+        );
+        #[cfg(unix)]
+        assert!(
+            !host
+                .touch_folder_document(
+                    folder.id.clone(),
+                    scan2.clone(),
+                    "doc-4".into(),
+                    "1000:4".into(),
+                )
+                .unwrap()
+        );
+        assert!(
+            !host
+                .touch_folder_document(
+                    folder.id.clone(),
+                    scan2.clone(),
+                    "doc-5".into(),
+                    String::new(),
+                )
+                .unwrap()
+        );
+
+        let dummy_tags = FfiAudioTags {
+            title: "Retry".into(),
+            artist: None,
+            duration_ms: 10_000,
+            album: None,
+            album_artist: None,
+            disc_number: None,
+            track_number: None,
+        };
+        for bad_digest in [
+            digests[1].clone(),
+            digests[2].clone(),
+            format!("{}.part", &digests[0][..59]),
+        ] {
+            assert!(matches!(
+                host.import_folder_audio(
+                    folder.id.clone(),
+                    scan2.clone(),
+                    "doc-bad".into(),
+                    "1:1".into(),
+                    bad_digest,
+                    dummy_tags.clone(),
+                ),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+        #[cfg(unix)]
+        assert!(matches!(
+            host.import_folder_audio(
+                folder.id.clone(),
+                scan2.clone(),
+                "doc-sym".into(),
+                "1:1".into(),
+                digests[3].clone(),
+                dummy_tags.clone(),
+            ),
+            Err(FfiError::InvalidArgument { .. })
+        ));
+
+        // Finish scan2 with failed = true -> keeps all 5 associations intact, emits 1 notification.
+        host.finish_folder_scan(folder.id.clone(), scan2, false, true)
+            .unwrap();
+        last_ver = recv_library(last_ver);
+        let after_fail = host.local_folder(folder.id.clone()).unwrap().unwrap();
+        assert!(after_fail.failed && !after_fail.revoked);
+        assert_eq!(after_fail.count, 5);
+
+        // Like ids[0], update its title via a clean scan, verify LibrarySnapshot refreshes liked preview.
+        host.set_liked(ids[0].clone(), true, 2000).unwrap();
+        last_ver = recv_library(last_ver);
+        let scan3 = host.begin_folder_scan(folder.id.clone()).unwrap();
+        host.import_folder_audio(
+            folder.id.clone(),
+            scan3.clone(),
+            "doc-1".into(),
+            "2000:1".into(),
+            digests[0].clone(),
+            FfiAudioTags {
+                title: "Folder Song 1 Remastered".into(),
+                artist: Some("Folder Artist".into()),
+                duration_ms: 90_000,
+                album: Some("Folder Album".into()),
+                album_artist: Some("Folder Band".into()),
+                disc_number: Some(1),
+                track_number: Some(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(host.library_snapshot().version, last_ver);
+        host.finish_folder_scan(folder.id.clone(), scan3, false, false)
+            .unwrap();
+        last_ver = recv_library(last_ver);
+        assert_eq!(
+            host.library_snapshot().liked_items[0].title,
+            "Folder Song 1 Remastered"
+        );
+        // Unseen docs 2..5 were pruned from the folder but retained in None.
+        assert_eq!(
+            host.local_folder(folder.id.clone()).unwrap().unwrap().count,
+            1
+        );
+        assert_eq!(host.local_tracks(None, 0, 10).unwrap().len(), 4);
+
+        // 4. stop_folder notifies once on stop, zero times on repeat, and keeps ids[0] in None.
+        assert!(host.stop_folder(folder.id.clone()).unwrap());
+        last_ver = recv_library(last_ver);
+        assert!(!host.stop_folder(folder.id.clone()).unwrap());
+        assert_eq!(host.library_snapshot().version, last_ver);
+        assert!(host.local_track_member(None, ids[0].clone()).unwrap());
+        assert_eq!(host.local_tracks(None, 0, 10).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn ffi_local_folders_reopen_and_concurrent_scan_fencing() {
+        let dir = TempDirGuard::new("ffi-local-folders-reopen");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let import_dir = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&import_dir).unwrap();
+
+        let digest_a = format!("{:064x}", 0xau64);
+        let digest_b = format!("{:064x}", 0xbu64);
+        std::fs::write(import_dir.join(&digest_a), b"track-a").unwrap();
+        std::fs::write(import_dir.join(&digest_b), b"track-b").unwrap();
+
+        let folder = host
+            .track_folder("content://tree/reopen".into(), "Reopen Folder".into())
+            .unwrap();
+        let stale_scan = host.begin_folder_scan(folder.id.clone()).unwrap();
+        let fresh_scan = host.begin_folder_scan(folder.id.clone()).unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let t_stale = {
+            let host = Arc::clone(&host);
+            let fid = folder.id.clone();
+            let scan = stale_scan;
+            let digest = digest_a;
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let res = host.import_folder_audio(
+                    fid.clone(),
+                    scan.clone(),
+                    "doc-stale".into(),
+                    "1:1".into(),
+                    digest,
+                    FfiAudioTags {
+                        title: "Stale".into(),
+                        artist: None,
+                        duration_ms: 30_000,
+                        album: None,
+                        album_artist: None,
+                        disc_number: None,
+                        track_number: None,
+                    },
+                );
+                host.finish_folder_scan(fid, scan, true, false).unwrap();
+                res
+            })
+        };
+        let t_fresh = {
+            let host = Arc::clone(&host);
+            let fid = folder.id.clone();
+            let scan = fresh_scan;
+            let digest = digest_b;
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let id = host
+                    .import_folder_audio(
+                        fid.clone(),
+                        scan.clone(),
+                        "doc-fresh".into(),
+                        "2:2".into(),
+                        digest,
+                        FfiAudioTags {
+                            title: "Fresh".into(),
+                            artist: Some("Runner".into()),
+                            duration_ms: 45_000,
+                            album: None,
+                            album_artist: None,
+                            disc_number: None,
+                            track_number: None,
+                        },
+                    )
+                    .unwrap();
+                host.finish_folder_scan(fid, scan, false, false).unwrap();
+                id
+            })
+        };
+
+        assert!(matches!(t_stale.join().unwrap(), Err(FfiError::Cancelled)));
+        let fresh_id = t_fresh.join().unwrap();
+        drop(host);
+
+        // Reopen persistent host and confirm exact committed state survived restart.
+        let reopened = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let persisted = reopened.local_folder(folder.id.clone()).unwrap().unwrap();
+        assert_eq!(persisted.title, "Reopen Folder");
+        assert_eq!(persisted.count, 1);
+        assert!(!persisted.revoked && !persisted.failed);
+        assert!(
+            reopened
+                .local_track_member(Some(folder.id.clone()), fresh_id.clone())
+                .unwrap()
+        );
+        assert!(!reopened.local_track_member(None, fresh_id).unwrap());
     }
 }

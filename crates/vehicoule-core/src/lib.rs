@@ -23,8 +23,9 @@ pub use vehicoule_egress::CallCancel;
 pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
 pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
 pub use db::{
-    BackupDocument, BackupImportStats, LibraryStore, MAX_BACKUP_JSON_BYTES, MusicPlaylist,
-    MusicPlaylistPage, PlaylistAction, PlaylistEdit, PlaylistEditResult, encode_preview_url_extra,
+    BackupDocument, BackupImportStats, LibraryStore, LocalFolder, MAX_BACKUP_JSON_BYTES,
+    MusicPlaylist, MusicPlaylistPage, PlaylistAction, PlaylistEdit, PlaylistEditResult,
+    encode_preview_url_extra,
 };
 pub use downloads::{DownloadManager, DownloadParams};
 pub use error::CoreError;

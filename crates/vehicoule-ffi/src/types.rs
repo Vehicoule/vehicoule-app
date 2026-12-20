@@ -5,10 +5,10 @@ use thiserror::Error;
 use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput, TrackCandidate};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
-    DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, MediaId,
-    MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, PlayHistoryEntry, PlaybackProgress,
-    PlaybackState, PlayerSnapshot, PlayheadSnapshot, PlaylistAction, PlaylistEdit,
-    PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode,
+    DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, LocalFolder,
+    MediaId, MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, PlayHistoryEntry,
+    PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot, PlaylistAction,
+    PlaylistEdit, PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode,
     UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
@@ -1286,4 +1286,27 @@ impl FfiLyrics {
 pub struct FfiTopPlayedEntry {
     pub item: FfiMediaItem,
     pub play_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiLocalFolder {
+    pub id: String,
+    pub title: String,
+    pub uri: String,
+    pub count: u64,
+    pub revoked: bool,
+    pub failed: bool,
+}
+
+impl From<LocalFolder> for FfiLocalFolder {
+    fn from(f: LocalFolder) -> Self {
+        Self {
+            id: f.id,
+            title: f.title,
+            uri: f.uri,
+            count: f.count,
+            revoked: f.revoked,
+            failed: f.failed,
+        }
+    }
 }
