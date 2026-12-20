@@ -346,6 +346,7 @@ fn reserve_active_locked(
 
 #[allow(clippy::too_many_arguments)]
 fn reserve_active(
+    reservation_gate: &Mutex<()>,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
     next_attempt: &AtomicU64,
     download_id: &str,
@@ -355,6 +356,9 @@ fn reserve_active(
     final_path: &Path,
     cancel: Option<CallCancel>,
 ) -> Option<ActiveDownloadGuard> {
+    let _gate = reservation_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut map = active
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -369,6 +373,21 @@ fn reserve_active(
         final_path,
         cancel,
     )
+}
+
+fn snapshot_active_map(
+    active: &Mutex<HashMap<String, ActiveDownload>>,
+) -> HashMap<String, ActiveDownloadSnapshot> {
+    let active = active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if active.is_empty() {
+        return HashMap::new();
+    }
+    active
+        .iter()
+        .map(|(id, entry)| (id.clone(), entry.snapshot()))
+        .collect()
 }
 
 enum StartCheck {
@@ -402,6 +421,10 @@ pub struct DownloadManager {
     before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     during_offline_page_scan: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Serializes destructive DB/file operations against new active reservations (including
+    /// recovery) so `active` stays a short leaf lock and never blocks `Cancel` or `begin_commit`
+    /// behind SQLite waits. Lock order: `reservation_gate` -> SQLite -> `active`.
+    reservation_gate: Arc<Mutex<()>>,
     active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
     next_attempt: Arc<AtomicU64>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -420,12 +443,18 @@ impl DownloadManager {
             before_commit: None,
             #[cfg(test)]
             during_offline_page_scan: None,
+            reservation_gate: Arc::new(Mutex::new(())),
             active: Arc::new(Mutex::new(HashMap::new())),
             next_attempt: Arc::new(AtomicU64::new(0)),
             on_change: None,
         };
-        let empty_active = HashMap::new();
-        manager.remove_pending_download_files(&empty_active)?;
+        {
+            let gate = manager
+                .reservation_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            manager.remove_pending_download_files(&gate)?;
+        }
         manager.recover_interrupted_finalizations()?;
         Ok(manager)
     }
@@ -437,17 +466,7 @@ impl DownloadManager {
     }
 
     fn snapshot_active(&self) -> HashMap<String, ActiveDownloadSnapshot> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.is_empty() {
-            return HashMap::new();
-        }
-        active
-            .iter()
-            .map(|(id, entry)| (id.clone(), entry.snapshot()))
-            .collect()
+        snapshot_active_map(&self.active)
     }
 
     fn is_active(&self, download_id: &str) -> bool {
@@ -456,6 +475,14 @@ impl DownloadManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         active.contains_key(download_id)
+    }
+
+    fn is_media_active(&self, media_id: &MediaId) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.values().any(|entry| &entry.media_id == media_id)
     }
 
     fn notify_changed(&self) {
@@ -483,6 +510,7 @@ impl DownloadManager {
             if try_recover_record_blocking(
                 &self.store,
                 &self.downloads_dir,
+                &self.reservation_gate,
                 &self.active,
                 &self.next_attempt,
                 record,
@@ -568,18 +596,17 @@ impl DownloadManager {
 
     /// Delete library state and its downloaded files while excluding new downloads for this item.
     pub fn delete_media_item(&self, media_id: &MediaId) -> Result<bool, CoreError> {
-        let active = self
-            .active
+        let gate = self
+            .reservation_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.values().any(|entry| &entry.media_id == media_id) {
+        if self.is_media_active(media_id) {
             return Err(CoreError::InvalidInput(
                 "cannot delete media while it is downloading".into(),
             ));
         }
         let deleted = self.store.delete_media_item(media_id)?;
-        self.remove_pending_download_files(&active)?;
-        drop(active);
+        self.remove_pending_download_files(&gate)?;
         Ok(deleted)
     }
 
@@ -896,14 +923,18 @@ impl DownloadManager {
             OfflineAction::Remove => {
                 let providers = gateway.active_providers();
                 let removed = {
-                    let active = self
-                        .active
+                    let gate = self
+                        .reservation_gate
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if active.contains_key(download_id) {
+                    if self.is_active(download_id) {
                         return Ok(OfflineActionOutcome::Rejected);
                     }
                     let deleted = self.store.with_download_write_tx(|tx| {
+                        let active = self.snapshot_active();
+                        if active.contains_key(download_id) {
+                            return Ok(false);
+                        }
                         let Some((record, item)) = tx.get_download_with_item(download_id)? else {
                             return Ok(false);
                         };
@@ -916,7 +947,7 @@ impl DownloadManager {
                         tx.queue_and_delete_download(&record.id, &record.local_path)
                     })?;
                     if deleted {
-                        self.remove_pending_download_files(&active)?;
+                        self.remove_pending_download_files(&gate)?;
                     }
                     deleted
                 };
@@ -930,14 +961,18 @@ impl DownloadManager {
             OfflineAction::Retry => {
                 let providers = gateway.active_providers();
                 let reserved = {
-                    let mut active = self
-                        .active
+                    let _gate = self
+                        .reservation_gate
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if active.contains_key(download_id) {
+                    if self.is_active(download_id) {
                         return Ok(OfflineActionOutcome::Rejected);
                     }
                     let prepared = self.store.with_download_write_tx(|tx| {
+                        let active = self.snapshot_active();
+                        if active.contains_key(download_id) {
+                            return Ok(None);
+                        }
                         let Some((record, item)) = tx.get_download_with_item(download_id)? else {
                             return Ok(None);
                         };
@@ -964,50 +999,49 @@ impl DownloadManager {
                         queued.error_code = None;
                         queued.updated_at_ms = now_epoch_ms();
                         tx.upsert_download(&queued)?;
-                        Ok(Some((
-                            queued,
-                            reference,
-                            egress,
-                            grant,
+                        let cancel = CallCancel::new();
+                        let guard = {
+                            let mut live_active = self
+                                .active
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            reserve_active_locked(
+                                &mut live_active,
+                                &self.active,
+                                &self.next_attempt,
+                                &queued.id,
+                                &queued.media_id,
+                                &reference.plugin_id,
+                                &reference.provider_item_id,
+                                &canonical_final,
+                                Some(cancel.clone()),
+                            )
+                            .ok_or_else(|| {
+                                CoreError::Storage(
+                                    "active retry reservation unexpectedly collided".into(),
+                                )
+                            })?
+                        };
+                        Ok(Some(ReservedSavedTrackRetry {
+                            download_id: queued.id.clone(),
+                            media_id: queued.media_id.clone(),
+                            plugin_id: reference.plugin_id,
+                            provider_item_id: reference.provider_item_id,
                             file_name,
-                            canonical_final,
-                        )))
+                            egress,
+                            execution: DownloadExecution {
+                                grant,
+                                cancel,
+                                active_guard: Arc::new(guard),
+                                finished: false,
+                            },
+                            prior_record: queued,
+                        }))
                     })?;
-                    let Some((queued, reference, egress, grant, file_name, canonical_final)) =
-                        prepared
-                    else {
+                    let Some(reserved) = prepared else {
                         return Ok(OfflineActionOutcome::Rejected);
                     };
-                    let cancel = CallCancel::new();
-                    let guard = reserve_active_locked(
-                        &mut active,
-                        &self.active,
-                        &self.next_attempt,
-                        &queued.id,
-                        &queued.media_id,
-                        &reference.plugin_id,
-                        &reference.provider_item_id,
-                        &canonical_final,
-                        Some(cancel.clone()),
-                    )
-                    .ok_or_else(|| {
-                        CoreError::Storage("active retry reservation unexpectedly collided".into())
-                    })?;
-                    ReservedSavedTrackRetry {
-                        download_id: queued.id.clone(),
-                        media_id: queued.media_id.clone(),
-                        plugin_id: reference.plugin_id,
-                        provider_item_id: reference.provider_item_id,
-                        file_name,
-                        egress,
-                        execution: DownloadExecution {
-                            grant,
-                            cancel,
-                            active_guard: Arc::new(guard),
-                            finished: false,
-                        },
-                        prior_record: queued,
-                    }
+                    reserved
                 };
                 self.notify_changed();
                 Ok(OfflineActionOutcome::RetryReserved(Box::new(reserved)))
@@ -1066,10 +1100,10 @@ impl DownloadManager {
         .await
     }
 
-    fn build_entry_for_db_record(
+    fn build_entry_for_db_record<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
         item: MediaItem,
         providers: &[ProviderDescriptor],
@@ -1084,10 +1118,10 @@ impl DownloadManager {
         self.build_transfer_db_entry(tx, active, record, item, providers, gateway)
     }
 
-    fn build_verified_copy_entry(
+    fn build_verified_copy_entry<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
         item: MediaItem,
         verified_len: u64,
@@ -1101,10 +1135,10 @@ impl DownloadManager {
         ))
     }
 
-    fn build_transfer_db_entry(
+    fn build_transfer_db_entry<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
         item: MediaItem,
         providers: &[ProviderDescriptor],
@@ -1233,10 +1267,10 @@ impl DownloadManager {
         Ok(Some((reference, access, file_name, canonical_final)))
     }
 
-    fn compute_reclaimable_bytes(
+    fn compute_reclaimable_bytes<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
     ) -> Result<u64, CoreError> {
         Ok(self
@@ -1444,13 +1478,14 @@ impl DownloadManager {
 
     fn remove_pending_download_files(
         &self,
-        active: &HashMap<String, ActiveDownload>,
+        _gate: &std::sync::MutexGuard<'_, ()>,
     ) -> Result<(), CoreError> {
         for path in self.store.pending_download_removals()? {
             let validated =
                 validated_paths_in_dir(&self.downloads_dir, &self.canonical_downloads_dir, &path);
+            let active = self.snapshot_active();
             if let Some((ref final_path, ref part_path)) = validated
-                && is_active_collision(active, final_path, part_path)
+                && is_active_collision(&active, final_path, part_path)
             {
                 continue;
             }
@@ -1469,7 +1504,7 @@ impl DownloadManager {
                         let identity = file_identity_from_meta(&meta);
                         if is_candidate_file_aliased(
                             tx,
-                            active,
+                            &active,
                             &self.downloads_dir,
                             &self.canonical_downloads_dir,
                             None,
@@ -1598,6 +1633,7 @@ impl DownloadManager {
         }
         let cancel = CallCancel::new();
         let guard = reserve_active(
+            &self.reservation_gate,
             &self.active,
             &self.next_attempt,
             id,
@@ -1643,6 +1679,7 @@ impl DownloadManager {
         let store = self.store.clone();
         let downloads_dir = self.downloads_dir.clone();
         let canonical_downloads_dir = self.canonical_downloads_dir.clone();
+        let reservation_gate = Arc::clone(&self.reservation_gate);
         let active = Arc::clone(&self.active);
         let next_attempt = Arc::clone(&self.next_attempt);
         let check_params = params.clone();
@@ -1679,6 +1716,7 @@ impl DownloadManager {
                 &store,
                 &downloads_dir,
                 &canonical_downloads_dir,
+                &reservation_gate,
                 &active,
                 &next_attempt,
                 &check_params.media_id,
@@ -2533,8 +2571,8 @@ fn path_aliases_candidate(
         .is_some_and(|canon| canon == candidate_path)
 }
 
-fn is_active_collision(
-    active: &HashMap<String, ActiveDownload>,
+fn is_active_collision<A: ActiveDownloadView>(
+    active: &HashMap<String, A>,
     final_path: &Path,
     part_path: &Path,
 ) -> bool {
@@ -2547,17 +2585,17 @@ fn is_active_collision(
         .filter(|m| m.file_type().is_file())
         .map(|m| file_identity_from_meta(&m));
     active.values().any(|entry| {
-        paths_collide(&entry.final_path, &entry.part_path, final_path, part_path)
-            || path_aliases_candidate(&entry.final_path, final_path, final_id)
-            || path_aliases_candidate(&entry.part_path, final_path, final_id)
-            || path_aliases_candidate(&entry.final_path, part_path, part_id)
-            || path_aliases_candidate(&entry.part_path, part_path, part_id)
+        paths_collide(entry.final_path(), entry.part_path(), final_path, part_path)
+            || path_aliases_candidate(entry.final_path(), final_path, final_id)
+            || path_aliases_candidate(entry.part_path(), final_path, final_id)
+            || path_aliases_candidate(entry.final_path(), part_path, part_id)
+            || path_aliases_candidate(entry.part_path(), part_path, part_id)
     })
 }
 
-fn is_candidate_file_aliased(
+fn is_candidate_file_aliased<A: ActiveDownloadView>(
     tx: &DownloadTx<'_>,
-    active: &HashMap<String, ActiveDownload>,
+    active: &HashMap<String, A>,
     downloads_dir: &Path,
     canonical_dir: &Path,
     exclude_download_id: Option<&str>,
@@ -2568,10 +2606,10 @@ fn is_candidate_file_aliased(
         if Some(other_id.as_str()) == exclude_download_id {
             continue;
         }
-        if entry.final_path == candidate_path
-            || entry.part_path == candidate_path
-            || path_aliases_candidate(&entry.final_path, candidate_path, candidate_identity)
-            || path_aliases_candidate(&entry.part_path, candidate_path, candidate_identity)
+        if entry.final_path() == candidate_path
+            || entry.part_path() == candidate_path
+            || path_aliases_candidate(entry.final_path(), candidate_path, candidate_identity)
+            || path_aliases_candidate(entry.part_path(), candidate_path, candidate_identity)
         {
             return Ok(true);
         }
@@ -2665,10 +2703,12 @@ fn validated_paths_in_dir(
     Some((final_path, part_path))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn recover_interrupted_for_media_blocking(
     store: &LibraryStore,
     downloads_dir: &Path,
     canonical_dir: &Path,
+    reservation_gate: &Mutex<()>,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
     next_attempt: &AtomicU64,
     media_id: &MediaId,
@@ -2680,6 +2720,7 @@ fn recover_interrupted_for_media_blocking(
         if let Some(updated) = try_recover_record_blocking(
             store,
             downloads_dir,
+            reservation_gate,
             active,
             next_attempt,
             record,
@@ -2693,8 +2734,10 @@ fn recover_interrupted_for_media_blocking(
     Ok(recovered_owned)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remove_unaliased_corrupted_final(
     store: &LibraryStore,
+    reservation_gate: &Mutex<()>,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
     downloads_dir: &Path,
     canonical_dir: &Path,
@@ -2702,13 +2745,14 @@ fn remove_unaliased_corrupted_final(
     final_path: &Path,
     identity: Option<FileIdentity>,
 ) -> Result<(), CoreError> {
-    let active_guard = active
+    let _gate = reservation_gate
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let aliased = store.with_download_read_tx(|tx| {
+        let active_snapshot = snapshot_active_map(active);
         is_candidate_file_aliased(
             tx,
-            &active_guard,
+            &active_snapshot,
             downloads_dir,
             canonical_dir,
             Some(record_id),
@@ -2716,16 +2760,17 @@ fn remove_unaliased_corrupted_final(
             identity,
         )
     })?;
-    drop(active_guard);
     if !aliased {
         let _ = std::fs::remove_file(final_path);
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_recover_record_blocking(
     store: &LibraryStore,
     downloads_dir: &Path,
+    reservation_gate: &Mutex<()>,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
     next_attempt: &AtomicU64,
     record: &DownloadRecord,
@@ -2754,6 +2799,7 @@ fn try_recover_record_blocking(
         None
     } else {
         let Some(guard) = reserve_active(
+            reservation_gate,
             active,
             next_attempt,
             &record.id,
@@ -2808,6 +2854,7 @@ fn try_recover_record_blocking(
         if meta.file_type().is_symlink() {
             remove_unaliased_corrupted_final(
                 store,
+                reservation_gate,
                 active,
                 downloads_dir,
                 canonical_dir,
@@ -2835,6 +2882,7 @@ fn try_recover_record_blocking(
     if !size_ok {
         remove_unaliased_corrupted_final(
             store,
+            reservation_gate,
             active,
             downloads_dir,
             canonical_dir,
@@ -2862,6 +2910,7 @@ fn try_recover_record_blocking(
     if streamed_len != len || !hash_ok {
         remove_unaliased_corrupted_final(
             store,
+            reservation_gate,
             active,
             downloads_dir,
             canonical_dir,
@@ -4470,6 +4519,7 @@ mod tests {
             .unwrap();
         {
             let _guard = reserve_active(
+                &mgr.reservation_gate,
                 &mgr.active,
                 &mgr.next_attempt,
                 "dl-race",
@@ -4636,6 +4686,7 @@ mod tests {
             .unwrap();
 
         let guard = reserve_active(
+            &mgr.reservation_gate,
             &mgr.active,
             &mgr.next_attempt,
             "dl-live",
@@ -5195,6 +5246,7 @@ mod tests {
         // Active download of a completed Music track is excluded from copies and offline_member.
         let canonical = mgr.canonical_final_path_for("dl-music-track", "track.audio");
         let _active_guard = reserve_active(
+            &mgr.reservation_gate,
             &mgr.active,
             &mgr.next_attempt,
             "dl-music-track",
@@ -5315,6 +5367,7 @@ mod tests {
         );
         let pre_db_canon = mgr.canonical_final_path_for("dl-predb", "dl-predb.audio");
         let _pre_db_guard = reserve_active(
+            &mgr.reservation_gate,
             &mgr.active,
             &mgr.next_attempt,
             "dl-predb",
@@ -7200,6 +7253,362 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(matches!(dl_res, Err(CoreError::DownloadCancelled)));
+        assert!(mgr.active.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_mutations_during_blocked_offline_page_do_not_block_unrelated_cancel_or_commit()
+    {
+        let timeout = Duration::from_secs(5);
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-queued-mutations");
+        let mgr = Arc::new(DownloadManager::new(store.clone(), dir.path()).unwrap());
+        let gw = Arc::new(OfflineTestGateway::with_music_provider(
+            "org.vehicoule.ytm",
+            "http://127.0.0.1:1/unused",
+        ));
+
+        // Keep one verified copy so `offline_page(false, ...)` always scans DB + disk.
+        let keep_media = insert_media(
+            &store,
+            "m-keep-copy",
+            Universe::Music,
+            MediaKind::Track,
+            "Keep Copy",
+        );
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-keep-copy",
+            &keep_media,
+            "keep.audio",
+            Some(&vec![0x11u8; 256]),
+            DownloadStatus::Completed,
+            1_000,
+        );
+
+        // Helper: block `offline_page`, queue `spawn_mutation`, verify unrelated `Cancel` and
+        // `begin_commit` complete immediately while BOTH `offline_page` and the mutation remain
+        // blocked on SQLite, then release and return the mutation result.
+        async fn run_phase<T, F>(
+            label: &str,
+            store: &LibraryStore,
+            mgr: &Arc<DownloadManager>,
+            gw: &Arc<OfflineTestGateway>,
+            timeout: Duration,
+            spawn_mutation: F,
+        ) -> T
+        where
+            T: Send + 'static,
+            F: FnOnce() -> T + Send + 'static,
+        {
+            let resolve_media = insert_media(
+                store,
+                &format!("m-resolve-{label}"),
+                Universe::Music,
+                MediaKind::Track,
+                "Resolving",
+            );
+            let prov_id = format!("vid-resolve-{label}");
+            store
+                .attach_provider_ref(&ProviderRef {
+                    media_id: resolve_media.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    role: RefRole::Playback,
+                    provider_item_id: prov_id.clone(),
+                    pinned_by_user: false,
+                    extra_json: None,
+                    updated_at_ms: 200,
+                })
+                .unwrap();
+            let resolve_dl_id =
+                saved_track_download_id(&resolve_media, "org.vehicoule.ytm", &prov_id);
+
+            let resolve_started = Arc::new(Notify::new());
+            let resolve_release = Arc::new(Notify::new());
+            *gw.resolve_mode.lock().unwrap() = ResolveMode::Block {
+                started: Arc::clone(&resolve_started),
+                release: Arc::clone(&resolve_release),
+                then_url: None,
+            };
+            let resolve_started_fut = resolve_started.notified();
+            tokio::pin!(resolve_started_fut);
+            resolve_started_fut.as_mut().enable();
+
+            let mgr_dl = Arc::clone(mgr);
+            let gw_dl = Arc::clone(gw);
+            let resolve_handle = tokio::spawn(async move {
+                mgr_dl
+                    .download_saved_track(resolve_media, gw_dl.as_ref())
+                    .await
+            });
+            tokio::time::timeout(timeout, resolve_started_fut)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: resolve task started"));
+
+            let resolve_entry = mgr
+                .offline_page(true, 0, 20, gw.as_ref())
+                .unwrap()
+                .into_iter()
+                .find(|e| e.id == resolve_dl_id)
+                .unwrap_or_else(|| panic!("{label}: active resolve entry visible"));
+            assert!(resolve_entry.can_cancel);
+
+            // Reserve a second unrelated active download to exercise `begin_commit`.
+            let commit_dl_id = format!("dl-commit-{label}");
+            let commit_media = MediaId(format!("m-commit-{label}"));
+            let commit_exec = mgr
+                .reserve_download(
+                    &commit_dl_id,
+                    &commit_media,
+                    "org.vehicoule.ytm",
+                    &format!("vid-commit-{label}"),
+                    &format!("commit-{label}.audio"),
+                    GrantToken::new(),
+                )
+                .unwrap_or_else(|e| panic!("{label}: reserve commit slot failed: {e}"));
+
+            // Pause `offline_page(false, ...)` while holding SQLite.
+            let gate = ScanGate::new();
+            let gate_guard = ScanGateGuard(Arc::clone(&gate));
+            let mut blocked_mgr = (**mgr).clone();
+            blocked_mgr.during_offline_page_scan = Some(gate.hook(Duration::from_secs(10)));
+            let gw_page = Arc::clone(gw);
+            let page_handle = tokio::task::spawn_blocking(move || {
+                blocked_mgr.offline_page(false, 0, 20, gw_page.as_ref())
+            });
+            let gate_wait = Arc::clone(&gate);
+            assert!(
+                tokio::task::spawn_blocking(move || gate_wait.wait_entered(timeout))
+                    .await
+                    .unwrap(),
+                "{label}: offline_page must enter scan gate"
+            );
+
+            // Queue the mutation and wait deterministically until it holds `reservation_gate`
+            // (blocked behind `offline_page`'s SQLite lock).
+            let mutation_handle = tokio::task::spawn_blocking(spawn_mutation);
+            tokio::time::timeout(timeout, async {
+                while mgr.reservation_gate.try_lock().is_ok() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label}: mutation must acquire reservation_gate"));
+
+            // Unrelated `Cancel` must succeed immediately and reach the resolving task while BOTH
+            // `offline_page` and the queued mutation are still blocked on SQLite.
+            let mgr_cancel = Arc::clone(mgr);
+            let gw_cancel = Arc::clone(gw);
+            let cancel_id = resolve_dl_id.clone();
+            let cancel_ver = resolve_entry.version.clone();
+            let cancel_outcome = tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || {
+                    mgr_cancel.manage_download(
+                        &cancel_id,
+                        &cancel_ver,
+                        OfflineAction::Cancel,
+                        gw_cancel.as_ref(),
+                    )
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label}: unrelated Cancel must not block on queued mutation")
+            })
+            .unwrap()
+            .unwrap();
+            assert!(matches!(cancel_outcome, OfflineActionOutcome::Applied));
+
+            let resolve_res = tokio::time::timeout(timeout, resolve_handle)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "{label}: resolving task must cancel and drop guard while mutation waits"
+                    )
+                })
+                .unwrap();
+            assert!(matches!(resolve_res, Err(CoreError::DownloadCancelled)));
+            assert!(!mgr.is_active(&resolve_dl_id));
+
+            // Unrelated `begin_commit` and guard drop must also succeed immediately without waiting.
+            tokio::time::timeout(
+                timeout,
+                tokio::task::spawn_blocking(move || {
+                    commit_exec
+                        .active_guard
+                        .begin_commit(&commit_exec.grant)
+                        .expect("unrelated begin_commit must not block on queued mutation");
+                    drop(commit_exec);
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{label}: unrelated begin_commit must not block on queued mutation")
+            })
+            .unwrap();
+            assert!(!mgr.is_active(&commit_dl_id));
+
+            // Confirm the queued mutation is STILL waiting on SQLite before releasing the page scan.
+            assert!(
+                mgr.reservation_gate.try_lock().is_err(),
+                "{label}: queued mutation must still be waiting behind offline_page"
+            );
+
+            gate_guard.release();
+            resolve_release.notify_waiters();
+            tokio::time::timeout(timeout, page_handle)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: offline_page completes after release"))
+                .unwrap()
+                .unwrap();
+            let mutation_res = tokio::time::timeout(timeout, mutation_handle)
+                .await
+                .unwrap_or_else(|_| panic!("{label}: queued mutation completes after release"))
+                .unwrap();
+            assert!(mgr.reservation_gate.try_lock().is_ok());
+            mutation_res
+        }
+
+        // Phase 1: Queued `OfflineAction::Remove`.
+        let remove_media = insert_media(
+            &store,
+            "m-remove-target",
+            Universe::Music,
+            MediaKind::Track,
+            "Remove Target",
+        );
+        let remove_path = seed_download_file(
+            &store,
+            &mgr,
+            "dl-remove-target",
+            &remove_media,
+            "remove.audio",
+            Some(&vec![0x22u8; 256]),
+            DownloadStatus::Completed,
+            2_000,
+        );
+        let remove_ver = mgr
+            .offline_page(false, 0, 20, gw.as_ref())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "dl-remove-target")
+            .expect("remove target visible")
+            .version;
+        let mgr_rm = Arc::clone(&mgr);
+        let gw_rm = Arc::clone(&gw);
+        let remove_outcome = run_phase("remove", &store, &mgr, &gw, timeout, move || {
+            mgr_rm.manage_download(
+                "dl-remove-target",
+                &remove_ver,
+                OfflineAction::Remove,
+                gw_rm.as_ref(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(matches!(remove_outcome, OfflineActionOutcome::Applied));
+        assert!(!remove_path.exists());
+        assert!(mgr.active.lock().unwrap().is_empty());
+
+        // Phase 2: Queued `OfflineAction::Retry`.
+        let retry_media = insert_media(
+            &store,
+            "m-retry-target",
+            Universe::Music,
+            MediaKind::Track,
+            "Retry Target",
+        );
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: retry_media.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-retry-target".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 300,
+            })
+            .unwrap();
+        let retry_dl_id =
+            saved_track_download_id(&retry_media, "org.vehicoule.ytm", "vid-retry-target");
+        let retry_file = saved_track_file_name(&retry_dl_id);
+        let (retry_final, _) = mgr.paths_for(&retry_dl_id, &retry_file);
+        store
+            .upsert_download(&DownloadRecord {
+                id: retry_dl_id.clone(),
+                media_id: retry_media.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-retry-target".into(),
+                source_url: "https://example.com/retry".into(),
+                local_path: retry_final.to_string_lossy().to_string(),
+                total_bytes: Some(256),
+                downloaded_bytes: 0,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Failed,
+                error_code: Some("egress_error".into()),
+                updated_at_ms: 3_000,
+            })
+            .unwrap();
+        let retry_ver = mgr
+            .offline_page(true, 0, 20, gw.as_ref())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == retry_dl_id)
+            .expect("retry target visible")
+            .version;
+        let mgr_retry = Arc::clone(&mgr);
+        let gw_retry = Arc::clone(&gw);
+        let retry_id_arg = retry_dl_id.clone();
+        let retry_outcome = run_phase("retry", &store, &mgr, &gw, timeout, move || {
+            mgr_retry.manage_download(
+                &retry_id_arg,
+                &retry_ver,
+                OfflineAction::Retry,
+                gw_retry.as_ref(),
+            )
+        })
+        .await
+        .unwrap();
+        match retry_outcome {
+            OfflineActionOutcome::RetryReserved(reserved) => {
+                assert!(mgr.is_active(&retry_dl_id));
+                drop(reserved);
+            }
+            other => panic!("expected RetryReserved, got {other:?}"),
+        }
+        assert!(mgr.active.lock().unwrap().is_empty());
+
+        // Phase 3: Queued `delete_media_item`.
+        let delete_media = insert_media(
+            &store,
+            "m-delete-target",
+            Universe::Music,
+            MediaKind::Track,
+            "Delete Target",
+        );
+        let delete_path = seed_download_file(
+            &store,
+            &mgr,
+            "dl-delete-target",
+            &delete_media,
+            "delete.audio",
+            Some(&vec![0x33u8; 256]),
+            DownloadStatus::Completed,
+            4_000,
+        );
+        let mgr_del = Arc::clone(&mgr);
+        let delete_media_arg = delete_media.clone();
+        let deleted = run_phase("delete", &store, &mgr, &gw, timeout, move || {
+            mgr_del.delete_media_item(&delete_media_arg)
+        })
+        .await
+        .unwrap();
+        assert!(deleted);
+        assert!(!delete_path.exists());
         assert!(mgr.active.lock().unwrap().is_empty());
     }
 }
