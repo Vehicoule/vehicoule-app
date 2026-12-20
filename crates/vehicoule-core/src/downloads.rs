@@ -133,11 +133,104 @@ struct ActiveDownload {
     attempt_id: u64,
 }
 
+#[derive(Clone)]
+struct ActiveDownloadSnapshot {
+    media_id: MediaId,
+    plugin_id: String,
+    provider_item_id: String,
+    can_cancel: bool,
+    final_path: PathBuf,
+    part_path: PathBuf,
+    attempt_id: u64,
+}
+
+trait ActiveDownloadView {
+    fn media_id(&self) -> &MediaId;
+    fn plugin_id(&self) -> &str;
+    fn provider_item_id(&self) -> &str;
+    fn final_path(&self) -> &Path;
+    fn part_path(&self) -> &Path;
+    fn attempt_id(&self) -> u64;
+    fn can_cancel(&self) -> bool;
+}
+
 impl ActiveDownload {
     fn can_cancel(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(|cancel| !cancel.is_cancelled())
+    }
+
+    fn snapshot(&self) -> ActiveDownloadSnapshot {
+        ActiveDownloadSnapshot {
+            media_id: self.media_id.clone(),
+            plugin_id: self.plugin_id.clone(),
+            provider_item_id: self.provider_item_id.clone(),
+            can_cancel: self.can_cancel(),
+            final_path: self.final_path.clone(),
+            part_path: self.part_path.clone(),
+            attempt_id: self.attempt_id,
+        }
+    }
+}
+
+impl ActiveDownloadView for ActiveDownload {
+    fn media_id(&self) -> &MediaId {
+        &self.media_id
+    }
+
+    fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn provider_item_id(&self) -> &str {
+        &self.provider_item_id
+    }
+
+    fn final_path(&self) -> &Path {
+        &self.final_path
+    }
+
+    fn part_path(&self) -> &Path {
+        &self.part_path
+    }
+
+    fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    fn can_cancel(&self) -> bool {
+        ActiveDownload::can_cancel(self)
+    }
+}
+
+impl ActiveDownloadView for ActiveDownloadSnapshot {
+    fn media_id(&self) -> &MediaId {
+        &self.media_id
+    }
+
+    fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    fn provider_item_id(&self) -> &str {
+        &self.provider_item_id
+    }
+
+    fn final_path(&self) -> &Path {
+        &self.final_path
+    }
+
+    fn part_path(&self) -> &Path {
+        &self.part_path
+    }
+
+    fn attempt_id(&self) -> u64 {
+        self.attempt_id
+    }
+
+    fn can_cancel(&self) -> bool {
+        self.can_cancel
     }
 }
 
@@ -307,6 +400,8 @@ pub struct DownloadManager {
     canonical_downloads_dir: PathBuf,
     #[cfg(test)]
     before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    during_offline_page_scan: Option<Arc<dyn Fn() + Send + Sync>>,
     active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
     next_attempt: Arc<AtomicU64>,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -323,6 +418,8 @@ impl DownloadManager {
             canonical_downloads_dir,
             #[cfg(test)]
             before_commit: None,
+            #[cfg(test)]
+            during_offline_page_scan: None,
             active: Arc::new(Mutex::new(HashMap::new())),
             next_attempt: Arc::new(AtomicU64::new(0)),
             on_change: None,
@@ -337,6 +434,28 @@ impl DownloadManager {
     pub fn with_on_change(mut self, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_change = Some(on_change);
         self
+    }
+
+    fn snapshot_active(&self) -> HashMap<String, ActiveDownloadSnapshot> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.is_empty() {
+            return HashMap::new();
+        }
+        active
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.snapshot()))
+            .collect()
+    }
+
+    fn is_active(&self, download_id: &str) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.contains_key(download_id)
     }
 
     fn notify_changed(&self) {
@@ -484,10 +603,10 @@ impl DownloadManager {
             ));
         }
         let providers = gateway.active_providers();
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Snapshot active reservations under a short lock so SQLite reads and
+        // filesystem alias scans never block cancellations, reservations, or
+        // finalization commits. Destructive actions re-validate under live locks.
+        let active = self.snapshot_active();
         self.store.with_download_read_tx(|tx| {
             if !transfers {
                 let mut selected: Vec<(DownloadRecord, MediaItem, u64)> =
@@ -531,6 +650,10 @@ impl DownloadManager {
                     {
                         break;
                     }
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.during_offline_page_scan {
+                    hook();
                 }
                 let record_refs: Vec<&DownloadRecord> =
                     selected.iter().map(|(record, _, _)| record).collect();
@@ -661,6 +784,10 @@ impl DownloadManager {
                 }
             }
 
+            #[cfg(test)]
+            if let Some(hook) = &self.during_offline_page_scan {
+                hook();
+            }
             let inactive_records: Vec<&DownloadRecord> = staged
                 .iter()
                 .filter_map(|row| match row {
@@ -698,14 +825,10 @@ impl DownloadManager {
     /// Returns `true` iff `download_id` is an inactive, verified offline copy of playable
     /// Music track `media_id`.
     pub fn offline_member(&self, download_id: &str, media_id: &MediaId) -> Result<bool, CoreError> {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if active.contains_key(download_id) {
+        if self.is_active(download_id) {
             return Ok(false);
         }
-        self.store.with_download_read_tx(|tx| {
+        let verified = self.store.with_download_read_tx(|tx| {
             let Some((record, item)) = tx.get_download_with_item(download_id)? else {
                 return Ok(false);
             };
@@ -719,7 +842,8 @@ impl DownloadManager {
                 verify_completed_copy(&self.downloads_dir, &self.canonical_downloads_dir, &record)
                     .is_some(),
             )
-        })
+        })?;
+        Ok(verified && !self.is_active(download_id))
     }
 
     /// Executes a version-checked `Cancel`, `Retry`, or `Remove` action on an offline download.
@@ -734,44 +858,33 @@ impl DownloadManager {
         if download_id.trim().is_empty() || expected_version.is_empty() {
             return Ok(OfflineActionOutcome::Rejected);
         }
-        let providers = gateway.active_providers();
 
         match action {
             OfflineAction::Cancel => {
+                // Active entry versions depend solely on live active metadata, attempt ID,
+                // and cancellability, so validate and signal cancellation under the short
+                // active lock without waiting on SQLite.
                 let cancelled = {
                     let active = self
                         .active
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if !active.contains_key(download_id) {
+                    let Some(entry) = active.get(download_id) else {
                         return Ok(OfflineActionOutcome::Rejected);
-                    }
-                    let valid = self.store.with_download_read_tx(|tx| {
-                        let Some(entry) = self.inspect_entry_locked(
-                            tx,
-                            &active,
-                            download_id,
-                            &providers,
-                            gateway,
-                        )?
-                        else {
-                            return Ok(false);
-                        };
-                        Ok(entry.version == expected_version && entry.can_cancel)
-                    })?;
-                    if !valid {
-                        return Ok(OfflineActionOutcome::Rejected);
-                    }
-                    if let Some(cancel) = active
-                        .get(download_id)
-                        .and_then(|entry| entry.cancel.as_ref())
+                    };
+                    let Some(cancel) = entry
+                        .cancel
+                        .as_ref()
                         .filter(|cancel| !cancel.is_cancelled())
-                    {
-                        cancel.cancel();
-                        true
-                    } else {
-                        false
+                    else {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    };
+                    let live_version = compute_active_version(download_id, entry, true);
+                    if live_version != expected_version {
+                        return Ok(OfflineActionOutcome::Rejected);
                     }
+                    cancel.cancel();
+                    true
                 };
                 if cancelled {
                     self.notify_changed();
@@ -781,6 +894,7 @@ impl DownloadManager {
                 }
             }
             OfflineAction::Remove => {
+                let providers = gateway.active_providers();
                 let removed = {
                     let active = self
                         .active
@@ -814,6 +928,7 @@ impl DownloadManager {
                 }
             }
             OfflineAction::Retry => {
+                let providers = gateway.active_providers();
                 let reserved = {
                     let mut active = self
                         .active
@@ -951,31 +1066,6 @@ impl DownloadManager {
         .await
     }
 
-    fn inspect_entry_locked(
-        &self,
-        tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
-        download_id: &str,
-        providers: &[ProviderDescriptor],
-        gateway: &dyn ProviderGateway,
-    ) -> Result<Option<OfflineEntry>, CoreError> {
-        if let Some((record, item)) = tx.get_download_with_item(download_id)? {
-            return Ok(Some(self.build_entry_for_db_record(
-                tx, active, &record, item, providers, gateway,
-            )?));
-        }
-        if let Some(active_entry) = active.get(download_id)
-            && let Some(item) = tx.get_media_item(&active_entry.media_id)?
-        {
-            return Ok(Some(build_pre_db_active_entry(
-                download_id,
-                active_entry,
-                item,
-            )));
-        }
-        Ok(None)
-    }
-
     fn build_entry_for_db_record(
         &self,
         tx: &DownloadTx<'_>,
@@ -1036,10 +1126,10 @@ impl DownloadManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_inactive_transfer_entry(
+    fn build_inactive_transfer_entry<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
         item: MediaItem,
         reclaimable_bytes: u64,
@@ -1091,10 +1181,10 @@ impl DownloadManager {
     }
 
     #[allow(clippy::type_complexity)]
-    fn retry_access_for_record(
+    fn retry_access_for_record<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         record: &DownloadRecord,
         item: &MediaItem,
         providers: &[ProviderDescriptor],
@@ -1123,8 +1213,8 @@ impl DownloadManager {
         let canonical_part = part_path_for(&canonical_final);
         if active.values().any(|entry| {
             paths_collide(
-                &entry.final_path,
-                &entry.part_path,
+                entry.final_path(),
+                entry.part_path(),
                 &canonical_final,
                 &canonical_part,
             )
@@ -1159,10 +1249,10 @@ impl DownloadManager {
     /// Computes reclaimable bytes for a bounded batch (`<= 100`) of inactive download records
     /// using at most one streaming scan over `downloads` and `provider_refs (role = 'local_file')`.
     /// Memory is strictly bounded by the batch size (`<= 200` candidate slots).
-    fn compute_reclaimable_bytes_batch(
+    fn compute_reclaimable_bytes_batch<A: ActiveDownloadView>(
         &self,
         tx: &DownloadTx<'_>,
-        active: &HashMap<String, ActiveDownload>,
+        active: &HashMap<String, A>,
         records: &[&DownloadRecord],
     ) -> Result<Vec<u64>, CoreError> {
         if records.is_empty() {
@@ -1190,9 +1280,12 @@ impl DownloadManager {
             ) else {
                 continue;
             };
+            #[cfg(unix)]
             let mut counted_final_identity: Option<FileIdentity> = None;
 
             for (idx, candidate_path) in [final_path, part_path].into_iter().enumerate() {
+                #[cfg(not(unix))]
+                let _ = idx;
                 let Ok(meta) = std::fs::symlink_metadata(&candidate_path) else {
                     continue;
                 };
@@ -1201,24 +1294,26 @@ impl DownloadManager {
                 }
                 let identity = file_identity_from_meta(&meta);
                 #[cfg(unix)]
-                if idx == 1 && counted_final_identity == Some(identity) {
-                    continue;
-                }
-                if idx == 0 {
-                    counted_final_identity = Some(identity);
+                {
+                    if idx == 1 && counted_final_identity == Some(identity) {
+                        continue;
+                    }
+                    if idx == 0 {
+                        counted_final_identity = Some(identity);
+                    }
                 }
 
                 let aliased_by_active = active.iter().any(|(other_id, entry)| {
                     other_id != &record.id
-                        && (entry.final_path == candidate_path
-                            || entry.part_path == candidate_path
+                        && (entry.final_path() == candidate_path
+                            || entry.part_path() == candidate_path
                             || path_aliases_candidate(
-                                &entry.final_path,
+                                entry.final_path(),
                                 &candidate_path,
                                 Some(identity),
                             )
                             || path_aliases_candidate(
-                                &entry.part_path,
+                                entry.part_path(),
                                 &candidate_path,
                                 Some(identity),
                             ))
@@ -1838,6 +1933,7 @@ impl DownloadManager {
                 }
             }
         }
+        drop(stream);
         drop(writer_tx);
 
         let writer_res = writer_task
@@ -2216,11 +2312,11 @@ async fn resolve_saved_track_stream(
 
 fn build_pre_db_active_entry(
     download_id: &str,
-    active_entry: &ActiveDownload,
+    active_entry: &impl ActiveDownloadView,
     item: MediaItem,
 ) -> OfflineEntry {
     let can_cancel = active_entry.can_cancel();
-    let downloaded_bytes = regular_file_len(&active_entry.part_path);
+    let downloaded_bytes = regular_file_len(active_entry.part_path());
     let version = compute_active_version(download_id, active_entry, can_cancel);
     OfflineEntry {
         id: download_id.to_string(),
@@ -2271,14 +2367,14 @@ fn build_verified_copy_entry_with_reclaimable(
 
 fn build_active_db_transfer_entry(
     record: &DownloadRecord,
-    active_entry: &ActiveDownload,
+    active_entry: &impl ActiveDownloadView,
     item: MediaItem,
 ) -> OfflineEntry {
     let status = match record.status {
         DownloadStatus::Queued => DownloadStatus::Queued,
         _ => DownloadStatus::Downloading,
     };
-    let live_part_len = regular_file_len(&active_entry.part_path);
+    let live_part_len = regular_file_len(active_entry.part_path());
     let downloaded_bytes = record.downloaded_bytes.max(live_part_len);
     let can_cancel = active_entry.can_cancel();
     let version = compute_active_version(&record.id, active_entry, can_cancel);
@@ -2324,17 +2420,17 @@ fn hash_opt_u64(hasher: &mut Sha256, value: Option<u64>) {
 
 fn compute_active_version(
     download_id: &str,
-    active_entry: &ActiveDownload,
+    active_entry: &impl ActiveDownloadView,
     can_cancel: bool,
 ) -> String {
     let mut hasher = Sha256::new();
     hash_str(&mut hasher, OFFLINE_VERSION_DOMAIN);
     hash_str(&mut hasher, "active");
     hash_str(&mut hasher, download_id);
-    hash_str(&mut hasher, &active_entry.media_id.0);
-    hash_str(&mut hasher, &active_entry.plugin_id);
-    hash_str(&mut hasher, &active_entry.provider_item_id);
-    hasher.update(active_entry.attempt_id.to_le_bytes());
+    hash_str(&mut hasher, &active_entry.media_id().0);
+    hash_str(&mut hasher, active_entry.plugin_id());
+    hash_str(&mut hasher, active_entry.provider_item_id());
+    hasher.update(active_entry.attempt_id().to_le_bytes());
     hasher.update([u8::from(can_cancel)]);
     hex::encode(hasher.finalize())
 }
@@ -6526,5 +6622,584 @@ mod tests {
                 .iter()
                 .all(|p| p.id != "org.vehicoule.ytm")
         );
+    }
+
+    struct ScanGate {
+        entered: (Mutex<bool>, std::sync::Condvar),
+        released: (Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl ScanGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: (Mutex::new(false), std::sync::Condvar::new()),
+                released: (Mutex::new(false), std::sync::Condvar::new()),
+            })
+        }
+
+        fn hook(self: &Arc<Self>, safety_timeout: Duration) -> Arc<dyn Fn() + Send + Sync> {
+            let gate = Arc::clone(self);
+            Arc::new(move || {
+                {
+                    let mut entered = gate.entered.0.lock().unwrap();
+                    *entered = true;
+                    gate.entered.1.notify_all();
+                }
+                let released = gate.released.0.lock().unwrap();
+                let _ = gate
+                    .released
+                    .1
+                    .wait_timeout_while(released, safety_timeout, |done| !*done)
+                    .unwrap();
+            })
+        }
+
+        fn wait_entered(&self, timeout: Duration) -> bool {
+            let entered = self.entered.0.lock().unwrap();
+            let (guard, _) = self
+                .entered
+                .1
+                .wait_timeout_while(entered, timeout, |ready| !*ready)
+                .unwrap();
+            *guard
+        }
+
+        fn release(&self) {
+            let mut released = self.released.0.lock().unwrap();
+            *released = true;
+            self.released.1.notify_all();
+        }
+    }
+
+    struct ScanGateGuard(Arc<ScanGate>);
+
+    impl ScanGateGuard {
+        fn release(&self) {
+            self.0.release();
+        }
+    }
+
+    impl Drop for ScanGateGuard {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_page_blocked_scan_does_not_block_cancel_reservation_or_commit() {
+        let timeout = Duration::from_secs(5);
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-nonblocking-page");
+        let changes = Arc::new(AtomicU64::new(0));
+        let changes_cb = Arc::clone(&changes);
+        let mgr = Arc::new(
+            DownloadManager::new(store.clone(), dir.path())
+                .unwrap()
+                .with_on_change(Arc::new(move || {
+                    changes_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+        );
+
+        // Seed a verified copy so `offline_page(false, ...)` runs DB read + file check + alias scan.
+        let copy_media = insert_media(
+            &store,
+            "m-verified-copy",
+            Universe::Music,
+            MediaKind::Track,
+            "Verified Copy",
+        );
+        let copy_path = seed_download_file(
+            &store,
+            &mgr,
+            "dl-verified-copy",
+            &copy_media,
+            "verified.audio",
+            Some(&vec![0x33u8; 512]),
+            DownloadStatus::Completed,
+            1_000,
+        );
+
+        // Task A: pre-DB `download_saved_track` blocked in provider `resolve`.
+        let resolve_media = insert_media(
+            &store,
+            "m-resolve-cancel",
+            Universe::Music,
+            MediaKind::Track,
+            "Resolving Track",
+        );
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: resolve_media.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-resolve-cancel".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 200,
+            })
+            .unwrap();
+        let resolve_dl_id =
+            saved_track_download_id(&resolve_media, "org.vehicoule.ytm", "vid-resolve-cancel");
+        let gw = Arc::new(OfflineTestGateway::with_music_provider(
+            "org.vehicoule.ytm",
+            "http://127.0.0.1:1/unused",
+        ));
+        let resolve_started = Arc::new(Notify::new());
+        let resolve_release = Arc::new(Notify::new());
+        *gw.resolve_mode.lock().unwrap() = ResolveMode::Block {
+            started: Arc::clone(&resolve_started),
+            release: Arc::clone(&resolve_release),
+            then_url: None,
+        };
+        let resolve_started_fut = resolve_started.notified();
+        tokio::pin!(resolve_started_fut);
+        resolve_started_fut.as_mut().enable();
+
+        let mgr_resolve = Arc::clone(&mgr);
+        let gw_resolve = Arc::clone(&gw);
+        let resolve_media_task = resolve_media.clone();
+        let resolve_handle = tokio::spawn(async move {
+            mgr_resolve
+                .download_saved_track(resolve_media_task, gw_resolve.as_ref())
+                .await
+        });
+        tokio::time::timeout(timeout, resolve_started_fut)
+            .await
+            .expect("resolve task started");
+
+        // Task B: active streaming `download_stream` paused mid-body on loopback TCP.
+        let stream_media = insert_media(
+            &store,
+            "m-stream-cancel",
+            Universe::Music,
+            MediaKind::Track,
+            "Streaming Track",
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stream_disconnected_tx, stream_disconnected_rx) = tokio::sync::oneshot::channel();
+        let srv_handle = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nETag: \"blk-1\"\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&[0x44u8; 4096]).await;
+                let _ = sock.flush().await;
+                let mut eof_buf = [0u8; 64];
+                loop {
+                    match sock.read(&mut eof_buf).await {
+                        Ok(0) | Err(_) => {
+                            let _ = stream_disconnected_tx.send(());
+                            break;
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+        });
+
+        let egress = Arc::new(EgressClient::new_for_loopback_tests(
+            HostAllowlist::parse(&["example.com"]).unwrap(),
+        ));
+        let (_, stream_part_path) = mgr.paths_for("dl-stream-cancel", "stream.audio");
+        let mgr_stream = Arc::clone(&mgr);
+        let egress_stream = Arc::clone(&egress);
+        let stream_media_task = stream_media.clone();
+        let stream_handle = tokio::spawn(async move {
+            mgr_stream
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-stream-cancel".into(),
+                        media_id: stream_media_task,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-stream-cancel".into(),
+                        source_url: format!("http://{addr}/stream.audio"),
+                        file_name: "stream.audio".into(),
+                        expected_identity: None,
+                    },
+                    &egress_stream,
+                    GrantToken::new(),
+                )
+                .await
+        });
+        tokio::time::timeout(timeout, async {
+            while regular_file_len(&stream_part_path) < 4096 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stream wrote first chunk");
+
+        // Capture live versions before blocking `offline_page`.
+        let transfers_before = mgr.offline_page(true, 0, 10, gw.as_ref()).unwrap();
+        let resolve_entry = transfers_before
+            .iter()
+            .find(|e| e.id == resolve_dl_id)
+            .expect("pre-DB resolve entry visible")
+            .clone();
+        let stream_entry = transfers_before
+            .iter()
+            .find(|e| e.id == "dl-stream-cancel")
+            .expect("streaming entry visible")
+            .clone();
+        assert!(resolve_entry.can_cancel);
+        assert!(stream_entry.can_cancel);
+
+        // Start a blocked `offline_page(false, ...)` paused inside SQLite read tx + alias scan.
+        let gate = ScanGate::new();
+        let gate_guard = ScanGateGuard(Arc::clone(&gate));
+        let mut blocked_mgr = (*mgr).clone();
+        blocked_mgr.during_offline_page_scan = Some(gate.hook(Duration::from_secs(10)));
+        let gw_page = Arc::clone(&gw);
+        let page_handle = tokio::task::spawn_blocking(move || {
+            blocked_mgr.offline_page(false, 0, 10, gw_page.as_ref())
+        });
+        let gate_wait = Arc::clone(&gate);
+        assert!(
+            tokio::task::spawn_blocking(move || gate_wait.wait_entered(timeout))
+                .await
+                .unwrap(),
+            "offline_page must reach filesystem alias scan"
+        );
+
+        // 1. Stale-version Cancel must be rejected immediately while `offline_page` is blocked.
+        let mgr_c1 = Arc::clone(&mgr);
+        let gw_c1 = Arc::clone(&gw);
+        let resolve_id_c1 = resolve_dl_id.clone();
+        let stale_outcome = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                mgr_c1.manage_download(
+                    &resolve_id_c1,
+                    "0000000000000000000000000000000000000000000000000000000000000000",
+                    OfflineAction::Cancel,
+                    gw_c1.as_ref(),
+                )
+            }),
+        )
+        .await
+        .expect("stale Cancel must not block on offline_page")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(stale_outcome, OfflineActionOutcome::Rejected));
+
+        // 2. Valid Cancel on pre-DB resolving task succeeds immediately AND reaches task while blocked.
+        let mgr_c2 = Arc::clone(&mgr);
+        let gw_c2 = Arc::clone(&gw);
+        let resolve_id_c2 = resolve_dl_id.clone();
+        let resolve_ver_c2 = resolve_entry.version.clone();
+        let applied_a = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                mgr_c2.manage_download(
+                    &resolve_id_c2,
+                    &resolve_ver_c2,
+                    OfflineAction::Cancel,
+                    gw_c2.as_ref(),
+                )
+            }),
+        )
+        .await
+        .expect("Cancel of pre-DB task must not block on offline_page")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(applied_a, OfflineActionOutcome::Applied));
+
+        // Duplicate Cancel with the same version is rejected immediately while blocked.
+        let mgr_c3 = Arc::clone(&mgr);
+        let gw_c3 = Arc::clone(&gw);
+        let resolve_id_c3 = resolve_dl_id.clone();
+        let resolve_ver_c3 = resolve_entry.version.clone();
+        let dup_a = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                mgr_c3.manage_download(
+                    &resolve_id_c3,
+                    &resolve_ver_c3,
+                    OfflineAction::Cancel,
+                    gw_c3.as_ref(),
+                )
+            }),
+        )
+        .await
+        .expect("duplicate Cancel must not block on offline_page")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(dup_a, OfflineActionOutcome::Rejected));
+
+        // The resolving task MUST observe cancellation and release its guard while page is STILL blocked!
+        let resolve_res = tokio::time::timeout(timeout, resolve_handle)
+            .await
+            .expect("resolving task must cancel while offline_page is still blocked")
+            .unwrap();
+        assert!(matches!(resolve_res, Err(CoreError::DownloadCancelled)));
+        assert!(!mgr.is_active(&resolve_dl_id));
+
+        // 3. Valid Cancel on active streaming task succeeds immediately AND closes HTTP stream while blocked.
+        let mgr_c4 = Arc::clone(&mgr);
+        let gw_c4 = Arc::clone(&gw);
+        let stream_ver = stream_entry.version.clone();
+        let applied_b = tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                mgr_c4.manage_download(
+                    "dl-stream-cancel",
+                    &stream_ver,
+                    OfflineAction::Cancel,
+                    gw_c4.as_ref(),
+                )
+            }),
+        )
+        .await
+        .expect("Cancel of streaming task must not block on offline_page")
+        .unwrap()
+        .unwrap();
+        assert!(matches!(applied_b, OfflineActionOutcome::Applied));
+        tokio::time::timeout(timeout, stream_disconnected_rx)
+            .await
+            .expect("streaming task must receive cancellation and close socket while offline_page is blocked")
+            .unwrap();
+
+        // 4. New reservation and finalization `begin_commit` must not block while `offline_page` is blocked.
+        let mgr_res = Arc::clone(&mgr);
+        let reserve_media = MediaId("m-new-reserve".into());
+        tokio::time::timeout(
+            timeout,
+            tokio::task::spawn_blocking(move || {
+                let exec = mgr_res
+                    .reserve_download(
+                        "dl-new-reserve",
+                        &reserve_media,
+                        "org.vehicoule.ytm",
+                        "vid-new-reserve",
+                        "new-reserve.audio",
+                        GrantToken::new(),
+                    )
+                    .expect("reserve_download must succeed while offline_page is blocked");
+                exec.active_guard
+                    .begin_commit(&exec.grant)
+                    .expect("begin_commit must succeed while offline_page is blocked");
+                drop(exec);
+            }),
+        )
+        .await
+        .expect("reservation and begin_commit must not block on offline_page")
+        .unwrap();
+
+        // Release `offline_page` and confirm clean completion and persisted state.
+        gate_guard.release();
+        let copies = tokio::time::timeout(timeout, page_handle)
+            .await
+            .expect("offline_page completes after release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].id, "dl-verified-copy");
+        assert_eq!(copies[0].reclaimable_bytes, 512);
+
+        let stream_res = tokio::time::timeout(timeout, stream_handle)
+            .await
+            .expect("streaming task persists cancellation after offline_page finishes")
+            .unwrap();
+        assert!(matches!(stream_res, Err(CoreError::DownloadCancelled)));
+        let _ = tokio::time::timeout(timeout, srv_handle).await;
+        assert_eq!(
+            store
+                .get_download("dl-stream-cancel")
+                .unwrap()
+                .unwrap()
+                .status,
+            DownloadStatus::Cancelled
+        );
+        assert!(!stream_part_path.exists());
+        assert!(mgr.active.lock().unwrap().is_empty());
+
+        // Transactional stale-version rejection and verified Remove still work after unblock.
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-verified-copy",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                OfflineAction::Remove,
+                gw.as_ref()
+            )
+            .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        assert!(copy_path.exists());
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-verified-copy",
+                &copies[0].version,
+                OfflineAction::Remove,
+                gw.as_ref()
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!copy_path.exists());
+        assert!(changes.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_cancel_delivers_signal_during_blocked_page_when_on_change_reads_sqlite() {
+        let timeout = Duration::from_secs(5);
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-on-change-db");
+
+        // Mirror `vehicoule-ffi`'s `on_change` hook which reads from `LibraryStore` (acquiring SQLite).
+        let on_change_count = Arc::new(AtomicU64::new(0));
+        let (both_entered_tx, both_entered_rx) = tokio::sync::oneshot::channel();
+        let both_entered_tx = Arc::new(Mutex::new(Some(both_entered_tx)));
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store_cb = store.clone();
+        let count_cb = Arc::clone(&on_change_count);
+        let both_cb = Arc::clone(&both_entered_tx);
+        let armed_cb = Arc::clone(&armed);
+        let mgr = Arc::new(
+            DownloadManager::new(store.clone(), dir.path())
+                .unwrap()
+                .with_on_change(Arc::new(move || {
+                    if armed_cb.load(Ordering::SeqCst)
+                        && count_cb.fetch_add(1, Ordering::SeqCst) + 1 >= 2
+                        && let Some(tx) = both_cb.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                    let _ = store_cb.list_incomplete_downloads();
+                })),
+        );
+
+        let copy_media = insert_media(
+            &store,
+            "m-copy-dbcb",
+            Universe::Music,
+            MediaKind::Track,
+            "Copy",
+        );
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-copy-dbcb",
+            &copy_media,
+            "copy.audio",
+            Some(&vec![0x55u8; 256]),
+            DownloadStatus::Completed,
+            1_000,
+        );
+
+        let resolve_media = insert_media(
+            &store,
+            "m-resolve-dbcb",
+            Universe::Music,
+            MediaKind::Track,
+            "Resolve",
+        );
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: resolve_media.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-dbcb".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 200,
+            })
+            .unwrap();
+        let resolve_dl_id =
+            saved_track_download_id(&resolve_media, "org.vehicoule.ytm", "vid-dbcb");
+        let gw = Arc::new(OfflineTestGateway::with_music_provider(
+            "org.vehicoule.ytm",
+            "http://127.0.0.1:1/unused",
+        ));
+        let resolve_started = Arc::new(Notify::new());
+        let resolve_release = Arc::new(Notify::new());
+        *gw.resolve_mode.lock().unwrap() = ResolveMode::Block {
+            started: Arc::clone(&resolve_started),
+            release: Arc::clone(&resolve_release),
+            then_url: None,
+        };
+        let resolve_started_fut = resolve_started.notified();
+        tokio::pin!(resolve_started_fut);
+        resolve_started_fut.as_mut().enable();
+
+        let mgr_dl = Arc::clone(&mgr);
+        let gw_dl = Arc::clone(&gw);
+        let dl_handle = tokio::spawn(async move {
+            mgr_dl
+                .download_saved_track(resolve_media, gw_dl.as_ref())
+                .await
+        });
+        tokio::time::timeout(timeout, resolve_started_fut)
+            .await
+            .expect("resolve started");
+
+        let entry = mgr
+            .offline_page(true, 0, 10, gw.as_ref())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == resolve_dl_id)
+            .expect("active resolve entry");
+
+        // Block `offline_page(false, ...)` while holding SQLite.
+        let gate = ScanGate::new();
+        let gate_guard = ScanGateGuard(Arc::clone(&gate));
+        let mut blocked_mgr = (*mgr).clone();
+        blocked_mgr.during_offline_page_scan = Some(gate.hook(Duration::from_secs(10)));
+        let gw_page = Arc::clone(&gw);
+        let page_handle = tokio::task::spawn_blocking(move || {
+            blocked_mgr.offline_page(false, 0, 10, gw_page.as_ref())
+        });
+        let gate_wait = Arc::clone(&gate);
+        assert!(
+            tokio::task::spawn_blocking(move || gate_wait.wait_entered(timeout))
+                .await
+                .unwrap()
+        );
+
+        // Arm the counter, then issue `manage_download(Cancel)` on another thread.
+        armed.store(true, Ordering::SeqCst);
+        let mgr_cancel = Arc::clone(&mgr);
+        let gw_cancel = Arc::clone(&gw);
+        let dl_id_cancel = resolve_dl_id.clone();
+        let version_cancel = entry.version.clone();
+        let cancel_handle = tokio::task::spawn_blocking(move || {
+            mgr_cancel.manage_download(
+                &dl_id_cancel,
+                &version_cancel,
+                OfflineAction::Cancel,
+                gw_cancel.as_ref(),
+            )
+        });
+
+        // Both `manage_download(Cancel)` and the cancelled `download_saved_track` task
+        // MUST signal and reach `on_change` (dropping the active guard first) WHILE
+        // `offline_page` is STILL holding SQLite.
+        tokio::time::timeout(timeout, both_entered_rx)
+            .await
+            .expect("cancel signal must reach resolving task while offline_page holds SQLite")
+            .unwrap();
+        assert!(!mgr.is_active(&resolve_dl_id));
+
+        // Releasing `offline_page` lets every thread finish cleanly with no deadlock.
+        gate_guard.release();
+        let copies = tokio::time::timeout(timeout, page_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(copies.len(), 1);
+        let outcome = tokio::time::timeout(timeout, cancel_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, OfflineActionOutcome::Applied));
+        let dl_res = tokio::time::timeout(timeout, dl_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(dl_res, Err(CoreError::DownloadCancelled)));
+        assert!(mgr.active.lock().unwrap().is_empty());
     }
 }
