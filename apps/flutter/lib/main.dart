@@ -253,8 +253,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
           playing: displayed.playing,
           liked: item.liked,
           positionMs: seek?.positionMs,
-          fromLikedTracks: library && item.listening == null ? true : null,
-          fromListening: library && item.listening != null ? true : null,
+          fromLikedTracks: library && item.listening == null && item.parentId == null ? true : null,
+          fromListening: library && item.listening != null && item.parentId == null ? true : null,
+          parentId: library ? item.parentId : null,
         ),
       );
     } on PlatformException {

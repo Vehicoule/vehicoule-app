@@ -753,6 +753,8 @@ pub struct FfiMusicOverview {
     pub saved_tracks: i64,
     pub liked_tracks: i64,
     pub has_history: bool,
+    pub has_albums: bool,
+    pub has_artists: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]

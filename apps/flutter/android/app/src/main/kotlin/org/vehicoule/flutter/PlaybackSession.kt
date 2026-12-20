@@ -36,7 +36,25 @@ import org.vehicoule.maintainPlaybackConnection
 
 internal data class Sampling(val id: String, val load: Long?, val playing: Boolean, val duration: ULong?)
 
-private fun FfiMediaItem.track() = Track(id, title, artists.joinToString(", "), liked, artworkAsset(id))
+private fun FfiMediaItem.track(parentId: String? = null) = Track(
+    id = id,
+    title = title,
+    artist = artists.joinToString(", "),
+    liked = liked,
+    artworkAsset = artworkAsset(id),
+    discNumber = discNumber?.toLong(),
+    trackNumber = trackNumber?.toLong(),
+    parentId = parentId,
+)
+
+private fun FfiMediaItem.destination() = MusicDestination(
+    id = id,
+    title = title,
+    artist = kind == FfiMediaKind.ARTIST,
+    liked = liked,
+    subtitle = subtitle?.ifBlank { null } ?: artists.filter { it.isNotBlank() }.joinToString(", ").ifBlank { null },
+    artworkAsset = artworkAsset(id),
+)
 
 private fun FfiMediaItem.isLikedTrack() =
     liked && universe == FfiUniverse.MUSIC && kind == FfiMediaKind.TRACK
@@ -262,7 +280,9 @@ internal class PlaybackSession(
                     val page = host.musicPage(offset.toUInt(), limit.toUInt())
                     MusicPage(
                         tracks = page.tracks.map { it.track() },
-                        overview = page.overview?.let { MusicOverview(it.savedTracks, it.likedTracks, it.hasHistory) },
+                        overview = page.overview?.let {
+                            MusicOverview(it.savedTracks, it.likedTracks, it.hasHistory, it.hasAlbums, it.hasArtists)
+                        },
                     )
                 } else {
                     val entries = if (view == ListeningView.SHUFFLE_HISTORY) {
@@ -282,6 +302,112 @@ internal class PlaybackSession(
             }
         }
         return result.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun directoryPage(
+        revision: Long,
+        artists: Boolean,
+        favoritesOnly: Boolean,
+        offset: Long,
+        limit: Long,
+    ): DirectoryPage? {
+        if (!scope.isActive) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return DirectoryPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        val result = withContext(runtime.io) {
+            try {
+                val items = runtime.host.musicDirectory(artists, favoritesOnly, offset.toUInt(), limit.toUInt())
+                DirectoryPage(items.map { it.destination() })
+            } catch (error: FfiException) {
+                DirectoryPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun detailPage(
+        revision: Long,
+        parentId: String,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? {
+        if (!scope.isActive) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (parentId.isBlank()) return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        val result = withContext(runtime.io) {
+            try {
+                val host = runtime.host
+                if (host.musicDestination(parentId) == null) {
+                    MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+                } else {
+                    val tracks = host.musicDetail(parentId, offset.toUInt(), limit.toUInt())
+                    MusicPage(tracks.map { it.track(parentId) })
+                }
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun shuffleDetail(
+        revision: Long,
+        parentId: String,
+        excluded: String?,
+    ): MusicPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (parentId.isBlank()) return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        val result = withContext(runtime.io) {
+            try {
+                val host = runtime.host
+                if (host.musicDestination(parentId) == null) {
+                    MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+                } else {
+                    val track = host.shuffleDetail(parentId, excluded?.ifBlank { null })
+                    MusicPage(listOfNotNull(track?.track(parentId)))
+                }
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun favoriteDestination(
+        revision: Long,
+        id: String,
+        liked: Boolean,
+    ): PlaybackProblem? {
+        if (!scope.isActive) return PlaybackProblem.DISCONNECTED
+        val changes = libraryChanges ?: return PlaybackProblem.DISCONNECTED
+        if (changes.value != revision) return PlaybackProblem.UNAVAILABLE
+        if (id.isBlank()) return PlaybackProblem.UNAVAILABLE
+        return withContext(runtime.executor) {
+            if (!scope.isActive) return@withContext PlaybackProblem.DISCONNECTED
+            if (changes.value != revision) return@withContext PlaybackProblem.UNAVAILABLE
+            try {
+                val host = runtime.host
+                val destination = host.musicDestination(id)
+                if (!scope.isActive) return@withContext PlaybackProblem.DISCONNECTED
+                if (changes.value != revision) return@withContext PlaybackProblem.UNAVAILABLE
+                if (destination == null) return@withContext PlaybackProblem.UNAVAILABLE
+                if (destination.liked != liked) {
+                    host.setLiked(id, liked, System.currentTimeMillis())
+                }
+                null
+            } catch (error: FfiException) {
+                error.problem()
+            }
+        }
     }
 
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {
@@ -321,11 +447,23 @@ internal class PlaybackSession(
                 return PlaybackProblem.UNAVAILABLE
             }
             val id = command.mediaId
+            val parent = command.parentId
+            if (parent != null && (command.fromLikedTracks == true || command.fromListening == true)) {
+                return PlaybackProblem.UNAVAILABLE
+            }
             val heard = command.fromListening == true && host.heardTrack(id)
             if (command.fromListening == true && !heard) return PlaybackProblem.UNAVAILABLE
+            val member = if (parent != null) {
+                val ok = parent.isNotBlank() && host.musicMember(parent, id)
+                if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
+                if (!ok) return PlaybackProblem.UNAVAILABLE
+                true
+            } else {
+                false
+            }
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds && !heard &&
+                    if (id !in runtime.preview && id !in importedIds && !heard && !member &&
                         (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
                     ) {
                         return PlaybackProblem.UNAVAILABLE
@@ -352,11 +490,11 @@ internal class PlaybackSession(
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     // Liked tracks offers undo only for a removal this command performed.
-                    if ((command.fromLikedTracks == true || heard) && item.liked != command.liked) {
+                    if ((command.fromLikedTracks == true || heard || member) && item.liked != command.liked) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard &&
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {

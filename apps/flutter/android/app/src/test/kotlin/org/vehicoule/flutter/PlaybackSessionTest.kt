@@ -1278,7 +1278,16 @@ class PlaybackSessionTest {
                 bridge.attach(messenger)
                 try {
                     val first = listen(4_000L, 0L)
-                    val page = FfiMusicPage(listOf(item), FfiMusicOverview(2, 1, true))
+                    val page = FfiMusicPage(
+                        listOf(item),
+                        FfiMusicOverview(
+                            savedTracks = 2,
+                            likedTracks = 1,
+                            hasHistory = true,
+                            hasAlbums = true,
+                            hasArtists = false,
+                        ),
+                    )
                     runtime.readMusic = { offset, limit ->
                         assertEquals(0u, offset)
                         assertEquals(4u, limit)
@@ -1308,7 +1317,7 @@ class PlaybackSessionTest {
                     detached.release()
                     assertNull(old.await())
                     val fresh = requireNotNull(messenger.musicPage(1))
-                    assertEquals(MusicOverview(2, 1, true), fresh.overview)
+                    assertEquals(MusicOverview(2, 1, true, true, false), fresh.overview)
                     assertEquals(item.id, fresh.tracks.single().id)
                     assertNull(messenger.history(0))
                     val history = requireNotNull(messenger.history(1))
@@ -1319,6 +1328,466 @@ class PlaybackSessionTest {
                 } finally {
                     invalidated.release()
                     detached.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun directoryAndDetailPagesMapMetadataValidateDestinationsAndExpireOnInvalidationOrDetach() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val album = destinationItem("alb-1", artist = false, title = "Discovery", artists = listOf("Band"), liked = true)
+                val artist = destinationItem("art-1", artist = true, title = "Band", artists = emptyList(), liked = false)
+                val discTwoTrack = mediaItem("trk-2", liked = false).copy(
+                    title = "Part Two",
+                    artists = listOf("Band"),
+                    discNumber = 2u,
+                    trackNumber = 3u,
+                )
+                runtime.destinations[album.id] = album
+                runtime.destinations[artist.id] = artist
+                runtime.readDirectory = { artists, favoritesOnly, _, _ ->
+                    if (artists) {
+                        if (favoritesOnly) emptyList() else listOf(artist)
+                    } else {
+                        listOf(album)
+                    }
+                }
+                var detailReads = 0
+                runtime.readDetail = { parentId, _, _ ->
+                    detailReads++
+                    assertEquals(album.id, parentId)
+                    listOf(discTwoTrack)
+                }
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val dirGate = BlockingGate()
+                val detailGate = BlockingGate()
+                val detachGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    // Before listen (no active session): reads return null and mutations return DISCONNECTED.
+                    assertNull(messenger.directoryPage(0))
+                    assertNull(messenger.detailPage(0, album.id))
+                    assertEquals(PlaybackProblem.DISCONNECTED, messenger.favoriteDestination(0, album.id, true))
+
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    val albums = requireNotNull(messenger.directoryPage(0, artists = false, favoritesOnly = false))
+                    assertEquals(
+                        listOf(MusicDestination("alb-1", "Discovery", false, true, "Band", null)),
+                        albums.items,
+                    )
+                    val artistsPage = requireNotNull(messenger.directoryPage(0, artists = true, favoritesOnly = false))
+                    assertEquals(
+                        listOf(MusicDestination("art-1", "Band", true, false, null, null)),
+                        artistsPage.items,
+                    )
+                    val favArtists = requireNotNull(messenger.directoryPage(0, artists = true, favoritesOnly = true))
+                    assertTrue(favArtists.items.isEmpty())
+
+                    val detail = requireNotNull(messenger.detailPage(0, album.id))
+                    val track = detail.tracks.single()
+                    assertEquals("trk-2", track.id)
+                    assertEquals(2L, track.discNumber)
+                    assertEquals(3L, track.trackNumber)
+                    assertEquals(album.id, track.parentId)
+
+                    // Unvalidated or blank destinations fail without calling musicDetail.
+                    val readsBefore = detailReads
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.detailPage(0, "unknown")?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.detailPage(0, "   ")?.problem)
+                    assertEquals(readsBefore, detailReads)
+
+                    // Bounds validation and FfiException mapping.
+                    assertEquals(PlaybackProblem.FAILED, messenger.directoryPage(0, offset = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.directoryPage(0, limit = 101)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.detailPage(0, album.id, offset = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.detailPage(0, album.id, limit = 0)?.problem)
+                    runtime.readDirectory = { _, _, _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.directoryPage(0)?.problem)
+
+                    // In-flight directory and detail reads expire when Library revision advances.
+                    runtime.readDirectory = { _, _, _, _ -> dirGate.block(); listOf(album) }
+                    runtime.readDetail = { _, _, _ -> detailGate.block(); listOf(discTwoTrack) }
+                    val staleDir = async { messenger.directoryPage(0) }
+                    val staleDetail = async { messenger.detailPage(0, album.id) }
+                    dirGate.entered.await()
+                    detailGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    dirGate.release()
+                    detailGate.release()
+                    assertNull(staleDir.await())
+                    assertNull(staleDetail.await())
+                    assertNull(messenger.directoryPage(0))
+                    assertNull(messenger.detailPage(0, album.id))
+
+                    // Detach during an in-flight detail read expires the old call while relisten serves fresh reads.
+                    runtime.readDetail = { _, _, _ -> detachGate.block(); listOf(discTwoTrack) }
+                    val oldDetail = async { messenger.detailPage(1, album.id) }
+                    detachGate.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    runtime.readDetail = { _, _, _ -> listOf(discTwoTrack) }
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    detachGate.release()
+                    assertNull(oldDetail.await())
+                    assertEquals("trk-2", messenger.detailPage(1, album.id)?.tracks?.single()?.id)
+                } finally {
+                    dirGate.release()
+                    detailGate.release()
+                    detachGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun favoriteDestinationValidatesLocalDestinationAppliesDesiredValueAndFencesRevisionsAndTeardown() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, executor = Dispatchers.IO.limitedParallelism(1))
+                val album = destinationItem("alb-1", artist = false, title = "Discovery", liked = false)
+                runtime.destinations[album.id] = album
+                runtime.setLikedHandler = { id, liked, _ ->
+                    runtime.destinations[id]?.let { runtime.destinations[id] = it.copy(liked = liked) }
+                    runtime.items[id]?.let { runtime.items[id] = it.copy(liked = liked) }
+                }
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val revGate = BlockingGate()
+                val stopGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // Stale revision, blank ID, and unknown destinations are rejected without calling setLiked.
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.favoriteDestination(99, album.id, true))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.favoriteDestination(0, " ", true))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.favoriteDestination(0, "missing", true))
+                    assertTrue(runtime.likeCalls.isEmpty())
+
+                    // Desired value true writes once; duplicate true is an idempotent no-op; false clears it.
+                    assertNull(messenger.favoriteDestination(0, album.id, true))
+                    assertEquals(1, runtime.likeCalls.size)
+                    assertEquals(album.id, runtime.likeCalls.single().mediaId)
+                    assertTrue(runtime.likeCalls.single().liked)
+                    assertNull(messenger.favoriteDestination(0, album.id, true))
+                    assertEquals(1, runtime.likeCalls.size)
+                    assertNull(messenger.favoriteDestination(0, album.id, false))
+                    assertEquals(2, runtime.likeCalls.size)
+                    assertFalse(runtime.likeCalls.last().liked)
+
+                    // Revision bump while musicDestination is in flight rejects mutation cleanly.
+                    runtime.readDestination = { id ->
+                        revGate.block()
+                        runtime.destinations[id]
+                    }
+                    val staleFav = async { messenger.favoriteDestination(0, album.id, true) }
+                    revGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    revGate.release()
+                    assertEquals(PlaybackProblem.UNAVAILABLE, staleFav.await())
+                    assertEquals(2, runtime.likeCalls.size)
+
+                    // Activity stop while musicDestination is in flight returns DISCONNECTED without mutating.
+                    runtime.readDestination = { id ->
+                        stopGate.block()
+                        runtime.destinations[id]
+                    }
+                    val stoppedFav = async { messenger.favoriteDestination(1, album.id, true) }
+                    stopGate.entered.await()
+                    owner.registry.currentState = Lifecycle.State.CREATED
+                    stopGate.release()
+                    assertEquals(PlaybackProblem.DISCONNECTED, stoppedFav.await())
+                    assertEquals(2, runtime.likeCalls.size)
+
+                    // Restarting restores favoriteDestination and propagates FfiException.
+                    runtime.readDestination = { id -> runtime.destinations[id] }
+                    owner.registry.currentState = Lifecycle.State.STARTED
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    runtime.setLikedHandler = { _, _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.favoriteDestination(1, album.id, true))
+                } finally {
+                    revGate.release()
+                    stopGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun parentValidatedTrackCommandsAllowAlbumAndArtistMembersWithoutBreakingLikedUndo() = runBlocking {
+        withTimeout(5_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.preview = listOf("a")
+            val likedTrack = mediaItem("liked-old", liked = true)
+            val albumTrack = mediaItem("trk-9", liked = false)
+            runtime.items[likedTrack.id] = likedTrack
+            runtime.items[albumTrack.id] = albumTrack
+            runtime.memberships.add("alb-1" to albumTrack.id)
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+
+                // Without valid membership, an older unliked track cannot start or be favorited.
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, albumTrack.id, null, null, false, false)),
+                )
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(
+                        PlaybackCommand(
+                            PlaybackAction.FAVORITE,
+                            albumTrack.id,
+                            null,
+                            null,
+                            false,
+                            false,
+                            parentId = "alb-other",
+                        ),
+                    ),
+                )
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(
+                        PlaybackCommand(
+                            PlaybackAction.FAVORITE,
+                            albumTrack.id,
+                            null,
+                            null,
+                            false,
+                            false,
+                            parentId = " ",
+                        ),
+                    ),
+                )
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(
+                        PlaybackCommand(
+                            PlaybackAction.FAVORITE,
+                            albumTrack.id,
+                            null,
+                            null,
+                            false,
+                            false,
+                            fromLikedTracks = true,
+                            parentId = "alb-1",
+                        ),
+                    ),
+                )
+
+                // Record a Liked-tracks removal so we can verify detail favorites do not clobber undo.
+                val removeLiked = PlaybackCommand(
+                    PlaybackAction.FAVORITE,
+                    likedTrack.id,
+                    null,
+                    null,
+                    false,
+                    true,
+                    fromLikedTracks = true,
+                )
+                assertNull(session.send(removeLiked))
+
+                // Host-validated parentId allows disconnected FAVORITE, rejects stale liked value, and preserves undo.
+                val likeAlbumTrack = PlaybackCommand(
+                    PlaybackAction.FAVORITE,
+                    albumTrack.id,
+                    null,
+                    null,
+                    false,
+                    false,
+                    parentId = "alb-1",
+                )
+                assertNull(session.send(likeAlbumTrack))
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(likeAlbumTrack))
+                assertNull(session.send(likeAlbumTrack.copy(liked = true)))
+                assertNull(session.send(removeLiked.copy(liked = false)))
+                assertEquals(listOf(false, true, false, true), runtime.likeCalls.map { it.liked })
+
+                // Host-validated parentId allows START for an older unliked album/artist member.
+                val start = async {
+                    session.send(
+                        PlaybackCommand(
+                            PlaybackAction.START,
+                            albumTrack.id,
+                            null,
+                            null,
+                            false,
+                            false,
+                            parentId = "alb-1",
+                        ),
+                    )
+                }
+                val conn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                conn.connect()
+                assertEquals(Connection(true), events.receive())
+                assertNull(start.await())
+                assertEquals(listOf(albumTrack.id), runtime.setQueueCalls.single().mediaIds)
+
+                // Disconnect during host.musicMember reports DISCONNECTED instead of UNAVAILABLE.
+                runtime.snapshot = snapshotOf(
+                    currentItem = albumTrack,
+                    loadId = 5uL,
+                    state = FfiPlaybackState.PAUSED,
+                    seekable = true,
+                )
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                assertTrue(events.receive() is Player)
+                runtime.memberCheck = { _, _ ->
+                    conn.disconnect()
+                    false
+                }
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(
+                        PlaybackCommand(
+                            PlaybackAction.START,
+                            albumTrack.id,
+                            albumTrack.id,
+                            5L,
+                            false,
+                            false,
+                            parentId = "alb-1",
+                        ),
+                    ),
+                )
+                assertEquals(Connection(false), events.receive())
+                assertEquals(1, runtime.setQueueCalls.size)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun shuffleDetailValidatesDestinationExcludesCurrentMapsErrorsAndFencesRevisionAndDetach() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val album = destinationItem("alb-1", artist = false, title = "Discovery")
+                val artist = destinationItem("art-1", artist = true, title = "Daft Punk")
+                runtime.destinations[album.id] = album
+                runtime.destinations[artist.id] = artist
+                val albumTrack = mediaItem("t-2")
+                val artistTrack = mediaItem("t-9")
+                val calls = mutableListOf<Pair<String, String?>>()
+                runtime.readShuffleDetail = { parentId, excluded ->
+                    calls += parentId to excluded
+                    when (parentId) {
+                        album.id -> albumTrack.takeUnless { excluded == it.id }
+                        artist.id -> artistTrack.takeUnless { excluded == it.id }
+                        else -> null
+                    }
+                }
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val revGate = BlockingGate()
+                val detachGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    // Before listen, shuffleDetail returns null without hitting host.
+                    assertNull(messenger.shuffleDetail(0, album.id, null))
+                    assertTrue(calls.isEmpty())
+
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // Stale revision returns null; blank or unknown parentId returns UNAVAILABLE without shuffling.
+                    assertNull(messenger.shuffleDetail(99, album.id, null))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.shuffleDetail(0, " ", null)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.shuffleDetail(0, "missing", "t-1")?.problem)
+                    assertTrue(calls.isEmpty())
+
+                    // Valid album and artist destinations forward excluded (blank normalized to null) and stamp parentId.
+                    val albumPage = requireNotNull(messenger.shuffleDetail(0, album.id, "t-1"))
+                    assertNull(albumPage.problem)
+                    assertEquals(listOf("t-2"), albumPage.tracks.map { it.id })
+                    assertEquals(listOf(album.id), albumPage.tracks.map { it.parentId })
+
+                    val artistPage = requireNotNull(messenger.shuffleDetail(0, artist.id, "   "))
+                    assertNull(artistPage.problem)
+                    assertEquals(listOf("t-9"), artistPage.tracks.map { it.id })
+                    assertEquals(listOf(artist.id), artistPage.tracks.map { it.parentId })
+
+                    // Excluded only member yields an empty non-problem page.
+                    val emptyPage = requireNotNull(messenger.shuffleDetail(0, album.id, "t-2"))
+                    assertNull(emptyPage.problem)
+                    assertTrue(emptyPage.tracks.isEmpty())
+                    assertEquals(
+                        listOf(album.id to "t-1", artist.id to null, album.id to "t-2"),
+                        calls,
+                    )
+
+                    // FfiException maps cleanly to PlaybackProblem.
+                    runtime.readShuffleDetail = { _, _ -> throw FfiException.Storage("disk") }
+                    val storageErr = requireNotNull(messenger.shuffleDetail(0, album.id, null))
+                    assertEquals(PlaybackProblem.STORAGE, storageErr.problem)
+                    assertTrue(storageErr.tracks.isEmpty())
+
+                    // Revision bump while in flight discards the stale result.
+                    runtime.readShuffleDetail = { _, _ ->
+                        revGate.block()
+                        albumTrack
+                    }
+                    val staleRead = async { messenger.shuffleDetail(0, album.id, "t-1") }
+                    revGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    revGate.release()
+                    assertNull(staleRead.await())
+
+                    // Cancel/detach while in flight discards the result; relisten restores reads.
+                    runtime.readShuffleDetail = { _, _ ->
+                        detachGate.block()
+                        artistTrack
+                    }
+                    val detachedRead = async { messenger.shuffleDetail(1, artist.id, null) }
+                    detachGate.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    detachGate.release()
+                    assertNull(detachedRead.await())
+
+                    runtime.readShuffleDetail = { _, _ -> artistTrack }
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    val restored = requireNotNull(messenger.shuffleDetail(1, artist.id, null))
+                    assertEquals(listOf("t-9"), restored.tracks.map { it.id })
+                    assertEquals(listOf(artist.id), restored.tracks.map { it.parentId })
+                } finally {
+                    revGate.release()
+                    detachGate.release()
                     bridge.detach(messenger)
                 }
             }
@@ -1361,7 +1830,46 @@ class PlaybackSessionTest {
         suspend fun musicPage(revision: Long, offset: Long = 0, limit: Long = 4): MusicPage? =
             call("dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage", listOf(revision, offset, limit)) as MusicPage?
 
-        private suspend fun call(channel: String, args: List<Any>): Any? {
+        suspend fun directoryPage(
+            revision: Long,
+            artists: Boolean = false,
+            favoritesOnly: Boolean = false,
+            offset: Long = 0,
+            limit: Long = 20,
+        ): DirectoryPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.directoryPage",
+            listOf(revision, artists, favoritesOnly, offset, limit),
+        ) as DirectoryPage?
+
+        suspend fun detailPage(
+            revision: Long,
+            parentId: String,
+            offset: Long = 0,
+            limit: Long = 40,
+        ): MusicPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.detailPage",
+            listOf(revision, parentId, offset, limit),
+        ) as MusicPage?
+
+        suspend fun shuffleDetail(
+            revision: Long,
+            parentId: String,
+            excluded: String? = null,
+        ): MusicPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDetail",
+            listOf(revision, parentId, excluded),
+        ) as MusicPage?
+
+        suspend fun favoriteDestination(
+            revision: Long,
+            id: String,
+            liked: Boolean,
+        ): PlaybackProblem? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.favoriteDestination",
+            listOf(revision, id, liked),
+        ) as PlaybackProblem?
+
+        private suspend fun call(channel: String, args: List<Any?>): Any? {
             val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
             val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(args))
             encoded.rewind()
@@ -1530,6 +2038,13 @@ class PlaybackSessionTest {
         var playhead: FfiPlayheadSnapshot = FfiPlayheadSnapshot(0uL, 0uL, 0uL, 0uL, false, 0)
 
         @Volatile var readMusic: (UInt, UInt) -> FfiMusicPage = { _, _ -> error("Unexpected library read") }
+        @Volatile var readDirectory: (Boolean, Boolean, UInt, UInt) -> List<FfiMediaItem> = { _, _, _, _ -> emptyList() }
+        @Volatile var readDetail: (String, UInt, UInt) -> List<FfiMediaItem> = { _, _, _ -> emptyList() }
+        @Volatile var readShuffleDetail: (String, String?) -> FfiMediaItem? = { _, _ -> null }
+        val destinations = linkedMapOf<String, FfiMediaItem>()
+        @Volatile var readDestination: (String) -> FfiMediaItem? = { id -> destinations[id] }
+        val memberships = mutableSetOf<Pair<String, String>>()
+        @Volatile var memberCheck: (String, String) -> Boolean = { parentId, trackId -> (parentId to trackId) in memberships }
         var playerSnapshotHook: (() -> FfiPlayerSnapshot)? = null
         var setQueueHandler: (List<String>, ULong, String?, ULong?) -> Boolean = { _, _, _, _ -> true }
         var toggleHandler: (String, ULong?, Boolean) -> Boolean = { _, _, _ -> true }
@@ -1548,6 +2063,14 @@ class PlaybackSessionTest {
             override fun musicHistory(offset: UInt, limit: UInt) =
                 listOf(42L, 41L).map { FfiListeningEntry(items.getValue("saved"), it, 123L, 1L, null) }
             override fun musicPage(offset: UInt, limit: UInt) = readMusic(offset, limit)
+            override fun musicDirectory(artists: Boolean, favoritesOnly: Boolean, offset: UInt, limit: UInt) =
+                readDirectory(artists, favoritesOnly, offset, limit)
+            override fun musicDetail(parentId: String, offset: UInt, limit: UInt) =
+                readDetail(parentId, offset, limit)
+            override fun shuffleDetail(parentId: String, excluded: String?) =
+                readShuffleDetail(parentId, excluded)
+            override fun musicDestination(id: String) = readDestination(id)
+            override fun musicMember(parentId: String, trackId: String) = memberCheck(parentId, trackId)
 
             override fun playerSnapshot(): FfiPlayerSnapshot =
                 playerSnapshotHook?.invoke() ?: snapshot
@@ -1633,6 +2156,20 @@ class PlaybackSessionTest {
             likedAtMs = null,
             createdAtMs = 1L,
             updatedAtMs = 1L,
+        )
+
+        fun destinationItem(
+            id: String,
+            artist: Boolean = false,
+            title: String = id,
+            artists: List<String> = if (artist) emptyList() else listOf("Artist"),
+            subtitle: String? = null,
+            liked: Boolean = false,
+        ) = mediaItem(id, liked = liked, durationMs = null).copy(
+            kind = if (artist) FfiMediaKind.ARTIST else FfiMediaKind.ALBUM,
+            title = title,
+            subtitle = subtitle,
+            artists = artists,
         )
 
         fun snapshotOf(
