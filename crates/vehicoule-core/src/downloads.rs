@@ -6586,12 +6586,16 @@ mod tests {
         let mgr_c = mgr.clone();
         let gw_c = Arc::new(gw);
         let gw_task = Arc::clone(&gw_c);
+        // notify_waiters does not retain a permit for a late subscriber.
+        let resolve_started = started.notified();
+        tokio::pin!(resolve_started);
+        resolve_started.as_mut().enable();
         let cancel_task = tokio::spawn(async move {
             mgr_c
                 .run_reserved_retry(reserved_cancel, gw_task.as_ref())
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), started.notified())
+        tokio::time::timeout(Duration::from_secs(5), resolve_started)
             .await
             .expect("resolve started");
         let queued_entry = mgr
