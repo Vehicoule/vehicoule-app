@@ -183,7 +183,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
         (item.listening != null ? 1 : 0) +
         (item.parentId != null ? 1 : 0) +
         (item.playlistId != null ? 1 : 0) +
-        (item.localOrigin != null ? 1 : 0);
+        (item.localOrigin != null ? 1 : 0) +
+        (item.downloadId != null ? 1 : 0);
     return origins > 1;
   }
 
@@ -268,7 +269,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
                   item.listening == null &&
                   item.parentId == null &&
                   item.playlistId == null &&
-                  item.localOrigin == null
+                  item.localOrigin == null &&
+                  item.downloadId == null
               ? true
               : null,
           fromListening:
@@ -276,12 +278,14 @@ class _PlaybackShellState extends State<PlaybackShell> {
                   item.listening != null &&
                   item.parentId == null &&
                   item.playlistId == null &&
-                  item.localOrigin == null
+                  item.localOrigin == null &&
+                  item.downloadId == null
               ? true
               : null,
           parentId: library ? item.parentId : null,
           playlistId: library ? item.playlistId : null,
           localOrigin: library ? item.localOrigin : null,
+          downloadId: library ? item.downloadId : null,
         ),
       );
     } on PlatformException {

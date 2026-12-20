@@ -27,7 +27,10 @@ pub use db::{
     MusicPlaylist, MusicPlaylistPage, PlaylistAction, PlaylistEdit, PlaylistEditResult,
     encode_preview_url_extra,
 };
-pub use downloads::{DownloadManager, DownloadParams};
+pub use downloads::{
+    DownloadManager, DownloadParams, OfflineAction, OfflineActionOutcome, OfflineEntry,
+    ReservedSavedTrackRetry,
+};
 pub use error::CoreError;
 pub use fingerprint::{
     AudioFingerprint, DecodedAudioExcerpt, FINGERPRINT_SAMPLE_RATE, FingerprintConfig, compare_pcm,

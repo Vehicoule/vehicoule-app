@@ -4,14 +4,18 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../downloads/downloads_flow.dart';
 import '../explore/explore_flow.dart';
 import '../home/banner_progress.dart';
 import '../home/music_home.dart' show MusicHome;
 import '../music/library_flow.dart';
+import '../music/media_card.dart';
+import '../music/media_row.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../theme.dart';
+import '../ui/feed.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/top_bar.dart';
@@ -51,11 +55,16 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   int _tab = 0, _world = 0;
   final _scroll = ScrollController();
+  final _worldLibraryScrolls = [ScrollController(), ScrollController()];
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
+  final _worldLibraryPointers = PagePointers();
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
+  final _downloads = GlobalKey<DownloadsFlowState>();
+  final _downloadsOpen = [false, false, false];
+  final _visitedWorldLibrary = [false, false];
   bool _visitedExplore = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
@@ -70,8 +79,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   double _fadeTarget = 1;
 
   bool get _isHome => _world == 0 && _tab == 0;
-  bool get _isLibrary => _world == 0 && _tab == 2;
   bool get _isExplore => _world == 0 && _tab == 1;
+  bool get _isDownloads => _tab == 2 && _downloadsOpen[_world];
+  bool get _isLibrary => _world == 0 && _tab == 2 && !_downloadsOpen[0];
+  bool get _isWorldLibrary => _world != 0 && _tab == 2 && !_downloadsOpen[_world];
 
   @override
   void didUpdateWidget(CompactShell oldWidget) {
@@ -89,7 +100,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   void _syncHomeFade() {
     final target = _isHome ? 1.0 : 0.0;
-    if (_reduced || _isExplore || _isLibrary) {
+    if (_reduced || _isExplore || _isLibrary || _isWorldLibrary || _isDownloads) {
       if (_homeFade.isAnimating || _homeFade.value != target) _homeFade.value = target;
     } else if (_fadeTarget != target) {
       _homeFade.animateTo(target);
@@ -101,6 +112,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void dispose() {
     _banner.dispose();
     _scroll.dispose();
+    for (final controller in _worldLibraryScrolls) {
+      controller.dispose();
+    }
     _homeCurve.dispose();
     _homeFade.dispose();
     super.dispose();
@@ -109,13 +123,47 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void _cancelPagePointers() {
     _headerPointers.cancel();
     _homePointers.cancel();
+    _worldLibraryPointers.cancel();
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
+    _downloads.currentState?.cancelPointers();
+  }
+
+  void _openDownloadsFor(int world) {
+    if (_tab != 2 || _world != world || _downloadsOpen[world]) return;
+    _cancelPagePointers();
+    setState(() => _downloadsOpen[world] = true);
+    _syncHomeFade();
+  }
+
+  void _exitDownloads() {
+    if (!_isDownloads) return;
+    _cancelPagePointers();
+    setState(() {
+      _downloadsOpen[_world] = false;
+      if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
+    });
+    _syncHomeFade();
+  }
+
+  void _scrollWorldLibraryToTop(int world) {
+    final controller = _worldLibraryScrolls[world - 1];
+    if (!controller.hasClients || controller.offset == 0) return;
+    if (_reduced) {
+      controller.jumpTo(0);
+    } else {
+      controller.animateTo(0, duration: Durations.medium2, curve: Easing.standard);
+    }
   }
 
   void _navigate(int index) {
     if (index == _tab) {
+      if (_isDownloads) {
+        _exitDownloads();
+        return;
+      }
       if (_isLibrary) _library.currentState?.popToRootOrScrollTop();
+      if (_isWorldLibrary) _scrollWorldLibraryToTop(_world);
       if (_isExplore) _explore.currentState?.popToRootOrScrollTop();
       return;
     }
@@ -127,6 +175,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       }
       _tab = index;
       _visitedExplore |= _isExplore;
+      if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
     });
     _syncHomeFade();
   }
@@ -228,57 +277,91 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       );
     }
 
+    final actions = TrackActions(
+      current: widget.current,
+      playbackIdentity: widget.playbackIdentity,
+      playing: widget.playing,
+      play: widget.play,
+      favorite: widget.favorite,
+    );
+
     Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
       key: _library,
       header: header,
       isActive: () => _isLibrary,
       tracks: widget.tracks,
-      actions: TrackActions(
-        current: widget.current,
-        playbackIdentity: widget.playbackIdentity,
-        playing: widget.playing,
-        play: widget.play,
-        favorite: widget.favorite,
-      ),
-      builder: (library, libraryBar) {
-        final activeSpec = libraryBar ?? spec;
-        return Stack(
-          fit: StackFit.expand,
-          children: [
-            _Destination(
-              visible: _isExplore,
-              interactive: _isExplore,
-              child: ColoredBox(color: canvas, child: navigator),
-            ),
-            _Destination(
-              visible: _isLibrary,
-              interactive: _isLibrary,
-              child: ColoredBox(color: canvas, child: library),
-            ),
-            _TopBarChromeOverlay(
-              bannerFlags: _banner.flags,
-              overrideSolid: activeSpec?.solid,
-              dark: dark,
-              header: header,
-            ),
-            Positioned(
-              top: top,
-              left: gutter,
-              right: gutter,
-              child: _headerPointers.listen(
-                _headerRow(
-                  context,
-                  s,
-                  colors,
-                  extra,
-                  spec: activeSpec,
-                  showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+      actions: actions,
+      onOpenDownloads: () => _openDownloadsFor(0),
+      builder: (library, libraryBar) => DownloadsFlow(
+        key: _downloads,
+        open: _downloadsOpen[_world],
+        header: header,
+        actions: actions,
+        isTabActive: () => _isDownloads,
+        onExit: _exitDownloads,
+        onCancelPointers: _cancelPagePointers,
+        builder: (downloadsLayer, downloadsBar) {
+          final activeSpec = _isDownloads
+              ? downloadsBar
+              : _isLibrary
+              ? libraryBar
+              : _isExplore
+              ? spec
+              : null;
+          return Stack(
+            fit: StackFit.expand,
+            children: [
+              _Destination(
+                visible: _isExplore,
+                interactive: _isExplore,
+                child: ColoredBox(color: canvas, child: navigator),
+              ),
+              _Destination(
+                visible: _isLibrary,
+                interactive: _isLibrary,
+                child: ColoredBox(color: canvas, child: library),
+              ),
+              for (var world = 1; world <= 2; world++)
+                if (_visitedWorldLibrary[world - 1])
+                  _Destination(
+                    visible: _isWorldLibrary && _world == world,
+                    interactive: _isWorldLibrary && _world == world,
+                    child: ColoredBox(
+                      color: canvas,
+                      child: _worldLibraryPointers.listen(_buildWorldLibrary(s, world, header)),
+                    ),
+                  ),
+              if (downloadsLayer != null)
+                _Destination(
+                  visible: _isDownloads,
+                  interactive: _isDownloads,
+                  child: ColoredBox(color: canvas, child: downloadsLayer),
+                ),
+              _TopBarChromeOverlay(
+                bannerFlags: _banner.flags,
+                overrideSolid: activeSpec?.solid,
+                dark: dark,
+                header: header,
+              ),
+              Positioned(
+                top: top,
+                left: gutter,
+                right: gutter,
+                child: _headerPointers.listen(
+                  _headerRow(
+                    context,
+                    s,
+                    colors,
+                    extra,
+                    spec: activeSpec,
+                    showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+                  ),
                 ),
               ),
-            ),
-          ],
-        );
-      },
+            ],
+          );
+        },
+      ),
     );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
@@ -287,6 +370,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (_isDownloads) {
+          if (_downloads.currentState?.pop() == true) return;
+          _exitDownloads();
+          return;
+        }
         if (_isLibrary && _library.currentState?.pop() == true) return;
         if (_isExplore && _explore.currentState?.pop() == true) return;
         _navigate(0);
@@ -312,7 +400,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         IgnorePointer(
                           child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
                         ),
-                      if (_world != 0 && amount < .5)
+                      if (_world != 0 && _tab != 2 && amount < .5)
                         Center(
                           child: Text(
                             s.noContent,
@@ -350,8 +438,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.message != null &&
-                  !(_world == 0 && _tab == 2 && widget.message == s.empty))
+              if (widget.message != null && !(_tab == 2 && widget.message == s.empty))
                 Semantics(
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),
@@ -476,11 +563,44 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
           setState(() {
             _world = index;
             _visitedExplore |= _isExplore;
+            if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
           });
           _syncHomeFade();
         },
       ),
       trailing: showUtilities ? utilitiesCapsule() : null,
+    );
+  }
+
+  Widget _buildWorldLibrary(Strings s, int world, double header) {
+    final scroll = _worldLibraryScrolls[world - 1];
+    final keyName = world == 1 ? 'video-library-open-downloads' : 'books-library-open-downloads';
+    return Feed(
+      key: PageStorageKey(('world', world, 'library')),
+      scroll: scroll,
+      header: header,
+      top: header + 4,
+      slivers: [
+        FeedInset(
+          sliver: SliverToBoxAdapter(
+            child: TileMediaRow(
+              first: true,
+              last: true,
+              tileMinHeight: 64,
+              titleMaxLines: 2,
+              item: MediaCardItem(
+                key: ValueKey(keyName),
+                title: s.downloads,
+                subtitle: s.downloadsEntrySubtitle,
+                semanticLabel: '${s.downloads}, ${s.downloadsEntrySubtitle}',
+                icon: Icons.download_rounded,
+                pressIdentity: ('world-library', world, 'downloads'),
+                onTap: () => _openDownloadsFor(world),
+              ),
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

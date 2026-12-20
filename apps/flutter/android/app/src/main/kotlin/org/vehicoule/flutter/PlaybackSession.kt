@@ -22,11 +22,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLocalFolder
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
 import org.vehicoule.ffi.FfiMusicPlaylist
+import org.vehicoule.ffi.FfiOfflineAction
+import org.vehicoule.ffi.FfiOfflineEntry
 import org.vehicoule.ffi.FfiUniverse
 import org.vehicoule.ffi.FfiPlaybackState
 import org.vehicoule.ffi.FfiPlayerError
@@ -44,6 +47,7 @@ private fun FfiMediaItem.track(
     parentId: String? = null,
     playlistId: String? = null,
     localOrigin: String? = null,
+    downloadId: String? = null,
 ) = Track(
     id = id,
     title = title,
@@ -55,6 +59,7 @@ private fun FfiMediaItem.track(
     parentId = parentId,
     playlistId = playlistId,
     localOrigin = localOrigin,
+    downloadId = downloadId,
 )
 
 private fun FfiMediaItem.destination() = MusicDestination(
@@ -81,6 +86,52 @@ private fun FfiLocalFolder.folder() = LocalFolder(
     revoked = revoked,
     failed = failed,
 )
+
+private fun ULong.toNonNegativeLong(): Long = minOf(this, Long.MAX_VALUE.toULong()).toLong()
+
+private fun FfiUniverse.offlineUniverse() = when (this) {
+    FfiUniverse.MUSIC -> OfflineUniverse.MUSIC
+    FfiUniverse.VIDEO -> OfflineUniverse.VIDEO
+    FfiUniverse.BOOKS -> OfflineUniverse.BOOKS
+}
+
+private fun FfiDownloadStatus.offlineStatus() = when (this) {
+    FfiDownloadStatus.QUEUED -> OfflineStatus.QUEUED
+    FfiDownloadStatus.DOWNLOADING -> OfflineStatus.DOWNLOADING
+    FfiDownloadStatus.COMPLETED -> OfflineStatus.COMPLETED
+    FfiDownloadStatus.FAILED -> OfflineStatus.FAILED
+    FfiDownloadStatus.CANCELLED -> OfflineStatus.CANCELLED
+}
+
+private fun OfflineAction.toFfi() = when (this) {
+    OfflineAction.CANCEL -> FfiOfflineAction.CANCEL
+    OfflineAction.RETRY -> FfiOfflineAction.RETRY
+    OfflineAction.REMOVE -> FfiOfflineAction.REMOVE
+}
+
+private fun FfiOfflineEntry.offlineEntry(transfers: Boolean): OfflineEntry {
+    val playableMusicTrack =
+        !transfers &&
+            playable &&
+            status == FfiDownloadStatus.COMPLETED &&
+            item.universe == FfiUniverse.MUSIC &&
+            item.kind == FfiMediaKind.TRACK &&
+            id.isNotBlank()
+    return OfflineEntry(
+        id = id,
+        version = version,
+        item = item.track(downloadId = if (playableMusicTrack) id else null),
+        universe = item.universe.offlineUniverse(),
+        status = status.offlineStatus(),
+        downloadedBytes = downloadedBytes.toNonNegativeLong(),
+        totalBytes = totalBytes?.toNonNegativeLong(),
+        reclaimableBytes = reclaimableBytes.toNonNegativeLong(),
+        playable = playableMusicTrack,
+        canCancel = canCancel,
+        canRetry = canRetry,
+        canRemove = canRemove,
+    )
+}
 
 private fun Long?.toPlaylistIndex(): UInt? =
     this?.takeIf { it in 0L..UInt.MAX_VALUE.toLong() }?.toUInt()
@@ -774,6 +825,55 @@ internal class PlaybackSession(
         return result?.takeIf { scope.isActive && changes.value == revision }
     }
 
+    suspend fun offlinePage(
+        revision: Long,
+        transfers: Boolean,
+        offset: Long,
+        limit: Long,
+    ): OfflinePage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return OfflinePage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        val result = withContext(runtime.io) {
+            if (!scope.isActive || changes.value != revision) return@withContext null
+            try {
+                val items = runtime.host.offlinePage(transfers, offset.toUInt(), limit.toUInt())
+                OfflinePage(items.map { it.offlineEntry(transfers) })
+            } catch (error: FfiException) {
+                OfflinePage(emptyList(), problem = error.problem())
+            }
+        }
+        return result?.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    // Run download mutations on IO without serializing them so playback stays responsive and
+    // cancelling an in-flight retry is never blocked behind that retry.
+    suspend fun manageDownload(
+        revision: Long,
+        id: String,
+        version: String,
+        action: OfflineAction,
+    ): PlaybackProblem? {
+        if (!scope.isActive) return PlaybackProblem.DISCONNECTED
+        val changes = libraryChanges ?: return PlaybackProblem.DISCONNECTED
+        if (changes.value != revision) return PlaybackProblem.UNAVAILABLE
+        if (id.isBlank() || version.isBlank()) return PlaybackProblem.UNAVAILABLE
+        val problem = withContext(runtime.io) {
+            if (!scope.isActive) return@withContext PlaybackProblem.DISCONNECTED
+            if (changes.value != revision) return@withContext PlaybackProblem.UNAVAILABLE
+            try {
+                if (runtime.host.manageDownload(id, version, action.toFfi())) null
+                else PlaybackProblem.UNAVAILABLE
+            } catch (error: FfiException) {
+                error.problem()
+            }
+        }
+        return if (scope.isActive) problem else PlaybackProblem.DISCONNECTED
+    }
+
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {
         // Only a first selection can wait for Media3. Never replay a tap across reconnection.
         if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
@@ -814,12 +914,14 @@ internal class PlaybackSession(
             val parent = command.parentId
             val playlist = command.playlistId
             val local = command.localOrigin
+            val download = command.downloadId
             val origins = listOf(
                 command.fromLikedTracks == true,
                 command.fromListening == true,
                 parent != null,
                 playlist != null,
                 local != null,
+                download != null,
             ).count { it }
             if (origins > 1) return PlaybackProblem.UNAVAILABLE
             val heard = command.fromListening == true && host.heardTrack(id)
@@ -853,9 +955,17 @@ internal class PlaybackSession(
             } else {
                 false
             }
+            val downloadMember = if (download != null) {
+                val ok = download.isNotBlank() && host.offlineMember(download, id)
+                if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
+                if (!ok) return PlaybackProblem.UNAVAILABLE
+                true
+            } else {
+                false
+            }
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember &&
+                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember &&
                         (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
                     ) {
                         return PlaybackProblem.UNAVAILABLE
@@ -882,11 +992,11 @@ internal class PlaybackSession(
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     // Liked tracks offers undo only for a removal this command performed.
-                    if ((command.fromLikedTracks == true || heard || member || playlistMember || localMember) && item.liked != command.liked) {
+                    if ((command.fromLikedTracks == true || heard || member || playlistMember || localMember || downloadMember) && item.liked != command.liked) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember &&
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {

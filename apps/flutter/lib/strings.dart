@@ -16,6 +16,9 @@ final class Strings {
   List<String> get universes => _fr ? ['Musique', 'Vidéo', 'Livres'] : ['Music', 'Video', 'Books'];
   String get libraryReadFailed => _fr ? 'Titres aimés indisponibles' : 'Liked tracks unavailable';
   String get loadingLibrary => _fr ? 'Chargement de la bibliothèque…' : 'Loading library…';
+  String get downloads => _fr ? 'Téléchargements' : 'Downloads';
+  String get downloadsEntrySubtitle =>
+      _fr ? 'Copies hors ligne et transferts' : 'Offline copies and transfers';
   String get listeningHistory => _fr ? 'Historique' : 'History';
   String get myTop => _fr ? 'Mon Top 50' : 'My Top 50';
   String get noListening => _fr ? 'Aucune écoute sur cette période.' : 'No plays in this period.';

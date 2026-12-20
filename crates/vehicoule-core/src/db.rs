@@ -15,7 +15,7 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 const TITLE_BUCKET_BACKFILL_BATCH_SIZE: usize = 512;
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
@@ -603,6 +603,13 @@ impl LibraryStore {
                  ON local_folder_documents(folder_id, media_id);
                  CREATE INDEX IF NOT EXISTS idx_local_folder_docs_media
                  ON local_folder_documents(media_id);
+                 CREATE INDEX IF NOT EXISTS idx_downloads_status_updated_id
+                 ON downloads(status, updated_at_ms DESC, id ASC);
+                 CREATE INDEX IF NOT EXISTS idx_downloads_updated_id
+                 ON downloads(updated_at_ms DESC, id ASC);
+                 CREATE INDEX IF NOT EXISTS idx_provider_refs_local_file_path
+                 ON provider_refs(provider_item_id)
+                 WHERE role = 'local_file';
                  CREATE TRIGGER IF NOT EXISTS collections_ai_cas
                  AFTER INSERT ON collections BEGIN
                      UPDATE collections
@@ -764,10 +771,8 @@ impl LibraryStore {
 
     pub(crate) fn pending_download_removals(&self) -> Result<Vec<String>, CoreError> {
         let conn = self.lock();
-        let mut statement = conn.prepare(
-            "SELECT p.local_path FROM pending_download_removals p
-             WHERE NOT EXISTS (SELECT 1 FROM downloads d WHERE d.local_path = p.local_path)",
-        )?;
+        let mut statement =
+            conn.prepare("SELECT local_path FROM pending_download_removals ORDER BY local_path")?;
         statement
             .query_map([], |row| row.get(0))?
             .collect::<Result<_, _>>()
@@ -777,33 +782,45 @@ impl LibraryStore {
     pub(crate) fn finish_download_removal(
         &self,
         local_path: &str,
-        is_alias: impl Fn(&str) -> bool,
-        remove_files: impl FnOnce() -> Result<(), CoreError>,
+        on_pending: impl FnOnce(&DownloadTx<'_>) -> Result<(), CoreError>,
     ) -> Result<(), CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let pending = tx.execute(
-            "DELETE FROM pending_download_removals WHERE local_path = ?1
-             AND NOT EXISTS (SELECT 1 FROM downloads WHERE local_path = ?1)",
+            "DELETE FROM pending_download_removals WHERE local_path = ?1",
             params![local_path],
         )?;
         if pending != 0 {
             // Path aliases must be checked while the transaction also excludes new owners.
-            let mut statement = tx.prepare("SELECT local_path FROM downloads")?;
-            let mut paths = statement.query([])?;
-            let mut owned_by_alias = false;
-            while let Some(row) = paths.next()? {
-                if is_alias(&row.get::<_, String>(0)?) {
-                    owned_by_alias = true;
-                    break;
-                }
-            }
-            if !owned_by_alias {
-                remove_files()?;
-            }
+            let dtx = DownloadTx { tx: &tx };
+            on_pending(&dtx)?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn with_download_read_tx<T>(
+        &self,
+        f: impl FnOnce(&DownloadTx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let dtx = DownloadTx { tx: &tx };
+        let result = f(&dtx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    pub(crate) fn with_download_write_tx<T>(
+        &self,
+        f: impl FnOnce(&DownloadTx<'_>) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dtx = DownloadTx { tx: &tx };
+        let result = f(&dtx)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Attaches or updates a [`ProviderRef`] for a [`MediaId`] without silently rebinding an
@@ -1492,14 +1509,7 @@ impl LibraryStore {
     /// Lists all [`ProviderRef`]s attached to `media_id` (user-pinned refs first).
     pub fn refs_for_media(&self, media_id: &MediaId) -> Result<Vec<ProviderRef>, CoreError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
-             FROM provider_refs
-             WHERE media_id = ?1
-             ORDER BY pinned_by_user DESC, updated_at_ms DESC, plugin_id ASC, provider_item_id ASC",
-        )?;
-        let rows = stmt.query_map(params![media_id.as_str()], row_to_provider_ref)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+        refs_for_media_conn(&conn, media_id)
     }
 
     /// Lists media items in `universe` (optionally filtered by `kind`), most recently updated first.
@@ -3077,51 +3087,7 @@ impl LibraryStore {
     /// Inserts or updates a persistent download record.
     pub fn upsert_download(&self, record: &DownloadRecord) -> Result<(), CoreError> {
         let conn = self.lock();
-        let changed = conn.execute(
-            "INSERT INTO downloads (
-                id, media_id, plugin_id, provider_item_id, source_url, local_path,
-                total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
-                error_code, updated_at_ms
-             ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
-               WHERE NOT EXISTS (SELECT 1 FROM pending_download_removals WHERE local_path = ?6)
-             ON CONFLICT(id) DO UPDATE SET
-                source_url = excluded.source_url,
-                local_path = excluded.local_path,
-                total_bytes = excluded.total_bytes,
-                downloaded_bytes = excluded.downloaded_bytes,
-                etag = excluded.etag,
-                last_modified = excluded.last_modified,
-                sha256 = excluded.sha256,
-                status = excluded.status,
-                error_code = excluded.error_code,
-                updated_at_ms = excluded.updated_at_ms
-             WHERE downloads.media_id = excluded.media_id
-               AND downloads.plugin_id = excluded.plugin_id
-               AND downloads.provider_item_id = excluded.provider_item_id
-               AND downloads.local_path = excluded.local_path",
-            params![
-                record.id,
-                record.media_id.as_str(),
-                record.plugin_id,
-                record.provider_item_id,
-                record.source_url,
-                record.local_path,
-                record.total_bytes.map(|v| v as i64),
-                record.downloaded_bytes as i64,
-                record.etag,
-                record.last_modified,
-                record.sha256,
-                record.status.as_str(),
-                record.error_code,
-                record.updated_at_ms,
-            ],
-        )?;
-        if changed == 0 {
-            return Err(CoreError::InvalidInput(
-                "download ID or destination conflicts with an existing download".into(),
-            ));
-        }
-        Ok(())
+        upsert_download_conn(&conn, record)
     }
 
     /// Fetches a download record by ID.
@@ -4115,42 +4081,53 @@ fn history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ListeningEntry> {
 }
 
 fn row_to_media_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
-    let universe_raw: String = r.get(1)?;
-    let kind_raw: String = r.get(2)?;
+    row_to_media_item_at(r, 0)
+}
+
+fn row_to_media_item_at(r: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<MediaItem> {
+    let universe_raw: String = r.get(offset + 1)?;
+    let kind_raw: String = r.get(offset + 2)?;
     let invalid_text = |index, reason: &'static str| {
         rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, reason.into())
     };
-    let universe =
-        Universe::parse(&universe_raw).ok_or_else(|| invalid_text(1, "unknown media universe"))?;
-    let kind = MediaKind::parse(&kind_raw).ok_or_else(|| invalid_text(2, "unknown media kind"))?;
+    let universe = Universe::parse(&universe_raw)
+        .ok_or_else(|| invalid_text(offset + 1, "unknown media universe"))?;
+    let kind = MediaKind::parse(&kind_raw)
+        .ok_or_else(|| invalid_text(offset + 2, "unknown media kind"))?;
     if kind.universe() != universe {
         return Err(invalid_text(
-            2,
+            offset + 2,
             "media kind does not belong to this universe",
         ));
     }
-    let artists_json: String = r.get(5)?;
+    let artists_json: String = r.get(offset + 5)?;
     let artists: Vec<String> = serde_json::from_str(&artists_json).unwrap_or_default();
     Ok(MediaItem {
-        id: MediaId(r.get(0)?),
+        id: MediaId(r.get(offset)?),
         universe,
         kind,
-        title: r.get(3)?,
-        subtitle: r.get(4)?,
+        title: r.get(offset + 3)?,
+        subtitle: r.get(offset + 4)?,
         artists,
-        album: r.get(6)?,
-        album_id: r.get(7)?,
-        track_number: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
-        disc_number: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u32),
-        duration_ms: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-        isrc: r.get(11)?,
-        artwork_url: r.get(12)?,
-        artwork_plugin_id: r.get(13)?,
-        explicit: r.get::<_, i64>(14)? != 0,
-        liked: r.get::<_, i64>(15)? != 0,
-        liked_at_ms: r.get(16)?,
-        created_at_ms: r.get(17)?,
-        updated_at_ms: r.get(18)?,
+        album: r.get(offset + 6)?,
+        album_id: r.get(offset + 7)?,
+        track_number: r
+            .get::<_, Option<i64>>(offset + 8)?
+            .map(|v| v.max(0) as u32),
+        disc_number: r
+            .get::<_, Option<i64>>(offset + 9)?
+            .map(|v| v.max(0) as u32),
+        duration_ms: r
+            .get::<_, Option<i64>>(offset + 10)?
+            .map(|v| v.max(0) as u64),
+        isrc: r.get(offset + 11)?,
+        artwork_url: r.get(offset + 12)?,
+        artwork_plugin_id: r.get(offset + 13)?,
+        explicit: r.get::<_, i64>(offset + 14)? != 0,
+        liked: r.get::<_, i64>(offset + 15)? != 0,
+        liked_at_ms: r.get(offset + 16)?,
+        created_at_ms: r.get(offset + 17)?,
+        updated_at_ms: r.get(offset + 18)?,
     })
 }
 
@@ -4255,6 +4232,271 @@ fn row_to_download(r: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> {
         error_code: r.get(12)?,
         updated_at_ms: r.get(13)?,
     })
+}
+
+fn row_to_download_with_item(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<(DownloadRecord, MediaItem)> {
+    Ok((row_to_download(r)?, row_to_media_item_at(r, 14)?))
+}
+
+fn refs_for_media_conn(
+    conn: &Connection,
+    media_id: &MediaId,
+) -> Result<Vec<ProviderRef>, CoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT media_id, plugin_id, role, provider_item_id, pinned_by_user, extra_json, updated_at_ms
+         FROM provider_refs
+         WHERE media_id = ?1
+         ORDER BY pinned_by_user DESC, updated_at_ms DESC, plugin_id ASC, provider_item_id ASC",
+    )?;
+    let rows = stmt.query_map(params![media_id.as_str()], row_to_provider_ref)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+}
+
+fn upsert_download_conn(conn: &Connection, record: &DownloadRecord) -> Result<(), CoreError> {
+    let changed = conn.execute(
+        "INSERT INTO downloads (
+            id, media_id, plugin_id, provider_item_id, source_url, local_path,
+            total_bytes, downloaded_bytes, etag, last_modified, sha256, status,
+            error_code, updated_at_ms
+         ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
+           WHERE NOT EXISTS (SELECT 1 FROM pending_download_removals WHERE local_path = ?6)
+         ON CONFLICT(id) DO UPDATE SET
+            source_url = excluded.source_url,
+            local_path = excluded.local_path,
+            total_bytes = excluded.total_bytes,
+            downloaded_bytes = excluded.downloaded_bytes,
+            etag = excluded.etag,
+            last_modified = excluded.last_modified,
+            sha256 = excluded.sha256,
+            status = excluded.status,
+            error_code = excluded.error_code,
+            updated_at_ms = excluded.updated_at_ms
+         WHERE downloads.media_id = excluded.media_id
+           AND downloads.plugin_id = excluded.plugin_id
+           AND downloads.provider_item_id = excluded.provider_item_id
+           AND downloads.local_path = excluded.local_path",
+        params![
+            record.id,
+            record.media_id.as_str(),
+            record.plugin_id,
+            record.provider_item_id,
+            record.source_url,
+            record.local_path,
+            record.total_bytes.map(|v| v as i64),
+            record.downloaded_bytes as i64,
+            record.etag,
+            record.last_modified,
+            record.sha256,
+            record.status.as_str(),
+            record.error_code,
+            record.updated_at_ms,
+        ],
+    )?;
+    if changed == 0 {
+        return Err(CoreError::InvalidInput(
+            "download ID or destination conflicts with an existing download".into(),
+        ));
+    }
+    Ok(())
+}
+
+const DOWNLOAD_WITH_ITEM_SELECT: &str = "
+    SELECT d.id, d.media_id, d.plugin_id, d.provider_item_id, d.source_url, d.local_path,
+           d.total_bytes, d.downloaded_bytes, d.etag, d.last_modified, d.sha256, d.status,
+           d.error_code, d.updated_at_ms,
+           m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album, m.album_id,
+           m.track_number, m.disc_number, m.duration_ms, m.isrc, m.artwork_url,
+           m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms, m.created_at_ms, m.updated_at_ms
+    FROM downloads d
+    INNER JOIN media_items m ON m.id = d.media_id
+";
+
+/// Transaction-scoped SQLite handle used by [`crate::DownloadManager`] for bounded pagination,
+/// CAS-guarded state transitions, and atomic alias checks without whole-library materialization.
+pub(crate) struct DownloadTx<'a> {
+    tx: &'a rusqlite::Transaction<'a>,
+}
+
+impl DownloadTx<'_> {
+    pub(crate) fn get_download_with_item(
+        &self,
+        download_id: &str,
+    ) -> Result<Option<(DownloadRecord, MediaItem)>, CoreError> {
+        let sql = format!("{DOWNLOAD_WITH_ITEM_SELECT} WHERE d.id = ?1");
+        self.tx
+            .query_row(&sql, params![download_id], row_to_download_with_item)
+            .optional()
+            .map_err(CoreError::from)
+    }
+
+    pub(crate) fn download_exists(&self, download_id: &str) -> Result<bool, CoreError> {
+        self.tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM downloads WHERE id = ?1)",
+                params![download_id],
+                |row| row.get(0),
+            )
+            .map_err(CoreError::from)
+    }
+
+    pub(crate) fn get_media_item(
+        &self,
+        media_id: &MediaId,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        get_media_item_conn(self.tx, media_id)
+    }
+
+    pub(crate) fn refs_for_media(&self, media_id: &MediaId) -> Result<Vec<ProviderRef>, CoreError> {
+        refs_for_media_conn(self.tx, media_id)
+    }
+
+    pub(crate) fn is_pending_removal(&self, local_path: &str) -> Result<bool, CoreError> {
+        self.tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_download_removals WHERE local_path = ?1)",
+                params![local_path],
+                |row| row.get(0),
+            )
+            .map_err(CoreError::from)
+    }
+
+    pub(crate) fn count_non_completed_downloads_with_item(&self) -> Result<u64, CoreError> {
+        let count: i64 = self.tx.query_row(
+            "SELECT COUNT(*)
+             FROM downloads d
+             INNER JOIN media_items m ON m.id = d.media_id
+             WHERE d.status != ?1",
+            params![DownloadStatus::Completed.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub(crate) fn page_non_completed_downloads_with_item(
+        &self,
+        offset: u64,
+        limit: u32,
+    ) -> Result<Vec<(DownloadRecord, MediaItem)>, CoreError> {
+        let sql = format!(
+            "{DOWNLOAD_WITH_ITEM_SELECT}
+             WHERE d.status != ?1
+             ORDER BY d.updated_at_ms DESC, d.id ASC
+             LIMIT ?2 OFFSET ?3"
+        );
+        let mut stmt = self.tx.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                DownloadStatus::Completed.as_str(),
+                i64::from(limit),
+                i64::try_from(offset).unwrap_or(i64::MAX),
+            ],
+            row_to_download_with_item,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+    }
+
+    pub(crate) fn batch_completed_downloads_with_item(
+        &self,
+        after: Option<(i64, &str)>,
+        limit: u32,
+    ) -> Result<Vec<(DownloadRecord, MediaItem)>, CoreError> {
+        match after {
+            None => {
+                let sql = format!(
+                    "{DOWNLOAD_WITH_ITEM_SELECT}
+                     WHERE d.status = ?1
+                     ORDER BY d.updated_at_ms DESC, d.id ASC
+                     LIMIT ?2"
+                );
+                let mut stmt = self.tx.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![DownloadStatus::Completed.as_str(), i64::from(limit)],
+                    row_to_download_with_item,
+                )?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+            }
+            Some((updated_at_ms, id)) => {
+                let sql = format!(
+                    "{DOWNLOAD_WITH_ITEM_SELECT}
+                     WHERE d.status = ?1
+                       AND (d.updated_at_ms < ?2 OR (d.updated_at_ms = ?2 AND d.id > ?3))
+                     ORDER BY d.updated_at_ms DESC, d.id ASC
+                     LIMIT ?4"
+                );
+                let mut stmt = self.tx.prepare(&sql)?;
+                let rows = stmt.query_map(
+                    params![
+                        DownloadStatus::Completed.as_str(),
+                        updated_at_ms,
+                        id,
+                        i64::from(limit),
+                    ],
+                    row_to_download_with_item,
+                )?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(CoreError::from)
+            }
+        }
+    }
+
+    /// Streams `(id, local_path)` from `downloads` row-by-row without materializing the table.
+    /// Stops early when `visitor` returns `true`.
+    pub(crate) fn scan_download_paths(
+        &self,
+        mut visitor: impl FnMut(&str, &str) -> bool,
+    ) -> Result<(), CoreError> {
+        let mut stmt = self.tx.prepare("SELECT id, local_path FROM downloads")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            if visitor(&id, &path) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams `provider_item_id` from `provider_refs` (`role = 'local_file'`) row-by-row.
+    /// Stops early when `visitor` returns `true`.
+    pub(crate) fn scan_local_file_ref_paths(
+        &self,
+        mut visitor: impl FnMut(&str) -> bool,
+    ) -> Result<(), CoreError> {
+        let mut stmt = self
+            .tx
+            .prepare("SELECT provider_item_id FROM provider_refs WHERE role = 'local_file'")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            if visitor(&path) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues `local_path` into `pending_download_removals` and deletes only the single
+    /// `downloads` row, preserving `media_items`, likes, playlists, progress, history, and refs.
+    pub(crate) fn queue_and_delete_download(
+        &self,
+        download_id: &str,
+        local_path: &str,
+    ) -> Result<bool, CoreError> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO pending_download_removals (local_path) VALUES (?1)",
+            params![local_path],
+        )?;
+        let deleted = self
+            .tx
+            .execute("DELETE FROM downloads WHERE id = ?1", params![download_id])?;
+        Ok(deleted > 0)
+    }
+
+    pub(crate) fn upsert_download(&self, record: &DownloadRecord) -> Result<(), CoreError> {
+        upsert_download_conn(self.tx, record)
+    }
 }
 
 #[cfg(test)]
@@ -9794,5 +10036,89 @@ mod tests {
         assert_eq!(folders[0].id, retracked.id);
         assert!(folders[0].failed && !folders[0].revoked);
         assert!(reopened.local_track_member(None, &fresh_item.id).unwrap());
+    }
+
+    #[test]
+    fn schema_v8_to_v9_migration_creates_offline_download_indexes_without_data_loss() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-v8-v9-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite");
+
+        // Build a v8 database by opening a fresh store, populating rows, then downgrading
+        // user_version to 8 and dropping the v9 indexes.
+        let store = LibraryStore::open(&db_path).unwrap();
+        let track = sample_track("v8-track", "Artist", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&track).unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: track.id.clone(),
+                plugin_id: "local".into(),
+                role: RefRole::LocalFile,
+                provider_item_id: "/tmp/example-local.flac".into(),
+                pinned_by_user: true,
+                extra_json: None,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-v8".into(),
+                media_id: track.id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-v8".into(),
+                source_url: "https://example.invalid/audio".into(),
+                local_path: "/tmp/dl-v8.audio".into(),
+                total_bytes: Some(42),
+                downloaded_bytes: 42,
+                etag: Some("\"v8\"".into()),
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Completed,
+                error_code: None,
+                updated_at_ms: 500,
+            })
+            .unwrap();
+        drop(store);
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "DROP INDEX IF EXISTS idx_downloads_status_updated_id;
+                 DROP INDEX IF EXISTS idx_downloads_updated_id;
+                 DROP INDEX IF EXISTS idx_provider_refs_local_file_path;
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+
+        let migrated = LibraryStore::open(&db_path).unwrap();
+        {
+            let conn = migrated.lock();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 9);
+            for index in [
+                "idx_downloads_status_updated_id",
+                "idx_downloads_updated_id",
+                "idx_provider_refs_local_file_path",
+            ] {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                        params![index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(exists, "expected v9 index {index} to exist after migration");
+            }
+        }
+        assert_eq!(
+            migrated.get_download("dl-v8").unwrap().unwrap().media_id,
+            track.id
+        );
+        assert_eq!(migrated.refs_for_media(&track.id).unwrap().len(), 1);
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

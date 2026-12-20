@@ -201,6 +201,23 @@ internal class PlaybackBridge(
         limit: Long,
     ): MusicPage? = active?.localTracks(revision, folderId, offset, limit)
 
+    override suspend fun offlinePage(
+        revision: Long,
+        transfers: Boolean,
+        offset: Long,
+        limit: Long,
+    ): OfflinePage? = active?.offlinePage(revision, transfers, offset, limit)
+
+    override suspend fun manageDownload(
+        revision: Long,
+        id: String,
+        version: String,
+        action: OfflineAction,
+    ): PlaybackProblem? {
+        val session = active ?: return PlaybackProblem.DISCONNECTED
+        return session.manageDownload(revision, id, version, action)
+    }
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

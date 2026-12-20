@@ -6,10 +6,10 @@ use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput, Track
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, LocalFolder,
-    MediaId, MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, PlayHistoryEntry,
-    PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot, PlaylistAction,
-    PlaylistEdit, PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode,
-    UnifiedSearchResults, Universe,
+    MediaId, MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, OfflineAction, OfflineEntry,
+    PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot,
+    PlaylistAction, PlaylistEdit, PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit,
+    RepeatMode, UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -613,6 +613,56 @@ impl From<DownloadRecord> for FfiDownloadRecord {
             status: d.status.into(),
             error_code: d.error_code,
             updated_at_ms: d.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOfflineAction {
+    Cancel,
+    Retry,
+    Remove,
+}
+
+impl From<FfiOfflineAction> for OfflineAction {
+    fn from(action: FfiOfflineAction) -> Self {
+        match action {
+            FfiOfflineAction::Cancel => Self::Cancel,
+            FfiOfflineAction::Retry => Self::Retry,
+            FfiOfflineAction::Remove => Self::Remove,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOfflineEntry {
+    pub id: String,
+    pub version: String,
+    pub item: FfiMediaItem,
+    pub status: FfiDownloadStatus,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub reclaimable_bytes: u64,
+    pub playable: bool,
+    pub can_cancel: bool,
+    pub can_retry: bool,
+    pub can_remove: bool,
+}
+
+impl From<OfflineEntry> for FfiOfflineEntry {
+    fn from(entry: OfflineEntry) -> Self {
+        Self {
+            id: entry.id,
+            version: entry.version,
+            item: entry.item.into(),
+            status: entry.status.into(),
+            downloaded_bytes: entry.downloaded_bytes,
+            total_bytes: entry.total_bytes,
+            reclaimable_bytes: entry.reclaimable_bytes,
+            playable: entry.playable,
+            can_cancel: entry.can_cancel,
+            can_retry: entry.can_retry,
+            can_remove: entry.can_remove,
         }
     }
 }

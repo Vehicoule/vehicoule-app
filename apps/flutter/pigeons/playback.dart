@@ -42,6 +42,7 @@ class Track {
     this.parentId,
     this.playlistId,
     this.localOrigin,
+    this.downloadId,
   );
   String id;
   String title;
@@ -55,6 +56,7 @@ class Track {
   String? parentId;
   String? playlistId;
   String? localOrigin;
+  String? downloadId;
 }
 
 class Player extends PlaybackEvent {
@@ -100,6 +102,7 @@ class PlaybackCommand {
     this.parentId,
     this.playlistId,
     this.localOrigin,
+    this.downloadId,
   );
   PlaybackAction action;
   String mediaId;
@@ -113,6 +116,7 @@ class PlaybackCommand {
   String? parentId;
   String? playlistId;
   String? localOrigin;
+  String? downloadId;
 }
 
 class MusicOverview {
@@ -220,6 +224,47 @@ class FolderPage {
   PlaybackProblem? problem;
 }
 
+enum OfflineUniverse { music, video, books }
+
+enum OfflineStatus { queued, downloading, completed, failed, cancelled }
+
+enum OfflineAction { cancel, retry, remove }
+
+class OfflineEntry {
+  OfflineEntry(
+    this.id,
+    this.version,
+    this.item,
+    this.universe,
+    this.status,
+    this.downloadedBytes,
+    this.totalBytes,
+    this.reclaimableBytes,
+    this.playable,
+    this.canCancel,
+    this.canRetry,
+    this.canRemove,
+  );
+  String id;
+  String version;
+  Track item;
+  OfflineUniverse universe;
+  OfflineStatus status;
+  int downloadedBytes;
+  int? totalBytes;
+  int reclaimableBytes;
+  bool playable;
+  bool canCancel;
+  bool canRetry;
+  bool canRemove;
+}
+
+class OfflinePage {
+  OfflinePage(this.items, this.problem);
+  List<OfflineEntry> items;
+  PlaybackProblem? problem;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
@@ -284,6 +329,12 @@ abstract class PlaybackApi {
 
   @async
   MusicPage? localTracks(int revision, String? folderId, int offset, int limit);
+
+  @async
+  OfflinePage? offlinePage(int revision, bool transfers, int offset, int limit);
+
+  @async
+  PlaybackProblem? manageDownload(int revision, String id, String version, OfflineAction action);
 }
 
 @EventChannelApi()
