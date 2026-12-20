@@ -1,9 +1,13 @@
 //! Verifiable, resumable, cancellable downloads strictly over `vehicoule-egress`.
 
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
+use std::ffi::OsString;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,15 +16,19 @@ use tokio::sync::mpsc;
 use vehicoule_contract::{ResolveInput, Stream};
 use vehicoule_egress::{CallCancel, EgressClient, EgressError, GrantToken, ResourceIdentity};
 
-use crate::db::LibraryStore;
+use crate::db::{DownloadTx, LibraryStore};
 use crate::error::CoreError;
-use crate::gateway::ProviderGateway;
-use crate::model::{DownloadRecord, DownloadStatus, MediaId, RefRole};
+use crate::gateway::{ProviderDescriptor, ProviderGateway};
+use crate::model::{
+    DownloadRecord, DownloadStatus, MediaId, MediaItem, MediaKind, ProviderRef, RefRole, Universe,
+};
 
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 const CORRUPTED_FINAL_FILE_ERROR_CODE: &str = "corrupted_final_file";
 const WRITER_CHANNEL_CAPACITY: usize = 8;
+const OFFLINE_SCAN_BATCH_SIZE: u32 = 64;
+const OFFLINE_VERSION_DOMAIN: &str = "vehicoule-offline-v1";
 
 /// Input parameters for starting or resuming a download.
 #[derive(Debug, Clone)]
@@ -34,10 +42,103 @@ pub struct DownloadParams {
     pub expected_identity: Option<ResourceIdentity>,
 }
 
+/// User-triggered management action on an offline transfer or verified copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineAction {
+    Cancel,
+    Retry,
+    Remove,
+}
+
+/// Verified offline transfer or copy exposed by [`DownloadManager::offline_page`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineEntry {
+    pub id: String,
+    pub version: String,
+    pub item: MediaItem,
+    pub status: DownloadStatus,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub reclaimable_bytes: u64,
+    pub playable: bool,
+    pub can_cancel: bool,
+    pub can_retry: bool,
+    pub can_remove: bool,
+}
+
+/// Reserved retry handle returned by [`DownloadManager::manage_download`] when `Retry` succeeds.
+/// Pass to [`DownloadManager::run_reserved_retry`] on the host async runtime.
+pub struct ReservedSavedTrackRetry {
+    download_id: String,
+    media_id: MediaId,
+    plugin_id: String,
+    provider_item_id: String,
+    file_name: String,
+    egress: EgressClient,
+    execution: DownloadExecution,
+    prior_record: DownloadRecord,
+}
+
+impl std::fmt::Debug for ReservedSavedTrackRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedSavedTrackRetry")
+            .field("download_id", &self.download_id)
+            .field("media_id", &self.media_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Result of [`DownloadManager::manage_download`].
+#[derive(Debug)]
+pub enum OfflineActionOutcome {
+    /// Action rejected because the entry is missing, stale (`version` mismatch), or ineligible.
+    Rejected,
+    /// `Cancel` or `Remove` completed atomically.
+    Applied,
+    /// `Retry` validated, marked `Queued`, and reserved an active slot for async execution.
+    RetryReserved(Box<ReservedSavedTrackRetry>),
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity;
+
+#[cfg(unix)]
+fn file_identity_from_meta(meta: &Metadata) -> FileIdentity {
+    FileIdentity {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_identity_from_meta(_meta: &Metadata) -> FileIdentity {
+    FileIdentity
+}
+
 struct ActiveDownload {
     media_id: MediaId,
+    plugin_id: String,
+    provider_item_id: String,
     cancel: Option<CallCancel>,
     final_path: PathBuf,
+    part_path: PathBuf,
+    attempt_id: u64,
+}
+
+impl ActiveDownload {
+    fn can_cancel(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|cancel| !cancel.is_cancelled())
+    }
 }
 
 struct ActiveDownloadGuard {
@@ -101,31 +202,80 @@ impl Drop for ActiveDownloadGuard {
     }
 }
 
-fn reserve_active(
+fn part_path_for(final_path: &Path) -> PathBuf {
+    let mut os = OsString::from(final_path.as_os_str());
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn paths_collide(a_final: &Path, a_part: &Path, b_final: &Path, b_part: &Path) -> bool {
+    a_final == b_final || a_final == b_part || a_part == b_final || a_part == b_part
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_active_locked(
+    map: &mut HashMap<String, ActiveDownload>,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    next_attempt: &AtomicU64,
     download_id: &str,
     media_id: &MediaId,
+    plugin_id: &str,
+    provider_item_id: &str,
     final_path: &Path,
     cancel: Option<CallCancel>,
 ) -> Option<ActiveDownloadGuard> {
-    let mut map = active
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if map.contains_key(download_id) || map.values().any(|entry| entry.final_path == final_path) {
+    let part_path = part_path_for(final_path);
+    if map.contains_key(download_id)
+        || map
+            .values()
+            .any(|entry| paths_collide(&entry.final_path, &entry.part_path, final_path, &part_path))
+    {
         return None;
     }
+    let attempt_id = next_attempt.fetch_add(1, Ordering::Relaxed) + 1;
     map.insert(
         download_id.to_string(),
         ActiveDownload {
             media_id: media_id.clone(),
+            plugin_id: plugin_id.to_string(),
+            provider_item_id: provider_item_id.to_string(),
             cancel,
             final_path: final_path.to_path_buf(),
+            part_path,
+            attempt_id,
         },
     );
     Some(ActiveDownloadGuard {
         active: Arc::clone(active),
         download_id: download_id.to_string(),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reserve_active(
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    next_attempt: &AtomicU64,
+    download_id: &str,
+    media_id: &MediaId,
+    plugin_id: &str,
+    provider_item_id: &str,
+    final_path: &Path,
+    cancel: Option<CallCancel>,
+) -> Option<ActiveDownloadGuard> {
+    let mut map = active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reserve_active_locked(
+        &mut map,
+        active,
+        next_attempt,
+        download_id,
+        media_id,
+        plugin_id,
+        provider_item_id,
+        final_path,
+        cancel,
+    )
 }
 
 enum StartCheck {
@@ -150,6 +300,7 @@ enum FinalizeError {
 }
 
 /// Manages offline media downloads strictly through `vehicoule-egress::EgressRangeStream`.
+#[derive(Clone)]
 pub struct DownloadManager {
     store: LibraryStore,
     downloads_dir: PathBuf,
@@ -157,6 +308,8 @@ pub struct DownloadManager {
     #[cfg(test)]
     before_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     active: Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    next_attempt: Arc<AtomicU64>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DownloadManager {
@@ -171,10 +324,31 @@ impl DownloadManager {
             #[cfg(test)]
             before_commit: None,
             active: Arc::new(Mutex::new(HashMap::new())),
+            next_attempt: Arc::new(AtomicU64::new(0)),
+            on_change: None,
         };
-        manager.remove_pending_download_files(&[])?;
+        let empty_active = HashMap::new();
+        manager.remove_pending_download_files(&empty_active)?;
         manager.recover_interrupted_finalizations()?;
         Ok(manager)
+    }
+
+    /// Registers a callback invoked off-lock whenever download state changes.
+    pub fn with_on_change(mut self, on_change: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_change = Some(on_change);
+        self
+    }
+
+    fn notify_changed(&self) {
+        if let Some(callback) = &self.on_change {
+            callback();
+        }
+    }
+
+    async fn notify_changed_async(&self) {
+        if let Some(callback) = self.on_change.clone() {
+            let _ = tokio::task::spawn_blocking(move || callback()).await;
+        }
     }
 
     /// Scans incomplete download records and recovers any whose `.part` file was already atomically
@@ -191,6 +365,7 @@ impl DownloadManager {
                 &self.store,
                 &self.downloads_dir,
                 &self.active,
+                &self.next_attempt,
                 record,
                 &self.canonical_downloads_dir,
                 None,
@@ -200,10 +375,13 @@ impl DownloadManager {
                 recovered += 1;
             }
         }
+        if recovered > 0 {
+            self.notify_changed();
+        }
         Ok(recovered)
     }
 
-    pub(crate) fn paths_for(&self, download_id: &str, file_name: &str) -> (PathBuf, PathBuf) {
+    pub fn paths_for(&self, download_id: &str, file_name: &str) -> (PathBuf, PathBuf) {
         let scoped = scoped_file_name(download_id, file_name);
         let final_path = self.downloads_dir.join(&scoped);
         let part_path = self.downloads_dir.join(format!("{scoped}.part"));
@@ -217,34 +395,56 @@ impl DownloadManager {
 
     /// Returns true if cancellation was requested before the final commit.
     pub fn cancel(&self, download_id: &str) -> bool {
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cancel) = active
-            .get(download_id)
-            .and_then(|entry| entry.cancel.as_ref())
-        {
-            cancel.cancel();
-            true
-        } else {
-            false
+        let cancelled = {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(cancel) = active
+                .get(download_id)
+                .and_then(|entry| entry.cancel.as_ref())
+            {
+                cancel.cancel();
+                true
+            } else {
+                false
+            }
+        };
+        if cancelled {
+            self.notify_changed();
         }
+        cancelled
     }
 
     /// Cancel all transfers for this media, including saved tracks still resolving a URL.
     pub fn cancel_downloads_for_media(&self, media_id: &MediaId) -> bool {
-        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = false;
-        for entry in active.values() {
-            if &entry.media_id == media_id
-                && let Some(cancel) = &entry.cancel
-            {
-                cancel.cancel();
-                found = true;
+        let found = {
+            let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut found = false;
+            for entry in active.values() {
+                if &entry.media_id == media_id
+                    && let Some(cancel) = &entry.cancel
+                {
+                    cancel.cancel();
+                    found = true;
+                }
             }
+            found
+        };
+        if found {
+            self.notify_changed();
         }
         found
+    }
+
+    /// Cancels all active transfers without notifying snapshot observers (used on host shutdown).
+    pub fn cancel_all(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in active.values() {
+            if let Some(cancel) = &entry.cancel {
+                cancel.cancel();
+            }
+        }
     }
 
     /// Delete library state and its downloaded files while excluding new downloads for this item.
@@ -259,50 +459,939 @@ impl DownloadManager {
             ));
         }
         let deleted = self.store.delete_media_item(media_id)?;
-        let active_paths: Vec<PathBuf> = active
-            .values()
-            .map(|entry| entry.final_path.clone())
-            .collect();
-        self.remove_pending_download_files(&active_paths)?;
+        self.remove_pending_download_files(&active)?;
         drop(active);
         Ok(deleted)
     }
 
-    fn remove_pending_download_files(&self, active_paths: &[PathBuf]) -> Result<(), CoreError> {
+    /// Lists bounded, deterministic pages (`1..=100`) across all universes.
+    ///
+    /// - `transfers = true`: active transfers (including pre-DB resolution), non-completed rows
+    ///   (including interrupted transfers), and completed rows whose final file is missing/invalid
+    ///   or currently active.
+    /// - `transfers = false`: ONLY inactive `Completed` rows backed by a verified non-empty
+    ///   regular final file directly inside `downloads_dir` (never `.part`, symlinks, or imports).
+    pub fn offline_page(
+        &self,
+        transfers: bool,
+        offset: u32,
+        limit: u32,
+        gateway: &dyn ProviderGateway,
+    ) -> Result<Vec<OfflineEntry>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "offline page size must be between 1 and 100".into(),
+            ));
+        }
+        let providers = gateway.active_providers();
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.store.with_download_read_tx(|tx| {
+            if !transfers {
+                let mut selected: Vec<(DownloadRecord, MediaItem, u64)> =
+                    Vec::with_capacity(limit as usize);
+                let mut cursor: Option<(i64, String)> = None;
+                let mut remaining_skip = u64::from(offset);
+                loop {
+                    let batch = tx.batch_completed_downloads_with_item(
+                        cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                        OFFLINE_SCAN_BATCH_SIZE,
+                    )?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let batch_len = batch.len();
+                    if let Some((last_rec, _)) = batch.last() {
+                        cursor = Some((last_rec.updated_at_ms, last_rec.id.clone()));
+                    }
+                    for (record, item) in batch {
+                        if active.contains_key(&record.id) {
+                            continue;
+                        }
+                        let Some(verified_len) = verify_completed_copy(
+                            &self.downloads_dir,
+                            &self.canonical_downloads_dir,
+                            &record,
+                        ) else {
+                            continue;
+                        };
+                        if remaining_skip > 0 {
+                            remaining_skip -= 1;
+                            continue;
+                        }
+                        selected.push((record, item, verified_len));
+                        if selected.len() == limit as usize {
+                            break;
+                        }
+                    }
+                    if selected.len() == limit as usize
+                        || batch_len < OFFLINE_SCAN_BATCH_SIZE as usize
+                    {
+                        break;
+                    }
+                }
+                let record_refs: Vec<&DownloadRecord> =
+                    selected.iter().map(|(record, _, _)| record).collect();
+                let reclaimable =
+                    self.compute_reclaimable_bytes_batch(tx, &active, &record_refs)?;
+                let results = selected
+                    .into_iter()
+                    .zip(reclaimable)
+                    .map(|((record, item, verified_len), reclaimable_bytes)| {
+                        build_verified_copy_entry_with_reclaimable(
+                            &record,
+                            item,
+                            verified_len,
+                            reclaimable_bytes,
+                        )
+                    })
+                    .collect();
+                return Ok(results);
+            }
+
+            enum TransferRow {
+                Ready(Box<OfflineEntry>),
+                InactiveDb(Box<(DownloadRecord, MediaItem)>),
+            }
+
+            let mut staged: Vec<TransferRow> = Vec::with_capacity(limit as usize);
+            let mut remaining_skip = u64::from(offset);
+
+            // Section 1: pre-DB active transfers (resolving / before first SQLite write).
+            let mut pre_db_ids: Vec<(u64, &str)> = active
+                .iter()
+                .map(|(id, entry)| (entry.attempt_id, id.as_str()))
+                .collect();
+            pre_db_ids.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            for (_, id) in pre_db_ids {
+                if tx.download_exists(id)? {
+                    continue;
+                }
+                let active_entry = &active[id];
+                let Some(item) = tx.get_media_item(&active_entry.media_id)? else {
+                    continue;
+                };
+                if remaining_skip > 0 {
+                    remaining_skip -= 1;
+                    continue;
+                }
+                staged.push(TransferRow::Ready(Box::new(build_pre_db_active_entry(
+                    id,
+                    active_entry,
+                    item,
+                ))));
+                if staged.len() == limit as usize {
+                    break;
+                }
+            }
+
+            // Section 2: non-completed DB rows in deterministic order.
+            if staged.len() < limit as usize {
+                let non_completed_count = tx.count_non_completed_downloads_with_item()?;
+                if remaining_skip >= non_completed_count {
+                    remaining_skip -= non_completed_count;
+                } else {
+                    let need = limit - staged.len() as u32;
+                    let rows = tx.page_non_completed_downloads_with_item(remaining_skip, need)?;
+                    remaining_skip = 0;
+                    for (record, item) in rows {
+                        if let Some(active_entry) = active.get(&record.id) {
+                            staged.push(TransferRow::Ready(Box::new(
+                                build_active_db_transfer_entry(&record, active_entry, item),
+                            )));
+                        } else {
+                            staged.push(TransferRow::InactiveDb(Box::new((record, item))));
+                        }
+                        if staged.len() == limit as usize {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Section 3: active or unverified `Completed` DB rows streamed in bounded batches.
+            if staged.len() < limit as usize {
+                let mut cursor: Option<(i64, String)> = None;
+                loop {
+                    let batch = tx.batch_completed_downloads_with_item(
+                        cursor.as_ref().map(|(ts, id)| (*ts, id.as_str())),
+                        OFFLINE_SCAN_BATCH_SIZE,
+                    )?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let batch_len = batch.len();
+                    if let Some((last_rec, _)) = batch.last() {
+                        cursor = Some((last_rec.updated_at_ms, last_rec.id.clone()));
+                    }
+                    for (record, item) in batch {
+                        let active_entry = active.get(&record.id);
+                        if active_entry.is_none()
+                            && verify_completed_copy(
+                                &self.downloads_dir,
+                                &self.canonical_downloads_dir,
+                                &record,
+                            )
+                            .is_some()
+                        {
+                            continue;
+                        }
+                        if remaining_skip > 0 {
+                            remaining_skip -= 1;
+                            continue;
+                        }
+                        if let Some(active_entry) = active_entry {
+                            staged.push(TransferRow::Ready(Box::new(
+                                build_active_db_transfer_entry(&record, active_entry, item),
+                            )));
+                        } else {
+                            staged.push(TransferRow::InactiveDb(Box::new((record, item))));
+                        }
+                        if staged.len() == limit as usize {
+                            break;
+                        }
+                    }
+                    if staged.len() == limit as usize
+                        || batch_len < OFFLINE_SCAN_BATCH_SIZE as usize
+                    {
+                        break;
+                    }
+                }
+            }
+
+            let inactive_records: Vec<&DownloadRecord> = staged
+                .iter()
+                .filter_map(|row| match row {
+                    TransferRow::InactiveDb(pair) => Some(&pair.0),
+                    TransferRow::Ready(_) => None,
+                })
+                .collect();
+            let mut reclaimable_iter = self
+                .compute_reclaimable_bytes_batch(tx, &active, &inactive_records)?
+                .into_iter();
+            let mut results = Vec::with_capacity(staged.len());
+            for row in staged {
+                match row {
+                    TransferRow::Ready(entry) => results.push(*entry),
+                    TransferRow::InactiveDb(pair) => {
+                        let (record, item) = *pair;
+                        let reclaimable_bytes = reclaimable_iter.next().unwrap_or(0);
+                        results.push(self.build_inactive_transfer_entry(
+                            tx,
+                            &active,
+                            &record,
+                            item,
+                            reclaimable_bytes,
+                            &providers,
+                            gateway,
+                        )?);
+                    }
+                }
+            }
+
+            Ok(results)
+        })
+    }
+
+    /// Returns `true` iff `download_id` is an inactive, verified offline copy of playable
+    /// Music track `media_id`.
+    pub fn offline_member(&self, download_id: &str, media_id: &MediaId) -> Result<bool, CoreError> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if active.contains_key(download_id) {
+            return Ok(false);
+        }
+        self.store.with_download_read_tx(|tx| {
+            let Some((record, item)) = tx.get_download_with_item(download_id)? else {
+                return Ok(false);
+            };
+            if record.media_id != *media_id
+                || item.universe != Universe::Music
+                || item.kind != MediaKind::Track
+            {
+                return Ok(false);
+            }
+            Ok(
+                verify_completed_copy(&self.downloads_dir, &self.canonical_downloads_dir, &record)
+                    .is_some(),
+            )
+        })
+    }
+
+    /// Executes a version-checked `Cancel`, `Retry`, or `Remove` action on an offline download.
+    /// Rejects stale versions, active removals, ineligible retries, and race transitions.
+    pub fn manage_download(
+        &self,
+        download_id: &str,
+        expected_version: &str,
+        action: OfflineAction,
+        gateway: &dyn ProviderGateway,
+    ) -> Result<OfflineActionOutcome, CoreError> {
+        if download_id.trim().is_empty() || expected_version.is_empty() {
+            return Ok(OfflineActionOutcome::Rejected);
+        }
+        let providers = gateway.active_providers();
+
+        match action {
+            OfflineAction::Cancel => {
+                let cancelled = {
+                    let active = self
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !active.contains_key(download_id) {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    }
+                    let valid = self.store.with_download_read_tx(|tx| {
+                        let Some(entry) = self.inspect_entry_locked(
+                            tx,
+                            &active,
+                            download_id,
+                            &providers,
+                            gateway,
+                        )?
+                        else {
+                            return Ok(false);
+                        };
+                        Ok(entry.version == expected_version && entry.can_cancel)
+                    })?;
+                    if !valid {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    }
+                    if let Some(cancel) = active
+                        .get(download_id)
+                        .and_then(|entry| entry.cancel.as_ref())
+                        .filter(|cancel| !cancel.is_cancelled())
+                    {
+                        cancel.cancel();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cancelled {
+                    self.notify_changed();
+                    Ok(OfflineActionOutcome::Applied)
+                } else {
+                    Ok(OfflineActionOutcome::Rejected)
+                }
+            }
+            OfflineAction::Remove => {
+                let removed = {
+                    let active = self
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if active.contains_key(download_id) {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    }
+                    let deleted = self.store.with_download_write_tx(|tx| {
+                        let Some((record, item)) = tx.get_download_with_item(download_id)? else {
+                            return Ok(false);
+                        };
+                        let entry = self.build_entry_for_db_record(
+                            tx, &active, &record, item, &providers, gateway,
+                        )?;
+                        if entry.version != expected_version || !entry.can_remove {
+                            return Ok(false);
+                        }
+                        tx.queue_and_delete_download(&record.id, &record.local_path)
+                    })?;
+                    if deleted {
+                        self.remove_pending_download_files(&active)?;
+                    }
+                    deleted
+                };
+                if removed {
+                    self.notify_changed();
+                    Ok(OfflineActionOutcome::Applied)
+                } else {
+                    Ok(OfflineActionOutcome::Rejected)
+                }
+            }
+            OfflineAction::Retry => {
+                let reserved = {
+                    let mut active = self
+                        .active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if active.contains_key(download_id) {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    }
+                    let prepared = self.store.with_download_write_tx(|tx| {
+                        let Some((record, item)) = tx.get_download_with_item(download_id)? else {
+                            return Ok(None);
+                        };
+                        let entry = self.build_entry_for_db_record(
+                            tx,
+                            &active,
+                            &record,
+                            item.clone(),
+                            &providers,
+                            gateway,
+                        )?;
+                        if entry.version != expected_version || !entry.can_retry {
+                            return Ok(None);
+                        }
+                        let Some((reference, (egress, grant), file_name, canonical_final)) = self
+                            .retry_access_for_record(
+                            tx, &active, &record, &item, &providers, gateway,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        let mut queued = record.clone();
+                        queued.status = DownloadStatus::Queued;
+                        queued.error_code = None;
+                        queued.updated_at_ms = now_epoch_ms();
+                        tx.upsert_download(&queued)?;
+                        Ok(Some((
+                            queued,
+                            reference,
+                            egress,
+                            grant,
+                            file_name,
+                            canonical_final,
+                        )))
+                    })?;
+                    let Some((queued, reference, egress, grant, file_name, canonical_final)) =
+                        prepared
+                    else {
+                        return Ok(OfflineActionOutcome::Rejected);
+                    };
+                    let cancel = CallCancel::new();
+                    let guard = reserve_active_locked(
+                        &mut active,
+                        &self.active,
+                        &self.next_attempt,
+                        &queued.id,
+                        &queued.media_id,
+                        &reference.plugin_id,
+                        &reference.provider_item_id,
+                        &canonical_final,
+                        Some(cancel.clone()),
+                    )
+                    .ok_or_else(|| {
+                        CoreError::Storage("active retry reservation unexpectedly collided".into())
+                    })?;
+                    ReservedSavedTrackRetry {
+                        download_id: queued.id.clone(),
+                        media_id: queued.media_id.clone(),
+                        plugin_id: reference.plugin_id,
+                        provider_item_id: reference.provider_item_id,
+                        file_name,
+                        egress,
+                        execution: DownloadExecution {
+                            grant,
+                            cancel,
+                            active_guard: Arc::new(guard),
+                            finished: false,
+                        },
+                        prior_record: queued,
+                    }
+                };
+                self.notify_changed();
+                Ok(OfflineActionOutcome::RetryReserved(Box::new(reserved)))
+            }
+        }
+    }
+
+    /// Executes a retry previously validated and reserved by [`Self::manage_download`].
+    pub async fn run_reserved_retry(
+        &self,
+        reserved: Box<ReservedSavedTrackRetry>,
+        gateway: &dyn ProviderGateway,
+    ) -> Result<DownloadRecord, CoreError> {
+        let ReservedSavedTrackRetry {
+            download_id,
+            media_id,
+            plugin_id,
+            provider_item_id,
+            file_name,
+            egress,
+            execution,
+            mut prior_record,
+        } = *reserved;
+        let (_, part_path) = self.paths_for(&download_id, &file_name);
+        let stream =
+            match resolve_saved_track_stream(gateway, &plugin_id, &provider_item_id, &execution)
+                .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
+                    self.record_resolve_failure_async(
+                        &mut prior_record,
+                        &part_path,
+                        &err,
+                        &execution.active_guard,
+                    )
+                    .await;
+                    drop(execution);
+                    self.notify_changed_async().await;
+                    return Err(err);
+                }
+            };
+        self.download_reserved(
+            DownloadParams {
+                file_name,
+                download_id,
+                media_id,
+                plugin_id,
+                provider_item_id,
+                source_url: stream.url,
+                expected_identity: None,
+            },
+            &egress,
+            execution,
+        )
+        .await
+    }
+
+    fn inspect_entry_locked(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        download_id: &str,
+        providers: &[ProviderDescriptor],
+        gateway: &dyn ProviderGateway,
+    ) -> Result<Option<OfflineEntry>, CoreError> {
+        if let Some((record, item)) = tx.get_download_with_item(download_id)? {
+            return Ok(Some(self.build_entry_for_db_record(
+                tx, active, &record, item, providers, gateway,
+            )?));
+        }
+        if let Some(active_entry) = active.get(download_id)
+            && let Some(item) = tx.get_media_item(&active_entry.media_id)?
+        {
+            return Ok(Some(build_pre_db_active_entry(
+                download_id,
+                active_entry,
+                item,
+            )));
+        }
+        Ok(None)
+    }
+
+    fn build_entry_for_db_record(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+        item: MediaItem,
+        providers: &[ProviderDescriptor],
+        gateway: &dyn ProviderGateway,
+    ) -> Result<OfflineEntry, CoreError> {
+        if !active.contains_key(&record.id)
+            && let Some(verified_len) =
+                verify_completed_copy(&self.downloads_dir, &self.canonical_downloads_dir, record)
+        {
+            return self.build_verified_copy_entry(tx, active, record, item, verified_len);
+        }
+        self.build_transfer_db_entry(tx, active, record, item, providers, gateway)
+    }
+
+    fn build_verified_copy_entry(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+        item: MediaItem,
+        verified_len: u64,
+    ) -> Result<OfflineEntry, CoreError> {
+        let reclaimable_bytes = self.compute_reclaimable_bytes(tx, active, record)?;
+        Ok(build_verified_copy_entry_with_reclaimable(
+            record,
+            item,
+            verified_len,
+            reclaimable_bytes,
+        ))
+    }
+
+    fn build_transfer_db_entry(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+        item: MediaItem,
+        providers: &[ProviderDescriptor],
+        gateway: &dyn ProviderGateway,
+    ) -> Result<OfflineEntry, CoreError> {
+        if let Some(active_entry) = active.get(&record.id) {
+            return Ok(build_active_db_transfer_entry(record, active_entry, item));
+        }
+        let reclaimable_bytes = self.compute_reclaimable_bytes(tx, active, record)?;
+        self.build_inactive_transfer_entry(
+            tx,
+            active,
+            record,
+            item,
+            reclaimable_bytes,
+            providers,
+            gateway,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_inactive_transfer_entry(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+        item: MediaItem,
+        reclaimable_bytes: u64,
+        providers: &[ProviderDescriptor],
+        gateway: &dyn ProviderGateway,
+    ) -> Result<OfflineEntry, CoreError> {
+        let effective_status = if record.status == DownloadStatus::Completed {
+            DownloadStatus::Failed
+        } else {
+            record.status
+        };
+        let downloaded_bytes = if record.status == DownloadStatus::Completed {
+            validated_paths_in_dir(
+                &self.downloads_dir,
+                &self.canonical_downloads_dir,
+                &record.local_path,
+            )
+            .map(|(_, part_path)| regular_file_len(&part_path))
+            .unwrap_or(0)
+        } else {
+            record.downloaded_bytes
+        };
+        let can_retry = self
+            .retry_access_for_record(tx, active, record, &item, providers, gateway)?
+            .is_some();
+        let version = compute_inactive_version(
+            record,
+            effective_status,
+            downloaded_bytes,
+            record.total_bytes,
+            reclaimable_bytes,
+            false,
+            can_retry,
+            true,
+        );
+        Ok(OfflineEntry {
+            id: record.id.clone(),
+            version,
+            item,
+            status: effective_status,
+            downloaded_bytes,
+            total_bytes: record.total_bytes,
+            reclaimable_bytes,
+            playable: false,
+            can_cancel: false,
+            can_retry,
+            can_remove: true,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn retry_access_for_record(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+        item: &MediaItem,
+        providers: &[ProviderDescriptor],
+        gateway: &dyn ProviderGateway,
+    ) -> Result<Option<(ProviderRef, (EgressClient, GrantToken), String, PathBuf)>, CoreError> {
+        if item.universe != Universe::Music || item.kind != MediaKind::Track {
+            return Ok(None);
+        }
+        if tx.is_pending_removal(&record.local_path)? {
+            return Ok(None);
+        }
+        let expected_id = saved_track_download_id(
+            &record.media_id,
+            &record.plugin_id,
+            &record.provider_item_id,
+        );
+        if record.id != expected_id {
+            return Ok(None);
+        }
+        let file_name = saved_track_file_name(&record.id);
+        let (expected_final, _) = self.paths_for(&record.id, &file_name);
+        if Path::new(&record.local_path) != expected_final {
+            return Ok(None);
+        }
+        let canonical_final = self.canonical_final_path_for(&record.id, &file_name);
+        let canonical_part = part_path_for(&canonical_final);
+        if active.values().any(|entry| {
+            paths_collide(
+                &entry.final_path,
+                &entry.part_path,
+                &canonical_final,
+                &canonical_part,
+            )
+        }) {
+            return Ok(None);
+        }
+        let refs = tx.refs_for_media(&record.media_id)?;
+        let Some((reference, access)) = select_saved_track_ref(&refs, providers, gateway) else {
+            return Ok(None);
+        };
+        if reference.plugin_id != record.plugin_id
+            || reference.provider_item_id != record.provider_item_id
+        {
+            return Ok(None);
+        }
+        Ok(Some((reference, access, file_name, canonical_final)))
+    }
+
+    fn compute_reclaimable_bytes(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        record: &DownloadRecord,
+    ) -> Result<u64, CoreError> {
+        Ok(self
+            .compute_reclaimable_bytes_batch(tx, active, &[record])?
+            .into_iter()
+            .next()
+            .unwrap_or(0))
+    }
+
+    /// Computes reclaimable bytes for a bounded batch (`<= 100`) of inactive download records
+    /// using at most one streaming scan over `downloads` and `provider_refs (role = 'local_file')`.
+    /// Memory is strictly bounded by the batch size (`<= 200` candidate slots).
+    fn compute_reclaimable_bytes_batch(
+        &self,
+        tx: &DownloadTx<'_>,
+        active: &HashMap<String, ActiveDownload>,
+        records: &[&DownloadRecord],
+    ) -> Result<Vec<u64>, CoreError> {
+        if records.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        struct CandidateSlot<'a> {
+            row_idx: usize,
+            record_id: &'a str,
+            len: u64,
+            aliased: bool,
+        }
+
+        let mut slots: Vec<CandidateSlot<'_>> = Vec::with_capacity(records.len() * 2);
+        let mut by_path: HashMap<PathBuf, Vec<usize>> = HashMap::with_capacity(records.len() * 2);
+        #[cfg(unix)]
+        let mut by_identity: HashMap<FileIdentity, Vec<usize>> =
+            HashMap::with_capacity(records.len() * 2);
+
+        for (row_idx, record) in records.iter().enumerate() {
+            let Some((final_path, part_path)) = validated_paths_in_dir(
+                &self.downloads_dir,
+                &self.canonical_downloads_dir,
+                &record.local_path,
+            ) else {
+                continue;
+            };
+            let mut counted_final_identity: Option<FileIdentity> = None;
+
+            for (idx, candidate_path) in [final_path, part_path].into_iter().enumerate() {
+                let Ok(meta) = std::fs::symlink_metadata(&candidate_path) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let identity = file_identity_from_meta(&meta);
+                #[cfg(unix)]
+                if idx == 1 && counted_final_identity == Some(identity) {
+                    continue;
+                }
+                if idx == 0 {
+                    counted_final_identity = Some(identity);
+                }
+
+                let aliased_by_active = active.iter().any(|(other_id, entry)| {
+                    other_id != &record.id
+                        && (entry.final_path == candidate_path
+                            || entry.part_path == candidate_path
+                            || path_aliases_candidate(
+                                &entry.final_path,
+                                &candidate_path,
+                                Some(identity),
+                            )
+                            || path_aliases_candidate(
+                                &entry.part_path,
+                                &candidate_path,
+                                Some(identity),
+                            ))
+                });
+                if aliased_by_active {
+                    continue;
+                }
+
+                let slot_idx = slots.len();
+                slots.push(CandidateSlot {
+                    row_idx,
+                    record_id: &record.id,
+                    len: meta.len(),
+                    aliased: false,
+                });
+                by_path.entry(candidate_path).or_default().push(slot_idx);
+                #[cfg(unix)]
+                by_identity.entry(identity).or_default().push(slot_idx);
+            }
+        }
+
+        let mut unaliased_remaining = slots.len();
+        if unaliased_remaining == 0 {
+            return Ok(vec![0; records.len()]);
+        }
+
+        let mark_indices = |slots: &mut [CandidateSlot<'_>],
+                            unaliased_remaining: &mut usize,
+                            indices: &[usize],
+                            exclude_id: Option<&str>| {
+            for &slot_idx in indices {
+                let slot = &mut slots[slot_idx];
+                if !slot.aliased && Some(slot.record_id) != exclude_id {
+                    slot.aliased = true;
+                    *unaliased_remaining -= 1;
+                }
+            }
+        };
+
+        let check_path = |slots: &mut [CandidateSlot<'_>],
+                          unaliased_remaining: &mut usize,
+                          path: &Path,
+                          exclude_id: Option<&str>| {
+            if let Some(indices) = by_path.get(path) {
+                mark_indices(slots, unaliased_remaining, indices, exclude_id);
+            }
+            if *unaliased_remaining == 0 {
+                return;
+            }
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(path)
+                && let Some(indices) = by_identity.get(&file_identity_from_meta(&meta))
+            {
+                mark_indices(slots, unaliased_remaining, indices, exclude_id);
+            }
+            #[cfg(not(unix))]
+            if let Ok(canon) = std::fs::canonicalize(path)
+                && let Some(indices) = by_path.get(&canon)
+            {
+                mark_indices(slots, unaliased_remaining, indices, exclude_id);
+            }
+        };
+
+        tx.scan_download_paths(|other_id, other_raw_path| {
+            if let Some((other_final, other_part)) = validated_paths_in_dir(
+                &self.downloads_dir,
+                &self.canonical_downloads_dir,
+                other_raw_path,
+            ) {
+                check_path(
+                    &mut slots,
+                    &mut unaliased_remaining,
+                    &other_final,
+                    Some(other_id),
+                );
+                if unaliased_remaining == 0 {
+                    return true;
+                }
+                check_path(
+                    &mut slots,
+                    &mut unaliased_remaining,
+                    &other_part,
+                    Some(other_id),
+                );
+            } else {
+                check_path(
+                    &mut slots,
+                    &mut unaliased_remaining,
+                    Path::new(other_raw_path),
+                    Some(other_id),
+                );
+            }
+            unaliased_remaining == 0
+        })?;
+
+        if unaliased_remaining > 0 {
+            tx.scan_local_file_ref_paths(|ref_raw_path| {
+                #[cfg(not(unix))]
+                if let Some((ref_final, _)) = validated_paths_in_dir(
+                    &self.downloads_dir,
+                    &self.canonical_downloads_dir,
+                    ref_raw_path,
+                ) && let Some(indices) = by_path.get(&ref_final)
+                {
+                    mark_indices(&mut slots, &mut unaliased_remaining, indices, None);
+                    if unaliased_remaining == 0 {
+                        return true;
+                    }
+                }
+                check_path(
+                    &mut slots,
+                    &mut unaliased_remaining,
+                    Path::new(ref_raw_path),
+                    None,
+                );
+                unaliased_remaining == 0
+            })?;
+        }
+
+        let mut totals = vec![0u64; records.len()];
+        for slot in slots {
+            if !slot.aliased {
+                totals[slot.row_idx] = totals[slot.row_idx].saturating_add(slot.len);
+            }
+        }
+        Ok(totals)
+    }
+
+    fn remove_pending_download_files(
+        &self,
+        active: &HashMap<String, ActiveDownload>,
+    ) -> Result<(), CoreError> {
         for path in self.store.pending_download_removals()? {
             let validated =
                 validated_paths_in_dir(&self.downloads_dir, &self.canonical_downloads_dir, &path);
-            if let Some((ref final_path, _)) = validated
-                && active_paths.iter().any(|active| active == final_path)
+            if let Some((ref final_path, ref part_path)) = validated
+                && is_active_collision(active, final_path, part_path)
             {
                 continue;
             }
-            let result = self.store.finish_download_removal(
-                &path,
-                |other| {
-                    validated.as_ref().is_some_and(|(final_path, _)| {
-                        Path::new(other).file_name() == final_path.file_name()
-                            && validated_paths_in_dir(
-                                &self.downloads_dir,
-                                &self.canonical_downloads_dir,
-                                other,
-                            )
-                            .is_some_and(|(other_final, _)| other_final == *final_path)
-                    })
-                },
-                || {
-                    if let Some((final_path, part_path)) = &validated {
-                        for file in [final_path, part_path] {
-                            if let Err(error) = std::fs::remove_file(file)
-                                && error.kind() != ErrorKind::NotFound
-                            {
-                                return Err(error.into());
-                            }
+            let result = self.store.finish_download_removal(&path, |tx| {
+                if let Some((ref final_path, ref part_path)) = validated {
+                    for candidate in [final_path, part_path] {
+                        let meta = match std::fs::symlink_metadata(candidate) {
+                            Ok(meta) => meta,
+                            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error.into()),
+                        };
+                        // Never follow or unlink symlinks, directories, or import subtrees.
+                        if !meta.file_type().is_file() {
+                            continue;
+                        }
+                        let identity = file_identity_from_meta(&meta);
+                        if is_candidate_file_aliased(
+                            tx,
+                            active,
+                            &self.downloads_dir,
+                            &self.canonical_downloads_dir,
+                            None,
+                            candidate,
+                            Some(identity),
+                        )? {
+                            continue;
+                        }
+                        if let Err(error) = std::fs::remove_file(candidate)
+                            && error.kind() != ErrorKind::NotFound
+                        {
+                            return Err(error.into());
                         }
                     }
-                    Ok(())
-                },
-            );
+                }
+                Ok(())
+            });
             if let Err(error) = result {
                 eprintln!("Download removal will be retried: {error}");
             }
@@ -319,49 +1408,49 @@ impl DownloadManager {
     ) -> Result<DownloadRecord, CoreError> {
         let store = self.store.clone();
         let lookup_id = media_id.clone();
-        let refs = tokio::task::spawn_blocking(move || store.refs_for_media(&lookup_id))
-            .await
-            .map_err(|e| CoreError::Storage(format!("download ref lookup failed: {e}")))??;
-        let (reference, (egress, grant)) = refs
-            .into_iter()
-            .filter(|reference| reference.role == RefRole::Playback)
-            .find_map(|reference| {
-                let access = gateway.egress_for(&reference.plugin_id)?;
-                Some((reference, access))
-            })
+        let (item, refs) = tokio::task::spawn_blocking(move || {
+            let item = store.get_media_item(&lookup_id)?;
+            let refs = store.refs_for_media(&lookup_id)?;
+            Ok::<_, CoreError>((item, refs))
+        })
+        .await
+        .map_err(|e| CoreError::Storage(format!("download ref lookup failed: {e}")))??;
+        let item = item.ok_or_else(|| CoreError::NotFound(media_id.0.clone()))?;
+        if item.universe != Universe::Music || item.kind != MediaKind::Track {
+            return Err(CoreError::InvalidInput(
+                "only Music tracks support saved track downloads".into(),
+            ));
+        }
+        let providers = gateway.active_providers();
+        let (reference, (egress, grant)) = select_saved_track_ref(&refs, &providers, gateway)
             .ok_or(CoreError::NoActiveProvider)?;
-        let mut digest = Sha256::new();
-        for field in [
-            &media_id.0,
+        let download_id =
+            saved_track_download_id(&media_id, &reference.plugin_id, &reference.provider_item_id);
+        let file_name = saved_track_file_name(&download_id);
+        let execution = self.reserve_download(
+            &download_id,
+            &media_id,
             &reference.plugin_id,
             &reference.provider_item_id,
-        ] {
-            digest.update((field.len() as u64).to_le_bytes());
-            digest.update(field.as_bytes());
-        }
-        let download_id = hex::encode(digest.finalize());
-        let file_name = format!("{download_id}.audio");
-        let execution = self.reserve_download(&download_id, &media_id, &file_name, grant)?;
-        let cancel = &execution.cancel;
-        let streams = tokio::select! {
-            biased;
-            _ = execution.grant.revoked() => return Err(CoreError::Revoked),
-            _ = cancel.cancelled() => return Err(CoreError::DownloadCancelled),
-            result = gateway.resolve(
-                &reference.plugin_id,
-                ResolveInput {
-                    provider_id: reference.provider_item_id.clone(),
-                    preferred_client: None,
-                },
-                cancel.clone(),
-            ) => result,
+            &file_name,
+            grant,
+        )?;
+        self.notify_changed_async().await;
+        let stream = match resolve_saved_track_stream(
+            gateway,
+            &reference.plugin_id,
+            &reference.provider_item_id,
+            &execution,
+        )
+        .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                drop(execution);
+                self.notify_changed_async().await;
+                return Err(err);
+            }
         };
-        // A provider can finish in the same poll as a cancellation or revocation.
-        execution.ensure_active()?;
-        let streams = streams?;
-        let stream = pick_download_stream(streams.streams, now_epoch_ms()).ok_or_else(|| {
-            CoreError::Playback("provider returned no downloadable audio stream".into())
-        })?;
         self.download_reserved(
             DownloadParams {
                 file_name,
@@ -389,9 +1478,12 @@ impl DownloadManager {
         let execution = self.reserve_download(
             &params.download_id,
             &params.media_id,
+            &params.plugin_id,
+            &params.provider_item_id,
             &params.file_name,
             grant,
         )?;
+        self.notify_changed_async().await;
         self.download_reserved(params, egress, execution).await
     }
 
@@ -399,6 +1491,8 @@ impl DownloadManager {
         &self,
         id: &str,
         media_id: &MediaId,
+        plugin_id: &str,
+        provider_item_id: &str,
         file_name: &str,
         grant: GrantToken,
     ) -> Result<DownloadExecution, CoreError> {
@@ -410,8 +1504,11 @@ impl DownloadManager {
         let cancel = CallCancel::new();
         let guard = reserve_active(
             &self.active,
+            &self.next_attempt,
             id,
             media_id,
+            plugin_id,
+            provider_item_id,
             &self.canonical_final_path_for(id, file_name),
             Some(cancel.clone()),
         )
@@ -430,12 +1527,29 @@ impl DownloadManager {
         egress: &EgressClient,
         mut execution: DownloadExecution,
     ) -> Result<DownloadRecord, CoreError> {
+        let result = self
+            .download_reserved_inner(params, egress, &mut execution)
+            .await;
+        // Drop the active reservation BEFORE publishing Library changes so observers see the
+        // settled inactive state immediately.
+        drop(execution);
+        self.notify_changed_async().await;
+        result
+    }
+
+    async fn download_reserved_inner(
+        &self,
+        params: DownloadParams,
+        egress: &EgressClient,
+        execution: &mut DownloadExecution,
+    ) -> Result<DownloadRecord, CoreError> {
         execution.ensure_active()?;
         let (final_path, part_path) = self.paths_for(&params.download_id, &params.file_name);
         let store = self.store.clone();
         let downloads_dir = self.downloads_dir.clone();
         let canonical_downloads_dir = self.canonical_downloads_dir.clone();
         let active = Arc::clone(&self.active);
+        let next_attempt = Arc::clone(&self.next_attempt);
         let check_params = params.clone();
         let check_final = final_path.clone();
         let check_guard = Arc::clone(&execution.active_guard);
@@ -455,8 +1569,9 @@ impl DownloadManager {
 
             if let Some(record) = &prior_record
                 && record.status == DownloadStatus::Completed
-                && std::fs::symlink_metadata(&check_final)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == record.downloaded_bytes)
+                && std::fs::symlink_metadata(&check_final).is_ok_and(|meta| {
+                    meta.file_type().is_file() && meta.len() == record.downloaded_bytes
+                })
                 && let Some(expected_sha) = &record.sha256
                 && sha256_file_streaming(&check_final).is_ok_and(|(sha, len)| {
                     sha.eq_ignore_ascii_case(expected_sha) && len == record.downloaded_bytes
@@ -470,6 +1585,7 @@ impl DownloadManager {
                 &downloads_dir,
                 &canonical_downloads_dir,
                 &active,
+                &next_attempt,
                 &check_params.media_id,
                 Some(&check_params.download_id),
             )? && Path::new(&recovered.local_path).file_name() == check_final.file_name()
@@ -497,7 +1613,7 @@ impl DownloadManager {
                 prior_record.as_ref(),
                 (&final_path, &part_path),
                 egress,
-                &execution,
+                execution,
             )
             .await;
         if result.is_ok() {
@@ -524,7 +1640,7 @@ impl DownloadManager {
         let part_len = tokio::task::spawn_blocking(move || {
             let _guard = stat_guard;
             match std::fs::symlink_metadata(&stat_part) {
-                Ok(meta) if meta.is_file() => Ok(meta.len()),
+                Ok(meta) if meta.file_type().is_file() => Ok(meta.len()),
                 Ok(_) => Err(CoreError::InvalidInput(
                     "partial download is not a file".into(),
                 )),
@@ -576,6 +1692,7 @@ impl DownloadManager {
             updated_at_ms: now_epoch_ms(),
         };
         self.upsert_download_async(&record, active_guard).await?;
+        self.notify_changed_async().await;
 
         let mut stream = match egress
             .open_range(
@@ -664,6 +1781,7 @@ impl DownloadManager {
             }
             Err(FinalizeError::Core(err)) => return Err(err),
         };
+        self.notify_changed_async().await;
 
         // Stream chunk writes, SHA-256 updates, and `sync_all` on a dedicated blocking task
         // fed by a bounded channel so Tokio worker threads never block on disk I/O.
@@ -898,6 +2016,44 @@ impl DownloadManager {
         .map_err(|e| CoreError::Storage(format!("download upsert task failed: {e}")))?
     }
 
+    async fn record_resolve_failure_async(
+        &self,
+        record: &mut DownloadRecord,
+        part_path: &Path,
+        err: &CoreError,
+        active_guard: &Arc<ActiveDownloadGuard>,
+    ) {
+        let (status, code, delete_part) = match err {
+            CoreError::DownloadCancelled => (DownloadStatus::Cancelled, "cancelled", true),
+            CoreError::Revoked => (DownloadStatus::Cancelled, "revoked", true),
+            CoreError::Playback(_) => (DownloadStatus::Failed, "no_stream", false),
+            CoreError::Provider(_) | CoreError::NoActiveProvider => {
+                (DownloadStatus::Failed, "provider_error", false)
+            }
+            _ => (DownloadStatus::Failed, "resolve_failed", false),
+        };
+        if delete_part {
+            record.downloaded_bytes = 0;
+            record.sha256 = None;
+        }
+        record.status = status;
+        record.error_code = Some(code.to_string());
+        record.updated_at_ms = now_epoch_ms();
+
+        let store = self.store.clone();
+        let part_buf = part_path.to_path_buf();
+        let record_clone = record.clone();
+        let guard = Arc::clone(active_guard);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            if delete_part {
+                let _ = std::fs::remove_file(&part_buf);
+            }
+            let _ = store.upsert_download(&record_clone);
+        })
+        .await;
+    }
+
     async fn record_egress_failure_async(
         &self,
         record: &mut DownloadRecord,
@@ -987,6 +2143,390 @@ impl DownloadManager {
     }
 }
 
+pub fn saved_track_download_id(
+    media_id: &MediaId,
+    plugin_id: &str,
+    provider_item_id: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for field in [&media_id.0, plugin_id, provider_item_id] {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    hex::encode(digest.finalize())
+}
+
+pub fn saved_track_file_name(download_id: &str) -> String {
+    format!("{download_id}.audio")
+}
+
+fn provider_can_resolve_music(providers: &[ProviderDescriptor], plugin_id: &str) -> bool {
+    providers.iter().any(|provider| {
+        provider.id == plugin_id
+            && provider.has_capability("resolve-stream")
+            && provider.supports_universe(Universe::Music)
+    })
+}
+
+fn select_saved_track_ref(
+    refs: &[ProviderRef],
+    providers: &[ProviderDescriptor],
+    gateway: &dyn ProviderGateway,
+) -> Option<(ProviderRef, (EgressClient, GrantToken))> {
+    refs.iter()
+        .filter(|reference| reference.role == RefRole::Playback)
+        .find_map(|reference| {
+            if !provider_can_resolve_music(providers, &reference.plugin_id) {
+                return None;
+            }
+            let access = gateway.egress_for(&reference.plugin_id)?;
+            if access.1.is_revoked() {
+                return None;
+            }
+            Some((reference.clone(), access))
+        })
+}
+
+async fn resolve_saved_track_stream(
+    gateway: &dyn ProviderGateway,
+    plugin_id: &str,
+    provider_item_id: &str,
+    execution: &DownloadExecution,
+) -> Result<Stream, CoreError> {
+    let cancel = &execution.cancel;
+    let streams = tokio::select! {
+        biased;
+        _ = execution.grant.revoked() => return Err(CoreError::Revoked),
+        _ = cancel.cancelled() => return Err(CoreError::DownloadCancelled),
+        result = gateway.resolve(
+            plugin_id,
+            ResolveInput {
+                provider_id: provider_item_id.to_string(),
+                preferred_client: None,
+            },
+            cancel.clone(),
+        ) => result,
+    };
+    // A provider can finish in the same poll as a cancellation or revocation.
+    execution.ensure_active()?;
+    let streams = streams?;
+    pick_download_stream(streams.streams, now_epoch_ms())
+        .ok_or_else(|| CoreError::Playback("provider returned no downloadable audio stream".into()))
+}
+
+fn build_pre_db_active_entry(
+    download_id: &str,
+    active_entry: &ActiveDownload,
+    item: MediaItem,
+) -> OfflineEntry {
+    let can_cancel = active_entry.can_cancel();
+    let downloaded_bytes = regular_file_len(&active_entry.part_path);
+    let version = compute_active_version(download_id, active_entry, can_cancel);
+    OfflineEntry {
+        id: download_id.to_string(),
+        version,
+        item,
+        status: DownloadStatus::Queued,
+        downloaded_bytes,
+        total_bytes: None,
+        reclaimable_bytes: 0,
+        playable: false,
+        can_cancel,
+        can_retry: false,
+        can_remove: false,
+    }
+}
+
+fn build_verified_copy_entry_with_reclaimable(
+    record: &DownloadRecord,
+    item: MediaItem,
+    verified_len: u64,
+    reclaimable_bytes: u64,
+) -> OfflineEntry {
+    let playable = item.universe == Universe::Music && item.kind == MediaKind::Track;
+    let version = compute_inactive_version(
+        record,
+        DownloadStatus::Completed,
+        verified_len,
+        record.total_bytes,
+        reclaimable_bytes,
+        playable,
+        false,
+        true,
+    );
+    OfflineEntry {
+        id: record.id.clone(),
+        version,
+        item,
+        status: DownloadStatus::Completed,
+        downloaded_bytes: verified_len,
+        total_bytes: record.total_bytes,
+        reclaimable_bytes,
+        playable,
+        can_cancel: false,
+        can_retry: false,
+        can_remove: true,
+    }
+}
+
+fn build_active_db_transfer_entry(
+    record: &DownloadRecord,
+    active_entry: &ActiveDownload,
+    item: MediaItem,
+) -> OfflineEntry {
+    let status = match record.status {
+        DownloadStatus::Queued => DownloadStatus::Queued,
+        _ => DownloadStatus::Downloading,
+    };
+    let live_part_len = regular_file_len(&active_entry.part_path);
+    let downloaded_bytes = record.downloaded_bytes.max(live_part_len);
+    let can_cancel = active_entry.can_cancel();
+    let version = compute_active_version(&record.id, active_entry, can_cancel);
+    OfflineEntry {
+        id: record.id.clone(),
+        version,
+        item,
+        status,
+        downloaded_bytes,
+        total_bytes: record.total_bytes,
+        reclaimable_bytes: 0,
+        playable: false,
+        can_cancel,
+        can_retry: false,
+        can_remove: false,
+    }
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hash_str(hasher, v);
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn hash_opt_u64(hasher: &mut Sha256, value: Option<u64>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn compute_active_version(
+    download_id: &str,
+    active_entry: &ActiveDownload,
+    can_cancel: bool,
+) -> String {
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, OFFLINE_VERSION_DOMAIN);
+    hash_str(&mut hasher, "active");
+    hash_str(&mut hasher, download_id);
+    hash_str(&mut hasher, &active_entry.media_id.0);
+    hash_str(&mut hasher, &active_entry.plugin_id);
+    hash_str(&mut hasher, &active_entry.provider_item_id);
+    hasher.update(active_entry.attempt_id.to_le_bytes());
+    hasher.update([u8::from(can_cancel)]);
+    hex::encode(hasher.finalize())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_inactive_version(
+    record: &DownloadRecord,
+    effective_status: DownloadStatus,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    reclaimable_bytes: u64,
+    playable: bool,
+    can_retry: bool,
+    can_remove: bool,
+) -> String {
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, OFFLINE_VERSION_DOMAIN);
+    hash_str(&mut hasher, "inactive");
+    hash_str(&mut hasher, &record.id);
+    hash_str(&mut hasher, &record.media_id.0);
+    hash_str(&mut hasher, &record.plugin_id);
+    hash_str(&mut hasher, &record.provider_item_id);
+    hash_str(&mut hasher, effective_status.as_str());
+    hash_str(&mut hasher, record.status.as_str());
+    hasher.update(record.updated_at_ms.to_le_bytes());
+    hasher.update(downloaded_bytes.to_le_bytes());
+    hash_opt_u64(&mut hasher, total_bytes);
+    hasher.update(reclaimable_bytes.to_le_bytes());
+    hasher.update([
+        u8::from(playable),
+        u8::from(can_retry),
+        u8::from(can_remove),
+    ]);
+    hash_opt_str(&mut hasher, record.sha256.as_deref());
+    hash_opt_str(&mut hasher, record.error_code.as_deref());
+    hex::encode(hasher.finalize())
+}
+
+pub(crate) fn is_part_file_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().ends_with(b".part"))
+}
+
+fn regular_file_len(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map_or(0, |meta| meta.len())
+}
+
+/// Verifies that a `Completed` download record has a real, non-empty regular final file directly
+/// inside `downloads_dir` (never `.part`, symlinks, directories, or `downloads/imports/`), with
+/// size matching the committed download metadata.
+fn verify_completed_copy(
+    downloads_dir: &Path,
+    canonical_dir: &Path,
+    record: &DownloadRecord,
+) -> Option<u64> {
+    if record.status != DownloadStatus::Completed || record.downloaded_bytes == 0 {
+        return None;
+    }
+    let (final_path, _) = validated_paths_in_dir(downloads_dir, canonical_dir, &record.local_path)?;
+    if is_part_file_name(&final_path) {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(&final_path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len == 0 || len != record.downloaded_bytes {
+        return None;
+    }
+    if let Some(expected_total) = record.total_bytes
+        && len != expected_total
+    {
+        return None;
+    }
+    Some(len)
+}
+
+fn path_aliases_candidate(
+    other: &Path,
+    candidate_path: &Path,
+    candidate_identity: Option<FileIdentity>,
+) -> bool {
+    if other == candidate_path {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(target_id) = candidate_identity {
+        return std::fs::metadata(other)
+            .ok()
+            .is_some_and(|meta| file_identity_from_meta(&meta) == target_id);
+    }
+    #[cfg(not(unix))]
+    let _ = candidate_identity;
+    std::fs::canonicalize(other)
+        .ok()
+        .is_some_and(|canon| canon == candidate_path)
+}
+
+fn is_active_collision(
+    active: &HashMap<String, ActiveDownload>,
+    final_path: &Path,
+    part_path: &Path,
+) -> bool {
+    let final_id = std::fs::symlink_metadata(final_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| file_identity_from_meta(&m));
+    let part_id = std::fs::symlink_metadata(part_path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .map(|m| file_identity_from_meta(&m));
+    active.values().any(|entry| {
+        paths_collide(&entry.final_path, &entry.part_path, final_path, part_path)
+            || path_aliases_candidate(&entry.final_path, final_path, final_id)
+            || path_aliases_candidate(&entry.part_path, final_path, final_id)
+            || path_aliases_candidate(&entry.final_path, part_path, part_id)
+            || path_aliases_candidate(&entry.part_path, part_path, part_id)
+    })
+}
+
+fn is_candidate_file_aliased(
+    tx: &DownloadTx<'_>,
+    active: &HashMap<String, ActiveDownload>,
+    downloads_dir: &Path,
+    canonical_dir: &Path,
+    exclude_download_id: Option<&str>,
+    candidate_path: &Path,
+    candidate_identity: Option<FileIdentity>,
+) -> Result<bool, CoreError> {
+    for (other_id, entry) in active {
+        if Some(other_id.as_str()) == exclude_download_id {
+            continue;
+        }
+        if entry.final_path == candidate_path
+            || entry.part_path == candidate_path
+            || path_aliases_candidate(&entry.final_path, candidate_path, candidate_identity)
+            || path_aliases_candidate(&entry.part_path, candidate_path, candidate_identity)
+        {
+            return Ok(true);
+        }
+    }
+
+    let mut aliased = false;
+    tx.scan_download_paths(|other_id, other_raw_path| {
+        if Some(other_id) == exclude_download_id {
+            return false;
+        }
+        if let Some((other_final, other_part)) =
+            validated_paths_in_dir(downloads_dir, canonical_dir, other_raw_path)
+            && (other_final == candidate_path
+                || other_part == candidate_path
+                || path_aliases_candidate(&other_final, candidate_path, candidate_identity)
+                || path_aliases_candidate(&other_part, candidate_path, candidate_identity))
+        {
+            aliased = true;
+            return true;
+        }
+        if path_aliases_candidate(
+            Path::new(other_raw_path),
+            candidate_path,
+            candidate_identity,
+        ) {
+            aliased = true;
+            return true;
+        }
+        false
+    })?;
+    if aliased {
+        return Ok(true);
+    }
+
+    tx.scan_local_file_ref_paths(|ref_raw_path| {
+        if let Some((ref_final, _)) =
+            validated_paths_in_dir(downloads_dir, canonical_dir, ref_raw_path)
+            && ref_final == candidate_path
+        {
+            aliased = true;
+            return true;
+        }
+        if path_aliases_candidate(Path::new(ref_raw_path), candidate_path, candidate_identity) {
+            aliased = true;
+            return true;
+        }
+        false
+    })?;
+    Ok(aliased)
+}
+
 fn validated_paths_in_dir(
     downloads_dir: &Path,
     canonical_dir: &Path,
@@ -1006,7 +2546,7 @@ fn validated_paths_in_dir(
     let Component::Normal(file_name) = raw.components().next_back()? else {
         return None;
     };
-    if raw.file_name() != Some(file_name) {
+    if raw.file_name() != Some(file_name) || file_name == "imports" {
         return None;
     }
     let parent = raw.parent()?;
@@ -1025,9 +2565,7 @@ fn validated_paths_in_dir(
     }
 
     let final_path = canonical_dir.join(file_name);
-    let mut part_name = file_name.to_os_string();
-    part_name.push(".part");
-    let part_path = canonical_dir.join(part_name);
+    let part_path = part_path_for(&final_path);
     Some((final_path, part_path))
 }
 
@@ -1036,6 +2574,7 @@ fn recover_interrupted_for_media_blocking(
     downloads_dir: &Path,
     canonical_dir: &Path,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    next_attempt: &AtomicU64,
     media_id: &MediaId,
     owned_download_id: Option<&str>,
 ) -> Result<Option<DownloadRecord>, CoreError> {
@@ -1046,6 +2585,7 @@ fn recover_interrupted_for_media_blocking(
             store,
             downloads_dir,
             active,
+            next_attempt,
             record,
             canonical_dir,
             owned_download_id,
@@ -1057,10 +2597,41 @@ fn recover_interrupted_for_media_blocking(
     Ok(recovered_owned)
 }
 
+fn remove_unaliased_corrupted_final(
+    store: &LibraryStore,
+    active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    downloads_dir: &Path,
+    canonical_dir: &Path,
+    record_id: &str,
+    final_path: &Path,
+    identity: Option<FileIdentity>,
+) -> Result<(), CoreError> {
+    let active_guard = active
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let aliased = store.with_download_read_tx(|tx| {
+        is_candidate_file_aliased(
+            tx,
+            &active_guard,
+            downloads_dir,
+            canonical_dir,
+            Some(record_id),
+            final_path,
+            identity,
+        )
+    })?;
+    drop(active_guard);
+    if !aliased {
+        let _ = std::fs::remove_file(final_path);
+    }
+    Ok(())
+}
+
 fn try_recover_record_blocking(
     store: &LibraryStore,
     downloads_dir: &Path,
     active: &Arc<Mutex<HashMap<String, ActiveDownload>>>,
+    next_attempt: &AtomicU64,
     record: &DownloadRecord,
     canonical_dir: &Path,
     owned_download_id: Option<&str>,
@@ -1077,14 +2648,25 @@ fn try_recover_record_blocking(
     else {
         return Ok(None);
     };
+    if is_part_file_name(&final_path) {
+        return Ok(None);
+    }
 
     // Atomically reserve this download ID + destination path so concurrent `download_stream`
     // or `delete_media_item` calls cannot race with recovery inspection or cleanup.
     let _recovery_guard = if Some(record.id.as_str()) == owned_download_id {
         None
     } else {
-        let Some(guard) = reserve_active(active, &record.id, &record.media_id, &final_path, None)
-        else {
+        let Some(guard) = reserve_active(
+            active,
+            next_attempt,
+            &record.id,
+            &record.media_id,
+            &record.plugin_id,
+            &record.provider_item_id,
+            &final_path,
+            None,
+        ) else {
             return Ok(None);
         };
         Some(guard)
@@ -1106,7 +2688,7 @@ fn try_recover_record_blocking(
     else {
         return Ok(None);
     };
-    if fresh_final != final_path || fresh_part != part_path {
+    if fresh_final != final_path || fresh_part != part_path || is_part_file_name(&fresh_final) {
         return Ok(None);
     }
 
@@ -1128,12 +2710,21 @@ fn try_recover_record_blocking(
 
     if !meta.file_type().is_file() {
         if meta.file_type().is_symlink() {
-            let _ = std::fs::remove_file(&final_path);
+            remove_unaliased_corrupted_final(
+                store,
+                active,
+                downloads_dir,
+                canonical_dir,
+                &record.id,
+                &final_path,
+                None,
+            )?;
         }
         mark_corrupted_final(store, &record)?;
         return Ok(None);
     }
 
+    let identity = Some(file_identity_from_meta(&meta));
     let len = meta.len();
     let size_ok = if len == 0 {
         false
@@ -1146,7 +2737,15 @@ fn try_recover_record_blocking(
     };
 
     if !size_ok {
-        let _ = std::fs::remove_file(&final_path);
+        remove_unaliased_corrupted_final(
+            store,
+            active,
+            downloads_dir,
+            canonical_dir,
+            &record.id,
+            &final_path,
+            identity,
+        )?;
         mark_corrupted_final(store, &record)?;
         return Ok(None);
     }
@@ -1165,7 +2764,15 @@ fn try_recover_record_blocking(
     };
 
     if streamed_len != len || !hash_ok {
-        let _ = std::fs::remove_file(&final_path);
+        remove_unaliased_corrupted_final(
+            store,
+            active,
+            downloads_dir,
+            canonical_dir,
+            &record.id,
+            &final_path,
+            identity,
+        )?;
         mark_corrupted_final(store, &record)?;
         return Ok(None);
     }
@@ -1866,7 +3473,16 @@ mod tests {
         let media_id = insert_dummy_track(&store);
         let dir = TempDirGuard::new("vehicoule-dl-committing");
         let manager = DownloadManager::new(store, dir.path()).unwrap();
-        let reserve = || manager.reserve_download("dl", &media_id, "song", GrantToken::new());
+        let reserve = || {
+            manager.reserve_download(
+                "dl",
+                &media_id,
+                "org.vehicoule.ytm",
+                "vid-dl",
+                "song",
+                GrantToken::new(),
+            )
+        };
         let execution = reserve().unwrap();
         execution
             .active_guard
@@ -2759,8 +4375,11 @@ mod tests {
         {
             let _guard = reserve_active(
                 &mgr.active,
+                &mgr.next_attempt,
                 "dl-race",
                 &media_id,
+                "org.vehicoule.ytm",
+                "vid-race",
                 &canonical_final,
                 Some(CallCancel::new()),
             )
@@ -2922,8 +4541,11 @@ mod tests {
 
         let guard = reserve_active(
             &mgr.active,
+            &mgr.next_attempt,
             "dl-live",
             &media_active,
+            "org.vehicoule.ytm",
+            "vid-live",
             &canonical_final,
             Some(CallCancel::new()),
         )
@@ -3045,5 +4667,1864 @@ mod tests {
         .await
         .expect("active reservation must clear once the writer exits");
         drop(hold_tx);
+    }
+
+    struct OfflineTestGateway {
+        providers: Mutex<Vec<ProviderDescriptor>>,
+        grants: Mutex<HashMap<String, (EgressClient, GrantToken)>>,
+        resolve_mode: Mutex<ResolveMode>,
+        resolve_calls: Mutex<Vec<(String, String)>>,
+    }
+
+    #[derive(Clone)]
+    enum ResolveMode {
+        StreamUrl(String),
+        EmptyStreams,
+        Error(String),
+        Block {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            then_url: Option<String>,
+        },
+    }
+
+    impl OfflineTestGateway {
+        fn empty() -> Self {
+            Self {
+                providers: Mutex::new(Vec::new()),
+                grants: Mutex::new(HashMap::new()),
+                resolve_mode: Mutex::new(ResolveMode::EmptyStreams),
+                resolve_calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn with_music_provider(plugin_id: &str, stream_url: impl Into<String>) -> Self {
+            let gw = Self::empty();
+            gw.add_provider(
+                ProviderDescriptor {
+                    id: plugin_id.into(),
+                    name: "Test Provider".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["resolve-stream".into()],
+                },
+                EgressClient::new_for_loopback_tests(
+                    HostAllowlist::parse(&["example.com"]).unwrap(),
+                ),
+                GrantToken::new(),
+            );
+            *gw.resolve_mode.lock().unwrap() = ResolveMode::StreamUrl(stream_url.into());
+            gw
+        }
+
+        fn add_provider(
+            &self,
+            descriptor: ProviderDescriptor,
+            egress: EgressClient,
+            grant: GrantToken,
+        ) {
+            let id = descriptor.id.clone();
+            self.providers.lock().unwrap().push(descriptor);
+            self.grants.lock().unwrap().insert(id, (egress, grant));
+        }
+
+        fn deactivate(&self, plugin_id: &str) {
+            self.providers
+                .lock()
+                .unwrap()
+                .retain(|provider| provider.id != plugin_id);
+            if let Some((_, grant)) = self.grants.lock().unwrap().remove(plugin_id) {
+                grant.retire();
+            }
+        }
+    }
+
+    impl ProviderGateway for OfflineTestGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            self.providers.lock().unwrap().clone()
+        }
+
+        fn search<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::SearchInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::SearchOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_home<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogHomeInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogHomeOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_album<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogAlbumInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogAlbumOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_artist<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogArtistInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CatalogArtistOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_playlist<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CatalogPlaylistInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<
+            'a,
+            Result<vehicoule_contract::CatalogPlaylistOutput, CoreError>,
+        > {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn candidates<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::CandidatesInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::CandidatesOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: ResolveInput,
+            cancel: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::ResolveOutput, CoreError>>
+        {
+            let provider_id = input.provider_id;
+            self.resolve_calls
+                .lock()
+                .unwrap()
+                .push((plugin_id.to_string(), provider_id.clone()));
+            let mode = self.resolve_mode.lock().unwrap().clone();
+            Box::pin(async move {
+                match mode {
+                    ResolveMode::StreamUrl(url) => Ok(vehicoule_contract::ResolveOutput {
+                        provider_id,
+                        streams: vec![Stream {
+                            url,
+                            mime: "audio/webm".into(),
+                            codec: Some("opus".into()),
+                            bitrate: Some(128_000),
+                            expires_at: None,
+                            content_length: None,
+                            itag: None,
+                            is_progressive: Some(true),
+                        }],
+                        client_used: None,
+                    }),
+                    ResolveMode::EmptyStreams => Ok(vehicoule_contract::ResolveOutput {
+                        provider_id,
+                        streams: Vec::new(),
+                        client_used: None,
+                    }),
+                    ResolveMode::Error(msg) => Err(CoreError::Storage(msg)),
+                    ResolveMode::Block {
+                        started,
+                        release,
+                        then_url,
+                    } => {
+                        started.notify_waiters();
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(CoreError::DownloadCancelled),
+                            _ = release.notified() => {
+                                match then_url {
+                                    Some(url) => Ok(vehicoule_contract::ResolveOutput {
+                                        provider_id,
+                                        streams: vec![Stream {
+                                            url,
+                                            mime: "audio/webm".into(),
+                                            codec: Some("opus".into()),
+                                            bitrate: Some(128_000),
+                                            expires_at: None,
+                                            content_length: None,
+                                            itag: None,
+                                            is_progressive: Some(true),
+                                        }],
+                                        client_used: None,
+                                    }),
+                                    None => Ok(vehicoule_contract::ResolveOutput {
+                                        provider_id,
+                                        streams: Vec::new(),
+                                        client_used: None,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        }
+
+        fn lyrics<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::LyricsInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::LyricsOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn lyrics_search<'a>(
+            &'a self,
+            _: &'a str,
+            _: vehicoule_contract::LyricsSearchInput,
+            _: CallCancel,
+        ) -> crate::gateway::BoxFuture<'a, Result<vehicoule_contract::LyricsSearchOutput, CoreError>>
+        {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn egress_for(&self, plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
+            self.grants.lock().unwrap().get(plugin_id).cloned()
+        }
+    }
+
+    fn insert_media(
+        store: &LibraryStore,
+        id: &str,
+        universe: Universe,
+        kind: MediaKind,
+        title: &str,
+    ) -> MediaId {
+        let media_id = MediaId(id.to_string());
+        store
+            .upsert_media_item(&MediaItem {
+                id: media_id.clone(),
+                universe,
+                kind,
+                title: title.to_string(),
+                subtitle: None,
+                artists: vec!["Creator".into()],
+                album: None,
+                album_id: None,
+                track_number: None,
+                disc_number: None,
+                duration_ms: Some(180_000),
+                isrc: None,
+                artwork_url: None,
+                artwork_plugin_id: None,
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        media_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_download_file(
+        store: &LibraryStore,
+        mgr: &DownloadManager,
+        download_id: &str,
+        media_id: &MediaId,
+        file_name: &str,
+        bytes: Option<&[u8]>,
+        status: DownloadStatus,
+        updated_at_ms: i64,
+    ) -> PathBuf {
+        let (final_path, _) = mgr.paths_for(download_id, file_name);
+        let len = if let Some(data) = bytes {
+            std::fs::write(&final_path, data).unwrap();
+            data.len() as u64
+        } else {
+            0
+        };
+        let sha = bytes.map(|data| hex::encode(Sha256::digest(data)));
+        store
+            .upsert_download(&DownloadRecord {
+                id: download_id.to_string(),
+                media_id: media_id.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: format!("prov-{download_id}"),
+                source_url: format!("https://secret.example.invalid/token/{download_id}"),
+                local_path: final_path.to_string_lossy().to_string(),
+                total_bytes: if len > 0 { Some(len) } else { Some(128) },
+                downloaded_bytes: if status == DownloadStatus::Completed && len == 0 {
+                    128
+                } else {
+                    len
+                },
+                etag: Some(format!("\"etag-{download_id}\"")),
+                last_modified: None,
+                sha256: sha,
+                status,
+                error_code: None,
+                updated_at_ms,
+            })
+            .unwrap();
+        final_path
+    }
+
+    #[test]
+    fn offline_cross_universe_isolation_and_playback_membership() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-universes");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let gw = OfflineTestGateway::empty();
+
+        let music_track = insert_media(
+            &store,
+            "m-track",
+            Universe::Music,
+            MediaKind::Track,
+            "Music Track",
+        );
+        let music_album = insert_media(
+            &store,
+            "m-album",
+            Universe::Music,
+            MediaKind::Album,
+            "Music Album",
+        );
+        let video_movie = insert_media(
+            &store,
+            "v-movie",
+            Universe::Video,
+            MediaKind::Movie,
+            "Video Movie",
+        );
+        let book_item = insert_media(
+            &store,
+            "b-book",
+            Universe::Books,
+            MediaKind::Book,
+            "Offline Book",
+        );
+
+        let payload = vec![0x42u8; 256];
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-music-track",
+            &music_track,
+            "track.audio",
+            Some(&payload),
+            DownloadStatus::Completed,
+            400,
+        );
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-music-album",
+            &music_album,
+            "album.bin",
+            Some(&payload),
+            DownloadStatus::Completed,
+            300,
+        );
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-video",
+            &video_movie,
+            "movie.mp4",
+            Some(&payload),
+            DownloadStatus::Completed,
+            200,
+        );
+        seed_download_file(
+            &store,
+            &mgr,
+            "dl-book",
+            &book_item,
+            "book.epub",
+            Some(&payload),
+            DownloadStatus::Completed,
+            100,
+        );
+
+        let copies = mgr.offline_page(false, 0, 10, &gw).unwrap();
+        assert_eq!(copies.len(), 4);
+        assert_eq!(
+            copies.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+            vec!["dl-music-track", "dl-music-album", "dl-video", "dl-book"]
+        );
+
+        // Only completed Music track is playable and an offline_member.
+        assert!(copies[0].playable);
+        assert!(!copies[1].playable);
+        assert!(!copies[2].playable);
+        assert!(!copies[3].playable);
+
+        assert!(mgr.offline_member("dl-music-track", &music_track).unwrap());
+        assert!(!mgr.offline_member("dl-music-track", &video_movie).unwrap());
+        assert!(!mgr.offline_member("dl-music-album", &music_album).unwrap());
+        assert!(!mgr.offline_member("dl-video", &video_movie).unwrap());
+        assert!(!mgr.offline_member("dl-book", &book_item).unwrap());
+        assert!(!mgr.offline_member("missing", &music_track).unwrap());
+
+        // Version tokens must be opaque 64-char hex digests leaking no URLs or paths.
+        for entry in &copies {
+            assert_eq!(entry.version.len(), 64);
+            assert!(
+                entry
+                    .version
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            );
+            assert!(!entry.version.contains("secret"));
+            assert_eq!(entry.reclaimable_bytes, 256);
+            assert!(entry.can_remove);
+            assert!(!entry.can_cancel);
+            assert!(!entry.can_retry);
+        }
+
+        // Active download of a completed Music track is excluded from copies and offline_member.
+        let canonical = mgr.canonical_final_path_for("dl-music-track", "track.audio");
+        let _active_guard = reserve_active(
+            &mgr.active,
+            &mgr.next_attempt,
+            "dl-music-track",
+            &music_track,
+            "org.vehicoule.ytm",
+            "prov-dl-music-track",
+            &canonical,
+            Some(CallCancel::new()),
+        )
+        .unwrap();
+        assert!(!mgr.offline_member("dl-music-track", &music_track).unwrap());
+        assert_eq!(mgr.offline_page(false, 0, 10, &gw).unwrap().len(), 3);
+        let transfers = mgr.offline_page(true, 0, 10, &gw).unwrap();
+        assert_eq!(transfers.len(), 1);
+        assert_eq!(transfers[0].id, "dl-music-track");
+        assert!(!transfers[0].playable);
+        assert!(transfers[0].can_cancel);
+        assert!(!transfers[0].can_remove);
+        assert_eq!(transfers[0].reclaimable_bytes, 0);
+    }
+
+    #[test]
+    fn offline_pagination_bounds_deterministic_order_and_strict_partitioning() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-pages");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let gw = OfflineTestGateway::empty();
+
+        assert!(matches!(
+            mgr.offline_page(false, 0, 0, &gw),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            mgr.offline_page(true, 0, 101, &gw),
+            Err(CoreError::InvalidInput(_))
+        ));
+
+        let payload = vec![0x11u8; 64];
+        let mut expected_copies = Vec::new();
+        let mut expected_non_completed = Vec::new();
+        let mut expected_broken_completed = Vec::new();
+
+        for i in 0..145usize {
+            let (universe, kind) = match i % 3 {
+                0 => (Universe::Music, MediaKind::Track),
+                1 => (Universe::Video, MediaKind::Episode),
+                _ => (Universe::Books, MediaKind::Chapter),
+            };
+            let mid = insert_media(&store, &format!("media-{i:03}"), universe, kind, "Item");
+            let did = format!("dl-{i:03}");
+            let ts = 10_000 - (i as i64 / 2); // Intentional timestamp ties to test ID tiebreak.
+            match i % 5 {
+                0 | 1 => {
+                    seed_download_file(
+                        &store,
+                        &mgr,
+                        &did,
+                        &mid,
+                        "copy.bin",
+                        Some(&payload),
+                        DownloadStatus::Completed,
+                        ts,
+                    );
+                    expected_copies.push((ts, did));
+                }
+                2 => {
+                    // Missing final file on a Completed row -> transfers section 3 as Failed.
+                    seed_download_file(
+                        &store,
+                        &mgr,
+                        &did,
+                        &mid,
+                        "missing.bin",
+                        None,
+                        DownloadStatus::Completed,
+                        ts,
+                    );
+                    expected_broken_completed.push((ts, did));
+                }
+                3 => {
+                    // Interrupted Downloading row -> transfers section 2.
+                    seed_download_file(
+                        &store,
+                        &mgr,
+                        &did,
+                        &mid,
+                        "interrupted.bin",
+                        None,
+                        DownloadStatus::Downloading,
+                        ts,
+                    );
+                    expected_non_completed.push((ts, did));
+                }
+                _ => {
+                    // Failed row -> transfers section 2.
+                    seed_download_file(
+                        &store,
+                        &mgr,
+                        &did,
+                        &mid,
+                        "failed.bin",
+                        None,
+                        DownloadStatus::Failed,
+                        ts,
+                    );
+                    expected_non_completed.push((ts, did));
+                }
+            }
+        }
+
+        // Also reserve a pre-DB active transfer -> appears first in transfers section 1.
+        let pre_db_media = insert_media(
+            &store,
+            "media-predb",
+            Universe::Music,
+            MediaKind::Track,
+            "Resolving",
+        );
+        let pre_db_canon = mgr.canonical_final_path_for("dl-predb", "dl-predb.audio");
+        let _pre_db_guard = reserve_active(
+            &mgr.active,
+            &mgr.next_attempt,
+            "dl-predb",
+            &pre_db_media,
+            "org.vehicoule.ytm",
+            "prov-predb",
+            &pre_db_canon,
+            Some(CallCancel::new()),
+        )
+        .unwrap();
+
+        let sort_desc_ts_asc_id = |list: &mut Vec<(i64, String)>| {
+            list.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        };
+        sort_desc_ts_asc_id(&mut expected_copies);
+        sort_desc_ts_asc_id(&mut expected_non_completed);
+        sort_desc_ts_asc_id(&mut expected_broken_completed);
+
+        // Page through verified copies across batch boundaries (> 64 rows).
+        let mut all_copies = Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let page = mgr.offline_page(false, offset, 17, &gw).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            offset += page.len() as u32;
+            all_copies.extend(page);
+        }
+        assert_eq!(
+            all_copies.iter().map(|e| e.id.clone()).collect::<Vec<_>>(),
+            expected_copies
+                .iter()
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>()
+        );
+
+        // Page through transfers across all 3 sections.
+        let mut all_transfers = Vec::new();
+        let mut t_offset = 0u32;
+        loop {
+            let page = mgr.offline_page(true, t_offset, 19, &gw).unwrap();
+            if page.is_empty() {
+                break;
+            }
+            t_offset += page.len() as u32;
+            all_transfers.extend(page);
+        }
+        let mut expected_transfers = vec!["dl-predb".to_string()];
+        expected_transfers.extend(expected_non_completed.into_iter().map(|(_, id)| id));
+        expected_transfers.extend(expected_broken_completed.into_iter().map(|(_, id)| id));
+        assert_eq!(
+            all_transfers
+                .iter()
+                .map(|e| e.id.clone())
+                .collect::<Vec<_>>(),
+            expected_transfers
+        );
+        assert_eq!(all_transfers[0].status, DownloadStatus::Queued);
+        assert!(all_transfers[0].can_cancel);
+        assert!(!all_transfers[0].can_remove);
+    }
+
+    #[test]
+    fn offline_rejects_missing_partial_empty_symlink_dir_and_import_files_as_copies() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-invalid-files");
+        let mgr = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let gw = OfflineTestGateway::empty();
+
+        let imports_dir = mgr.canonical_downloads_dir.join("imports");
+        std::fs::create_dir_all(&imports_dir).unwrap();
+        let import_file = imports_dir.join(format!("{:064x}", 1u64));
+        std::fs::write(&import_file, b"precious-user-import").unwrap();
+
+        let outside_dir = TempDirGuard::new("vehicoule-l8-outside");
+        std::fs::create_dir_all(outside_dir.path()).unwrap();
+        let outside_secret = outside_dir.path().join("secret.audio");
+        std::fs::write(&outside_secret, b"outside-secret-payload").unwrap();
+
+        let make_completed = |id: &str, path: PathBuf, size: u64, ts: i64| -> MediaId {
+            let mid = insert_media(
+                &store,
+                &format!("m-{id}"),
+                Universe::Music,
+                MediaKind::Track,
+                id,
+            );
+            store
+                .upsert_download(&DownloadRecord {
+                    id: id.into(),
+                    media_id: mid.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: format!("p-{id}"),
+                    source_url: "https://example.invalid/x".into(),
+                    local_path: path.to_string_lossy().to_string(),
+                    total_bytes: Some(size),
+                    downloaded_bytes: size,
+                    etag: None,
+                    last_modified: None,
+                    sha256: None,
+                    status: DownloadStatus::Completed,
+                    error_code: None,
+                    updated_at_ms: ts,
+                })
+                .unwrap();
+            mid
+        };
+
+        // 1. Missing file
+        let m_missing = make_completed(
+            "dl-missing",
+            mgr.paths_for("dl-missing", "gone.audio").0,
+            100,
+            700,
+        );
+        // 2. Truncated file (50 bytes on disk vs 100 expected)
+        let trunc_path = mgr.paths_for("dl-trunc", "trunc.audio").0;
+        std::fs::write(&trunc_path, vec![1u8; 50]).unwrap();
+        let m_trunc = make_completed("dl-trunc", trunc_path.clone(), 100, 600);
+        // 3. 0-byte file
+        let empty_path = mgr.paths_for("dl-empty", "empty.audio").0;
+        std::fs::write(&empty_path, b"").unwrap();
+        let m_empty = make_completed("dl-empty", empty_path, 0, 500);
+        // 4. `.part` file marked Completed
+        let part_only = mgr.downloads_dir.join("rogue.audio.part");
+        std::fs::write(&part_only, b"partial-data-bytes").unwrap();
+        let m_part = make_completed("dl-part", part_only.clone(), 18, 400);
+        // 5. Directory
+        let dir_path = mgr.downloads_dir.join("fake-dir");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let m_dir = make_completed("dl-dir", dir_path.clone(), 10, 300);
+        // 6. Import file inside `downloads/imports/`
+        let m_import = make_completed("dl-import", import_file.clone(), 20, 200);
+        // 7. `downloads/imports` directory itself
+        let m_imports_root = make_completed("dl-imports-root", imports_dir.clone(), 20, 150);
+        // 8. Symlink inside `downloads_dir` pointing outside (Unix)
+        #[cfg(unix)]
+        let (sym_path, m_sym) = {
+            let sp = mgr.downloads_dir.join("sneaky-symlink.audio");
+            std::os::unix::fs::symlink(&outside_secret, &sp).unwrap();
+            let mid = make_completed(
+                "dl-sym",
+                sp.clone(),
+                std::fs::metadata(&outside_secret).unwrap().len(),
+                100,
+            );
+            (sp, mid)
+        };
+
+        // ZERO verified copies!
+        assert!(mgr.offline_page(false, 0, 20, &gw).unwrap().is_empty());
+        for (did, mid) in [
+            ("dl-missing", &m_missing),
+            ("dl-trunc", &m_trunc),
+            ("dl-empty", &m_empty),
+            ("dl-part", &m_part),
+            ("dl-dir", &m_dir),
+            ("dl-import", &m_import),
+            ("dl-imports-root", &m_imports_root),
+        ] {
+            assert!(
+                !mgr.offline_member(did, mid).unwrap(),
+                "{did} must not be playable"
+            );
+        }
+        #[cfg(unix)]
+        assert!(!mgr.offline_member("dl-sym", &m_sym).unwrap());
+
+        let transfers = mgr.offline_page(true, 0, 20, &gw).unwrap();
+        let by_id: HashMap<&str, &OfflineEntry> =
+            transfers.iter().map(|e| (e.id.as_str(), e)).collect();
+
+        assert_eq!(by_id["dl-missing"].status, DownloadStatus::Failed);
+        assert_eq!(by_id["dl-missing"].reclaimable_bytes, 0);
+        assert_eq!(by_id["dl-trunc"].status, DownloadStatus::Failed);
+        assert_eq!(by_id["dl-trunc"].reclaimable_bytes, 50);
+        assert_eq!(by_id["dl-empty"].reclaimable_bytes, 0);
+        assert_eq!(by_id["dl-part"].status, DownloadStatus::Failed);
+        assert_eq!(by_id["dl-part"].reclaimable_bytes, 18);
+        assert_eq!(by_id["dl-dir"].reclaimable_bytes, 0);
+        assert_eq!(by_id["dl-import"].reclaimable_bytes, 0);
+        assert_eq!(by_id["dl-imports-root"].reclaimable_bytes, 0);
+        #[cfg(unix)]
+        assert_eq!(by_id["dl-sym"].reclaimable_bytes, 0);
+
+        // Removing import, imports-root, dir, and symlink records must NEVER delete imports or symlink targets.
+        for target_id in ["dl-import", "dl-imports-root", "dl-dir"] {
+            assert!(matches!(
+                mgr.manage_download(
+                    target_id,
+                    &by_id[target_id].version,
+                    OfflineAction::Remove,
+                    &gw
+                )
+                .unwrap(),
+                OfflineActionOutcome::Applied
+            ));
+        }
+        #[cfg(unix)]
+        {
+            assert!(matches!(
+                mgr.manage_download(
+                    "dl-sym",
+                    &by_id["dl-sym"].version,
+                    OfflineAction::Remove,
+                    &gw
+                )
+                .unwrap(),
+                OfflineActionOutcome::Applied
+            ));
+            assert_eq!(
+                std::fs::read(&outside_secret).unwrap(),
+                b"outside-secret-payload"
+            );
+            assert!(std::fs::symlink_metadata(&sym_path).is_ok());
+        }
+        assert_eq!(
+            std::fs::read(&import_file).unwrap(),
+            b"precious-user-import"
+        );
+        assert!(dir_path.is_dir());
+
+        // Removing unaliased truncated and `.part` records reclaims their files cleanly.
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-trunc",
+                &by_id["dl-trunc"].version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!trunc_path.exists());
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-part",
+                &by_id["dl-part"].version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!part_only.exists());
+    }
+
+    #[test]
+    fn offline_alias_protections_and_stale_confirmation_rejection() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let root = TempDirGuard::new("vehicoule-l8-aliases");
+        let real_dir = root.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        #[cfg(unix)]
+        let link_dir = {
+            let ld = root.path().join("link");
+            std::os::unix::fs::symlink(&real_dir, &ld).unwrap();
+            ld
+        };
+        #[cfg(not(unix))]
+        let link_dir = real_dir.clone();
+
+        let mgr = DownloadManager::new(store.clone(), &link_dir).unwrap();
+        let gw = OfflineTestGateway::empty();
+
+        // 1. Two downloads sharing the same canonical file via different path spellings.
+        let m1 = insert_media(&store, "m1", Universe::Music, MediaKind::Track, "One");
+        let m2 = insert_media(&store, "m2", Universe::Music, MediaKind::Track, "Two");
+        let shared_real = real_dir.join("shared.audio");
+        let shared_link = link_dir.join("shared.audio");
+        std::fs::write(&shared_real, b"shared-audio-bytes").unwrap();
+        for (did, mid, path, ts) in [
+            ("dl-a1", &m1, &shared_real, 200),
+            ("dl-a2", &m2, &shared_link, 100),
+        ] {
+            store
+                .upsert_download(&DownloadRecord {
+                    id: did.into(),
+                    media_id: mid.clone(),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: did.into(),
+                    source_url: "https://example.invalid/shared".into(),
+                    local_path: path.to_string_lossy().to_string(),
+                    total_bytes: Some(18),
+                    downloaded_bytes: 18,
+                    etag: None,
+                    last_modified: None,
+                    sha256: None,
+                    status: DownloadStatus::Completed,
+                    error_code: None,
+                    updated_at_ms: ts,
+                })
+                .unwrap();
+        }
+        let copies = mgr.offline_page(false, 0, 10, &gw).unwrap();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[0].reclaimable_bytes, 0);
+        assert_eq!(copies[1].reclaimable_bytes, 0);
+        let stale_v2 = copies[1].version.clone();
+
+        // Remove first alias: record deleted, file preserved!
+        assert!(matches!(
+            mgr.manage_download("dl-a1", &copies[0].version, OfflineAction::Remove, &gw)
+                .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(shared_real.exists());
+
+        // Second alias now has reclaimable_bytes = 18 -> stale 0-byte version MUST be rejected!
+        assert!(matches!(
+            mgr.manage_download("dl-a2", &stale_v2, OfflineAction::Remove, &gw)
+                .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        assert!(shared_real.exists());
+        let fresh = mgr.offline_page(false, 0, 10, &gw).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].reclaimable_bytes, 18);
+        assert_ne!(fresh[0].version, stale_v2);
+        assert!(matches!(
+            mgr.manage_download("dl-a2", &fresh[0].version, OfflineAction::Remove, &gw)
+                .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!shared_real.exists());
+
+        // 2. Part-path aliases in BOTH directions (`foo` + `foo.part` vs `foo.part`).
+        let m_base = insert_media(&store, "m-base", Universe::Music, MediaKind::Track, "Base");
+        let m_part = insert_media(&store, "m-part", Universe::Music, MediaKind::Track, "Part");
+        let foo_final = real_dir.join("overlap.audio");
+        let foo_part = real_dir.join("overlap.audio.part");
+        std::fs::write(&foo_final, vec![0xAAu8; 30]).unwrap();
+        std::fs::write(&foo_part, vec![0xBBu8; 40]).unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-base".into(),
+                media_id: m_base,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "p-base".into(),
+                source_url: "https://example.invalid/base".into(),
+                local_path: foo_final.to_string_lossy().to_string(),
+                total_bytes: Some(30),
+                downloaded_bytes: 30,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Completed,
+                error_code: None,
+                updated_at_ms: 400,
+            })
+            .unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-part-owner".into(),
+                media_id: m_part,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "p-part".into(),
+                source_url: "https://example.invalid/part".into(),
+                local_path: foo_part.to_string_lossy().to_string(),
+                total_bytes: Some(40),
+                downloaded_bytes: 40,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Failed,
+                error_code: None,
+                updated_at_ms: 300,
+            })
+            .unwrap();
+
+        let base_entry = mgr.offline_page(false, 0, 10, &gw).unwrap().remove(0);
+        let part_entry = mgr.offline_page(true, 0, 10, &gw).unwrap().remove(0);
+        // `dl-base` can reclaim `foo_final` (30) but NOT `foo_part` (aliased by `dl-part-owner`).
+        assert_eq!(base_entry.reclaimable_bytes, 30);
+        // `dl-part-owner` cannot reclaim `foo_part` (aliased by `dl-base`'s `.part` path).
+        assert_eq!(part_entry.reclaimable_bytes, 0);
+
+        // Removing `dl-base` deletes `foo_final` and preserves `foo_part`.
+        assert!(matches!(
+            mgr.manage_download("dl-base", &base_entry.version, OfflineAction::Remove, &gw)
+                .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!foo_final.exists());
+        assert!(foo_part.exists());
+
+        // Now `dl-part-owner` sees 40 reclaimable bytes and rejects stale 0-byte version!
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-part-owner",
+                &part_entry.version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        let refreshed_part = mgr.offline_page(true, 0, 10, &gw).unwrap().remove(0);
+        assert_eq!(refreshed_part.reclaimable_bytes, 40);
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-part-owner",
+                &refreshed_part.version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(!foo_part.exists());
+
+        // 3. `provider_refs(role = 'local_file')` direct, symlink, and hardlink protections.
+        let m_ref = insert_media(&store, "m-ref", Universe::Music, MediaKind::Track, "Ref");
+        let m_dl_direct = insert_media(
+            &store,
+            "m-dl-direct",
+            Universe::Music,
+            MediaKind::Track,
+            "D",
+        );
+        let direct_file = real_dir.join("local-ref-shared.audio");
+        std::fs::write(&direct_file, vec![0xCCu8; 55]).unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: m_ref.clone(),
+                plugin_id: "local".into(),
+                role: RefRole::LocalFile,
+                provider_item_id: direct_file.to_string_lossy().to_string(),
+                pinned_by_user: true,
+                extra_json: None,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        store
+            .upsert_download(&DownloadRecord {
+                id: "dl-direct-ref".into(),
+                media_id: m_dl_direct,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "p-direct".into(),
+                source_url: "https://example.invalid/direct".into(),
+                local_path: direct_file.to_string_lossy().to_string(),
+                total_bytes: Some(55),
+                downloaded_bytes: 55,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Completed,
+                error_code: None,
+                updated_at_ms: 500,
+            })
+            .unwrap();
+
+        let direct_entry = mgr.offline_page(false, 0, 10, &gw).unwrap().remove(0);
+        assert_eq!(direct_entry.reclaimable_bytes, 0);
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-direct-ref",
+                &direct_entry.version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(
+            direct_file.exists(),
+            "local_file ref target must survive download removal"
+        );
+
+        #[cfg(unix)]
+        {
+            let imports_dir = real_dir.join("imports");
+            std::fs::create_dir_all(&imports_dir).unwrap();
+            let import_copy = imports_dir.join(format!("{:064x}", 99u64));
+            std::fs::write(&import_copy, vec![0xDDu8; 77]).unwrap();
+            let hardlinked_dl = real_dir.join("hardlinked.audio");
+            std::fs::hard_link(&import_copy, &hardlinked_dl).unwrap();
+            let m_hl_ref =
+                insert_media(&store, "m-hl-ref", Universe::Music, MediaKind::Track, "HL");
+            store
+                .attach_provider_ref(&ProviderRef {
+                    media_id: m_hl_ref,
+                    plugin_id: "local".into(),
+                    role: RefRole::LocalFile,
+                    provider_item_id: import_copy.to_string_lossy().to_string(),
+                    pinned_by_user: true,
+                    extra_json: None,
+                    updated_at_ms: 100,
+                })
+                .unwrap();
+            let m_hl_dl =
+                insert_media(&store, "m-hl-dl", Universe::Music, MediaKind::Track, "HLDL");
+            store
+                .upsert_download(&DownloadRecord {
+                    id: "dl-hardlink".into(),
+                    media_id: m_hl_dl,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "p-hl".into(),
+                    source_url: "https://example.invalid/hl".into(),
+                    local_path: hardlinked_dl.to_string_lossy().to_string(),
+                    total_bytes: Some(77),
+                    downloaded_bytes: 77,
+                    etag: None,
+                    last_modified: None,
+                    sha256: None,
+                    status: DownloadStatus::Completed,
+                    error_code: None,
+                    updated_at_ms: 600,
+                })
+                .unwrap();
+
+            let hl_entry = mgr.offline_page(false, 0, 10, &gw).unwrap().remove(0);
+            assert_eq!(hl_entry.reclaimable_bytes, 0);
+            assert!(matches!(
+                mgr.manage_download("dl-hardlink", &hl_entry.version, OfflineAction::Remove, &gw)
+                    .unwrap(),
+                OfflineActionOutcome::Applied
+            ));
+            assert!(hardlinked_dl.exists());
+            assert!(import_copy.exists());
+
+            // Symlink `local_file` ref pointing at download file must also protect it.
+            let target_dl = real_dir.join("symref-target.audio");
+            std::fs::write(&target_dl, vec![0xEEu8; 66]).unwrap();
+            let sym_ref = root.path().join("ref-symlink.audio");
+            std::os::unix::fs::symlink(&target_dl, &sym_ref).unwrap();
+            let m_sr = insert_media(&store, "m-sr", Universe::Music, MediaKind::Track, "SR");
+            store
+                .attach_provider_ref(&ProviderRef {
+                    media_id: m_sr,
+                    plugin_id: "local".into(),
+                    role: RefRole::LocalFile,
+                    provider_item_id: sym_ref.to_string_lossy().to_string(),
+                    pinned_by_user: true,
+                    extra_json: None,
+                    updated_at_ms: 100,
+                })
+                .unwrap();
+            let m_sr_dl =
+                insert_media(&store, "m-sr-dl", Universe::Music, MediaKind::Track, "SRDL");
+            store
+                .upsert_download(&DownloadRecord {
+                    id: "dl-symref".into(),
+                    media_id: m_sr_dl,
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: "p-sr".into(),
+                    source_url: "https://example.invalid/sr".into(),
+                    local_path: target_dl.to_string_lossy().to_string(),
+                    total_bytes: Some(66),
+                    downloaded_bytes: 66,
+                    etag: None,
+                    last_modified: None,
+                    sha256: None,
+                    status: DownloadStatus::Completed,
+                    error_code: None,
+                    updated_at_ms: 700,
+                })
+                .unwrap();
+            let sr_entry = mgr.offline_page(false, 0, 10, &gw).unwrap().remove(0);
+            assert_eq!(sr_entry.reclaimable_bytes, 0);
+            assert!(matches!(
+                mgr.manage_download("dl-symref", &sr_entry.version, OfflineAction::Remove, &gw)
+                    .unwrap(),
+                OfflineActionOutcome::Applied
+            ));
+            assert!(target_dl.exists());
+        }
+    }
+
+    #[test]
+    fn offline_remove_preserves_saved_media_likes_playlists_history_and_recovers_pending() {
+        let dir = TempDirGuard::new("vehicoule-l8-preserve-recover");
+        let db_path = dir.path().join("library.sqlite");
+        let downloads_dir = dir.path().join("downloads");
+        let store = LibraryStore::open(&db_path).unwrap();
+        let mgr = DownloadManager::new(store.clone(), &downloads_dir).unwrap();
+        let gw = OfflineTestGateway::empty();
+
+        let track = insert_media(
+            &store,
+            "m-keep",
+            Universe::Music,
+            MediaKind::Track,
+            "Keep Me",
+        );
+        store.set_liked(&track, true, 500).unwrap();
+        let playlist = crate::model::Collection {
+            id: "pl-keep".into(),
+            universe: Universe::Music,
+            kind: crate::model::CollectionKind::Playlist,
+            title: "My Playlist".into(),
+            description: None,
+            artwork_url: None,
+            created_at_ms: 100,
+            updated_at_ms: 100,
+        };
+        store.upsert_collection(&playlist).unwrap();
+        store.add_to_collection(&playlist.id, &track, 0).unwrap();
+        store
+            .record_play_history(&track, 300, 60_000, true)
+            .unwrap();
+        store
+            .upsert_progress(&crate::model::PlaybackProgress {
+                media_id: track.clone(),
+                position_ms: 42_000,
+                duration_ms: Some(180_000),
+                completed: false,
+                updated_at_ms: 400,
+            })
+            .unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: track.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-keep".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+
+        let final_path = seed_download_file(
+            &store,
+            &mgr,
+            "dl-keep",
+            &track,
+            "keep.audio",
+            Some(&vec![0x77u8; 512]),
+            DownloadStatus::Completed,
+            600,
+        );
+        let entry = mgr.offline_page(false, 0, 10, &gw).unwrap().remove(0);
+        assert_eq!(entry.reclaimable_bytes, 512);
+        assert!(matches!(
+            mgr.manage_download("dl-keep", &entry.version, OfflineAction::Remove, &gw)
+                .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+
+        assert!(!final_path.exists());
+        assert!(store.get_download("dl-keep").unwrap().is_none());
+        let saved = store.get_media_item(&track).unwrap().unwrap();
+        assert!(saved.liked);
+        assert_eq!(store.collection_items(&playlist.id).unwrap().len(), 1);
+        assert_eq!(store.recent_history(Universe::Music, 10).unwrap().len(), 1);
+        assert_eq!(
+            store.recent_progress(Universe::Music, 10).unwrap()[0]
+                .1
+                .position_ms,
+            42_000
+        );
+        assert_eq!(store.refs_for_media(&track).unwrap().len(), 1);
+
+        // Simulate crash with un-swept pending removals (one unaliased, one aliased by local_file).
+        let unaliased_orphan = downloads_dir.join("orphan-after-crash.audio");
+        let aliased_orphan = downloads_dir.join("aliased-after-crash.audio");
+        std::fs::write(&unaliased_orphan, b"orphan-bytes").unwrap();
+        std::fs::write(&aliased_orphan, b"protected-bytes").unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: track.clone(),
+                plugin_id: "local".into(),
+                role: RefRole::LocalFile,
+                provider_item_id: aliased_orphan.to_string_lossy().to_string(),
+                pinned_by_user: true,
+                extra_json: None,
+                updated_at_ms: 700,
+            })
+            .unwrap();
+        store
+            .with_download_write_tx(|tx| {
+                tx.queue_and_delete_download("nonexistent-1", unaliased_orphan.to_str().unwrap())?;
+                tx.queue_and_delete_download("nonexistent-2", aliased_orphan.to_str().unwrap())?;
+                Ok(())
+            })
+            .unwrap();
+        drop(mgr);
+        drop(store);
+
+        let reopened_store = LibraryStore::open(&db_path).unwrap();
+        let _reopened_mgr = DownloadManager::new(reopened_store.clone(), &downloads_dir).unwrap();
+        assert!(!unaliased_orphan.exists());
+        assert!(aliased_orphan.exists());
+        assert!(
+            reopened_store
+                .pending_download_removals()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_ongoing_transfer_live_bytes_cancel_and_finalization_race() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-race");
+        let changes = Arc::new(AtomicU64::new(0));
+        let changes_cb = Arc::clone(&changes);
+        let mgr = Arc::new(
+            DownloadManager::new(store.clone(), dir.path())
+                .unwrap()
+                .with_on_change(Arc::new(move || {
+                    changes_cb.fetch_add(1, Ordering::SeqCst);
+                })),
+        );
+        let gw = OfflineTestGateway::empty();
+        let media_id = insert_media(
+            &store,
+            "m-stream",
+            Universe::Music,
+            MediaKind::Track,
+            "Live",
+        );
+
+        // Part 1: Live transfer with growing `.part` accepts Cancel using version captured earlier.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let send_more = Arc::new(Notify::new());
+        let send_more_srv = Arc::clone(&send_more);
+        let hold_open = Arc::new(Notify::new());
+        let hold_open_srv = Arc::clone(&hold_open);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let header = "HTTP/1.1 200 OK\r\nContent-Length: 32768\r\nETag: \"live-1\"\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&[0x1Au8; 4096]).await;
+                let _ = sock.flush().await;
+                send_more_srv.notified().await;
+                let _ = sock.write_all(&[0x2Bu8; 4096]).await;
+                let _ = sock.flush().await;
+                hold_open_srv.notified().await;
+            }
+        });
+
+        let egress = Arc::new(EgressClient::new_for_loopback_tests(
+            HostAllowlist::parse(&["example.com"]).unwrap(),
+        ));
+        let (_, part_path) = mgr.paths_for("dl-live-cancel", "live.audio");
+        let mgr_task = Arc::clone(&mgr);
+        let egress_task = Arc::clone(&egress);
+        let media_task = media_id.clone();
+        let dl_handle = tokio::spawn(async move {
+            mgr_task
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-live-cancel".into(),
+                        media_id: media_task,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-live".into(),
+                        source_url: format!("http://{addr}/live.audio"),
+                        file_name: "live.audio".into(),
+                        expected_identity: None,
+                    },
+                    &egress_task,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        let timeout = Duration::from_secs(5);
+        tokio::time::timeout(timeout, async {
+            while regular_file_len(&part_path) < 4096 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first chunk written");
+
+        assert!(mgr.offline_page(false, 0, 10, &gw).unwrap().is_empty());
+        let first_snapshot = mgr.offline_page(true, 0, 10, &gw).unwrap().remove(0);
+        assert_eq!(first_snapshot.status, DownloadStatus::Downloading);
+        assert!(first_snapshot.downloaded_bytes >= 4096);
+        assert_eq!(first_snapshot.total_bytes, Some(32_768));
+        assert_eq!(first_snapshot.reclaimable_bytes, 0);
+        assert!(first_snapshot.can_cancel);
+        assert!(!first_snapshot.can_remove);
+        assert!(!first_snapshot.can_retry);
+        assert!(!first_snapshot.playable);
+
+        // Removing an active download MUST be rejected.
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-live-cancel",
+                &first_snapshot.version,
+                OfflineAction::Remove,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+
+        // Grow `.part` to 8192 bytes, then cancel using `first_snapshot.version` -> MUST succeed!
+        send_more.notify_one();
+        tokio::time::timeout(timeout, async {
+            while regular_file_len(&part_path) < 8192 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("second chunk written");
+
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-live-cancel",
+                &first_snapshot.version,
+                OfflineAction::Cancel,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        // Duplicate cancel with same version MUST be rejected!
+        assert!(matches!(
+            mgr.manage_download(
+                "dl-live-cancel",
+                &first_snapshot.version,
+                OfflineAction::Cancel,
+                &gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        hold_open.notify_one();
+        assert!(matches!(
+            tokio::time::timeout(timeout, dl_handle)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(CoreError::DownloadCancelled)
+        ));
+
+        // Part 2: Finalization race using `before_commit` hook rejects Remove and late Cancel.
+        let entered_hook = Arc::new(std::sync::Barrier::new(2));
+        let release_hook = Arc::new(std::sync::Barrier::new(2));
+        let entered_clone = Arc::clone(&entered_hook);
+        let release_clone = Arc::clone(&release_hook);
+        let mut mgr_race = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        mgr_race.before_commit = Some(Arc::new(move || {
+            entered_clone.wait();
+            release_clone.wait();
+        }));
+        let mgr_race = Arc::new(mgr_race);
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let body = vec![0x5Au8; 1024];
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"fin-1\"\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let mgr_race_task = Arc::clone(&mgr_race);
+        let egress_task2 = Arc::clone(&egress);
+        let media_race = insert_media(&store, "m-race", Universe::Music, MediaKind::Track, "Race");
+        let media_race_task = media_race.clone();
+        let fin_handle = tokio::spawn(async move {
+            mgr_race_task
+                .download_stream(
+                    DownloadParams {
+                        download_id: "dl-fin-race".into(),
+                        media_id: media_race_task,
+                        plugin_id: "org.vehicoule.ytm".into(),
+                        provider_item_id: "vid-fin".into(),
+                        source_url: format!("http://{addr2}/fin.audio"),
+                        file_name: "fin.audio".into(),
+                        expected_identity: None,
+                    },
+                    &egress_task2,
+                    GrantToken::new(),
+                )
+                .await
+        });
+
+        // Wait until worker is paused right before `begin_commit`.
+        tokio::task::spawn_blocking(move || entered_hook.wait())
+            .await
+            .unwrap();
+        let pre_commit_entry = mgr_race
+            .offline_page(true, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "dl-fin-race")
+            .unwrap();
+        assert!(!pre_commit_entry.can_remove);
+        assert!(matches!(
+            mgr_race
+                .manage_download(
+                    "dl-fin-race",
+                    &pre_commit_entry.version,
+                    OfflineAction::Remove,
+                    &gw
+                )
+                .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+
+        // Release commit and wait for completion.
+        tokio::task::spawn_blocking(move || release_hook.wait())
+            .await
+            .unwrap();
+        let completed = tokio::time::timeout(timeout, fin_handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.status, DownloadStatus::Completed);
+
+        // Stale Cancel and stale Remove using pre-commit version MUST both be rejected!
+        assert!(matches!(
+            mgr_race
+                .manage_download(
+                    "dl-fin-race",
+                    &pre_commit_entry.version,
+                    OfflineAction::Cancel,
+                    &gw
+                )
+                .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        assert!(matches!(
+            mgr_race
+                .manage_download(
+                    "dl-fin-race",
+                    &pre_commit_entry.version,
+                    OfflineAction::Remove,
+                    &gw
+                )
+                .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+        assert!(mgr_race.offline_member("dl-fin-race", &media_race).unwrap());
+        let final_entry = mgr_race
+            .offline_page(false, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "dl-fin-race")
+            .unwrap();
+        assert_eq!(final_entry.reclaimable_bytes, 1024);
+        assert!(final_entry.playable);
+        assert!(changes.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn offline_retry_eligibility_and_saved_track_pipeline() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let dir = TempDirGuard::new("vehicoule-l8-retry");
+        let active_at_notify = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let mgr_raw = DownloadManager::new(store.clone(), dir.path()).unwrap();
+        let active_map_ref = Arc::clone(&mgr_raw.active);
+        let active_at_notify_cb = Arc::clone(&active_at_notify);
+        let mgr = mgr_raw.with_on_change(Arc::new(move || {
+            let is_active = !active_map_ref.lock().unwrap().is_empty();
+            active_at_notify_cb.lock().unwrap().push(is_active);
+        }));
+
+        // Start a one-shot loopback server for the final successful retry.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"retried-saved-track-audio-payload".to_vec();
+        let body_srv = body.clone();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let _ = sock.read(&mut req).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"retry-1\"\r\n\r\n",
+                    body_srv.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&body_srv).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let stream_url = format!("http://{addr}/retry.audio");
+
+        let track = insert_media(
+            &store,
+            "m-retry",
+            Universe::Music,
+            MediaKind::Track,
+            "Retry",
+        );
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: track.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                role: RefRole::Playback,
+                provider_item_id: "vid-retry".into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+        let dl_id = saved_track_download_id(&track, "org.vehicoule.ytm", "vid-retry");
+        let (expected_final, _) = mgr.paths_for(&dl_id, &saved_track_file_name(&dl_id));
+        store
+            .upsert_download(&DownloadRecord {
+                id: dl_id.clone(),
+                media_id: track.clone(),
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-retry".into(),
+                source_url: "https://example.invalid/old".into(),
+                local_path: expected_final.to_string_lossy().to_string(),
+                total_bytes: Some(body.len() as u64),
+                downloaded_bytes: 0,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Failed,
+                error_code: Some("egress_error".into()),
+                updated_at_ms: 500,
+            })
+            .unwrap();
+
+        // Also seed ineligible rows: custom ID, Video, and custom local_path.
+        let m_video = insert_media(&store, "m-vid", Universe::Video, MediaKind::Movie, "Vid");
+        let vid_id = saved_track_download_id(&m_video, "org.vehicoule.ytm", "vid-movie");
+        let (vid_final, _) = mgr.paths_for(&vid_id, &saved_track_file_name(&vid_id));
+        store
+            .upsert_download(&DownloadRecord {
+                id: vid_id.clone(),
+                media_id: m_video,
+                plugin_id: "org.vehicoule.ytm".into(),
+                provider_item_id: "vid-movie".into(),
+                source_url: "https://example.invalid/vid".into(),
+                local_path: vid_final.to_string_lossy().to_string(),
+                total_bytes: Some(100),
+                downloaded_bytes: 0,
+                etag: None,
+                last_modified: None,
+                sha256: None,
+                status: DownloadStatus::Failed,
+                error_code: None,
+                updated_at_ms: 400,
+            })
+            .unwrap();
+        let m_custom = insert_media(&store, "m-custom", Universe::Music, MediaKind::Track, "C");
+        seed_download_file(
+            &store,
+            &mgr,
+            "custom-non-saved-id",
+            &m_custom,
+            "custom.audio",
+            None,
+            DownloadStatus::Failed,
+            300,
+        );
+
+        // 1. Inactive provider -> can_retry is false.
+        let empty_gw = OfflineTestGateway::empty();
+        let entry_no_prov = mgr
+            .offline_page(true, 0, 10, &empty_gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert!(!entry_no_prov.can_retry);
+        assert!(matches!(
+            mgr.manage_download(
+                &dl_id,
+                &entry_no_prov.version,
+                OfflineAction::Retry,
+                &empty_gw
+            )
+            .unwrap(),
+            OfflineActionOutcome::Rejected
+        ));
+
+        // 2. Provider lacking `resolve-stream` -> can_retry is false.
+        let catalog_only_gw = OfflineTestGateway::empty();
+        catalog_only_gw.add_provider(
+            ProviderDescriptor {
+                id: "org.vehicoule.ytm".into(),
+                name: "Catalog Only".into(),
+                version: "1.0.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["catalog".into()],
+            },
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap()),
+            GrantToken::new(),
+        );
+        let entry_cat_only = mgr
+            .offline_page(true, 0, 10, &catalog_only_gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert!(!entry_cat_only.can_retry);
+
+        // 3. Valid active provider -> ONLY `dl_id` has `can_retry == true` (not video, not custom).
+        let gw = OfflineTestGateway::with_music_provider("org.vehicoule.ytm", &stream_url);
+        let transfers = mgr.offline_page(true, 0, 10, &gw).unwrap();
+        let by_id: HashMap<&str, &OfflineEntry> =
+            transfers.iter().map(|e| (e.id.as_str(), e)).collect();
+        assert!(by_id[dl_id.as_str()].can_retry);
+        assert!(!by_id[vid_id.as_str()].can_retry);
+        assert!(!by_id["custom-non-saved-id"].can_retry);
+
+        // 4. Pinned different playback ref -> primary ref no longer matches -> can_retry is false.
+        gw.add_provider(
+            ProviderDescriptor {
+                id: "org.vehicoule.alt".into(),
+                name: "Alt".into(),
+                version: "1.0.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["resolve-stream".into()],
+            },
+            EgressClient::new_for_loopback_tests(HostAllowlist::parse(&["example.com"]).unwrap()),
+            GrantToken::new(),
+        );
+        store
+            .set_playback_override(&track, "org.vehicoule.alt", "alt-id", 600)
+            .unwrap();
+        let entry_overridden = mgr
+            .offline_page(true, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert!(!entry_overridden.can_retry);
+        // Restore pin to original provider ref.
+        store
+            .set_playback_override(&track, "org.vehicoule.ytm", "vid-retry", 700)
+            .unwrap();
+
+        // 5. Resolve failure transitions cleanly from `Queued` -> `Failed` (never stuck in Queued).
+        *gw.resolve_mode.lock().unwrap() = ResolveMode::EmptyStreams;
+        let entry_ready = mgr
+            .offline_page(true, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert!(entry_ready.can_retry);
+        let reserved = match mgr
+            .manage_download(&dl_id, &entry_ready.version, OfflineAction::Retry, &gw)
+            .unwrap()
+        {
+            OfflineActionOutcome::RetryReserved(r) => r,
+            other => panic!("expected RetryReserved, got {other:?}"),
+        };
+        assert_eq!(
+            store.get_download(&dl_id).unwrap().unwrap().status,
+            DownloadStatus::Queued
+        );
+        assert!(mgr.run_reserved_retry(reserved, &gw).await.is_err());
+        let after_fail = store.get_download(&dl_id).unwrap().unwrap();
+        assert_eq!(after_fail.status, DownloadStatus::Failed);
+        assert_eq!(after_fail.error_code.as_deref(), Some("no_stream"));
+
+        // 5b. Provider resolve error transitions cleanly to `Failed` with `resolve_failed`.
+        *gw.resolve_mode.lock().unwrap() = ResolveMode::Error("upstream unavailable".into());
+        let entry_after_empty = mgr
+            .offline_page(true, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        let reserved_err = match mgr
+            .manage_download(
+                &dl_id,
+                &entry_after_empty.version,
+                OfflineAction::Retry,
+                &gw,
+            )
+            .unwrap()
+        {
+            OfflineActionOutcome::RetryReserved(r) => r,
+            other => panic!("expected RetryReserved, got {other:?}"),
+        };
+        assert!(mgr.run_reserved_retry(reserved_err, &gw).await.is_err());
+        let after_resolve_err = store.get_download(&dl_id).unwrap().unwrap();
+        assert_eq!(after_resolve_err.status, DownloadStatus::Failed);
+        assert_eq!(
+            after_resolve_err.error_code.as_deref(),
+            Some("resolve_failed")
+        );
+
+        // 6. Cancel during resolve transitions cleanly to `Cancelled`.
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *gw.resolve_mode.lock().unwrap() = ResolveMode::Block {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            then_url: None,
+        };
+        let entry_before_cancel = mgr
+            .offline_page(true, 0, 10, &gw)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        let reserved_cancel = match mgr
+            .manage_download(
+                &dl_id,
+                &entry_before_cancel.version,
+                OfflineAction::Retry,
+                &gw,
+            )
+            .unwrap()
+        {
+            OfflineActionOutcome::RetryReserved(r) => r,
+            other => panic!("expected RetryReserved, got {other:?}"),
+        };
+        let mgr_c = mgr.clone();
+        let gw_c = Arc::new(gw);
+        let gw_task = Arc::clone(&gw_c);
+        let cancel_task = tokio::spawn(async move {
+            mgr_c
+                .run_reserved_retry(reserved_cancel, gw_task.as_ref())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("resolve started");
+        let queued_entry = mgr
+            .offline_page(true, 0, 10, gw_c.as_ref())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert_eq!(queued_entry.status, DownloadStatus::Queued);
+        assert!(queued_entry.can_cancel);
+        assert!(!queued_entry.can_retry);
+        assert!(!queued_entry.can_remove);
+        assert!(matches!(
+            mgr.manage_download(
+                &dl_id,
+                &queued_entry.version,
+                OfflineAction::Cancel,
+                gw_c.as_ref()
+            )
+            .unwrap(),
+            OfflineActionOutcome::Applied
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), cancel_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(CoreError::DownloadCancelled)
+        ));
+        assert_eq!(
+            store.get_download(&dl_id).unwrap().unwrap().status,
+            DownloadStatus::Cancelled
+        );
+
+        // 7. Successful retry downloads from loopback HTTP and moves to verified copies.
+        *gw_c.resolve_mode.lock().unwrap() = ResolveMode::StreamUrl(stream_url);
+        active_at_notify.lock().unwrap().clear();
+        let entry_for_ok = mgr
+            .offline_page(true, 0, 10, gw_c.as_ref())
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == dl_id)
+            .unwrap();
+        assert!(entry_for_ok.can_retry);
+        let reserved_ok = match mgr
+            .manage_download(
+                &dl_id,
+                &entry_for_ok.version,
+                OfflineAction::Retry,
+                gw_c.as_ref(),
+            )
+            .unwrap()
+        {
+            OfflineActionOutcome::RetryReserved(r) => r,
+            other => panic!("expected RetryReserved, got {other:?}"),
+        };
+        let completed = mgr
+            .run_reserved_retry(reserved_ok, gw_c.as_ref())
+            .await
+            .expect("retry succeeds");
+        assert_eq!(completed.status, DownloadStatus::Completed);
+        assert_eq!(std::fs::read(&expected_final).unwrap(), body);
+        assert!(mgr.offline_member(&dl_id, &track).unwrap());
+        let copies = mgr.offline_page(false, 0, 10, gw_c.as_ref()).unwrap();
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].id, dl_id);
+        assert!(copies[0].playable);
+        assert!(!copies[0].can_retry);
+        assert_eq!(copies[0].reclaimable_bytes, body.len() as u64);
+        // The final notification MUST run AFTER the active reservation was dropped!
+        assert_eq!(
+            active_at_notify.lock().unwrap().last().copied(),
+            Some(false)
+        );
+
+        // Deactivating provider drops retry eligibility immediately.
+        gw_c.deactivate("org.vehicoule.ytm");
+        assert!(
+            gw_c.active_providers()
+                .iter()
+                .all(|p| p.id != "org.vehicoule.ytm")
+        );
     }
 }

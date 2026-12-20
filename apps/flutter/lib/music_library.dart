@@ -224,6 +224,47 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
   Future<MusicPage?> localTracks(MusicReader reader, String? folderId, int offset, int limit) =>
       _readMusic(reader, (revision) => _api.localTracks(revision, folderId, offset, limit));
 
+  Future<OfflinePage?> offlinePage(
+    MusicReader reader,
+    bool transfers,
+    int offset,
+    int limit,
+  ) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    OfflinePage? page;
+    try {
+      page = await _api.offlinePage(revision, transfers, offset, limit);
+    } on PlatformException catch (error) {
+      page = OfflinePage(
+        items: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
+  }
+
+  Future<PlaybackProblem?> manageDownload(
+    MusicReader reader,
+    String id,
+    String version,
+    OfflineAction action,
+  ) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return value == null ? .disconnected : .unavailable;
+    final epoch = _epoch;
+    PlaybackProblem? problem;
+    try {
+      problem = await _api.manageDownload(revision, id, version, action);
+    } on PlatformException catch (error) {
+      problem = error.code == 'channel-error' ? .disconnected : .failed;
+    } catch (_) {
+      problem = .failed;
+    }
+    return value != null && epoch == _epoch ? problem : .disconnected;
+  }
+
   @override
   void dispose() {
     value = null;

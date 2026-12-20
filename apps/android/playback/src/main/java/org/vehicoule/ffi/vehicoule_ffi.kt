@@ -897,6 +897,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_tracks(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_manage_download(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_page(
@@ -926,6 +928,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_playlist_page(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_playlists(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_offline_member(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_offline_page(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream(
     ): Int
@@ -1186,6 +1192,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_tracks(`ptr`: Long,`folderId`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_manage_download(`ptr`: Long,`id`: RustBuffer.ByValue,`version`: RustBuffer.ByValue,`action`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_index(`ptr`: Long,`favoritesOnly`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_page(`ptr`: Long,`bucket`: RustBuffer.ByValue,`favoritesOnly`: Byte,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
@@ -1215,6 +1223,10 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_playlist_page(`ptr`: Long,`id`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_playlists(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_offline_member(`ptr`: Long,`id`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_offline_page(`ptr`: Long,`transfers`: Byte,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1590,6 +1602,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_tracks() and 0xFFFF) != 24161) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_manage_download() and 0xFFFF) != 40871) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index() and 0xFFFF) != 42628) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1633,6 +1648,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_playlists() and 0xFFFF) != 34056) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_offline_member() and 0xFFFF) != 10845) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_offline_page() and 0xFFFF) != 36004) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_open_playback_stream() and 0xFFFF) != 58661) {
@@ -2863,6 +2884,11 @@ public interface VehicouleHostInterface {
     fun `localTracks`(`folderId`: kotlin.String?, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
     
     /**
+     * Executes a version-checked `Cancel`, `Retry`, or `Remove` action on an offline entry.
+     */
+    fun `manageDownload`(`id`: kotlin.String, `version`: kotlin.String, `action`: FfiOfflineAction): kotlin.Boolean
+    
+    /**
      * Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
      */
     fun `musicArtistIndex`(`favoritesOnly`: kotlin.Boolean): List<kotlin.String>
@@ -2930,6 +2956,18 @@ public interface VehicouleHostInterface {
      * Read up to 100 Music playlists in deterministic directory order.
      */
     fun `musicPlaylists`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMusicPlaylist>
+    
+    /**
+     * Returns `true` iff `id` is a verified offline copy for playable Music track `media_id`.
+     */
+    fun `offlineMember`(`id`: kotlin.String, `mediaId`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Lists bounded, deterministic offline pages (`1..=100`) across all universes.
+     * `transfers = true` returns active, non-completed, interrupted, and broken records;
+     * `transfers = false` returns only inactive verified regular final copies.
+     */
+    fun `offlinePage`(`transfers`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiOfflineEntry>
     
     /**
      * Opens a revocable Range stream from an opaque `stream_token` emitted by
@@ -3904,6 +3942,26 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 
     
     /**
+     * Executes a version-checked `Cancel`, `Retry`, or `Remove` action on an offline entry.
+     */
+    @Throws(FfiException::class)override fun `manageDownload`(`id`: kotlin.String, `version`: kotlin.String, `action`: FfiOfflineAction): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_manage_download(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`version`),
+        FfiConverterTypeFfiOfflineAction.lower(`action`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
      */
     @Throws(FfiException::class)override fun `musicArtistIndex`(`favoritesOnly`: kotlin.Boolean): List<kotlin.String> {
@@ -4179,6 +4237,47 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_playlists(
         it,
         
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns `true` iff `id` is a verified offline copy for playable Music track `media_id`.
+     */
+    @Throws(FfiException::class)override fun `offlineMember`(`id`: kotlin.String, `mediaId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_offline_member(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`mediaId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists bounded, deterministic offline pages (`1..=100`) across all universes.
+     * `transfers = true` returns active, non-completed, interrupted, and broken records;
+     * `transfers = false` returns only inactive verified regular final copies.
+     */
+    @Throws(FfiException::class)override fun `offlinePage`(`transfers`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiOfflineEntry> {
+            return FfiConverterSequenceTypeFfiOfflineEntry.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_offline_page(
+        it,
+        
+        FfiConverterBoolean.lower(`transfers`),
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
 }
@@ -6594,6 +6693,89 @@ public object FfiConverterTypeFfiMusicPlaylistPage: FfiConverterRustBuffer<FfiMu
 
 
 
+data class FfiOfflineEntry (
+    var `id`: kotlin.String
+    , 
+    var `version`: kotlin.String
+    , 
+    var `item`: FfiMediaItem
+    , 
+    var `status`: FfiDownloadStatus
+    , 
+    var `downloadedBytes`: kotlin.ULong
+    , 
+    var `totalBytes`: kotlin.ULong?
+    , 
+    var `reclaimableBytes`: kotlin.ULong
+    , 
+    var `playable`: kotlin.Boolean
+    , 
+    var `canCancel`: kotlin.Boolean
+    , 
+    var `canRetry`: kotlin.Boolean
+    , 
+    var `canRemove`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOfflineEntry: FfiConverterRustBuffer<FfiOfflineEntry> {
+    override fun read(buf: ByteBuffer): FfiOfflineEntry {
+        return FfiOfflineEntry(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterTypeFfiMediaItem.read(buf),
+            FfiConverterTypeFfiDownloadStatus.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiOfflineEntry) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`version`) +
+            FfiConverterTypeFfiMediaItem.allocationSize(value.`item`) +
+            FfiConverterTypeFfiDownloadStatus.allocationSize(value.`status`) +
+            FfiConverterULong.allocationSize(value.`downloadedBytes`) +
+            FfiConverterOptionalULong.allocationSize(value.`totalBytes`) +
+            FfiConverterULong.allocationSize(value.`reclaimableBytes`) +
+            FfiConverterBoolean.allocationSize(value.`playable`) +
+            FfiConverterBoolean.allocationSize(value.`canCancel`) +
+            FfiConverterBoolean.allocationSize(value.`canRetry`) +
+            FfiConverterBoolean.allocationSize(value.`canRemove`)
+    )
+
+    override fun write(value: FfiOfflineEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`version`, buf)
+            FfiConverterTypeFfiMediaItem.write(value.`item`, buf)
+            FfiConverterTypeFfiDownloadStatus.write(value.`status`, buf)
+            FfiConverterULong.write(value.`downloadedBytes`, buf)
+            FfiConverterOptionalULong.write(value.`totalBytes`, buf)
+            FfiConverterULong.write(value.`reclaimableBytes`, buf)
+            FfiConverterBoolean.write(value.`playable`, buf)
+            FfiConverterBoolean.write(value.`canCancel`, buf)
+            FfiConverterBoolean.write(value.`canRetry`, buf)
+            FfiConverterBoolean.write(value.`canRemove`, buf)
+    }
+}
+
+
+
 data class FfiPlayHistoryEntry (
     var `id`: kotlin.Long
     , 
@@ -7914,6 +8096,41 @@ public object FfiConverterTypeFfiMediaKind: FfiConverterRustBuffer<FfiMediaKind>
     override fun allocationSize(value: FfiMediaKind) = 4UL
 
     override fun write(value: FfiMediaKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiOfflineAction {
+    
+    CANCEL,
+    RETRY,
+    REMOVE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiOfflineAction: FfiConverterRustBuffer<FfiOfflineAction> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiOfflineAction.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiOfflineAction) = 4UL
+
+    override fun write(value: FfiOfflineAction, buf: ByteBuffer) {
         buf.putInt(value.ordinal + 1)
     }
 }
@@ -9533,6 +9750,34 @@ public object FfiConverterSequenceTypeFfiMusicPlaylist: FfiConverterRustBuffer<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiMusicPlaylist.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiOfflineEntry: FfiConverterRustBuffer<List<FfiOfflineEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiOfflineEntry> {
+        val len = buf.getInt()
+        return List<FfiOfflineEntry>(len) {
+            FfiConverterTypeFfiOfflineEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiOfflineEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiOfflineEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiOfflineEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiOfflineEntry.write(it, buf)
         }
     }
 }

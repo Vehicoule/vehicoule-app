@@ -245,9 +245,32 @@ pub(crate) async fn resolve_item(
         let mut local_found: Option<Result<(PathBuf, Option<PathBuf>), CoreError>> = None;
         for dl in &downloads {
             let path = PathBuf::from(&dl.local_path);
-            if let Some(res) = resolve_authorized_local_path(&path, &roots) {
-                local_found = Some(res);
-                break;
+            match resolve_authorized_local_path(&path, &roots) {
+                Some(Ok((canon, root))) => {
+                    if crate::downloads::is_part_file_name(&path) || dl.downloaded_bytes == 0 {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_file() {
+                        continue;
+                    }
+                    let len = meta.len();
+                    if len == 0
+                        || len != dl.downloaded_bytes
+                        || dl.total_bytes.is_some_and(|expected| len != expected)
+                    {
+                        continue;
+                    }
+                    local_found = Some(Ok((canon, root)));
+                    break;
+                }
+                Some(Err(err)) => {
+                    local_found = Some(Err(err));
+                    break;
+                }
+                None => {}
             }
         }
         if local_found.is_none() {
