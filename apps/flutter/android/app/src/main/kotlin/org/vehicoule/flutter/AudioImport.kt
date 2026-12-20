@@ -42,6 +42,9 @@ internal fun audioTags(file: File, fallback: String): FfiAudioTags? {
     }
 }
 
+internal fun ensureAudioDirectory(directory: File): Boolean =
+    (directory.mkdirs() || directory.isDirectory) && directory.canonicalFile == directory
+
 internal fun cleanupStaleAudioParts(directory: File) {
     directory.listFiles()?.filter { it.name.startsWith("audio-") && it.name.endsWith(".part") }
         ?.forEach { it.delete() }
@@ -57,8 +60,7 @@ internal suspend fun copyAudio(
     oversizeResult: AudioImportResult = AudioImportResult.FAILED,
     register: (String, FfiAudioTags) -> Unit,
 ): AudioImportResult {
-    if (!directory.mkdirs() && !directory.isDirectory) return AudioImportResult.FAILED
-    if (directory.canonicalFile != directory) return AudioImportResult.FAILED
+    if (!ensureAudioDirectory(directory)) return AudioImportResult.FAILED
     // A process kill can bypass finally. This directory has a single serialized writer.
     if (cleanStaleParts) cleanupStaleAudioParts(directory)
     val temp = File.createTempFile("audio-", ".part", directory)

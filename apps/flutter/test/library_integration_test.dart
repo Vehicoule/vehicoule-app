@@ -47,6 +47,14 @@ class _PlaylistRecord {
 class _PageGate {
   final arrived = Completer<void>();
   final release = Completer<void>();
+
+  Future<void> waitForRequest(WidgetTester tester) async {
+    final deadline = tester.binding.clock.fromNowBy(_timeout);
+    while (!arrived.isCompleted) {
+      if (!tester.binding.clock.now().isBefore(deadline)) fail('Page request did not arrive');
+      await tester.pump(const Duration(milliseconds: 16));
+    }
+  }
 }
 
 class _L9Backend {
@@ -671,7 +679,7 @@ Future<({StreamController<PlaybackEvent> events, _L9Backend backend})> _mountShe
 
   await loadPlayerFonts(tester);
 
-  final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+  final events = StreamController<PlaybackEvent>.broadcast();
   addTearDown(events.close);
 
   final backend = (buildBackend ?? _buildStandardBackend)(events);
@@ -1100,7 +1108,7 @@ void main() {
       backend.gates['playlistPage'] = staleGate;
       backend.emitPlayer(bumpRevision: true);
       await tester.pump();
-      await staleGate.arrived.future.timeout(_timeout);
+      await staleGate.waitForRequest(tester);
 
       // Supersede with a newer revision while the earlier read is paused in flight.
       backend.playlists.first.title = 'Large Mix (Synced)';
@@ -1143,7 +1151,7 @@ void main() {
       backend.gates['detailPage'] = detailGate;
       await tester.tap(find.byKey(const ValueKey(('album-card', 'big-alb-000'))));
       await tester.pump();
-      await detailGate.arrived.future.timeout(_timeout);
+      await detailGate.waitForRequest(tester);
 
       // Switch to Home tab while detailPage is paused in flight, then release stale reply.
       await _tapVisible(tester, find.byIcon(Icons.home_outlined));
@@ -1184,7 +1192,7 @@ void main() {
       backend.gates['offlinePage'] = dlGate;
       backend.emitPlayer(bumpRevision: true);
       await tester.pump();
-      await dlGate.arrived.future.timeout(_timeout);
+      await dlGate.waitForRequest(tester);
       dlGate.release.complete();
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('downloads-copies-retry')), findsNothing);

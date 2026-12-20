@@ -93,6 +93,7 @@ class _InMemoryLibraryApi extends PlaybackApi {
   List<Track> tracks;
   List<MusicDestination> albums;
   List<MusicDestination> artists;
+  int currentRevision = 1;
   int? lastDirectoryRevision;
   Duration pageDelay = Duration.zero;
 
@@ -102,6 +103,7 @@ class _InMemoryLibraryApi extends PlaybackApi {
   @override
   Future<MusicPage?> musicPage(int revision, int offset, int limit) async {
     await _yield();
+    if (revision != currentRevision) return null;
     return MusicPage(
       tracks: _slice(tracks, offset, limit),
       overview: offset == 0
@@ -125,6 +127,7 @@ class _InMemoryLibraryApi extends PlaybackApi {
     int limit,
   ) async {
     await _yield();
+    if (revision != currentRevision) return null;
     lastDirectoryRevision = revision;
     final base = isArtists ? artists : albums;
     final items = favoritesOnly ? base.where((d) => d.liked).toList() : base;
@@ -453,7 +456,8 @@ Future<Map<String, Object>> runLibraryProfileWorkload(
         if (!triggered && controller.offset >= midpoint) {
           triggered = true;
           largeApi.albums = _albums(241, suffix: ' [rev 2]');
-          largeLibrary.attach(2);
+          largeApi.currentRevision++;
+          largeLibrary.attach(largeApi.currentRevision);
         }
       }
 
