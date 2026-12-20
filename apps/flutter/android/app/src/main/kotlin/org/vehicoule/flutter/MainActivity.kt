@@ -106,6 +106,59 @@ internal class PlaybackBridge(
     override suspend fun listeningPage(revision: Long, offset: Long, limit: Long, view: ListeningView, excluded: String?): MusicPage? =
         active?.musicPage(revision, offset, limit, view, excluded)
 
+    override suspend fun directoryPage(
+        revision: Long,
+        artists: Boolean,
+        favoritesOnly: Boolean,
+        offset: Long,
+        limit: Long,
+    ): DirectoryPage? = active?.directoryPage(revision, artists, favoritesOnly, offset, limit)
+
+    override suspend fun artistPage(
+        revision: Long,
+        bucket: String,
+        favoritesOnly: Boolean,
+        offset: Long,
+        limit: Long,
+    ): DirectoryPage? = active?.artistPage(revision, bucket, favoritesOnly, offset, limit)
+
+    override suspend fun detailPage(
+        revision: Long,
+        parentId: String,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? = active?.detailPage(revision, parentId, offset, limit)
+
+    override suspend fun discPage(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? = active?.discPage(revision, parentId, disc, offset, limit)
+
+    override suspend fun shuffleDetail(
+        revision: Long,
+        parentId: String,
+        excluded: String?,
+    ): MusicPage? = active?.shuffleDetail(revision, parentId, excluded)
+
+    override suspend fun shuffleDisc(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        excluded: String?,
+    ): MusicPage? = active?.shuffleDisc(revision, parentId, disc, excluded)
+
+    override suspend fun favoriteDestination(
+        revision: Long,
+        id: String,
+        liked: Boolean,
+    ): PlaybackProblem? {
+        val session = active ?: return PlaybackProblem.DISCONNECTED
+        return session.favoriteDestination(revision, id, liked)
+    }
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

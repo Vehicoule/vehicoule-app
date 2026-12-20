@@ -13,7 +13,8 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 6;
+const TITLE_BUCKET_BACKFILL_BATCH_SIZE: usize = 512;
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 /// Maximum JSON backup payload size accepted by [`LibraryStore::import_backup_json`] (32 MiB)
@@ -188,6 +189,105 @@ pub fn encode_preview_url_extra(preview_url: &str) -> Option<String> {
     Some(serde_json::json!({ "previewUrl": trimmed }).to_string())
 }
 
+/// Maps an artist display name to its normalized uppercase `A`–`Z` index bucket, or `#`.
+/// Matches `artistIndexBucket` in `apps/flutter/lib/music/artist_directory.dart`.
+pub fn artist_index_bucket(name: &str) -> char {
+    let trimmed = name.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}');
+    let Some(ch) = trimmed.chars().next() else {
+        return '#';
+    };
+    // Match Dart's 1-to-1 simple uppercase mapping (`String.toUpperCase`).
+    let mut upper = ch.to_uppercase();
+    let first = match (upper.next(), upper.next()) {
+        (Some(single), None) => single,
+        _ => ch,
+    };
+    let normalized = match first {
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'Æ' => 'A',
+        'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => 'C',
+        'Ď' | 'Đ' => 'D',
+        'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę' | 'Ě' => 'E',
+        'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => 'G',
+        'Ĥ' | 'Ħ' => 'H',
+        'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' => 'I',
+        'Ĵ' => 'J',
+        'Ķ' => 'K',
+        'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => 'L',
+        'Ñ' | 'Ń' | 'Ņ' | 'Ň' => 'N',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'Œ' => 'O',
+        'Ŕ' | 'Ŗ' | 'Ř' => 'R',
+        'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'ẞ' => 'S',
+        'Ţ' | 'Ť' | 'Ŧ' => 'T',
+        'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => 'U',
+        'Ŵ' => 'W',
+        'Ý' | 'Ŷ' | 'Ÿ' => 'Y',
+        'Ź' | 'Ż' | 'Ž' => 'Z',
+        _ => first,
+    };
+    if normalized.is_ascii_uppercase() {
+        normalized
+    } else {
+        '#'
+    }
+}
+
+fn is_valid_artist_bucket(bucket: &str) -> bool {
+    matches!(bucket.as_bytes(), [b'A'..=b'Z' | b'#'])
+}
+
+fn backfill_music_artist_title_buckets(
+    conn: &Connection,
+    batch_size: usize,
+) -> Result<(), CoreError> {
+    let batch_size = batch_size.max(1);
+    let limit = i64::try_from(batch_size).unwrap_or(i64::MAX);
+    let mut select_first = conn.prepare(
+        "SELECT rowid, title
+         FROM media_items
+         WHERE universe = 'music' AND kind = 'artist'
+         ORDER BY rowid ASC
+         LIMIT ?1",
+    )?;
+    let mut select_next = conn.prepare(
+        "SELECT rowid, title
+         FROM media_items
+         WHERE universe = 'music' AND kind = 'artist' AND rowid > ?1
+         ORDER BY rowid ASC
+         LIMIT ?2",
+    )?;
+    let mut update = conn.prepare(
+        "UPDATE media_items SET title_bucket = ?1 WHERE rowid = ?2 AND title_bucket != ?1",
+    )?;
+
+    let mut batch: Vec<(i64, String)> = Vec::with_capacity(batch_size.min(1024));
+    let mut last_rowid: Option<i64> = None;
+    loop {
+        batch.clear();
+        {
+            let mut rows = match last_rowid {
+                None => select_first.query(params![limit])?,
+                Some(after_rowid) => select_next.query(params![after_rowid, limit])?,
+            };
+            while let Some(row) = rows.next()? {
+                batch.push((row.get(0)?, row.get(1)?));
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for (rowid, title) in &batch {
+            let mut buf = [0u8; 4];
+            let bucket: &str = artist_index_bucket(title).encode_utf8(&mut buf);
+            update.execute(params![bucket, rowid])?;
+        }
+        if batch.len() < batch_size {
+            break;
+        }
+        last_rowid = batch.last().map(|(rowid, _)| *rowid);
+    }
+    Ok(())
+}
+
 /// Thread-safe handle to the unified 3-universe SQLite library.
 #[derive(Clone)]
 pub struct LibraryStore {
@@ -211,12 +311,69 @@ pub struct MusicOverview {
     pub saved_tracks: i64,
     pub liked_tracks: i64,
     pub has_history: bool,
+    pub has_albums: bool,
+    pub has_artists: bool,
 }
 
 pub(crate) struct StoredPlaybackSession {
     pub queue: SessionQueue,
     pub position_ms: u64,
     pub items: HashMap<MediaId, Option<MediaItem>>,
+}
+
+macro_rules! local_track_ref_sql {
+    () => {
+        "EXISTS (
+            SELECT 1 FROM provider_refs r
+            WHERE r.media_id = t.id AND r.plugin_id = 'local' AND r.role = 'local_file'
+        )"
+    };
+}
+
+macro_rules! artist_track_match_sql {
+    () => {
+        "(
+            EXISTS (
+                SELECT 1
+                FROM json_each(
+                    CASE
+                        WHEN json_valid(t.artists_json) AND json_type(t.artists_json) = 'array'
+                        THEN t.artists_json
+                        ELSE '[]'
+                    END
+                ) je
+                WHERE je.type = 'text' AND je.value = ?1
+            )
+            OR (
+                t.album_id IS NOT NULL
+                AND EXISTS (
+                    SELECT 1
+                    FROM media_items a
+                    WHERE a.id = t.album_id
+                      AND a.universe = 'music'
+                      AND a.kind = 'album'
+                      AND EXISTS (
+                          SELECT 1 FROM provider_refs ar
+                          WHERE ar.media_id = a.id
+                            AND ar.plugin_id = 'local'
+                            AND ar.role = 'catalog'
+                      )
+                      AND EXISTS (
+                          SELECT 1
+                          FROM json_each(
+                              CASE
+                                  WHEN json_valid(a.artists_json)
+                                       AND json_type(a.artists_json) = 'array'
+                                  THEN a.artists_json
+                                  ELSE '[]'
+                              END
+                          ) aje
+                          WHERE aje.type = 'text' AND aje.value = ?1
+                      )
+                )
+            )
+        )"
+    };
 }
 
 impl LibraryStore {
@@ -270,10 +427,40 @@ impl LibraryStore {
                     position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
                 );",
             )?;
+            if current_version < 6 {
+                let has_title_bucket: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('media_items') WHERE name = 'title_bucket')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_title_bucket {
+                    tx.execute_batch(
+                        "ALTER TABLE media_items ADD COLUMN title_bucket TEXT NOT NULL DEFAULT '#';",
+                    )?;
+                }
+                backfill_music_artist_title_buckets(&tx, TITLE_BUCKET_BACKFILL_BATCH_SIZE)?;
+            }
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_music_tracks
                  ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
-                 WHERE universe = 'music' AND kind = 'track';",
+                 WHERE universe = 'music' AND kind = 'track';
+                 CREATE INDEX IF NOT EXISTS idx_music_directory
+                 ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+                 WHERE universe = 'music' AND kind IN ('album', 'artist');
+                 CREATE INDEX IF NOT EXISTS idx_music_directory_liked
+                 ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+                 WHERE universe = 'music' AND kind IN ('album', 'artist') AND liked = 1;
+                 CREATE INDEX IF NOT EXISTS idx_music_artists_bucket
+                 ON media_items(title_bucket, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+                 WHERE universe = 'music' AND kind = 'artist';
+                 CREATE INDEX IF NOT EXISTS idx_music_artists_bucket_liked
+                 ON media_items(title_bucket, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+                 WHERE universe = 'music' AND kind = 'artist' AND liked = 1;
+                 CREATE INDEX IF NOT EXISTS idx_music_tracks_album
+                 ON media_items(album_id, disc_number IS NULL, disc_number, track_number IS NULL, track_number, title COLLATE NOCASE, title, id)
+                 WHERE universe = 'music' AND kind = 'track' AND album_id IS NOT NULL;
+                 CREATE INDEX IF NOT EXISTS idx_provider_refs_media_plugin_role
+                 ON provider_refs(media_id, plugin_id, role);",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -858,20 +1045,28 @@ impl LibraryStore {
         let tx = conn.transaction()?;
         let overview = if offset == 0 {
             Some(tx.query_row(
-                // Separate aggregates let SQLite use covering indexes for both counts.
+                // Separate aggregates let SQLite use covering indexes for all overview checks.
                 "SELECT
                     (SELECT COUNT(*) FROM media_items
                      WHERE universe = 'music' AND kind = 'track'),
                     (SELECT COUNT(*) FROM media_items
                      WHERE universe = 'music' AND kind = 'track' AND liked = 1),
                     EXISTS(SELECT 1 FROM play_history h JOIN media_items m ON m.id=h.media_id
-                           WHERE m.universe='music' AND m.kind='track')",
+                           WHERE m.universe='music' AND m.kind='track'),
+                    EXISTS(SELECT 1 FROM provider_refs r JOIN media_items m ON m.id=r.media_id
+                           WHERE r.plugin_id='local' AND r.role='catalog'
+                             AND m.universe='music' AND m.kind='album'),
+                    EXISTS(SELECT 1 FROM provider_refs r JOIN media_items m ON m.id=r.media_id
+                           WHERE r.plugin_id='local' AND r.role='catalog'
+                             AND m.universe='music' AND m.kind='artist')",
                 [],
                 |row| {
                     Ok(MusicOverview {
                         saved_tracks: row.get(0)?,
                         liked_tracks: row.get(1)?,
                         has_history: row.get(2)?,
+                        has_albums: row.get(3)?,
+                        has_artists: row.get(4)?,
                     })
                 },
             )?)
@@ -893,6 +1088,506 @@ impl LibraryStore {
         };
         tx.commit()?;
         Ok(MusicPage { tracks, overview })
+    }
+
+    /// Validates a local Music album or artist backed by a local catalog reference.
+    pub fn music_destination(&self, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
+        music_destination_conn(&self.lock(), id)
+    }
+
+    /// Lists up to 100 local Music albums or artists in deterministic directory order.
+    pub fn music_directory(
+        &self,
+        artists: bool,
+        favorites_only: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music directory page size must be between 1 and 100".into(),
+            ));
+        }
+        let kind = if artists {
+            MediaKind::Artist
+        } else {
+            MediaKind::Album
+        };
+        // Repeat the partial index predicate explicitly so SQLite proves index eligibility
+        // and streams pages in order without a temporary B-tree sort.
+        let sql = if favorites_only {
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items m
+             WHERE m.universe = 'music' AND m.kind IN ('album', 'artist')
+               AND m.kind = ?1 AND m.liked = 1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items m
+             WHERE m.universe = 'music' AND m.kind IN ('album', 'artist')
+               AND m.kind = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3"
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(sql)?;
+        stmt.query_map(params![kind.as_str(), limit, offset], row_to_media_item)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Lists up to 100 local Music tracks for a local album or artist in disc, track order.
+    pub fn music_detail(
+        &self,
+        parent_id: &MediaId,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music detail page size must be between 1 and 100".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(Vec::new());
+        };
+        let tracks = match parent.kind {
+            MediaKind::Album => {
+                let mut stmt = tx.prepare_cached(concat!(
+                    "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                            t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                            t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                            t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                     FROM media_items t
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.album_id IS NOT NULL AND t.album_id = ?1
+                       AND ",
+                    local_track_ref_sql!(),
+                    " ORDER BY t.disc_number IS NULL ASC, t.disc_number ASC,
+                              t.track_number IS NULL ASC, t.track_number ASC,
+                              t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                      LIMIT ?2 OFFSET ?3",
+                ))?;
+                stmt.query_map(
+                    params![parent.id.as_str(), limit, offset],
+                    row_to_media_item,
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+            MediaKind::Artist => {
+                let mut stmt = tx.prepare_cached(concat!(
+                    "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                            t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                            t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                            t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                     FROM media_items t
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND ",
+                    local_track_ref_sql!(),
+                    " AND ",
+                    artist_track_match_sql!(),
+                    " ORDER BY t.album IS NULL ASC, t.album COLLATE NOCASE ASC, t.album ASC,
+                              COALESCE(t.album_id, '') ASC,
+                              t.disc_number IS NULL ASC, t.disc_number ASC,
+                              t.track_number IS NULL ASC, t.track_number ASC,
+                              t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                      LIMIT ?2 OFFSET ?3",
+                ))?;
+                stmt.query_map(params![parent.title, limit, offset], row_to_media_item)?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            _ => Vec::new(),
+        };
+        tx.commit()?;
+        Ok(tracks)
+    }
+
+    /// Validates that `track_id` is a local Music track belonging to local album or artist `parent_id`.
+    pub fn music_member(&self, parent_id: &MediaId, track_id: &MediaId) -> Result<bool, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let member = match parent.kind {
+            MediaKind::Album => tx
+                .prepare_cached(concat!(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM media_items t
+                    WHERE t.id = ?2 AND t.universe = 'music' AND t.kind = 'track'
+                      AND t.album_id = ?1 AND ",
+                    local_track_ref_sql!(),
+                    ")",
+                ))?
+                .query_row(params![parent.id.as_str(), track_id.as_str()], |row| {
+                    row.get(0)
+                })?,
+            MediaKind::Artist => tx
+                .prepare_cached(concat!(
+                    "SELECT EXISTS (
+                    SELECT 1 FROM media_items t
+                    WHERE t.id = ?2 AND t.universe = 'music' AND t.kind = 'track'
+                      AND ",
+                    local_track_ref_sql!(),
+                    " AND ",
+                    artist_track_match_sql!(),
+                    ")",
+                ))?
+                .query_row(params![parent.title, track_id.as_str()], |row| row.get(0))?,
+            _ => false,
+        };
+        tx.commit()?;
+        Ok(member)
+    }
+
+    /// Samples one local Music track for a validated local album or artist, excluding `excluded`.
+    pub fn shuffle_detail(
+        &self,
+        parent_id: &MediaId,
+        excluded: Option<&str>,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let track = match parent.kind {
+            MediaKind::Album => tx
+                .prepare_cached(concat!(
+                    "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                            t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                            t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                            t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                     FROM media_items t INDEXED BY idx_music_tracks_album
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.album_id IS NOT NULL AND t.album_id = ?1
+                       AND t.id IS NOT ?2
+                       AND ",
+                    local_track_ref_sql!(),
+                    " ORDER BY RANDOM()
+                      LIMIT 1",
+                ))?
+                .query_row(params![parent.id.as_str(), excluded], row_to_media_item)
+                .optional()?,
+            MediaKind::Artist => tx
+                .prepare_cached(concat!(
+                    "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                            t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                            t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                            t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                     FROM media_items t
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.id IS NOT ?2
+                       AND ",
+                    local_track_ref_sql!(),
+                    " AND ",
+                    artist_track_match_sql!(),
+                    " ORDER BY RANDOM()
+                      LIMIT 1",
+                ))?
+                .query_row(params![parent.title, excluded], row_to_media_item)
+                .optional()?,
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(track)
+    }
+
+    /// Returns distinct available normalized index buckets (`A`–`Z`, then `#`) for validated local Music artists.
+    pub fn music_artist_index(&self, favorites_only: bool) -> Result<Vec<String>, CoreError> {
+        let sql = if favorites_only {
+            "WITH buckets(pos, bucket) AS (
+                 VALUES (0,'A'),(1,'B'),(2,'C'),(3,'D'),(4,'E'),(5,'F'),(6,'G'),(7,'H'),
+                        (8,'I'),(9,'J'),(10,'K'),(11,'L'),(12,'M'),(13,'N'),(14,'O'),(15,'P'),
+                        (16,'Q'),(17,'R'),(18,'S'),(19,'T'),(20,'U'),(21,'V'),(22,'W'),(23,'X'),
+                        (24,'Y'),(25,'Z'),(26,'#')
+             )
+             SELECT b.bucket
+             FROM buckets b
+             WHERE EXISTS (
+                 SELECT 1
+                 FROM media_items m INDEXED BY idx_music_artists_bucket_liked
+                 WHERE m.universe = 'music' AND m.kind = 'artist' AND m.liked = 1
+                   AND m.title_bucket = b.bucket
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r
+                       WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+                   )
+             )
+             ORDER BY b.pos ASC"
+        } else {
+            "WITH buckets(pos, bucket) AS (
+                 VALUES (0,'A'),(1,'B'),(2,'C'),(3,'D'),(4,'E'),(5,'F'),(6,'G'),(7,'H'),
+                        (8,'I'),(9,'J'),(10,'K'),(11,'L'),(12,'M'),(13,'N'),(14,'O'),(15,'P'),
+                        (16,'Q'),(17,'R'),(18,'S'),(19,'T'),(20,'U'),(21,'V'),(22,'W'),(23,'X'),
+                        (24,'Y'),(25,'Z'),(26,'#')
+             )
+             SELECT b.bucket
+             FROM buckets b
+             WHERE EXISTS (
+                 SELECT 1
+                 FROM media_items m INDEXED BY idx_music_artists_bucket
+                 WHERE m.universe = 'music' AND m.kind = 'artist'
+                   AND m.title_bucket = b.bucket
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r
+                       WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+                   )
+             )
+             ORDER BY b.pos ASC"
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(sql)?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Lists up to 100 validated local Music artists in normalized bucket `bucket` (`A`–`Z` or `#`).
+    pub fn music_artist_page(
+        &self,
+        bucket: &str,
+        favorites_only: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music artist page size must be between 1 and 100".into(),
+            ));
+        }
+        if !is_valid_artist_bucket(bucket) {
+            return Err(CoreError::InvalidInput(
+                "artist bucket must be A-Z or #".into(),
+            ));
+        }
+        let sql = if favorites_only {
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items m INDEXED BY idx_music_artists_bucket_liked
+             WHERE m.universe = 'music' AND m.kind = 'artist' AND m.liked = 1
+               AND m.title_bucket = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items m INDEXED BY idx_music_artists_bucket
+             WHERE m.universe = 'music' AND m.kind = 'artist'
+               AND m.title_bucket = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3"
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(sql)?;
+        stmt.query_map(params![bucket, limit, offset], row_to_media_item)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Returns sorted distinct disc numbers for a validated local Music album, with `0` for unnumbered tracks last.
+    pub fn music_discs(&self, parent_id: &MediaId) -> Result<Vec<u32>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(Vec::new());
+        };
+        if parent.kind != MediaKind::Album {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let discs = {
+            let mut stmt = tx.prepare_cached(concat!(
+                "SELECT disc
+                 FROM (
+                     SELECT DISTINCT CASE
+                         WHEN t.disc_number IS NOT NULL AND t.disc_number > 0 THEN t.disc_number
+                         ELSE 0
+                     END AS disc
+                     FROM media_items t INDEXED BY idx_music_tracks_album
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.album_id IS NOT NULL AND t.album_id = ?1
+                       AND ",
+                local_track_ref_sql!(),
+                " )
+                 ORDER BY disc = 0 ASC, disc ASC",
+            ))?;
+            stmt.query_map(params![parent.id.as_str()], |row| {
+                let raw: i64 = row.get(0)?;
+                u32::try_from(raw).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, raw))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(discs)
+    }
+
+    /// Lists up to 100 local Music tracks for one disc (`0` for unnumbered) of a validated local album.
+    pub fn music_disc_page(
+        &self,
+        parent_id: &MediaId,
+        disc: u32,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music disc page size must be between 1 and 100".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(Vec::new());
+        };
+        if parent.kind != MediaKind::Album {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+        let tracks = if disc > 0 {
+            let mut stmt = tx.prepare_cached(concat!(
+                "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                        t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                        t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                        t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL) = 0 AND t.disc_number = ?2
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY t.track_number IS NULL ASC, t.track_number ASC,
+                          t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                  LIMIT ?3 OFFSET ?4",
+            ))?;
+            stmt.query_map(
+                params![parent.id.as_str(), i64::from(disc), limit, offset],
+                row_to_media_item,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = tx.prepare_cached(concat!(
+                "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                        t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                        t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                        t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL OR t.disc_number <= 0)
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY t.track_number IS NULL ASC, t.track_number ASC,
+                          t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                  LIMIT ?2 OFFSET ?3",
+            ))?;
+            stmt.query_map(
+                params![parent.id.as_str(), limit, offset],
+                row_to_media_item,
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(tracks)
+    }
+
+    /// Samples one local Music track from `disc` (`0` for unnumbered) of a validated local album, excluding `excluded`.
+    pub fn shuffle_disc(
+        &self,
+        parent_id: &MediaId,
+        disc: u32,
+        excluded: Option<&str>,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(parent) = music_destination_conn(&tx, parent_id)? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        if parent.kind != MediaKind::Album {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let track = if disc > 0 {
+            tx.prepare_cached(concat!(
+                "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                        t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                        t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                        t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL) = 0 AND t.disc_number = ?2
+                   AND t.id IS NOT ?3
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY RANDOM()
+                  LIMIT 1",
+            ))?
+            .query_row(
+                params![parent.id.as_str(), i64::from(disc), excluded],
+                row_to_media_item,
+            )
+            .optional()?
+        } else {
+            tx.prepare_cached(concat!(
+                "SELECT t.id, t.universe, t.kind, t.title, t.subtitle, t.artists_json,
+                        t.album, t.album_id, t.track_number, t.disc_number, t.duration_ms,
+                        t.isrc, t.artwork_url, t.artwork_plugin_id, t.explicit, t.liked,
+                        t.liked_at_ms, t.created_at_ms, t.updated_at_ms
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL OR t.disc_number <= 0)
+                   AND t.id IS NOT ?2
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY RANDOM()
+                  LIMIT 1",
+            ))?
+            .query_row(params![parent.id.as_str(), excluded], row_to_media_item)
+            .optional()?
+        };
+        tx.commit()?;
+        Ok(track)
     }
 
     /// Deletes a collection by ID, cascading to `collection_items`.
@@ -1918,16 +2613,23 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
     let artists_json = serde_json::to_string(&item.artists)
         .map_err(|e| CoreError::Storage(format!("serialize artists failed: {e}")))?;
     let artist_text = item.artists.join(" ");
+    let mut bucket_buf = [0u8; 4];
+    let title_bucket: &str = if item.universe == Universe::Music && item.kind == MediaKind::Artist {
+        artist_index_bucket(&item.title).encode_utf8(&mut bucket_buf)
+    } else {
+        "#"
+    };
     let changed = conn.execute(
         "INSERT INTO media_items (
             id, universe, kind, title, subtitle, artists_json, artist_text, album, album_id,
             track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
-            explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+            explicit, liked, liked_at_ms, created_at_ms, updated_at_ms, title_bucket
          ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21
          )
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
+            title_bucket = excluded.title_bucket,
             subtitle = COALESCE(excluded.subtitle, media_items.subtitle),
             artists_json = excluded.artists_json,
             artist_text = excluded.artist_text,
@@ -1965,6 +2667,7 @@ fn upsert_media_item_conn(conn: &Connection, item: &MediaItem) -> Result<(), Cor
             item.liked_at_ms,
             item.created_at_ms,
             item.updated_at_ms,
+            title_bucket,
         ],
     )?;
     if changed == 0 {
@@ -1981,6 +2684,26 @@ fn get_media_item_conn(conn: &Connection, id: &MediaId) -> Result<Option<MediaIt
                 track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
                 explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
          FROM media_items WHERE id = ?1",
+    )?
+    .query_row(params![id.as_str()], row_to_media_item)
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn music_destination_conn(conn: &Connection, id: &MediaId) -> Result<Option<MediaItem>, CoreError> {
+    conn.prepare_cached(
+        "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                m.created_at_ms, m.updated_at_ms
+         FROM media_items m
+         WHERE m.id = ?1
+           AND m.universe = 'music'
+           AND m.kind IN ('album', 'artist')
+           AND EXISTS (
+               SELECT 1 FROM provider_refs r
+               WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+           )",
     )?
     .query_row(params![id.as_str()], row_to_media_item)
     .optional()
@@ -2435,13 +3158,50 @@ mod tests {
         assert_eq!(restored.get_media_item(&item.id).unwrap(), Some(item));
     }
 
+    fn insert_pre_v6_media_item(conn: &Connection, item: &MediaItem) {
+        let artists_json = serde_json::to_string(&item.artists).unwrap();
+        let artist_text = item.artists.join(" ");
+        conn.execute(
+            "INSERT INTO media_items (
+                id, universe, kind, title, subtitle, artists_json, artist_text, album, album_id,
+                track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20
+             )",
+            params![
+                item.id.as_str(),
+                item.universe.as_str(),
+                item.kind.as_str(),
+                item.title,
+                item.subtitle,
+                artists_json,
+                artist_text,
+                item.album,
+                item.album_id,
+                item.track_number.map(i64::from),
+                item.disc_number.map(i64::from),
+                item.duration_ms.map(|v| v as i64),
+                item.isrc,
+                item.artwork_url,
+                item.artwork_plugin_id,
+                i64::from(item.explicit),
+                i64::from(item.liked),
+                item.liked_at_ms,
+                item.created_at_ms,
+                item.updated_at_ms,
+            ],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn migrating_v3_indexes_existing_music_without_changing_likes() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(SCHEMA_V1_SQL).unwrap();
         conn.pragma_update(None, "user_version", 3).unwrap();
         let track = sample_track("Track", "Artist", Universe::Music, MediaKind::Track);
-        upsert_media_item_conn(&conn, &track).unwrap();
+        insert_pre_v6_media_item(&conn, &track);
         set_liked_conn(&conn, &track.id, true, 42).unwrap();
         let store = LibraryStore::init_connection(conn, false).unwrap();
         let page = store.music_page(0, 4).unwrap();
@@ -2465,7 +3225,7 @@ mod tests {
         .unwrap();
         conn.pragma_update(None, "user_version", 2).unwrap();
         let track = sample_track("Track", "Artist", Universe::Music, MediaKind::Track);
-        upsert_media_item_conn(&conn, &track).unwrap();
+        insert_pre_v6_media_item(&conn, &track);
 
         let store = LibraryStore::init_connection(conn, false).unwrap();
         assert_eq!(
@@ -3468,6 +4228,2236 @@ mod tests {
                 ("org.vehicoule.alpha", "a-2"),
                 ("org.vehicoule.zeta", "z-1"),
             ]
+        );
+    }
+
+    #[test]
+    fn migrating_v4_indexes_music_directories_and_album_tracks() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE playback_session (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 queue_json TEXT NOT NULL,
+                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
+             );
+             CREATE INDEX idx_music_tracks
+             ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
+             WHERE universe = 'music' AND kind = 'track';",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 4).unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        let version: i32 = store
+            .lock()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        for index in [
+            "idx_music_directory",
+            "idx_music_directory_liked",
+            "idx_music_tracks_album",
+            "idx_provider_refs_media_plugin_role",
+        ] {
+            let exists: bool = store
+                .lock()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing migrated index {index}");
+        }
+    }
+
+    #[test]
+    fn music_directory_and_destination_isolate_local_catalog_refs_and_paginate_stably() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        let empty = store.music_page(0, 10).unwrap().overview.unwrap();
+        assert!(!empty.has_albums);
+        assert!(!empty.has_artists);
+        assert!(
+            store
+                .music_directory(false, false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .music_directory(true, false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Remote, unattached, and non-music items must never appear as local Music destinations.
+        let remote_album = store
+            .ingest_provider_item(
+                "remote",
+                r#"["album","Discovery","Band"]"#,
+                false,
+                sample_track("Discovery", "Band", music, MediaKind::Album),
+            )
+            .unwrap();
+        let remote_artist = store
+            .ingest_provider_item(
+                "remote",
+                r#"["artist","Band",null]"#,
+                false,
+                sample_track("Band", "", music, MediaKind::Artist),
+            )
+            .unwrap();
+        store.set_liked(&remote_album.id, true, 10).unwrap();
+        store.set_liked(&remote_artist.id, true, 11).unwrap();
+        let unattached_album = sample_track("Unattached", "Solo", music, MediaKind::Album);
+        store.upsert_media_item(&unattached_album).unwrap();
+        let movie = sample_track("Movie", "Director", Universe::Video, MediaKind::Movie);
+        store.upsert_media_item(&movie).unwrap();
+
+        let still_empty = store.music_page(0, 10).unwrap().overview.unwrap();
+        assert!(!still_empty.has_albums);
+        assert!(!still_empty.has_artists);
+        for id in [
+            &remote_album.id,
+            &remote_artist.id,
+            &unattached_album.id,
+            &movie.id,
+            &MediaId("missing".into()),
+        ] {
+            assert!(store.music_destination(id).unwrap().is_none());
+        }
+        assert!(
+            store
+                .music_directory(false, false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .music_directory(true, false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Import 101 albums and artists in reverse order, including same-title albums by different artists.
+        let mut song_a = sample_track("Same Title B", "Artist B", music, MediaKind::Track);
+        song_a.album = Some("Greatest".into());
+        let track_b = store
+            .ingest_audio_import("/greatest-b", Some("Artist B"), song_a)
+            .unwrap();
+        let mut song_b = sample_track("Same Title A", "Artist A", music, MediaKind::Track);
+        song_b.album = Some("Greatest".into());
+        let track_a = store
+            .ingest_audio_import("/greatest-a", Some("Artist A"), song_b)
+            .unwrap();
+        // Adding a second local catalog ref on the same album must not duplicate directory rows.
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: MediaId(track_a.album_id.clone().unwrap()),
+                plugin_id: "local".into(),
+                role: RefRole::Catalog,
+                provider_item_id: r#"["album","Greatest","Artist A","extra"]"#.into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 99,
+            })
+            .unwrap();
+
+        for idx in (0..99).rev() {
+            let mut track = sample_track(
+                &format!("Song {idx:03}"),
+                &format!("Artist {idx:03}"),
+                music,
+                MediaKind::Track,
+            );
+            track.album = Some(format!("Album {idx:03}"));
+            store
+                .ingest_audio_import(&format!("/bulk/{idx:03}"), None, track)
+                .unwrap();
+        }
+
+        let overview = store.music_page(0, 10).unwrap().overview.unwrap();
+        assert_eq!(overview.saved_tracks, 101);
+        assert_eq!(overview.liked_tracks, 0);
+        assert!(overview.has_albums);
+        assert!(overview.has_artists);
+        assert!(store.music_page(1, 10).unwrap().overview.is_none());
+
+        for limit in [0, 101] {
+            assert!(matches!(
+                store.music_directory(false, false, 0, limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.music_directory(true, false, 0, limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        let albums_p1 = store.music_directory(false, false, 0, 100).unwrap();
+        let albums_p2 = store.music_directory(false, false, 100, 100).unwrap();
+        assert_eq!(albums_p1.len(), 100);
+        assert_eq!(albums_p2.len(), 1);
+        assert!(
+            store
+                .music_directory(false, false, 101, 100)
+                .unwrap()
+                .is_empty()
+        );
+        let all_albums: Vec<_> = albums_p1.into_iter().chain(albums_p2).collect();
+        assert_eq!(all_albums.len(), 101);
+        assert_eq!(all_albums[0].title, "Album 000");
+        assert_eq!(all_albums[98].title, "Album 098");
+        assert_eq!(all_albums[99].id.0, track_a.album_id.clone().unwrap());
+        assert_eq!(all_albums[99].artists, ["Artist A"]);
+        assert_eq!(all_albums[100].id.0, track_b.album_id.clone().unwrap());
+        assert_eq!(all_albums[100].artists, ["Artist B"]);
+
+        let artists_p1 = store.music_directory(true, false, 0, 100).unwrap();
+        let artists_p2 = store.music_directory(true, false, 100, 100).unwrap();
+        assert_eq!(artists_p1.len(), 100);
+        assert_eq!(artists_p2.len(), 1);
+        assert_eq!(artists_p1[0].title, "Artist 000");
+        assert_eq!(artists_p1[99].title, "Artist A");
+        assert_eq!(artists_p2[0].title, "Artist B");
+
+        // Favorites filter returns only liked local albums/artists while keeping track reads untouched.
+        store.set_liked(&all_albums[100].id, true, 500).unwrap();
+        store.set_liked(&all_albums[99].id, true, 501).unwrap();
+        store.set_liked(&artists_p2[0].id, true, 502).unwrap();
+        let fav_albums = store.music_directory(false, true, 0, 10).unwrap();
+        assert_eq!(
+            fav_albums.iter().map(|a| &a.id).collect::<Vec<_>>(),
+            vec![&all_albums[99].id, &all_albums[100].id]
+        );
+        let fav_artists = store.music_directory(true, true, 0, 10).unwrap();
+        assert_eq!(fav_artists.len(), 1);
+        assert_eq!(fav_artists[0].id, artists_p2[0].id);
+
+        assert!(
+            store
+                .music_destination(&all_albums[99].id)
+                .unwrap()
+                .unwrap()
+                .liked
+        );
+        assert!(
+            store
+                .music_destination(&artists_p2[0].id)
+                .unwrap()
+                .unwrap()
+                .liked
+        );
+        assert!(store.music_destination(&track_a.id).unwrap().is_none());
+
+        let track_only = store.music_page(0, 10).unwrap();
+        assert!(track_only.tracks.is_empty());
+        assert_eq!(track_only.overview.unwrap().liked_tracks, 0);
+
+        // Verify directory queries use the dedicated partial indexes without full table scan or temp sort.
+        let plan = |sql: &str, kind: &str| -> Vec<String> {
+            let conn = store.lock();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(params![kind, 10i64, 0i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let dir_plan = plan(
+            "SELECT m.id FROM media_items m
+             WHERE m.universe = 'music' AND m.kind IN ('album', 'artist')
+               AND m.kind = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3",
+            "album",
+        );
+        assert!(
+            dir_plan.iter().any(|p| p.contains("idx_music_directory")),
+            "unexpected directory plan: {dir_plan:?}"
+        );
+        assert!(
+            !dir_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in directory plan: {dir_plan:?}"
+        );
+        let liked_plan = plan(
+            "SELECT m.id FROM media_items m
+             WHERE m.universe = 'music' AND m.kind IN ('album', 'artist')
+               AND m.kind = ?1 AND m.liked = 1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3",
+            "artist",
+        );
+        assert!(
+            liked_plan
+                .iter()
+                .any(|p| p.contains("idx_music_directory_liked")),
+            "unexpected liked directory plan: {liked_plan:?}"
+        );
+        assert!(
+            !liked_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in liked directory plan: {liked_plan:?}"
+        );
+        let album_detail_plan = plan(
+            "SELECT t.id FROM media_items t
+             WHERE t.universe = 'music' AND t.kind = 'track'
+               AND t.album_id IS NOT NULL AND t.album_id = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = t.id AND r.plugin_id = 'local' AND r.role = 'local_file'
+               )
+             ORDER BY t.disc_number IS NULL ASC, t.disc_number ASC,
+                      t.track_number IS NULL ASC, t.track_number ASC,
+                      t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+             LIMIT ?2 OFFSET ?3",
+            track_a.album_id.as_deref().unwrap(),
+        );
+        assert!(
+            album_detail_plan
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_album")),
+            "unexpected album detail plan: {album_detail_plan:?}"
+        );
+        assert!(
+            !album_detail_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in album detail plan: {album_detail_plan:?}"
+        );
+    }
+
+    #[test]
+    fn music_detail_and_member_cover_multidisc_order_album_artist_performer_and_source_isolation() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        let import = |path: &str,
+                      title: &str,
+                      performer: &str,
+                      album: Option<&str>,
+                      album_artist: Option<&str>,
+                      disc: Option<u32>,
+                      track_no: Option<u32>| {
+            let mut item = sample_track(title, performer, music, MediaKind::Track);
+            item.album = album.map(str::to_owned);
+            item.disc_number = disc;
+            item.track_number = track_no;
+            store.ingest_audio_import(path, album_artist, item).unwrap()
+        };
+
+        let encore = import(
+            "/d2t1",
+            "Encore",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            Some(2),
+            Some(1),
+        );
+        let second = import(
+            "/d1t2",
+            "Second",
+            "Ensemble",
+            Some("Live"),
+            Some("Ensemble"),
+            Some(1),
+            Some(2),
+        );
+        let first = import(
+            "/d1t1",
+            "First",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            Some(1),
+            Some(1),
+        );
+        let bonus = import(
+            "/d1tn",
+            "Bonus",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            Some(1),
+            None,
+        );
+        let unnumbered_disc = import(
+            "/dnt1",
+            "Unnumbered Disc",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            None,
+            Some(1),
+        );
+        let loose_b = import(
+            "/dntn-b",
+            "Loose B",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            None,
+            None,
+        );
+        let loose_a = import(
+            "/dntn-a",
+            "Loose A",
+            "Guest",
+            Some("Live"),
+            Some("Ensemble"),
+            None,
+            None,
+        );
+
+        let alpha_intro = import(
+            "/alpha-1",
+            "Intro",
+            "Ensemble",
+            Some("Alpha"),
+            Some("Ensemble"),
+            Some(1),
+            Some(1),
+        );
+        let solo = import("/solo", "Solo", "Guest", None, None, None, None);
+        // Substring trap: exact trimmed credit matching must not confuse "Ensemble & Guest" with either artist.
+        let combo = import(
+            "/combo",
+            "Collab",
+            "Ensemble & Guest",
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let live_album = MediaId(first.album_id.clone().unwrap());
+        let artists = store.music_directory(true, false, 0, 20).unwrap();
+        let ensemble = artists
+            .iter()
+            .find(|a| a.title == "Ensemble")
+            .unwrap()
+            .id
+            .clone();
+        let guest = artists
+            .iter()
+            .find(|a| a.title == "Guest")
+            .unwrap()
+            .id
+            .clone();
+
+        // Remote track colliding with local album MediaId and local artist names must be isolated.
+        let mut remote_collision =
+            sample_track("Remote Collide", "Ensemble", music, MediaKind::Track);
+        remote_collision.artists = vec!["Ensemble".into(), "Guest".into()];
+        remote_collision.album = Some("Live".into());
+        remote_collision.album_id = Some(live_album.0.clone());
+        remote_collision.disc_number = Some(1);
+        remote_collision.track_number = Some(1);
+        let remote_collision = store
+            .ingest_provider_item("remote", "rem-track-1", true, remote_collision)
+            .unwrap();
+
+        // Local file track whose album_id points to a REMOTE album by "Ensemble" must not match via album artist.
+        let remote_album = store
+            .ingest_provider_item(
+                "remote",
+                "rem-alb-1",
+                false,
+                sample_track("Remote Album", "Ensemble", music, MediaKind::Album),
+            )
+            .unwrap();
+        let mut foreign_album_track =
+            sample_track("Foreign Album Song", "Other", music, MediaKind::Track);
+        foreign_album_track.album = Some("Remote Album".into());
+        foreign_album_track.album_id = Some(remote_album.id.0.clone());
+        let foreign_album_track = store
+            .ingest_local_file_item("/foreign-alb", foreign_album_track)
+            .unwrap();
+
+        // Invalid page sizes are rejected even for missing parents.
+        for limit in [0, 101] {
+            assert!(matches!(
+                store.music_detail(&live_album, 0, limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.music_detail(&MediaId("missing".into()), 0, limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        // Album detail: exact disc, track, title, id order with NULLS LAST and no remote collision.
+        let expected_live = vec![
+            first.id.clone(),
+            second.id.clone(),
+            bonus.id.clone(),
+            encore.id.clone(),
+            unnumbered_disc.id.clone(),
+            loose_a.id.clone(),
+            loose_b.id.clone(),
+        ];
+        let live_tracks = store.music_detail(&live_album, 0, 100).unwrap();
+        assert_eq!(
+            live_tracks.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            expected_live
+        );
+
+        // Bounded paging across album detail reproduces the exact full list.
+        let mut paged = Vec::new();
+        for offset in (0..10).step_by(2) {
+            paged.extend(store.music_detail(&live_album, offset, 2).unwrap());
+        }
+        assert_eq!(
+            paged.iter().map(|t| t.id.clone()).collect::<Vec<_>>(),
+            expected_live
+        );
+
+        // Artist detail for album artist "Ensemble": includes both performer & album-artist tracks without duplicates.
+        let mut expected_ensemble = vec![alpha_intro.id.clone()];
+        expected_ensemble.extend(expected_live.iter().cloned());
+        let ensemble_tracks = store.music_detail(&ensemble, 0, 100).unwrap();
+        assert_eq!(
+            ensemble_tracks
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            expected_ensemble
+        );
+
+        // Artist detail for performer "Guest": includes its performed album tracks in disc,track order, then singles.
+        let expected_guest = vec![
+            first.id.clone(),
+            bonus.id.clone(),
+            encore.id.clone(),
+            unnumbered_disc.id.clone(),
+            loose_a.id.clone(),
+            loose_b.id.clone(),
+            solo.id.clone(),
+        ];
+        let guest_tracks = store.music_detail(&guest, 0, 100).unwrap();
+        assert_eq!(
+            guest_tracks
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            expected_guest
+        );
+
+        // Membership checks match detail results and enforce source isolation.
+        for id in &expected_live {
+            assert!(store.music_member(&live_album, id).unwrap());
+            assert!(store.music_member(&ensemble, id).unwrap());
+        }
+        assert!(store.music_member(&ensemble, &alpha_intro.id).unwrap());
+        assert!(!store.music_member(&ensemble, &solo.id).unwrap());
+        assert!(!store.music_member(&ensemble, &combo.id).unwrap());
+        assert!(!store.music_member(&ensemble, &remote_collision.id).unwrap());
+        assert!(
+            !store
+                .music_member(&ensemble, &foreign_album_track.id)
+                .unwrap()
+        );
+
+        assert!(store.music_member(&guest, &first.id).unwrap());
+        assert!(store.music_member(&guest, &solo.id).unwrap());
+        assert!(!store.music_member(&guest, &second.id).unwrap());
+        assert!(!store.music_member(&guest, &combo.id).unwrap());
+        assert!(!store.music_member(&guest, &remote_collision.id).unwrap());
+
+        assert!(
+            !store
+                .music_member(&live_album, &remote_collision.id)
+                .unwrap()
+        );
+        assert!(!store.music_member(&live_album, &alpha_intro.id).unwrap());
+        assert!(
+            !store
+                .music_member(&remote_album.id, &foreign_album_track.id)
+                .unwrap()
+        );
+        assert!(!store.music_member(&first.id, &second.id).unwrap());
+        assert!(!store.music_member(&live_album, &live_album).unwrap());
+        assert!(
+            store
+                .music_detail(&remote_album.id, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Malformed JSON in an unrelated track row must not break artist queries.
+        let mut corrupt = sample_track("Corrupt", "Nobody", music, MediaKind::Track);
+        corrupt.album = None;
+        let corrupt = store.ingest_local_file_item("/corrupt", corrupt).unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE media_items SET artists_json = '{not-json' WHERE id = ?1",
+                [corrupt.id.as_str()],
+            )
+            .unwrap();
+        assert!(!store.music_member(&ensemble, &corrupt.id).unwrap());
+        assert_eq!(store.music_detail(&ensemble, 0, 100).unwrap().len(), 8);
+
+        // Deleting the local album removes album-artist membership for tracks that do not credit Ensemble directly.
+        assert!(store.delete_media_item(&live_album).unwrap());
+        assert!(store.music_destination(&live_album).unwrap().is_none());
+        assert!(store.music_detail(&live_album, 0, 10).unwrap().is_empty());
+        assert!(!store.music_member(&live_album, &first.id).unwrap());
+        assert!(!store.music_member(&ensemble, &first.id).unwrap());
+        assert!(store.music_member(&ensemble, &second.id).unwrap());
+        assert!(store.music_member(&ensemble, &alpha_intro.id).unwrap());
+        assert!(store.music_member(&guest, &first.id).unwrap());
+    }
+
+    #[test]
+    fn shuffle_detail_samples_eligible_local_album_and_artist_members_with_isolation() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        let import = |path: &str,
+                      title: &str,
+                      performer: &str,
+                      album: Option<&str>,
+                      album_artist: Option<&str>,
+                      disc: Option<u32>,
+                      track_no: Option<u32>| {
+            let mut item = sample_track(title, performer, music, MediaKind::Track);
+            item.album = album.map(str::to_owned);
+            item.disc_number = disc;
+            item.track_number = track_no;
+            store.ingest_audio_import(path, album_artist, item).unwrap()
+        };
+
+        // Single-track album and artist: excluding the only member yields None.
+        let single = import(
+            "/single-1",
+            "Only Track",
+            "Soloist",
+            Some("Single EP"),
+            Some("Soloist"),
+            Some(1),
+            Some(1),
+        );
+        let single_album = MediaId(single.album_id.clone().unwrap());
+        let soloist = store
+            .music_directory(true, false, 0, 20)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Soloist")
+            .unwrap()
+            .id;
+
+        // Remote track colliding with the single-track album and artist must stay isolated.
+        let mut remote_on_single =
+            sample_track("Remote Single", "Soloist", music, MediaKind::Track);
+        remote_on_single.album = Some("Single EP".into());
+        remote_on_single.album_id = Some(single_album.0.clone());
+        store
+            .ingest_provider_item("remote", "rem-single", true, remote_on_single)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .shuffle_detail(&single_album, None)
+                .unwrap()
+                .unwrap()
+                .id,
+            single.id
+        );
+        assert_eq!(
+            store.shuffle_detail(&soloist, None).unwrap().unwrap().id,
+            single.id
+        );
+        assert!(
+            store
+                .shuffle_detail(&single_album, Some(&single.id.0))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .shuffle_detail(&soloist, Some(&single.id.0))
+                .unwrap()
+                .is_none()
+        );
+
+        // Two-track album & artist where displayed page (offset=0, limit=1) has only the excluded member.
+        let first = import(
+            "/pair-1",
+            "Opening",
+            "Ensemble",
+            Some("Dual"),
+            Some("Ensemble"),
+            Some(1),
+            Some(1),
+        );
+        let unloaded = import(
+            "/pair-2",
+            "Finale",
+            "Guest",
+            Some("Dual"),
+            Some("Ensemble"),
+            Some(2),
+            Some(1),
+        );
+        let guest_solo = import("/guest-solo", "Solo Cut", "Guest", None, None, None, None);
+        // Substring trap must never match Ensemble or Guest.
+        let _combo = import(
+            "/combo",
+            "Collab",
+            "Ensemble & Guest",
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let dual_album = MediaId(first.album_id.clone().unwrap());
+        let artists = store.music_directory(true, false, 0, 20).unwrap();
+        let ensemble = artists
+            .iter()
+            .find(|a| a.title == "Ensemble")
+            .unwrap()
+            .id
+            .clone();
+        let guest = artists
+            .iter()
+            .find(|a| a.title == "Guest")
+            .unwrap()
+            .id
+            .clone();
+
+        // Remote album and local track pointing to that remote album must never leak into Ensemble.
+        let remote_album = store
+            .ingest_provider_item(
+                "remote",
+                "rem-alb-shuffle",
+                false,
+                sample_track("Remote Album", "Ensemble", music, MediaKind::Album),
+            )
+            .unwrap();
+        let remote_artist = store
+            .ingest_provider_item(
+                "remote",
+                "rem-art-shuffle",
+                false,
+                sample_track("Ensemble", "", music, MediaKind::Artist),
+            )
+            .unwrap();
+        let mut foreign_album_track =
+            sample_track("Foreign Album Song", "Other", music, MediaKind::Track);
+        foreign_album_track.album = Some("Remote Album".into());
+        foreign_album_track.album_id = Some(remote_album.id.0.clone());
+        store
+            .ingest_local_file_item("/foreign-alb-shuffle", foreign_album_track)
+            .unwrap();
+
+        // Unattached local-less album and non-music item must never validate.
+        let unattached = sample_track("Unattached", "Ensemble", music, MediaKind::Album);
+        store.upsert_media_item(&unattached).unwrap();
+        let movie = sample_track("Movie", "Director", Universe::Video, MediaKind::Movie);
+        store.upsert_media_item(&movie).unwrap();
+
+        // Malformed artists_json on an unrelated local track must not break artist shuffle.
+        let mut corrupt = sample_track("Corrupt", "Nobody", music, MediaKind::Track);
+        corrupt.album = None;
+        let corrupt = store
+            .ingest_local_file_item("/corrupt-shuffle", corrupt)
+            .unwrap();
+        store
+            .lock()
+            .execute(
+                "UPDATE media_items SET artists_json = '{not-json' WHERE id = ?1",
+                [corrupt.id.as_str()],
+            )
+            .unwrap();
+
+        // First page of Dual has only `first`; shuffling excluding `first` picks unloaded `unloaded`.
+        assert_eq!(
+            store
+                .music_detail(&dual_album, 0, 1)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![first.id.clone()]
+        );
+        assert_eq!(
+            store
+                .shuffle_detail(&dual_album, Some(&first.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            unloaded.id
+        );
+        assert_eq!(
+            store
+                .shuffle_detail(&dual_album, Some(&unloaded.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            first.id
+        );
+
+        // Artist Ensemble: page 1 has `first`; excluding `first` deterministically picks album-artist member `unloaded`.
+        assert_eq!(
+            store
+                .music_detail(&ensemble, 0, 1)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![first.id.clone()]
+        );
+        assert_eq!(
+            store
+                .shuffle_detail(&ensemble, Some(&first.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            unloaded.id
+        );
+        assert_eq!(
+            store
+                .shuffle_detail(&ensemble, Some(&unloaded.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            first.id
+        );
+
+        // Artist Guest: page 1 has `unloaded`; excluding `unloaded` picks unloaded single `guest_solo`.
+        assert_eq!(
+            store
+                .music_detail(&guest, 0, 1)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![unloaded.id.clone()]
+        );
+        assert_eq!(
+            store
+                .shuffle_detail(&guest, Some(&unloaded.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            guest_solo.id
+        );
+
+        // Invalid / non-local parents always yield None.
+        for bad in [
+            &remote_album.id,
+            &remote_artist.id,
+            &unattached.id,
+            &movie.id,
+            &first.id,
+            &MediaId("missing".into()),
+        ] {
+            assert!(store.shuffle_detail(bad, None).unwrap().is_none());
+        }
+
+        // Album shuffle uses idx_music_tracks_album to scope the candidate scan.
+        let plan: Vec<String> = {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare(concat!(
+                    "EXPLAIN QUERY PLAN SELECT t.id FROM media_items t INDEXED BY idx_music_tracks_album
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.album_id IS NOT NULL AND t.album_id = ?1
+                       AND t.id IS NOT ?2
+                       AND ",
+                    local_track_ref_sql!(),
+                    " ORDER BY RANDOM() LIMIT 1",
+                ))
+                .unwrap();
+            stmt.query_map(params![dual_album.as_str(), first.id.as_str()], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+        };
+        assert!(
+            plan.iter().any(|p| p.contains("idx_music_tracks_album")),
+            "unexpected album shuffle plan: {plan:?}"
+        );
+
+        // Deleting the local album removes album shuffle and album-artist eligibility for Ensemble.
+        assert!(store.delete_media_item(&dual_album).unwrap());
+        assert!(store.shuffle_detail(&dual_album, None).unwrap().is_none());
+        assert!(
+            store
+                .shuffle_detail(&ensemble, Some(&first.id.0))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.shuffle_detail(&ensemble, None).unwrap().unwrap().id,
+            first.id
+        );
+    }
+
+    #[test]
+    fn artist_index_bucket_matches_flutter_normalization() {
+        let cases = [
+            ("Ari", 'A'),
+            ("  ari", 'A'),
+            ("\u{FEFF}abc", 'A'),
+            ("Àlex", 'A'),
+            ("águila", 'A'),
+            ("Âme", 'A'),
+            ("Ão", 'A'),
+            ("Ärzte", 'A'),
+            ("Åkerfeldt", 'A'),
+            ("Ānanda", 'A'),
+            ("Ăl", 'A'),
+            ("Ąžuolas", 'A'),
+            ("Æon", 'A'),
+            ("æther", 'A'),
+            ("Çağıl", 'C'),
+            ("ćwiczenie", 'C'),
+            ("Ĉefo", 'C'),
+            ("Ċirkewwa", 'C'),
+            ("Čech", 'C'),
+            ("Ďábel", 'D'),
+            ("đàn", 'D'),
+            ("Ève", 'E'),
+            ("Édith Piaf", 'E'),
+            ("êta", 'E'),
+            ("Ël", 'E'),
+            ("Ēriks", 'E'),
+            ("Ĕl", 'E'),
+            ("Ėglė", 'E'),
+            ("Ęst", 'E'),
+            ("Ěl", 'E'),
+            ("Ĝi", 'G'),
+            ("ğ", 'G'),
+            ("Ġ", 'G'),
+            ("Ģ", 'G'),
+            ("Ĥ", 'H'),
+            ("ħ", 'H'),
+            ("Ì", 'I'),
+            ("í", 'I'),
+            ("Î", 'I'),
+            ("ï", 'I'),
+            ("Ĩ", 'I'),
+            ("ī", 'I'),
+            ("Ĭ", 'I'),
+            ("į", 'I'),
+            ("İzmir", 'I'),
+            ("ıstanbul", 'I'),
+            ("Ĵ", 'J'),
+            ("ķ", 'K'),
+            ("Ĺ", 'L'),
+            ("ļ", 'L'),
+            ("Ľ", 'L'),
+            ("ŀ", 'L'),
+            ("Łódź", 'L'),
+            ("Ñandú", 'N'),
+            ("ń", 'N'),
+            ("Ņ", 'N'),
+            ("ň", 'N'),
+            ("Ò", 'O'),
+            ("ó", 'O'),
+            ("Ô", 'O'),
+            ("õ", 'O'),
+            ("Öl", 'O'),
+            ("ø", 'O'),
+            ("Ō", 'O'),
+            ("ŏ", 'O'),
+            ("Ő", 'O'),
+            ("Œdipus", 'O'),
+            ("œuf", 'O'),
+            ("Ŕ", 'R'),
+            ("ŗ", 'R'),
+            ("Ř", 'R'),
+            ("Ś", 'S'),
+            ("ŝ", 'S'),
+            ("Ş", 'S'),
+            ("Š", 'S'),
+            ("ẞarp", 'S'),
+            ("ſong", 'S'),
+            ("Ţ", 'T'),
+            ("ť", 'T'),
+            ("Ŧ", 'T'),
+            ("Ù", 'U'),
+            ("ú", 'U'),
+            ("Û", 'U'),
+            ("ü", 'U'),
+            ("Ũ", 'U'),
+            ("ū", 'U'),
+            ("Ŭ", 'U'),
+            ("ů", 'U'),
+            ("Ű", 'U'),
+            ("ų", 'U'),
+            ("ŵ", 'W'),
+            ("Ý", 'Y'),
+            ("ŷ", 'Y'),
+            ("ÿ", 'Y'),
+            ("Ź", 'Z'),
+            ("ż", 'Z'),
+            ("Željko", 'Z'),
+            ("ßeta", '#'),
+            ("ﬁlm", '#'),
+            ("21 Savage", '#'),
+            ("   ", '#'),
+            ("", '#'),
+            ("😀", '#'),
+            ("Яндекс", '#'),
+            ("音楽", '#'),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(artist_index_bucket(name), expected, "input: {name:?}");
+        }
+    }
+
+    #[test]
+    fn migrating_v5_backfills_title_bucket_and_indexes_artist_buckets() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE playback_session (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 queue_json TEXT NOT NULL,
+                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
+             );
+             CREATE INDEX idx_music_tracks
+             ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
+             WHERE universe = 'music' AND kind = 'track';
+             CREATE INDEX idx_music_directory
+             ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+             WHERE universe = 'music' AND kind IN ('album', 'artist');
+             CREATE INDEX idx_music_directory_liked
+             ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+             WHERE universe = 'music' AND kind IN ('album', 'artist') AND liked = 1;
+             CREATE INDEX idx_music_tracks_album
+             ON media_items(album_id, disc_number IS NULL, disc_number, track_number IS NULL, track_number, title COLLATE NOCASE, title, id)
+             WHERE universe = 'music' AND kind = 'track' AND album_id IS NOT NULL;
+             CREATE INDEX idx_provider_refs_media_plugin_role
+             ON provider_refs(media_id, plugin_id, role);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+
+        for (id, title, liked) in [
+            ("art-e", "Édith Piaf", true),
+            ("art-z", "Željko", false),
+            ("art-num", "21 Savage", true),
+        ] {
+            let mut item = sample_track(title, "", Universe::Music, MediaKind::Artist);
+            item.id = MediaId(id.into());
+            item.liked = liked;
+            insert_pre_v6_media_item(&conn, &item);
+            attach_provider_ref_conn(
+                &conn,
+                &ProviderRef {
+                    media_id: item.id,
+                    plugin_id: "local".into(),
+                    role: RefRole::Catalog,
+                    provider_item_id: format!(r#"["artist","{title}",null]"#),
+                    pinned_by_user: false,
+                    extra_json: None,
+                    updated_at_ms: 10,
+                },
+                false,
+            )
+            .unwrap();
+        }
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        let version: i32 = store
+            .lock()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        for index in ["idx_music_artists_bucket", "idx_music_artists_bucket_liked"] {
+            let exists: bool = store
+                .lock()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "missing migrated index {index}");
+        }
+
+        assert_eq!(
+            store.music_artist_index(false).unwrap(),
+            vec!["E", "Z", "#"]
+        );
+        assert_eq!(store.music_artist_index(true).unwrap(), vec!["E", "#"]);
+        assert_eq!(
+            store
+                .music_artist_page("E", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Édith Piaf"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("Z", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Željko"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("#", true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["21 Savage"]
+        );
+    }
+
+    #[test]
+    fn migrating_v5_backfills_only_music_artists_in_keyset_batches_without_touching_non_artists() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE playback_session (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 queue_json TEXT NOT NULL,
+                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
+             );
+             CREATE INDEX idx_music_tracks
+             ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
+             WHERE universe = 'music' AND kind = 'track';
+             CREATE INDEX idx_music_directory
+             ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+             WHERE universe = 'music' AND kind IN ('album', 'artist');
+             CREATE INDEX idx_music_directory_liked
+             ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
+             WHERE universe = 'music' AND kind IN ('album', 'artist') AND liked = 1;
+             CREATE INDEX idx_music_tracks_album
+             ON media_items(album_id, disc_number IS NULL, disc_number, track_number IS NULL, track_number, title COLLATE NOCASE, title, id)
+             WHERE universe = 'music' AND kind = 'track' AND album_id IS NOT NULL;
+             CREATE INDEX idx_provider_refs_media_plugin_role
+             ON provider_refs(media_id, plugin_id, role);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+
+        let non_artists = [
+            (
+                "track-alpha",
+                "Alpha Track",
+                Universe::Music,
+                MediaKind::Track,
+            ),
+            (
+                "album-beta",
+                "Beta Album",
+                Universe::Music,
+                MediaKind::Album,
+            ),
+            (
+                "playlist-gamma",
+                "Gamma Playlist",
+                Universe::Music,
+                MediaKind::Playlist,
+            ),
+            (
+                "movie-delta",
+                "Delta Movie",
+                Universe::Video,
+                MediaKind::Movie,
+            ),
+            (
+                "book-epsilon",
+                "Epsilon Book",
+                Universe::Books,
+                MediaKind::Book,
+            ),
+        ];
+        let total_artists = TITLE_BUCKET_BACKFILL_BATCH_SIZE + 5;
+        let mut expected_updated_artists = 0usize;
+
+        {
+            let tx = conn.transaction().unwrap();
+            for (id, title, universe, kind) in non_artists {
+                let mut item = sample_track(title, "Someone", universe, kind);
+                item.id = MediaId(id.into());
+                insert_pre_v6_media_item(&tx, &item);
+            }
+
+            let letters = [
+                "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India",
+                "Juliet", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa", "Quebec", "Romeo",
+                "Sierra", "Tango", "Uniform", "Victor", "Whiskey", "X-Ray", "Yankee", "Zulu",
+            ];
+            for idx in 0..total_artists {
+                let (id, title, attach_catalog) = if idx == 0 {
+                    (String::new(), "Édith Piaf".to_string(), true)
+                } else if idx == 1 {
+                    ("art-hash-batch1".to_string(), "21 Savage".to_string(), true)
+                } else if idx + 1 == TITLE_BUCKET_BACKFILL_BATCH_SIZE {
+                    ("art-boundary".to_string(), "Ça plane".to_string(), true)
+                } else if idx == TITLE_BUCKET_BACKFILL_BATCH_SIZE {
+                    ("art-batch2-z".to_string(), "Željko".to_string(), true)
+                } else if idx == TITLE_BUCKET_BACKFILL_BATCH_SIZE + 1 {
+                    ("art-batch2-o".to_string(), "Œdipe".to_string(), false)
+                } else if idx == TITLE_BUCKET_BACKFILL_BATCH_SIZE + 2 {
+                    ("art-batch2-hash".to_string(), "音楽".to_string(), true)
+                } else if idx == TITLE_BUCKET_BACKFILL_BATCH_SIZE + 3 {
+                    ("art-batch2-a".to_string(), "alpha".to_string(), false)
+                } else if idx == TITLE_BUCKET_BACKFILL_BATCH_SIZE + 4 {
+                    ("art-batch2-s".to_string(), "Święty".to_string(), false)
+                } else {
+                    (
+                        format!("art-{idx:04}"),
+                        format!("{} {idx}", letters[idx % letters.len()]),
+                        false,
+                    )
+                };
+                if artist_index_bucket(&title) != '#' {
+                    expected_updated_artists += 1;
+                }
+                let mut item = sample_track(&title, "", Universe::Music, MediaKind::Artist);
+                item.id = MediaId(id);
+                insert_pre_v6_media_item(&tx, &item);
+                if attach_catalog {
+                    attach_provider_ref_conn(
+                        &tx,
+                        &ProviderRef {
+                            media_id: item.id,
+                            plugin_id: "local".into(),
+                            role: RefRole::Catalog,
+                            provider_item_id: format!(r#"["artist","{title}",null]"#),
+                            pinned_by_user: false,
+                            extra_json: None,
+                            updated_at_ms: 10,
+                        },
+                        false,
+                    )
+                    .unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+
+        conn.execute_batch(
+            "CREATE TABLE media_update_audit (media_id TEXT NOT NULL, kind TEXT NOT NULL);
+             CREATE TRIGGER audit_media_updates AFTER UPDATE ON media_items BEGIN
+                 INSERT INTO media_update_audit(media_id, kind) VALUES (new.id, new.kind);
+             END;",
+        )
+        .unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+
+        {
+            let conn = store.lock();
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, SCHEMA_VERSION);
+
+            // Non-artist rows must remain '#' and never fire UPDATE / FTS triggers.
+            for (id, _, _, _) in non_artists {
+                let bucket: String = conn
+                    .query_row(
+                        "SELECT title_bucket FROM media_items WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(bucket, "#", "non-artist {id} must keep '#' title_bucket");
+            }
+            let non_artist_updates: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_update_audit WHERE kind != 'artist'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(non_artist_updates, 0);
+
+            // All >1 batch music artists (including empty string ID) get accurate buckets,
+            // and '#' artists incur zero redundant UPDATEs.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, title, title_bucket
+                     FROM media_items
+                     WHERE universe = 'music' AND kind = 'artist'",
+                )
+                .unwrap();
+            let artists: Vec<(String, String, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(artists.len(), total_artists);
+            assert!(
+                artists.iter().any(|(id, title, bucket)| id.is_empty()
+                    && title == "Édith Piaf"
+                    && bucket == "E"),
+                "empty-string ID music artist must be backfilled"
+            );
+            for (id, title, bucket) in &artists {
+                let expected = artist_index_bucket(title).to_string();
+                assert_eq!(
+                    bucket, &expected,
+                    "artist {id:?} ({title:?}) bucket mismatch"
+                );
+            }
+
+            let total_updates: usize = conn
+                .query_row("SELECT COUNT(*) FROM media_update_audit", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(total_updates, expected_updated_artists);
+            let distinct_updated: usize = conn
+                .query_row(
+                    "SELECT COUNT(DISTINCT media_id) FROM media_update_audit",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(distinct_updated, expected_updated_artists);
+            let hash_artist_updates: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM media_update_audit
+                     WHERE media_id IN ('art-hash-batch1', 'art-batch2-hash')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(hash_artist_updates, 0);
+
+            // Verify keyset backfill plan seeks idx_media_items_universe_kind with no temp sort.
+            let plan: Vec<String> = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT rowid, title
+                     FROM media_items
+                     WHERE universe = 'music' AND kind = 'artist' AND rowid > ?1
+                     ORDER BY rowid ASC
+                     LIMIT ?2",
+                )
+                .unwrap()
+                .query_map(params![10i64, 512i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|p| p
+                    .contains("idx_media_items_universe_kind (universe=? AND kind=? AND rowid>?)")),
+                "unexpected backfill query plan: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|p| p.contains("TEMP B-TREE")),
+                "unexpected temp sort in backfill query plan: {plan:?}"
+            );
+
+            // Re-running backfill repairs stale artist buckets (including -> '#') across batches
+            // without touching already-accurate artists or non-artist rows.
+            conn.execute(
+                "UPDATE media_items SET title_bucket = 'Z' WHERE id = 'art-hash-batch1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE media_items SET title_bucket = '#' WHERE id = 'art-batch2-z'",
+                [],
+            )
+            .unwrap();
+            conn.execute("DELETE FROM media_update_audit", []).unwrap();
+            backfill_music_artist_title_buckets(&conn, TITLE_BUCKET_BACKFILL_BATCH_SIZE).unwrap();
+            let repaired_ids: Vec<String> = conn
+                .prepare("SELECT media_id FROM media_update_audit ORDER BY media_id ASC")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(repaired_ids, vec!["art-batch2-z", "art-hash-batch1"]);
+            let repaired_hash: String = conn
+                .query_row(
+                    "SELECT title_bucket FROM media_items WHERE id = 'art-hash-batch1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(repaired_hash, "#");
+            let repaired_z: String = conn
+                .query_row(
+                    "SELECT title_bucket FROM media_items WHERE id = 'art-batch2-z'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(repaired_z, "Z");
+        }
+
+        // Catalog-attached artists across batch 1 (including empty ID) and batch 2 are indexed.
+        assert_eq!(
+            store
+                .music_artist_page("E", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| (a.id.0, a.title))
+                .collect::<Vec<_>>(),
+            vec![(String::new(), "Édith Piaf".to_string())]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("C", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Ça plane"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("Z", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Željko"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("#", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["21 Savage", "音楽"]
+        );
+
+        // Upserting non-artists stores '#' on insert and title update; music artists compute & update buckets.
+        let mut new_track = sample_track("Zebra Song", "Artist", Universe::Music, MediaKind::Track);
+        new_track.id = MediaId("upsert-track".into());
+        store.upsert_media_item(&new_track).unwrap();
+        new_track.title = "Omega Song".into();
+        store.upsert_media_item(&new_track).unwrap();
+
+        let mut new_movie = sample_track("Matrix", "", Universe::Video, MediaKind::Movie);
+        new_movie.id = MediaId("upsert-movie".into());
+        store.upsert_media_item(&new_movie).unwrap();
+
+        let mut new_artist = sample_track("Björk", "", Universe::Music, MediaKind::Artist);
+        new_artist.id = MediaId("upsert-artist".into());
+        store.upsert_media_item(&new_artist).unwrap();
+        {
+            let conn = store.lock();
+            for id in ["upsert-track", "upsert-movie"] {
+                let bucket: String = conn
+                    .query_row(
+                        "SELECT title_bucket FROM media_items WHERE id = ?1",
+                        [id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(bucket, "#", "upserted non-artist {id} must store '#'");
+            }
+            let artist_bucket: String = conn
+                .query_row(
+                    "SELECT title_bucket FROM media_items WHERE id = 'upsert-artist'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(artist_bucket, "B");
+        }
+
+        new_artist.title = "99 Luftballons".into();
+        store.upsert_media_item(&new_artist).unwrap();
+        let artist_bucket: String = store
+            .lock()
+            .query_row(
+                "SELECT title_bucket FROM media_items WHERE id = 'upsert-artist'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(artist_bucket, "#");
+    }
+
+    #[test]
+    fn music_artist_index_and_page_cover_diacritics_favorites_deep_letters_isolation_and_plans() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        assert!(store.music_artist_index(false).unwrap().is_empty());
+        assert!(store.music_artist_index(true).unwrap().is_empty());
+        assert!(
+            store
+                .music_artist_page("A", false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Remote, unattached, album, and non-music rows must never leak into artist index/pages.
+        let remote_artist = store
+            .ingest_provider_item(
+                "remote",
+                "rem-art-q",
+                false,
+                sample_track("Queen", "", music, MediaKind::Artist),
+            )
+            .unwrap();
+        store.set_liked(&remote_artist.id, true, 1).unwrap();
+        let unattached = sample_track("Unattached", "", music, MediaKind::Artist);
+        store.upsert_media_item(&unattached).unwrap();
+        store.set_liked(&unattached.id, true, 2).unwrap();
+        let movie = sample_track("Matrix", "Director", Universe::Video, MediaKind::Movie);
+        store.upsert_media_item(&movie).unwrap();
+
+        assert!(store.music_artist_index(false).unwrap().is_empty());
+        assert!(store.music_artist_index(true).unwrap().is_empty());
+
+        // Seed >100 'A' artists so deep letters ('Z', '#') and accented letters live far past page 1.
+        for idx in (0..103).rev() {
+            let mut track = sample_track(
+                &format!("Song A {idx:03}"),
+                &format!("Artist {idx:03}"),
+                music,
+                MediaKind::Track,
+            );
+            track.album = Some("Bulk Album".into());
+            store
+                .ingest_audio_import(&format!("/a/{idx:03}"), None, track)
+                .unwrap();
+        }
+        for (path, artist) in [
+            ("/acc/a", "Àlex"),
+            ("/acc/ae", "Æon"),
+            ("/acc/c", "Çağıl"),
+            ("/acc/e1", "Édith Piaf"),
+            ("/acc/e2", "Enya"),
+            ("/acc/o", "Œdipus"),
+            ("/deep/z1", "Zoe"),
+            ("/deep/z2", "Željko"),
+            ("/hash/1", "21 Savage"),
+            ("/hash/2", "ßeta"),
+            ("/hash/3", "音楽"),
+        ] {
+            let track = sample_track("Cut", artist, music, MediaKind::Track);
+            store.ingest_audio_import(path, None, track).unwrap();
+        }
+
+        // Duplicate local catalog ref on an existing artist must not duplicate bucket rows.
+        let edith = store
+            .music_artist_page("E", false, 0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Édith Piaf")
+            .unwrap();
+        store
+            .attach_provider_ref(&ProviderRef {
+                media_id: edith.id.clone(),
+                plugin_id: "local".into(),
+                role: RefRole::Catalog,
+                provider_item_id: r#"["artist","Édith Piaf","extra"]"#.into(),
+                pinned_by_user: false,
+                extra_json: None,
+                updated_at_ms: 50,
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.music_artist_index(false).unwrap(),
+            vec!["A", "C", "E", "O", "Z", "#"]
+        );
+        assert!(store.music_artist_index(true).unwrap().is_empty());
+
+        // Paginating bucket 'A' covers >100 artists stably (103 ASCII + 2 accented = 105).
+        let a_p1 = store.music_artist_page("A", false, 0, 100).unwrap();
+        let a_p2 = store.music_artist_page("A", false, 100, 100).unwrap();
+        assert_eq!(a_p1.len(), 100);
+        assert_eq!(a_p2.len(), 5);
+        assert!(
+            store
+                .music_artist_page("A", false, 105, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(a_p1[0].title, "Artist 000");
+        assert_eq!(a_p2[3].title, "Àlex");
+        assert_eq!(a_p2[4].title, "Æon");
+
+        // Accented, deep letter, and '#' buckets resolve directly without scanning earlier pages.
+        assert_eq!(
+            store
+                .music_artist_page("E", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Enya", "Édith Piaf"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("C", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Çağıl"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("O", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Œdipus"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("Z", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["Zoe", "Željko"]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("#", false, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>(),
+            vec!["21 Savage", "ßeta", "音楽"]
+        );
+        assert!(
+            store
+                .music_artist_page("Q", false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Favorites scope exposes only buckets with liked local artists.
+        let zeljko = store
+            .music_artist_page("Z", false, 0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Željko")
+            .unwrap();
+        let japan = store
+            .music_artist_page("#", false, 0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "音楽")
+            .unwrap();
+        store.set_liked(&edith.id, true, 100).unwrap();
+        store.set_liked(&zeljko.id, true, 101).unwrap();
+        store.set_liked(&japan.id, true, 102).unwrap();
+
+        assert_eq!(store.music_artist_index(true).unwrap(), vec!["E", "Z", "#"]);
+        assert_eq!(
+            store
+                .music_artist_page("E", true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![edith.id.clone()]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("Z", true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![zeljko.id.clone()]
+        );
+        assert_eq!(
+            store
+                .music_artist_page("#", true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![japan.id.clone()]
+        );
+        assert!(
+            store
+                .music_artist_page("A", true, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Updating an artist's title updates title_bucket atomically.
+        let mut renamed = zeljko.clone();
+        renamed.title = "Milo".into();
+        renamed.updated_at_ms = 200;
+        store.upsert_media_item(&renamed).unwrap();
+        assert_eq!(store.music_artist_index(true).unwrap(), vec!["E", "M", "#"]);
+        assert!(
+            store
+                .music_artist_page("Z", true, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store
+                .music_artist_page("M", true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![zeljko.id.clone()]
+        );
+
+        // Invalid bucket values and limits return CoreError::InvalidInput.
+        for bad_bucket in ["", "a", "AB", "É", "1", " ", " A", "A "] {
+            assert!(
+                matches!(
+                    store.music_artist_page(bad_bucket, false, 0, 10),
+                    Err(CoreError::InvalidInput(_))
+                ),
+                "expected InvalidInput for bucket {bad_bucket:?}"
+            );
+        }
+        for bad_limit in [0, 101] {
+            assert!(matches!(
+                store.music_artist_page("A", false, 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        // Verify query plans use dedicated bucket partial indexes with no full table scan or temp sort.
+        let explain = |sql: &str, bucket: Option<&str>| -> Vec<String> {
+            let conn = store.lock();
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let mapper = |r: &rusqlite::Row<'_>| r.get::<_, String>(3);
+            if let Some(b) = bucket {
+                stmt.query_map(params![b, 10i64, 0i64], mapper)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            } else {
+                stmt.query_map([], mapper)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap()
+            }
+        };
+        let index_plan = explain(
+            "WITH buckets(pos, bucket) AS (
+                 VALUES (0,'A'),(1,'B'),(2,'C'),(3,'D'),(4,'E'),(5,'F'),(6,'G'),(7,'H'),
+                        (8,'I'),(9,'J'),(10,'K'),(11,'L'),(12,'M'),(13,'N'),(14,'O'),(15,'P'),
+                        (16,'Q'),(17,'R'),(18,'S'),(19,'T'),(20,'U'),(21,'V'),(22,'W'),(23,'X'),
+                        (24,'Y'),(25,'Z'),(26,'#')
+             )
+             SELECT b.bucket FROM buckets b
+             WHERE EXISTS (
+                 SELECT 1 FROM media_items m INDEXED BY idx_music_artists_bucket
+                 WHERE m.universe = 'music' AND m.kind = 'artist'
+                   AND m.title_bucket = b.bucket
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r
+                       WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+                   )
+             )
+             ORDER BY b.pos ASC",
+            None,
+        );
+        assert!(
+            index_plan
+                .iter()
+                .any(|p| p.contains("idx_music_artists_bucket (title_bucket=?)")),
+            "unexpected artist index plan: {index_plan:?}"
+        );
+        let index_liked_plan = explain(
+            "WITH buckets(pos, bucket) AS (
+                 VALUES (0,'A'),(1,'B'),(2,'C'),(3,'D'),(4,'E'),(5,'F'),(6,'G'),(7,'H'),
+                        (8,'I'),(9,'J'),(10,'K'),(11,'L'),(12,'M'),(13,'N'),(14,'O'),(15,'P'),
+                        (16,'Q'),(17,'R'),(18,'S'),(19,'T'),(20,'U'),(21,'V'),(22,'W'),(23,'X'),
+                        (24,'Y'),(25,'Z'),(26,'#')
+             )
+             SELECT b.bucket FROM buckets b
+             WHERE EXISTS (
+                 SELECT 1 FROM media_items m INDEXED BY idx_music_artists_bucket_liked
+                 WHERE m.universe = 'music' AND m.kind = 'artist' AND m.liked = 1
+                   AND m.title_bucket = b.bucket
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r
+                       WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+                   )
+             )
+             ORDER BY b.pos ASC",
+            None,
+        );
+        assert!(
+            index_liked_plan
+                .iter()
+                .any(|p| p.contains("idx_music_artists_bucket_liked (title_bucket=?)")),
+            "unexpected liked artist index plan: {index_liked_plan:?}"
+        );
+        let page_plan = explain(
+            "SELECT m.id FROM media_items m INDEXED BY idx_music_artists_bucket
+             WHERE m.universe = 'music' AND m.kind = 'artist'
+               AND m.title_bucket = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3",
+            Some("Z"),
+        );
+        assert!(
+            page_plan
+                .iter()
+                .any(|p| p.contains("idx_music_artists_bucket")),
+            "unexpected artist page plan: {page_plan:?}"
+        );
+        assert!(
+            !page_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in artist page plan: {page_plan:?}"
+        );
+        let page_liked_plan = explain(
+            "SELECT m.id FROM media_items m INDEXED BY idx_music_artists_bucket_liked
+             WHERE m.universe = 'music' AND m.kind = 'artist' AND m.liked = 1
+               AND m.title_bucket = ?1
+               AND EXISTS (
+                   SELECT 1 FROM provider_refs r
+                   WHERE r.media_id = m.id AND r.plugin_id = 'local' AND r.role = 'catalog'
+               )
+             ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                      m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+             LIMIT ?2 OFFSET ?3",
+            Some("E"),
+        );
+        assert!(
+            page_liked_plan
+                .iter()
+                .any(|p| p.contains("idx_music_artists_bucket_liked")),
+            "unexpected liked artist page plan: {page_liked_plan:?}"
+        );
+        assert!(
+            !page_liked_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in liked artist page plan: {page_liked_plan:?}"
+        );
+    }
+
+    #[test]
+    fn music_discs_disc_page_and_shuffle_disc_cover_multidisc_beyond_page_one_exclusion_isolation_and_plans()
+     {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        let import = |path: &str,
+                      title: &str,
+                      performer: &str,
+                      album: Option<&str>,
+                      album_artist: Option<&str>,
+                      disc: Option<u32>,
+                      track_no: Option<u32>| {
+            let mut item = sample_track(title, performer, music, MediaKind::Track);
+            item.album = album.map(str::to_owned);
+            item.disc_number = disc;
+            item.track_number = track_no;
+            store.ingest_audio_import(path, album_artist, item).unwrap()
+        };
+
+        // Multi-disc album with >100 tracks on disc 1, plus disc 2, disc 10, and unnumbered tracks.
+        let mut d1_ids = Vec::new();
+        for idx in (1..=105u32).rev() {
+            let t = import(
+                &format!("/box/d1-{idx:03}"),
+                &format!("Disc1 Track {idx:03}"),
+                "Orchestra",
+                Some("Box Set"),
+                Some("Orchestra"),
+                Some(1),
+                Some(idx),
+            );
+            d1_ids.push((idx, t.id));
+        }
+        d1_ids.sort_by_key(|(idx, _)| *idx);
+        let box_album = MediaId(
+            store
+                .get_media_item(&d1_ids[0].1)
+                .unwrap()
+                .unwrap()
+                .album_id
+                .unwrap(),
+        );
+        let d2_t1 = import(
+            "/box/d2-1",
+            "Disc2 First",
+            "Orchestra",
+            Some("Box Set"),
+            Some("Orchestra"),
+            Some(2),
+            Some(1),
+        );
+        let d2_t2 = import(
+            "/box/d2-2",
+            "Disc2 Second",
+            "Guest",
+            Some("Box Set"),
+            Some("Orchestra"),
+            Some(2),
+            Some(2),
+        );
+        let d10_only = import(
+            "/box/d10-1",
+            "Disc10 Solo",
+            "Orchestra",
+            Some("Box Set"),
+            Some("Orchestra"),
+            Some(10),
+            Some(1),
+        );
+        let unnumbered_none = import(
+            "/box/un-b",
+            "Bonus B",
+            "Orchestra",
+            Some("Box Set"),
+            Some("Orchestra"),
+            None,
+            Some(2),
+        );
+        // Manually upserted disc_number = Some(0) with local file ref also maps to unnumbered disc 0.
+        let mut unnumbered_zero = sample_track("Bonus A", "Orchestra", music, MediaKind::Track);
+        unnumbered_zero.album = Some("Box Set".into());
+        unnumbered_zero.album_id = Some(box_album.0.clone());
+        unnumbered_zero.disc_number = Some(0);
+        unnumbered_zero.track_number = Some(1);
+        let unnumbered_zero = store
+            .ingest_local_file_item("/box/un-a", unnumbered_zero)
+            .unwrap();
+
+        // Single-disc and unnumbered-only albums.
+        let single_disc_track = import(
+            "/single/1",
+            "Only Disc",
+            "Solo",
+            Some("Single Disc"),
+            Some("Solo"),
+            Some(1),
+            Some(1),
+        );
+        let single_disc_album = MediaId(single_disc_track.album_id.clone().unwrap());
+        let untagged_only_track = import(
+            "/untagged/1",
+            "No Disc Tag",
+            "Solo",
+            Some("Untagged Album"),
+            Some("Solo"),
+            None,
+            Some(1),
+        );
+        let untagged_only_album = MediaId(untagged_only_track.album_id.clone().unwrap());
+
+        // Source isolation: remote track on disc 3 attached to box_album must never appear.
+        let mut remote_d3 = sample_track("Remote D3", "Orchestra", music, MediaKind::Track);
+        remote_d3.album = Some("Box Set".into());
+        remote_d3.album_id = Some(box_album.0.clone());
+        remote_d3.disc_number = Some(3);
+        remote_d3.track_number = Some(1);
+        store
+            .ingest_provider_item("remote", "rem-box-d3", true, remote_d3)
+            .unwrap();
+        let remote_album = store
+            .ingest_provider_item(
+                "remote",
+                "rem-alb-disc",
+                false,
+                sample_track("Remote Album", "Orchestra", music, MediaKind::Album),
+            )
+            .unwrap();
+        let unattached_album = sample_track("Unattached", "Orchestra", music, MediaKind::Album);
+        store.upsert_media_item(&unattached_album).unwrap();
+        let movie = sample_track("Film", "Director", Universe::Video, MediaKind::Movie);
+        store.upsert_media_item(&movie).unwrap();
+        let orchestra = store
+            .music_directory(true, false, 0, 20)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Orchestra")
+            .unwrap()
+            .id;
+
+        // First page of unfiltered music_detail only sees disc 1, yet music_discs returns all discs sorted with 0 last.
+        assert_eq!(store.music_detail(&box_album, 0, 100).unwrap().len(), 100);
+        assert_eq!(store.music_discs(&box_album).unwrap(), vec![1, 2, 10, 0]);
+        assert_eq!(store.music_discs(&single_disc_album).unwrap(), vec![1]);
+        assert_eq!(store.music_discs(&untagged_only_album).unwrap(), vec![0]);
+
+        // Paginating disc 1 beyond page 1.
+        let d1_p1 = store.music_disc_page(&box_album, 1, 0, 100).unwrap();
+        let d1_p2 = store.music_disc_page(&box_album, 1, 100, 100).unwrap();
+        assert_eq!(d1_p1.len(), 100);
+        assert_eq!(d1_p2.len(), 5);
+        assert!(
+            store
+                .music_disc_page(&box_album, 1, 105, 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(d1_p1[0].id, d1_ids[0].1);
+        assert_eq!(d1_p2[4].id, d1_ids[104].1);
+
+        // Direct disc 2, disc 10, and unnumbered disc 0 pages.
+        assert_eq!(
+            store
+                .music_disc_page(&box_album, 2, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![d2_t1.id.clone(), d2_t2.id.clone()]
+        );
+        assert_eq!(
+            store
+                .music_disc_page(&box_album, 10, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![d10_only.id.clone()]
+        );
+        assert_eq!(
+            store
+                .music_disc_page(&box_album, 0, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![unnumbered_zero.id.clone(), unnumbered_none.id.clone()]
+        );
+        // Remote disc 3 and absent disc 99 yield empty.
+        assert!(
+            store
+                .music_disc_page(&box_album, 3, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .music_disc_page(&box_album, 99, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // shuffle_disc scopes strictly to the requested disc and honors excluded.
+        assert_eq!(
+            store
+                .shuffle_disc(&box_album, 2, Some(&d2_t1.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            d2_t2.id
+        );
+        assert_eq!(
+            store
+                .shuffle_disc(&box_album, 2, Some(&d2_t2.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            d2_t1.id
+        );
+        // Sole track on disc 10: excluding it returns None even though other discs have tracks.
+        assert_eq!(
+            store
+                .shuffle_disc(&box_album, 10, Some(&d2_t1.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            d10_only.id
+        );
+        assert!(
+            store
+                .shuffle_disc(&box_album, 10, Some(&d10_only.id.0))
+                .unwrap()
+                .is_none()
+        );
+        // Unnumbered disc 0 shuffle excludes currently playing and picks the other unnumbered track.
+        assert_eq!(
+            store
+                .shuffle_disc(&box_album, 0, Some(&unnumbered_none.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            unnumbered_zero.id
+        );
+        assert_eq!(
+            store
+                .shuffle_disc(&box_album, 0, Some(&unnumbered_zero.id.0))
+                .unwrap()
+                .unwrap()
+                .id,
+            unnumbered_none.id
+        );
+        // Absent or remote-only disc yields None.
+        assert!(store.shuffle_disc(&box_album, 3, None).unwrap().is_none());
+        assert!(store.shuffle_disc(&box_album, 99, None).unwrap().is_none());
+
+        // Non-album, remote, unattached, track, non-music, and missing parent IDs yield empty/None.
+        for bad in [
+            &orchestra,
+            &remote_album.id,
+            &unattached_album.id,
+            &d2_t1.id,
+            &movie.id,
+            &MediaId("missing".into()),
+            &MediaId(String::new()),
+        ] {
+            assert!(store.music_discs(bad).unwrap().is_empty());
+            assert!(store.music_disc_page(bad, 1, 0, 10).unwrap().is_empty());
+            assert!(store.shuffle_disc(bad, 1, None).unwrap().is_none());
+        }
+
+        // Invalid page limits return CoreError::InvalidInput regardless of parent validity.
+        for bad_limit in [0, 101] {
+            assert!(matches!(
+                store.music_disc_page(&box_album, 1, 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.music_disc_page(&MediaId("missing".into()), 1, 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        // Verify query plans use idx_music_tracks_album without full table scans.
+        let conn = store.lock();
+        let discs_plan: Vec<String> = conn
+            .prepare(concat!(
+                "EXPLAIN QUERY PLAN SELECT disc FROM (
+                     SELECT DISTINCT CASE
+                         WHEN t.disc_number IS NOT NULL AND t.disc_number > 0 THEN t.disc_number
+                         ELSE 0
+                     END AS disc
+                     FROM media_items t INDEXED BY idx_music_tracks_album
+                     WHERE t.universe = 'music' AND t.kind = 'track'
+                       AND t.album_id IS NOT NULL AND t.album_id = ?1
+                       AND ",
+                local_track_ref_sql!(),
+                " ) ORDER BY disc = 0 ASC, disc ASC",
+            ))
+            .unwrap()
+            .query_map(params![box_album.as_str()], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            discs_plan
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_album (album_id=?)")),
+            "unexpected music_discs plan: {discs_plan:?}"
+        );
+
+        let disc_page_plan: Vec<String> = conn
+            .prepare(concat!(
+                "EXPLAIN QUERY PLAN SELECT t.id
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL) = 0 AND t.disc_number = ?2
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY t.track_number IS NULL ASC, t.track_number ASC,
+                          t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                  LIMIT ?3 OFFSET ?4",
+            ))
+            .unwrap()
+            .query_map(params![box_album.as_str(), 2i64, 10i64, 0i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            disc_page_plan
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_album")),
+            "unexpected music_disc_page plan: {disc_page_plan:?}"
+        );
+        assert!(
+            !disc_page_plan.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in music_disc_page plan: {disc_page_plan:?}"
+        );
+
+        let disc_zero_plan: Vec<String> = conn
+            .prepare(concat!(
+                "EXPLAIN QUERY PLAN SELECT t.id
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL OR t.disc_number <= 0)
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY t.track_number IS NULL ASC, t.track_number ASC,
+                          t.title COLLATE NOCASE ASC, t.title ASC, t.id ASC
+                  LIMIT ?2 OFFSET ?3",
+            ))
+            .unwrap()
+            .query_map(params![box_album.as_str(), 10i64, 0i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            disc_zero_plan
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_album")),
+            "unexpected disc 0 page plan: {disc_zero_plan:?}"
+        );
+
+        let shuffle_disc_plan: Vec<String> = conn
+            .prepare(concat!(
+                "EXPLAIN QUERY PLAN SELECT t.id
+                 FROM media_items t INDEXED BY idx_music_tracks_album
+                 WHERE t.universe = 'music' AND t.kind = 'track'
+                   AND t.album_id IS NOT NULL AND t.album_id = ?1
+                   AND (t.disc_number IS NULL) = 0 AND t.disc_number = ?2
+                   AND t.id IS NOT ?3
+                   AND ",
+                local_track_ref_sql!(),
+                " ORDER BY RANDOM() LIMIT 1",
+            ))
+            .unwrap()
+            .query_map(params![box_album.as_str(), 2i64, d2_t1.id.as_str()], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            shuffle_disc_plan
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_album")),
+            "unexpected shuffle_disc plan: {shuffle_disc_plan:?}"
         );
     }
 }

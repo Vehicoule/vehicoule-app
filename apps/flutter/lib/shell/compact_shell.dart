@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -239,64 +240,45 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         play: widget.play,
         favorite: widget.favorite,
       ),
-      builder: (library, libraryBar) => Stack(
-        fit: StackFit.expand,
-        children: [
-          _Destination(
-            visible: _isExplore,
-            interactive: _isExplore,
-            child: ColoredBox(color: canvas, child: navigator),
-          ),
-          _Destination(
-            visible: _isLibrary,
-            interactive: _isLibrary,
-            child: ColoredBox(color: canvas, child: library),
-          ),
-          ValueListenableBuilder<({bool darkIcons, bool shield})>(
-            valueListenable: _banner.flags,
-            builder: (_, flags, _) {
-              return AnnotatedRegion<SystemUiOverlayStyle>(
-                value:
-                    (dark || !flags.darkIcons
-                            ? SystemUiOverlayStyle.light
-                            : SystemUiOverlayStyle.dark)
-                        .copyWith(
-                          statusBarColor: Colors.transparent,
-                          systemNavigationBarColor: Colors.transparent,
-                          systemNavigationBarIconBrightness: dark
-                              ? Brightness.light
-                              : Brightness.dark,
-                        ),
-                child: flags.shield
-                    ? Align(
-                        alignment: Alignment.topCenter,
-                        child: SizedBox(
-                          height: header,
-                          width: double.infinity,
-                          child: const AbsorbPointer(child: SizedBox.expand()),
-                        ),
-                      )
-                    : const SizedBox.shrink(),
-              );
-            },
-          ),
-          Positioned(
-            top: top,
-            left: gutter,
-            right: gutter,
-            child: _headerPointers.listen(
-              _headerRow(
-                context,
-                s,
-                colors,
-                extra,
-                spec: libraryBar ?? spec,
-                showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+      builder: (library, libraryBar) {
+        final activeSpec = libraryBar ?? spec;
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            _Destination(
+              visible: _isExplore,
+              interactive: _isExplore,
+              child: ColoredBox(color: canvas, child: navigator),
+            ),
+            _Destination(
+              visible: _isLibrary,
+              interactive: _isLibrary,
+              child: ColoredBox(color: canvas, child: library),
+            ),
+            _TopBarChromeOverlay(
+              bannerFlags: _banner.flags,
+              overrideSolid: activeSpec?.solid,
+              dark: dark,
+              header: header,
+            ),
+            Positioned(
+              top: top,
+              left: gutter,
+              right: gutter,
+              child: _headerPointers.listen(
+                _headerRow(
+                  context,
+                  s,
+                  colors,
+                  extra,
+                  spec: activeSpec,
+                  showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+                ),
               ),
             ),
-          ),
-        ],
-      ),
+          ],
+        );
+      },
     );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
@@ -423,7 +405,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     Widget capsule(Widget child) => TopBarCapsule(
       materialKey: const ValueKey('shell-capsule'),
       chrome: chrome,
-      solid: _banner.solid,
+      solid: spec?.solid ?? _banner.solid,
       child: child,
     );
 
@@ -501,6 +483,88 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       trailing: showUtilities ? utilitiesCapsule() : null,
     );
   }
+}
+
+class _TopBarChromeOverlay extends StatefulWidget {
+  const _TopBarChromeOverlay({
+    required this.bannerFlags,
+    required this.overrideSolid,
+    required this.dark,
+    required this.header,
+  });
+
+  final ValueListenable<({bool darkIcons, bool shield})> bannerFlags;
+  final ValueListenable<double>? overrideSolid;
+  final bool dark;
+  final double header;
+
+  @override
+  State<_TopBarChromeOverlay> createState() => _TopBarChromeOverlayState();
+}
+
+class _TopBarChromeOverlayState extends State<_TopBarChromeOverlay> {
+  late ({bool darkIcons, bool shield}) _flags;
+
+  ({bool darkIcons, bool shield}) _readFlags() {
+    if (widget.overrideSolid case final solid?) {
+      final value = solid.value;
+      return (darkIcons: value >= .35, shield: value >= .95);
+    }
+    return widget.bannerFlags.value;
+  }
+
+  Listenable get _source => widget.overrideSolid ?? widget.bannerFlags;
+
+  void _onChanged() {
+    final next = _readFlags();
+    if (next != _flags) setState(() => _flags = next);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _flags = _readFlags();
+    _source.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(_TopBarChromeOverlay oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final oldSource = oldWidget.overrideSolid ?? oldWidget.bannerFlags;
+    final newSource = _source;
+    if (oldSource != newSource) {
+      oldSource.removeListener(_onChanged);
+      newSource.addListener(_onChanged);
+    }
+    _flags = _readFlags();
+  }
+
+  @override
+  void dispose() {
+    _source.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
+    value:
+        (widget.dark || !_flags.darkIcons ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
+            .copyWith(
+              statusBarColor: Colors.transparent,
+              systemNavigationBarColor: Colors.transparent,
+              systemNavigationBarIconBrightness: widget.dark ? Brightness.light : Brightness.dark,
+            ),
+    child: _flags.shield
+        ? Align(
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: widget.header,
+              width: double.infinity,
+              child: const AbsorbPointer(child: SizedBox.expand()),
+            ),
+          )
+        : const SizedBox.shrink(),
+  );
 }
 
 class _Destination extends StatelessWidget {

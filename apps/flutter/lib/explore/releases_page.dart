@@ -19,6 +19,8 @@ class ReleasesPage extends StatelessWidget {
     required this.catalog,
     required this.rankedGenres,
     required this.actions,
+    this.onOpenAlbum,
+    this.onOpenArtist,
     this.filter,
     this.onFilterChanged,
     this.region,
@@ -30,6 +32,8 @@ class ReleasesPage extends StatelessWidget {
   final ExploreCatalog catalog;
   final List<String> rankedGenres;
   final TrackActions actions;
+  final ValueChanged<String>? onOpenAlbum;
+  final ValueChanged<String>? onOpenArtist;
   final ReleaseFilter? filter;
   final ValueChanged<ReleaseFilter>? onFilterChanged;
   final ExploreRegion? region;
@@ -132,7 +136,13 @@ class ReleasesPage extends StatelessWidget {
         ],
         if (albums.isNotEmpty) ...[
           MediaCollection.heading(title: s.albumsAndEps, top: AppSpace.sectionGap),
-          exploreAlbums(albums, actions, s, (id) => ('releases-album', region, filter, id)),
+          exploreAlbums(
+            albums,
+            actions,
+            s,
+            (id) => ('releases-album', region, filter, id),
+            onOpenAlbum: onOpenAlbum,
+          ),
         ],
         if (!hasFilteredContent) MediaCollection.empty(message: s.exploreEmpty),
         if (followedArtists.isNotEmpty) ...[
@@ -140,7 +150,13 @@ class ReleasesPage extends StatelessWidget {
             title: s.followedArtists,
             top: hasFilteredContent ? AppSpace.sectionGap : 8,
           ),
-          exploreArtists(followedArtists, actions, (id) => ('releases-artist', id)),
+          exploreArtists(
+            followedArtists,
+            actions,
+            s,
+            (id) => ('releases-artist', id),
+            onOpenArtist: onOpenArtist,
+          ),
         ],
       ],
     );

@@ -37,6 +37,9 @@ class Track {
     this.artworkAsset,
     this.imported,
     this.listening,
+    this.discNumber,
+    this.trackNumber,
+    this.parentId,
   );
   String id;
   String title;
@@ -45,6 +48,9 @@ class Track {
   String? artworkAsset;
   bool? imported;
   ListeningInfo? listening;
+  int? discNumber;
+  int? trackNumber;
+  String? parentId;
 }
 
 class Player extends PlaybackEvent {
@@ -87,6 +93,7 @@ class PlaybackCommand {
     this.positionMs,
     this.fromLikedTracks,
     this.fromListening,
+    this.parentId,
   );
   PlaybackAction action;
   String mediaId;
@@ -97,20 +104,47 @@ class PlaybackCommand {
   int? positionMs;
   bool? fromLikedTracks;
   bool? fromListening;
+  String? parentId;
 }
 
 class MusicOverview {
-  MusicOverview(this.savedTracks, this.likedTracks, this.hasHistory);
+  MusicOverview(
+    this.savedTracks,
+    this.likedTracks,
+    this.hasHistory,
+    this.hasAlbums,
+    this.hasArtists,
+  );
   int savedTracks;
   int likedTracks;
   bool? hasHistory;
+  bool? hasAlbums;
+  bool? hasArtists;
 }
 
 class MusicPage {
-  MusicPage(this.tracks, this.overview, this.problem);
+  MusicPage(this.tracks, this.overview, this.problem, this.discs);
   List<Track> tracks;
   MusicOverview? overview;
   PlaybackProblem? problem;
+  List<int>? discs;
+}
+
+class MusicDestination {
+  MusicDestination(this.id, this.title, this.artist, this.liked, this.subtitle, this.artworkAsset);
+  String id;
+  String title;
+  bool artist;
+  bool liked;
+  String? subtitle;
+  String? artworkAsset;
+}
+
+class DirectoryPage {
+  DirectoryPage(this.items, this.problem, this.artistIndex);
+  List<MusicDestination> items;
+  PlaybackProblem? problem;
+  List<String>? artistIndex;
 }
 
 @HostApi()
@@ -129,6 +163,33 @@ abstract class PlaybackApi {
     ListeningView view,
     String? excluded,
   );
+
+  @async
+  DirectoryPage? directoryPage(
+    int revision,
+    bool artists,
+    bool favoritesOnly,
+    int offset,
+    int limit,
+  );
+
+  @async
+  DirectoryPage? artistPage(int revision, String bucket, bool favoritesOnly, int offset, int limit);
+
+  @async
+  MusicPage? detailPage(int revision, String parentId, int offset, int limit);
+
+  @async
+  MusicPage? discPage(int revision, String parentId, int disc, int offset, int limit);
+
+  @async
+  MusicPage? shuffleDetail(int revision, String parentId, String? excluded);
+
+  @async
+  MusicPage? shuffleDisc(int revision, String parentId, int disc, String? excluded);
+
+  @async
+  PlaybackProblem? favoriteDestination(int revision, String id, bool liked);
 }
 
 @EventChannelApi()

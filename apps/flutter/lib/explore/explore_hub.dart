@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../music/destination_detail_strings.dart';
 import '../music/media_card.dart';
 import '../music/media_collection.dart';
 import '../music/track_actions.dart';
@@ -26,6 +27,7 @@ class ExploreHub extends StatelessWidget {
     required this.onOpenMoodsGenres,
     required this.onOpenReleases,
     required this.onOpenCharts,
+    this.onOpenAlbum,
     this.region,
     this.onRegionChanged,
   });
@@ -39,6 +41,7 @@ class ExploreHub extends StatelessWidget {
   final VoidCallback onOpenMoodsGenres;
   final VoidCallback onOpenReleases;
   final VoidCallback onOpenCharts;
+  final ValueChanged<String>? onOpenAlbum;
   final ExploreRegion? region;
   final ValueChanged<ExploreRegion>? onRegionChanged;
 
@@ -146,14 +149,23 @@ class ExploreHub extends StatelessWidget {
                 listKey: const ValueKey('explore-new-releases-shelf'),
                 items: [
                   for (final album in releaseAlbums)
-                    playableMediaCard(
-                      actions,
-                      album.leadTrack,
-                      scope: ('explore-release', region, album.id),
-                      title: album.title,
-                      subtitle: album.artist,
-                      artworkAsset: album.artworkAsset,
-                    ),
+                    onOpenAlbum != null
+                        ? MediaCardItem(
+                            title: album.title,
+                            subtitle: album.artist,
+                            artworkAsset: album.artworkAsset,
+                            onTapHint: s.exploreOpenAlbum,
+                            pressIdentity: ('explore-release', region, album.id),
+                            onTap: () => onOpenAlbum!(album.id),
+                          )
+                        : playableMediaCard(
+                            actions,
+                            album.leadTrack,
+                            scope: ('explore-release', region, album.id),
+                            title: album.title,
+                            subtitle: album.artist,
+                            artworkAsset: album.artworkAsset,
+                          ),
                 ],
               ),
             ),

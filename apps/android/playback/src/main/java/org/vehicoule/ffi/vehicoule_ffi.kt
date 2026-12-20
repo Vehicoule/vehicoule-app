@@ -881,9 +881,25 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_page(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_chart(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_destination(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_detail(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_directory(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_disc_page(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_discs(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_history(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_member(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page(
     ): Int
@@ -980,6 +996,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_detail(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_disc(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_history(
     ): Int
@@ -1118,10 +1138,26 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_index(`ptr`: Long,`favoritesOnly`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_page(`ptr`: Long,`bucket`: RustBuffer.ByValue,`favoritesOnly`: Byte,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_chart(`ptr`: Long,`previous`: Long,`current`: Long,`end`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_destination(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_detail(`ptr`: Long,`parentId`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_directory(`ptr`: Long,`artists`: Byte,`favoritesOnly`: Byte,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_disc_page(`ptr`: Long,`parentId`: RustBuffer.ByValue,`disc`: Int,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_discs(`ptr`: Long,`parentId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_history(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_member(`ptr`: Long,`parentId`: RustBuffer.ByValue,`trackId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_page(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_open_playback_stream(`ptr`: Long,`streamToken`: RustBuffer.ByValue,`offset`: Long,`expectedIdentity`: RustBuffer.ByValue,`timeoutMs`: Long,uniffi_out_err: Pointer, 
@@ -1218,6 +1254,10 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_playback_override(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`providerItemId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_detail(`ptr`: Long,`parentId`: RustBuffer.ByValue,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_disc(`ptr`: Long,`parentId`: RustBuffer.ByValue,`disc`: Int,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_history(`ptr`: Long,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_top_played(`ptr`: Long,`universe`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
@@ -1462,10 +1502,34 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index() and 0xFFFF) != 42628) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_page() and 0xFFFF) != 12576) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_chart() and 0xFFFF) != 40085) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_destination() and 0xFFFF) != 26944) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_detail() and 0xFFFF) != 19122) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_directory() and 0xFFFF) != 39758) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_disc_page() and 0xFFFF) != 44906) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_discs() and 0xFFFF) != 4783) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_history() and 0xFFFF) != 8866) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_member() and 0xFFFF) != 36106) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_page() and 0xFFFF) != 29262) {
@@ -1610,6 +1674,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override() and 0xFFFF) != 464) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_detail() and 0xFFFF) != 39180) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_disc() and 0xFFFF) != 7595) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_history() and 0xFFFF) != 15404) {
@@ -2637,9 +2707,49 @@ public interface VehicouleHostInterface {
      */
     fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
     
+    /**
+     * Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
+     */
+    fun `musicArtistIndex`(`favoritesOnly`: kotlin.Boolean): List<kotlin.String>
+    
+    /**
+     * Read up to 100 validated local Music artists in normalized bucket `bucket` (`A`–`Z` or `#`).
+     */
+    fun `musicArtistPage`(`bucket`: kotlin.String, `favoritesOnly`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
     fun `musicChart`(`previous`: kotlin.Long, `current`: kotlin.Long, `end`: kotlin.Long): List<FfiListeningEntry>
     
+    /**
+     * Validate and return a local Music album or artist destination.
+     */
+    fun `musicDestination`(`id`: kotlin.String): FfiMediaItem?
+    
+    /**
+     * Read up to 100 local Music tracks for a local album or artist in disc, track order.
+     */
+    fun `musicDetail`(`parentId`: kotlin.String, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    /**
+     * Read up to 100 local Music albums or artists in deterministic directory order.
+     */
+    fun `musicDirectory`(`artists`: kotlin.Boolean, `favoritesOnly`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    /**
+     * Read up to 100 local Music tracks for one disc (`0` for unnumbered) of a validated local album.
+     */
+    fun `musicDiscPage`(`parentId`: kotlin.String, `disc`: kotlin.UInt, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    /**
+     * Read sorted distinct disc numbers for a validated local Music album (`0` for unnumbered last).
+     */
+    fun `musicDiscs`(`parentId`: kotlin.String): List<kotlin.UInt>
+    
     fun `musicHistory`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiListeningEntry>
+    
+    /**
+     * Check whether `track_id` is a local Music track belonging to local album or artist `parent_id`.
+     */
+    fun `musicMember`(`parentId`: kotlin.String, `trackId`: kotlin.String): kotlin.Boolean
     
     /**
      * Read up to 100 liked Music tracks, with saved and liked totals at offset zero.
@@ -2759,6 +2869,16 @@ public interface VehicouleHostInterface {
     fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
     
     fun `setPlaybackOverride`(`mediaId`: kotlin.String, `pluginId`: kotlin.String, `providerItemId`: kotlin.String, `nowMs`: kotlin.Long)
+    
+    /**
+     * Sample one local Music track for a validated local album or artist, excluding `excluded`.
+     */
+    fun `shuffleDetail`(`parentId`: kotlin.String, `excluded`: kotlin.String?): FfiMediaItem?
+    
+    /**
+     * Sample one local Music track from `disc` (`0` for unnumbered) of a validated local album, excluding `excluded`.
+     */
+    fun `shuffleDisc`(`parentId`: kotlin.String, `disc`: kotlin.UInt, `excluded`: kotlin.String?): FfiMediaItem?
     
     fun `shuffleHistory`(`excluded`: kotlin.String?): FfiListeningEntry?
     
@@ -3429,6 +3549,45 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
+     */
+    @Throws(FfiException::class)override fun `musicArtistIndex`(`favoritesOnly`: kotlin.Boolean): List<kotlin.String> {
+            return FfiConverterSequenceString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_index(
+        it,
+        
+        FfiConverterBoolean.lower(`favoritesOnly`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read up to 100 validated local Music artists in normalized bucket `bucket` (`A`–`Z` or `#`).
+     */
+    @Throws(FfiException::class)override fun `musicArtistPage`(`bucket`: kotlin.String, `favoritesOnly`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_page(
+        it,
+        
+        FfiConverterString.lower(`bucket`),
+        FfiConverterBoolean.lower(`favoritesOnly`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `musicChart`(`previous`: kotlin.Long, `current`: kotlin.Long, `end`: kotlin.Long): List<FfiListeningEntry> {
             return FfiConverterSequenceTypeFfiListeningEntry.lift(
     callWithHandle {
@@ -3446,6 +3605,104 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Validate and return a local Music album or artist destination.
+     */
+    @Throws(FfiException::class)override fun `musicDestination`(`id`: kotlin.String): FfiMediaItem? {
+            return FfiConverterOptionalTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_destination(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read up to 100 local Music tracks for a local album or artist in disc, track order.
+     */
+    @Throws(FfiException::class)override fun `musicDetail`(`parentId`: kotlin.String, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_detail(
+        it,
+        
+        FfiConverterString.lower(`parentId`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read up to 100 local Music albums or artists in deterministic directory order.
+     */
+    @Throws(FfiException::class)override fun `musicDirectory`(`artists`: kotlin.Boolean, `favoritesOnly`: kotlin.Boolean, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_directory(
+        it,
+        
+        FfiConverterBoolean.lower(`artists`),
+        FfiConverterBoolean.lower(`favoritesOnly`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read up to 100 local Music tracks for one disc (`0` for unnumbered) of a validated local album.
+     */
+    @Throws(FfiException::class)override fun `musicDiscPage`(`parentId`: kotlin.String, `disc`: kotlin.UInt, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_disc_page(
+        it,
+        
+        FfiConverterString.lower(`parentId`),
+        FfiConverterUInt.lower(`disc`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Read sorted distinct disc numbers for a validated local Music album (`0` for unnumbered last).
+     */
+    @Throws(FfiException::class)override fun `musicDiscs`(`parentId`: kotlin.String): List<kotlin.UInt> {
+            return FfiConverterSequenceUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_discs(
+        it,
+        
+        FfiConverterString.lower(`parentId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `musicHistory`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiListeningEntry> {
             return FfiConverterSequenceTypeFfiListeningEntry.lift(
     callWithHandle {
@@ -3455,6 +3712,25 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Check whether `track_id` is a local Music track belonging to local album or artist `parent_id`.
+     */
+    @Throws(FfiException::class)override fun `musicMember`(`parentId`: kotlin.String, `trackId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_member(
+        it,
+        
+        FfiConverterString.lower(`parentId`),
+        FfiConverterString.lower(`trackId`),_status)
 }
     }
     )
@@ -4186,6 +4462,45 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Sample one local Music track for a validated local album or artist, excluding `excluded`.
+     */
+    @Throws(FfiException::class)override fun `shuffleDetail`(`parentId`: kotlin.String, `excluded`: kotlin.String?): FfiMediaItem? {
+            return FfiConverterOptionalTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_detail(
+        it,
+        
+        FfiConverterString.lower(`parentId`),
+        FfiConverterOptionalString.lower(`excluded`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Sample one local Music track from `disc` (`0` for unnumbered) of a validated local album, excluding `excluded`.
+     */
+    @Throws(FfiException::class)override fun `shuffleDisc`(`parentId`: kotlin.String, `disc`: kotlin.UInt, `excluded`: kotlin.String?): FfiMediaItem? {
+            return FfiConverterOptionalTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_disc(
+        it,
+        
+        FfiConverterString.lower(`parentId`),
+        FfiConverterUInt.lower(`disc`),
+        FfiConverterOptionalString.lower(`excluded`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -5536,6 +5851,10 @@ data class FfiMusicOverview (
     var `likedTracks`: kotlin.Long
     , 
     var `hasHistory`: kotlin.Boolean
+    , 
+    var `hasAlbums`: kotlin.Boolean
+    , 
+    var `hasArtists`: kotlin.Boolean
     
 ){
     
@@ -5555,19 +5874,25 @@ public object FfiConverterTypeFfiMusicOverview: FfiConverterRustBuffer<FfiMusicO
             FfiConverterLong.read(buf),
             FfiConverterLong.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiMusicOverview) = (
             FfiConverterLong.allocationSize(value.`savedTracks`) +
             FfiConverterLong.allocationSize(value.`likedTracks`) +
-            FfiConverterBoolean.allocationSize(value.`hasHistory`)
+            FfiConverterBoolean.allocationSize(value.`hasHistory`) +
+            FfiConverterBoolean.allocationSize(value.`hasAlbums`) +
+            FfiConverterBoolean.allocationSize(value.`hasArtists`)
     )
 
     override fun write(value: FfiMusicOverview, buf: ByteBuffer) {
             FfiConverterLong.write(value.`savedTracks`, buf)
             FfiConverterLong.write(value.`likedTracks`, buf)
             FfiConverterBoolean.write(value.`hasHistory`, buf)
+            FfiConverterBoolean.write(value.`hasAlbums`, buf)
+            FfiConverterBoolean.write(value.`hasArtists`, buf)
     }
 }
 
@@ -7955,6 +8280,34 @@ public object FfiConverterOptionalTypeFfiUniverse: FfiConverterRustBuffer<FfiUni
         } else {
             buf.put(1)
             FfiConverterTypeFfiUniverse.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceUInt: FfiConverterRustBuffer<List<kotlin.UInt>> {
+    override fun read(buf: ByteBuffer): List<kotlin.UInt> {
+        val len = buf.getInt()
+        return List<kotlin.UInt>(len) {
+            FfiConverterUInt.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.UInt>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterUInt.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.UInt>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterUInt.write(it, buf)
         }
     }
 }

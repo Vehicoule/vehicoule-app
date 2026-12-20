@@ -1,5 +1,8 @@
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
+import '../music/destination_detail.dart';
+import '../music/destination_detail_strings.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -14,9 +17,9 @@ import 'genre_ranker.dart';
 import 'moods_genres_page.dart';
 import 'releases_page.dart';
 
-enum _RouteKind { hub, category, moodsGenres, releases, charts }
+enum _RouteKind { hub, category, moodsGenres, releases, charts, album, artist }
 
-typedef _Destination = (_RouteKind kind, String? categoryId);
+typedef _Destination = (_RouteKind kind, String? id);
 
 const _Destination _hubRoute = (_RouteKind.hub, null);
 const _Destination _moodsGenresRoute = (_RouteKind.moodsGenres, null);
@@ -25,9 +28,10 @@ const _Destination _chartsRoute = (_RouteKind.charts, null);
 
 /// Page identity lasts until removal, even when a destination is revisited later.
 final class _ExploreRoute extends Page<void> {
-  _ExploreRoute(this.destination) : super(key: UniqueKey());
+  _ExploreRoute(this.destination, {this.fallback}) : super(key: UniqueKey());
 
   final _Destination destination;
+  final MusicDestination? fallback;
 
   @override
   Route<void> createRoute(BuildContext context) => PageRouteBuilder<void>(
@@ -106,6 +110,8 @@ class ExploreFlowState extends State<ExploreFlow> {
   final _navigator = GlobalKey<NavigatorState>();
   final _hub = GlobalKey();
   final _routes = [_ExploreRoute(_hubRoute)];
+  final _routeSolids = <_ExploreRoute, ValueNotifier<double>>{};
+  final _routeSelectedDiscs = <_ExploreRoute, int>{};
   final _pointers = PagePointers();
   ChartKind _chartKind = ChartKind.tracks;
   ReleaseFilter _releaseFilter = const ReleaseFilter.all();
@@ -116,11 +122,99 @@ class ExploreFlowState extends State<ExploreFlow> {
   late ExploreRegion _region;
   bool _regionChosen = false;
   bool _displayed = false;
+  bool _pruneSolidsScheduled = false;
   late bool _wasActive;
 
   ExploreRegion get _effectiveRegion => _catalog.resolveRegion(_region);
   bool get _canPop => _routes.length > 1;
   bool get _isHubDisplayed => widget.isActive() && !_canPop && _catalog.tracks.isNotEmpty;
+
+  static int _trackDisc(Track track) {
+    final raw = track.discNumber;
+    return raw != null && raw > 0 ? raw : 0;
+  }
+
+  static List<int> _albumDiscs(List<Track> tracks) {
+    if (tracks.isEmpty) return const [];
+    final positive = <int>{};
+    var hasUntagged = false;
+    for (final track in tracks) {
+      final raw = track.discNumber;
+      if (raw != null && raw > 0) {
+        positive.add(raw);
+      } else {
+        hasUntagged = true;
+      }
+    }
+    if (positive.length < 2) return const [];
+    final sorted = positive.toList()..sort();
+    return [...sorted, if (hasUntagged) 0];
+  }
+
+  int? _effectiveSelectedDisc(_ExploreRoute entry, List<int> discs) {
+    final selected = _routeSelectedDiscs[entry];
+    if (selected == null || !discs.contains(selected)) return null;
+    return selected;
+  }
+
+  List<Track> _albumPool(ExploreAlbum? album, _ExploreRoute entry) {
+    if (album == null) return const <Track>[];
+    final discs = _albumDiscs(album.tracks);
+    final selected = _effectiveSelectedDisc(entry, discs);
+    if (selected == null) return album.tracks;
+    return [
+      for (final track in album.tracks)
+        if (_trackDisc(track) == selected) track,
+    ];
+  }
+
+  void _pruneRouteSelectedDiscs() {
+    if (_routeSelectedDiscs.isEmpty) return;
+    final active = _routes.toSet();
+    _routeSelectedDiscs.removeWhere((route, _) => !active.contains(route));
+  }
+
+  void _pruneInvalidDiscSelections() {
+    if (_routeSelectedDiscs.isEmpty) return;
+    final active = _routes.toSet();
+    final view = _catalog.forRegion(_effectiveRegion);
+    _routeSelectedDiscs.removeWhere((route, selected) {
+      if (!active.contains(route) || route.destination.$1 != _RouteKind.album) return true;
+      final album = _resolveAlbum(view, route.destination.$2!);
+      if (album == null) return true;
+      return !_albumDiscs(album.tracks).contains(selected);
+    });
+  }
+
+  ValueNotifier<double> _solidFor(_ExploreRoute route) =>
+      _routeSolids.putIfAbsent(route, () => ValueNotifier<double>(0.0));
+
+  void _schedulePruneRouteSolids() {
+    if (_pruneSolidsScheduled || _routeSolids.isEmpty) return;
+    _pruneSolidsScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pruneSolidsScheduled = false;
+      if (!mounted) return;
+      final active = _routes.toSet();
+      final stale = [
+        for (final route in _routeSolids.keys)
+          if (!active.contains(route)) route,
+      ];
+      for (final route in stale) {
+        _routeSolids.remove(route)?.dispose();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final notifier in _routeSolids.values) {
+      notifier.dispose();
+    }
+    _routeSolids.clear();
+    _routeSelectedDiscs.clear();
+    super.dispose();
+  }
 
   @visibleForTesting
   List<String> get rankedGenres => _ranker.ranked;
@@ -142,6 +236,7 @@ class ExploreFlowState extends State<ExploreFlow> {
       _region = _catalog.resolveRegion(
         _regionChosen && _catalog.regions.contains(_region) ? _region : fallback,
       );
+      _pruneInvalidDiscSelections();
       _ranker.syncCatalogOrder(_catalog.genreIds, frozen: frozen);
     }
     if (result.catalogChanged || result.likedChanged) {
@@ -222,7 +317,11 @@ class ExploreFlowState extends State<ExploreFlow> {
   }
 
   void _popTo(int length) {
-    _change(() => _routes.length = length);
+    _change(() {
+      _routes.length = length;
+      _pruneRouteSelectedDiscs();
+    });
+    _schedulePruneRouteSolids();
     if (length == 1) {
       // Include playback delivered during this frame before freezing the hub.
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -230,6 +329,32 @@ class ExploreFlowState extends State<ExploreFlow> {
       });
     }
   }
+
+  ExploreAlbum? _resolveAlbum(ExploreView view, String id) =>
+      view.albumsById[id] ?? _catalog.forRegion(null).albumsById[id];
+
+  ExploreArtist? _resolveArtist(ExploreView view, String id) =>
+      view.artistsById[id] ?? _catalog.forRegion(null).artistsById[id];
+
+  MusicDestination _albumDestination(Strings s, ExploreAlbum album) => MusicDestination(
+    id: album.id,
+    title: album.title,
+    artist: false,
+    liked: false,
+    subtitle: album.artist.isEmpty
+        ? s.albumKindLabel(album.kind.name)
+        : s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
+    artworkAsset: album.artworkAsset,
+  );
+
+  MusicDestination _artistDestination(ExploreArtist artist) => MusicDestination(
+    id: artist.id,
+    title: artist.name,
+    artist: true,
+    liked: false,
+    subtitle: null,
+    artworkAsset: artist.artworkAsset,
+  );
 
   TopBarSpec? _buildTopBar(BuildContext context, _Guard guard) {
     final entry = _routes.last;
@@ -259,6 +384,31 @@ class ExploreFlowState extends State<ExploreFlow> {
             : <Track>[for (final a in view.topAlbums) ?a.leadTrack];
         return _playableTopBar(guard, s, scope: ('charts', region, _chartKind), pool: pool);
       }(),
+      _RouteKind.album => () {
+        final albumId = entry.destination.$2!;
+        final album = _resolveAlbum(view, albumId);
+        final discs = album != null ? _albumDiscs(album.tracks) : const <int>[];
+        final selectedDisc = _effectiveSelectedDisc(entry, discs);
+        final pool = _albumPool(album, entry);
+        final artworkAsset = album != null ? album.artworkAsset : entry.fallback?.artworkAsset;
+        return _playableTopBar(
+          guard,
+          s,
+          scope: ('album', albumId, region, selectedDisc, album != null),
+          pool: pool,
+          solid: artworkAsset != null ? _solidFor(entry) : null,
+        );
+      }(),
+      _RouteKind.artist => () {
+        final artistId = entry.destination.$2!;
+        final artist = _resolveArtist(view, artistId);
+        return _playableTopBar(
+          guard,
+          s,
+          scope: ('artist', artistId, region, artist != null),
+          pool: artist?.tracks ?? const <Track>[],
+        );
+      }(),
     };
   }
 
@@ -267,6 +417,7 @@ class ExploreFlowState extends State<ExploreFlow> {
     Strings s, {
     required Object scope,
     required List<Track> pool,
+    ValueListenable<double>? solid,
   }) {
     final current = widget.current;
     final playing = widget.playing;
@@ -293,10 +444,11 @@ class ExploreFlowState extends State<ExploreFlow> {
       excludedId: excludedId,
       leadPlay: leadPlay,
       shuffleAction: shuffleAction,
+      solid: solid,
     );
   }
 
-  void _open(_Destination destination, ScrollController scroll) {
+  void _open(_Destination destination, ScrollController scroll, {MusicDestination? fallback}) {
     if (_routes.last.destination == destination) {
       _scrollToTop(scroll);
       return;
@@ -307,12 +459,16 @@ class ExploreFlowState extends State<ExploreFlow> {
       return;
     }
     _change(() {
-      if (_routes.length == _maxStackDepth) _routes.removeAt(1);
+      if (_routes.length == _maxStackDepth) {
+        _routes.removeAt(1);
+        _pruneRouteSelectedDiscs();
+      }
       if (destination == _chartsRoute) _chartKind = ChartKind.tracks;
       if (destination == _releasesRoute) _releaseFilter = const ReleaseFilter.all();
-      _routes.add(_ExploreRoute(destination));
+      _routes.add(_ExploreRoute(destination, fallback: fallback));
       _setHubDisplayed(false);
     });
+    _schedulePruneRouteSolids();
   }
 
   bool pop() {
@@ -376,17 +532,34 @@ class ExploreFlowState extends State<ExploreFlow> {
 
   Widget _page(_ExploreRoute entry, ScrollController scroll, _Guard guard) {
     final region = _effectiveRegion;
+    final view = _catalog.forRegion(region);
+    final s = Strings.of(context);
     final rankedGenres = _ranker.ranked;
-    void open(_Destination destination) {
-      if (guard.valid()) _open(destination, scroll);
+    void open(_Destination destination, {MusicDestination? fallback}) {
+      if (guard.valid()) _open(destination, scroll, fallback: fallback);
     }
 
     void openCategory(String id) => open((_RouteKind.category, id));
+    void openAlbum(String id) {
+      if (!guard.valid()) return;
+      final album = _resolveAlbum(view, id);
+      if (album == null) return;
+      _open((_RouteKind.album, id), scroll, fallback: _albumDestination(s, album));
+    }
+
+    void openArtist(String id) {
+      if (!guard.valid()) return;
+      final artist = _resolveArtist(view, id);
+      if (artist == null) return;
+      _open((_RouteKind.artist, id), scroll, fallback: _artistDestination(artist));
+    }
+
     void changeRegion(ExploreRegion next) {
       if (guard.valid() && _effectiveRegion != next) {
         _change(() {
           _regionChosen = true;
           _region = _catalog.resolveRegion(next);
+          _pruneInvalidDiscSelections();
         });
       }
     }
@@ -398,6 +571,15 @@ class ExploreFlowState extends State<ExploreFlow> {
       play: (track) => guard.playback(widget.play(track)),
       favorite: (track) => guard.playback(widget.favorite(track)),
     );
+    TrackActions actionsFor({required bool unavailable}) => unavailable
+        ? TrackActions(
+            current: widget.current,
+            playbackIdentity: widget.playbackIdentity,
+            playing: widget.playing,
+            play: (_) => null,
+            favorite: (_) => null,
+          )
+        : actions;
     return switch (entry.destination) {
       (_RouteKind.hub, _) => ExploreHub.actions(
         key: _hub,
@@ -410,6 +592,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         onOpenMoodsGenres: () => open(_moodsGenresRoute),
         onOpenReleases: () => open(_releasesRoute),
         onOpenCharts: () => open(_chartsRoute),
+        onOpenAlbum: openAlbum,
         region: region,
         onRegionChanged: changeRegion,
       ),
@@ -429,6 +612,8 @@ class ExploreFlowState extends State<ExploreFlow> {
         categoryId: categoryId!,
         actions: actions,
         onOpenCategory: openCategory,
+        onOpenAlbum: openAlbum,
+        onOpenArtist: openArtist,
         region: region,
         onRegionChanged: changeRegion,
       ),
@@ -438,7 +623,9 @@ class ExploreFlowState extends State<ExploreFlow> {
         catalog: _catalog,
         rankedGenres: rankedGenres,
         actions: actions,
-        filter: _catalog.forRegion(region).resolveFilter(_releaseFilter),
+        onOpenAlbum: openAlbum,
+        onOpenArtist: openArtist,
+        filter: view.resolveFilter(_releaseFilter),
         onFilterChanged: (next) {
           if (guard.valid() && _releaseFilter != next) _change(() => _releaseFilter = next);
         },
@@ -452,6 +639,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         rankedGenres: rankedGenres,
         actions: actions,
         onOpenCategory: openCategory,
+        onOpenAlbum: openAlbum,
         region: region,
         kind: _chartKind,
         onRegionChanged: changeRegion,
@@ -459,6 +647,72 @@ class ExploreFlowState extends State<ExploreFlow> {
           if (guard.valid() && _chartKind != next) _change(() => _chartKind = next);
         },
       ),
+      (_RouteKind.album, final albumId) => () {
+        final album = _resolveAlbum(view, albumId!);
+        final unavailable = album == null;
+        final discs = unavailable ? const <int>[] : _albumDiscs(album.tracks);
+        final selectedDisc = unavailable ? null : _effectiveSelectedDisc(entry, discs);
+        final destination = !unavailable
+            ? _albumDestination(s, album)
+            : (entry.fallback ??
+                  MusicDestination(id: albumId, title: s.kindAlbum, artist: false, liked: false));
+        return DestinationDetail(
+          key: PageStorageKey(('music', 'explore', 'album', albumId)),
+          destination: destination,
+          tracks: album?.tracks ?? const <Track>[],
+          discs: unavailable ? null : discs,
+          selectedDisc: selectedDisc,
+          onDiscChanged: unavailable
+              ? null
+              : (next) {
+                  if (!guard.valid()) return;
+                  if (next != null && !discs.contains(next)) return;
+                  if (_effectiveSelectedDisc(entry, discs) == next) return;
+                  _change(() {
+                    if (next == null) {
+                      _routeSelectedDiscs.remove(entry);
+                    } else {
+                      _routeSelectedDiscs[entry] = next;
+                    }
+                  });
+                },
+          actions: actionsFor(unavailable: unavailable),
+          header: widget.header,
+          scroll: scroll,
+          topBarSolid: destination.artworkAsset != null ? _solidFor(entry) : null,
+          onFavorite: null,
+          onLoadMore: null,
+          loading: false,
+          failed: unavailable,
+          onRetry: null,
+        );
+      }(),
+      (_RouteKind.artist, final artistId) => () {
+        final artist = _resolveArtist(view, artistId!);
+        final unavailable = artist == null;
+        final destination = !unavailable
+            ? _artistDestination(artist)
+            : (entry.fallback ??
+                  MusicDestination(
+                    id: artistId,
+                    title: s.destinationArtist,
+                    artist: true,
+                    liked: false,
+                  ));
+        return DestinationDetail(
+          key: PageStorageKey(('music', 'explore', 'artist', artistId)),
+          destination: destination,
+          tracks: artist?.tracks ?? const <Track>[],
+          actions: actionsFor(unavailable: unavailable),
+          header: widget.header,
+          scroll: scroll,
+          onFavorite: null,
+          onLoadMore: null,
+          loading: false,
+          failed: unavailable,
+          onRetry: null,
+        );
+      }(),
     };
   }
 }

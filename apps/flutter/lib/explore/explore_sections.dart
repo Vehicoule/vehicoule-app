@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../music/destination_detail_strings.dart';
 import '../music/media_card.dart';
 import '../music/media_collection.dart';
 import '../music/track_actions.dart';
@@ -35,21 +36,32 @@ Widget exploreTracks(
 Widget exploreArtists(
   List<ExploreArtist> artists,
   TrackActions actions,
-  Object Function(String) scope,
-) => SliverToBoxAdapter(
+  Strings s,
+  Object Function(String) scope, {
+  ValueChanged<String>? onOpenArtist,
+}) => SliverToBoxAdapter(
   key: const PageStorageKey('artists'),
   child: MediaCollection.shelf(
     artistCards: true,
     items: [
       for (final artist in artists)
-        playableMediaCard(
-          actions,
-          artist.leadTrack,
-          scope: scope(artist.id),
-          title: artist.name,
-          artworkAsset: artist.artworkAsset,
-          semanticLabel: artist.name,
-        ),
+        onOpenArtist != null
+            ? MediaCardItem(
+                title: artist.name,
+                artworkAsset: artist.artworkAsset,
+                semanticLabel: artist.name,
+                onTapHint: s.exploreOpenArtist,
+                pressIdentity: scope(artist.id),
+                onTap: () => onOpenArtist(artist.id),
+              )
+            : playableMediaCard(
+                actions,
+                artist.leadTrack,
+                scope: scope(artist.id),
+                title: artist.name,
+                artworkAsset: artist.artworkAsset,
+                semanticLabel: artist.name,
+              ),
     ],
   ),
 );
@@ -58,18 +70,28 @@ Widget exploreAlbums(
   List<ExploreAlbum> albums,
   TrackActions actions,
   Strings s,
-  Object Function(String) scope,
-) => MediaCollection.grid(
+  Object Function(String) scope, {
+  ValueChanged<String>? onOpenAlbum,
+}) => MediaCollection.grid(
   items: [
     for (final album in albums)
-      playableMediaCard(
-        actions,
-        album.leadTrack,
-        scope: scope(album.id),
-        title: album.title,
-        subtitle: s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
-        artworkAsset: album.artworkAsset,
-      ),
+      onOpenAlbum != null
+          ? MediaCardItem(
+              title: album.title,
+              subtitle: s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
+              artworkAsset: album.artworkAsset,
+              onTapHint: s.exploreOpenAlbum,
+              pressIdentity: scope(album.id),
+              onTap: () => onOpenAlbum(album.id),
+            )
+          : playableMediaCard(
+              actions,
+              album.leadTrack,
+              scope: scope(album.id),
+              title: album.title,
+              subtitle: s.artistMeta(album.artist, s.albumKindLabel(album.kind.name)),
+              artworkAsset: album.artworkAsset,
+            ),
   ],
 );
 

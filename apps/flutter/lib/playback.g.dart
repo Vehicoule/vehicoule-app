@@ -208,6 +208,9 @@ class Track {
     this.artworkAsset,
     this.imported,
     this.listening,
+    this.discNumber,
+    this.trackNumber,
+    this.parentId,
   });
 
   String id;
@@ -224,8 +227,25 @@ class Track {
 
   ListeningInfo? listening;
 
+  int? discNumber;
+
+  int? trackNumber;
+
+  String? parentId;
+
   List<Object?> _toList() {
-    return <Object?>[id, title, artist, liked, artworkAsset, imported, listening];
+    return <Object?>[
+      id,
+      title,
+      artist,
+      liked,
+      artworkAsset,
+      imported,
+      listening,
+      discNumber,
+      trackNumber,
+      parentId,
+    ];
   }
 
   Object encode() {
@@ -242,6 +262,9 @@ class Track {
       artworkAsset: result[4] as String?,
       imported: result[5] as bool?,
       listening: result[6] as ListeningInfo?,
+      discNumber: result[7] as int?,
+      trackNumber: result[8] as int?,
+      parentId: result[9] as String?,
     );
   }
 
@@ -260,7 +283,10 @@ class Track {
         _deepEquals(liked, other.liked) &&
         _deepEquals(artworkAsset, other.artworkAsset) &&
         _deepEquals(imported, other.imported) &&
-        _deepEquals(listening, other.listening);
+        _deepEquals(listening, other.listening) &&
+        _deepEquals(discNumber, other.discNumber) &&
+        _deepEquals(trackNumber, other.trackNumber) &&
+        _deepEquals(parentId, other.parentId);
   }
 
   @override
@@ -269,7 +295,7 @@ class Track {
 
   @override
   String toString() {
-    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening)';
+    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening, discNumber: $discNumber, trackNumber: $trackNumber, parentId: $parentId)';
   }
 }
 
@@ -422,6 +448,7 @@ class PlaybackCommand {
     this.positionMs,
     this.fromLikedTracks,
     this.fromListening,
+    this.parentId,
   });
 
   PlaybackAction action;
@@ -442,6 +469,8 @@ class PlaybackCommand {
 
   bool? fromListening;
 
+  String? parentId;
+
   List<Object?> _toList() {
     return <Object?>[
       action,
@@ -453,6 +482,7 @@ class PlaybackCommand {
       positionMs,
       fromLikedTracks,
       fromListening,
+      parentId,
     ];
   }
 
@@ -472,6 +502,7 @@ class PlaybackCommand {
       positionMs: result[6] as int?,
       fromLikedTracks: result[7] as bool?,
       fromListening: result[8] as bool?,
+      parentId: result[9] as String?,
     );
   }
 
@@ -492,7 +523,8 @@ class PlaybackCommand {
         _deepEquals(liked, other.liked) &&
         _deepEquals(positionMs, other.positionMs) &&
         _deepEquals(fromLikedTracks, other.fromLikedTracks) &&
-        _deepEquals(fromListening, other.fromListening);
+        _deepEquals(fromListening, other.fromListening) &&
+        _deepEquals(parentId, other.parentId);
   }
 
   @override
@@ -501,12 +533,18 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId)';
   }
 }
 
 class MusicOverview {
-  MusicOverview({required this.savedTracks, required this.likedTracks, this.hasHistory});
+  MusicOverview({
+    required this.savedTracks,
+    required this.likedTracks,
+    this.hasHistory,
+    this.hasAlbums,
+    this.hasArtists,
+  });
 
   int savedTracks;
 
@@ -514,8 +552,12 @@ class MusicOverview {
 
   bool? hasHistory;
 
+  bool? hasAlbums;
+
+  bool? hasArtists;
+
   List<Object?> _toList() {
-    return <Object?>[savedTracks, likedTracks, hasHistory];
+    return <Object?>[savedTracks, likedTracks, hasHistory, hasAlbums, hasArtists];
   }
 
   Object encode() {
@@ -528,6 +570,8 @@ class MusicOverview {
       savedTracks: result[0]! as int,
       likedTracks: result[1]! as int,
       hasHistory: result[2] as bool?,
+      hasAlbums: result[3] as bool?,
+      hasArtists: result[4] as bool?,
     );
   }
 
@@ -542,7 +586,9 @@ class MusicOverview {
     }
     return _deepEquals(savedTracks, other.savedTracks) &&
         _deepEquals(likedTracks, other.likedTracks) &&
-        _deepEquals(hasHistory, other.hasHistory);
+        _deepEquals(hasHistory, other.hasHistory) &&
+        _deepEquals(hasAlbums, other.hasAlbums) &&
+        _deepEquals(hasArtists, other.hasArtists);
   }
 
   @override
@@ -551,12 +597,12 @@ class MusicOverview {
 
   @override
   String toString() {
-    return 'MusicOverview(savedTracks: $savedTracks, likedTracks: $likedTracks, hasHistory: $hasHistory)';
+    return 'MusicOverview(savedTracks: $savedTracks, likedTracks: $likedTracks, hasHistory: $hasHistory, hasAlbums: $hasAlbums, hasArtists: $hasArtists)';
   }
 }
 
 class MusicPage {
-  MusicPage({required this.tracks, this.overview, this.problem});
+  MusicPage({required this.tracks, this.overview, this.problem, this.discs});
 
   List<Track> tracks;
 
@@ -564,8 +610,10 @@ class MusicPage {
 
   PlaybackProblem? problem;
 
+  List<int>? discs;
+
   List<Object?> _toList() {
-    return <Object?>[tracks, overview, problem];
+    return <Object?>[tracks, overview, problem, discs];
   }
 
   Object encode() {
@@ -578,6 +626,7 @@ class MusicPage {
       tracks: (result[0]! as List<Object?>).cast<Track>(),
       overview: result[1] as MusicOverview?,
       problem: result[2] as PlaybackProblem?,
+      discs: (result[3] as List<Object?>?)?.cast<int>(),
     );
   }
 
@@ -592,7 +641,8 @@ class MusicPage {
     }
     return _deepEquals(tracks, other.tracks) &&
         _deepEquals(overview, other.overview) &&
-        _deepEquals(problem, other.problem);
+        _deepEquals(problem, other.problem) &&
+        _deepEquals(discs, other.discs);
   }
 
   @override
@@ -601,7 +651,126 @@ class MusicPage {
 
   @override
   String toString() {
-    return 'MusicPage(tracks: $tracks, overview: $overview, problem: $problem)';
+    return 'MusicPage(tracks: $tracks, overview: $overview, problem: $problem, discs: $discs)';
+  }
+}
+
+class MusicDestination {
+  MusicDestination({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.liked,
+    this.subtitle,
+    this.artworkAsset,
+  });
+
+  String id;
+
+  String title;
+
+  bool artist;
+
+  bool liked;
+
+  String? subtitle;
+
+  String? artworkAsset;
+
+  List<Object?> _toList() {
+    return <Object?>[id, title, artist, liked, subtitle, artworkAsset];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static MusicDestination decode(Object result) {
+    result as List<Object?>;
+    return MusicDestination(
+      id: result[0]! as String,
+      title: result[1]! as String,
+      artist: result[2]! as bool,
+      liked: result[3]! as bool,
+      subtitle: result[4] as String?,
+      artworkAsset: result[5] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! MusicDestination || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(artist, other.artist) &&
+        _deepEquals(liked, other.liked) &&
+        _deepEquals(subtitle, other.subtitle) &&
+        _deepEquals(artworkAsset, other.artworkAsset);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'MusicDestination(id: $id, title: $title, artist: $artist, liked: $liked, subtitle: $subtitle, artworkAsset: $artworkAsset)';
+  }
+}
+
+class DirectoryPage {
+  DirectoryPage({required this.items, this.problem, this.artistIndex});
+
+  List<MusicDestination> items;
+
+  PlaybackProblem? problem;
+
+  List<String>? artistIndex;
+
+  List<Object?> _toList() {
+    return <Object?>[items, problem, artistIndex];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static DirectoryPage decode(Object result) {
+    result as List<Object?>;
+    return DirectoryPage(
+      items: (result[0]! as List<Object?>).cast<MusicDestination>(),
+      problem: result[1] as PlaybackProblem?,
+      artistIndex: (result[2] as List<Object?>?)?.cast<String>(),
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! DirectoryPage || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(items, other.items) &&
+        _deepEquals(problem, other.problem) &&
+        _deepEquals(artistIndex, other.artistIndex);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'DirectoryPage(items: $items, problem: $problem, artistIndex: $artistIndex)';
   }
 }
 
@@ -648,6 +817,12 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is MusicPage) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
+    } else if (value is MusicDestination) {
+      buffer.putUint8(141);
+      writeValue(buffer, value.encode());
+    } else if (value is DirectoryPage) {
+      buffer.putUint8(142);
+      writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
     }
@@ -684,6 +859,10 @@ class _PigeonCodec extends StandardMessageCodec {
         return MusicOverview.decode(readValue(buffer)!);
       case 140:
         return MusicPage.decode(readValue(buffer)!);
+      case 141:
+        return MusicDestination.decode(readValue(buffer)!);
+      case 142:
+        return DirectoryPage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -775,6 +954,186 @@ class PlaybackApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<DirectoryPage?> directoryPage(
+    int revision,
+    bool artists,
+    bool favoritesOnly,
+    int offset,
+    int limit,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.directoryPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      artists,
+      favoritesOnly,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as DirectoryPage?;
+  }
+
+  Future<DirectoryPage?> artistPage(
+    int revision,
+    String bucket,
+    bool favoritesOnly,
+    int offset,
+    int limit,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.artistPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      bucket,
+      favoritesOnly,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as DirectoryPage?;
+  }
+
+  Future<MusicPage?> detailPage(int revision, String parentId, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.detailPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<MusicPage?> discPage(
+    int revision,
+    String parentId,
+    int disc,
+    int offset,
+    int limit,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.discPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      disc,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<MusicPage?> shuffleDetail(int revision, String parentId, String? excluded) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDetail$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      excluded,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<MusicPage?> shuffleDisc(int revision, String parentId, int disc, String? excluded) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDisc$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      disc,
+      excluded,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<PlaybackProblem?> favoriteDestination(int revision, String id, bool liked) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.favoriteDestination$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      id,
+      liked,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as PlaybackProblem?;
   }
 }
 

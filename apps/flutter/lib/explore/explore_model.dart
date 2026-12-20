@@ -350,6 +350,34 @@ final class ExploreView {
     ]);
   }
 
+  late final Map<String, ExploreAlbum> albumsById = _albumsById();
+  Map<String, ExploreAlbum> _albumsById() {
+    final map = <String, ExploreAlbum>{};
+    for (final album in albums) {
+      map.putIfAbsent(album.id, () => album);
+    }
+    for (final album in topAlbums) {
+      map.putIfAbsent(album.id, () => album);
+    }
+    for (final category in categoriesById.values) {
+      for (final album in category.albums) {
+        map.putIfAbsent(album.id, () => album);
+      }
+    }
+    return Map.unmodifiable(map);
+  }
+
+  late final Map<String, ExploreArtist> artistsById = _artistsById();
+  Map<String, ExploreArtist> _artistsById() {
+    final map = <String, ExploreArtist>{};
+    for (final category in categoriesById.values) {
+      for (final artist in category.artists) {
+        map.putIfAbsent(artist.id, () => artist);
+      }
+    }
+    return Map.unmodifiable(map);
+  }
+
   late final _followed = followedArtists.map((artist) => artist.name).toSet();
 
   ReleaseFilter resolveFilter(ReleaseFilter filter) =>
