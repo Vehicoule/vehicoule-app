@@ -1,5 +1,7 @@
+import 'dart:async' show scheduleMicrotask;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -81,8 +83,10 @@ int resolveArtistGridColumns({required double contentWidth, required double text
   return ((effectiveWidth + gap) / 130.0).floor().clamp(1, 6);
 }
 
-/// Indexed artist directory with favorites filter, alphabetical jump index,
-/// and responsive circular portrait grid.
+/// Indexed artist directory with favorites filter, alphabetical index rail
+/// (controlled bucket filter when [artistIndex] and [onBucketChanged] are
+/// supplied, or local jump fallback otherwise), and responsive circular
+/// portrait grid.
 class ArtistDirectoryPage extends StatefulWidget {
   const ArtistDirectoryPage({
     super.key,
@@ -100,6 +104,9 @@ class ArtistDirectoryPage extends StatefulWidget {
     required this.failed,
     required this.more,
     required this.onLoadMore,
+    this.artistIndex,
+    this.selectedBucket,
+    this.onBucketChanged,
   });
 
   final ScrollController scroll;
@@ -116,6 +123,9 @@ class ArtistDirectoryPage extends StatefulWidget {
   final bool failed;
   final bool more;
   final VoidCallback onLoadMore;
+  final List<String>? artistIndex;
+  final String? selectedBucket;
+  final ValueChanged<String?>? onBucketChanged;
 
   @override
   State<ArtistDirectoryPage> createState() => _ArtistDirectoryPageState();
@@ -127,6 +137,72 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
 
   final _listKey = GlobalKey();
   final _sectionKeys = <String, GlobalKey>{};
+  Object _indexToken = Object();
+  bool _bucketTapDispatched = false;
+
+  static List<String> _normalizeIndex(List<String> raw) {
+    if (raw.isEmpty) return const [];
+    final seen = <String>{};
+    final out = <String>[];
+    for (final entry in raw) {
+      final bucket = entry.trim();
+      if (bucket.isNotEmpty && seen.add(bucket)) {
+        out.add(bucket);
+      }
+    }
+    return out;
+  }
+
+  bool get _hasControlledIndex => widget.artistIndex != null && widget.onBucketChanged != null;
+
+  @override
+  void didUpdateWidget(ArtistDirectoryPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.scope != widget.scope ||
+        oldWidget.favoritesOnly != widget.favoritesOnly ||
+        oldWidget.selectedBucket != widget.selectedBucket ||
+        oldWidget.onBucketChanged != widget.onBucketChanged ||
+        !listEquals(oldWidget.artistIndex, widget.artistIndex)) {
+      _indexToken = Object();
+      _bucketTapDispatched = false;
+    }
+  }
+
+  void _toggleBucket({
+    required Object token,
+    required Object? expectedScope,
+    required bool expectedFavoritesOnly,
+    required String bucket,
+    required String? expectedSelected,
+  }) {
+    if (!mounted) return;
+    if (!identical(token, _indexToken)) return;
+    if (widget.scope != expectedScope || widget.favoritesOnly != expectedFavoritesOnly) return;
+    final rawIndex = widget.artistIndex;
+    final onBucketChanged = widget.onBucketChanged;
+    if (rawIndex == null || onBucketChanged == null) return;
+    final buckets = _normalizeIndex(rawIndex);
+    if (!buckets.contains(bucket)) return;
+    final rawSelected = widget.selectedBucket?.trim();
+    final current = rawSelected != null && buckets.contains(rawSelected) ? rawSelected : null;
+    if (current != expectedSelected) return;
+    if (_bucketTapDispatched) return;
+    _bucketTapDispatched = true;
+    try {
+      onBucketChanged(current == bucket ? null : bucket);
+    } finally {
+      final binding = WidgetsBinding.instance;
+      if (binding.hasScheduledFrame) {
+        binding.addPostFrameCallback((_) {
+          _bucketTapDispatched = false;
+        });
+      } else {
+        scheduleMicrotask(() {
+          _bucketTapDispatched = false;
+        });
+      }
+    }
+  }
 
   GlobalKey _keyFor(String letter) => _sectionKeys.putIfAbsent(letter, GlobalKey.new);
 
@@ -150,12 +226,18 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
   }
 
   void _jumpToSection(
-    BuildContext context,
-    String letter,
-    List<ArtistIndexSection> sections,
-    double headingHeight,
-  ) {
-    if (!widget.scroll.hasClients) return;
+    BuildContext context, {
+    required Object? expectedScope,
+    required String letter,
+    required List<ArtistIndexSection> sections,
+    required double headingHeight,
+  }) {
+    if (!mounted ||
+        widget.scope != expectedScope ||
+        widget.view != ArtistDirectoryView.indexed ||
+        !widget.scroll.hasClients) {
+      return;
+    }
     final pos = widget.scroll.position;
     final exact = _mountedSectionOffset(letter);
     double target;
@@ -183,7 +265,12 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
     }
     if (exact == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !widget.scroll.hasClients) return;
+        if (!mounted ||
+            widget.scope != expectedScope ||
+            widget.view != ArtistDirectoryView.indexed ||
+            !widget.scroll.hasClients) {
+          return;
+        }
         final refined = _mountedSectionOffset(letter);
         if (refined == null) return;
         final nextPos = widget.scroll.position;
@@ -216,6 +303,18 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
     final sections = widget.view == ArtistDirectoryView.indexed
         ? groupArtistsByIndex(widget.artists)
         : const <ArtistIndexSection>[];
+    final controlledIndex = _hasControlledIndex;
+    final indexBuckets = controlledIndex ? _normalizeIndex(widget.artistIndex!) : const <String>[];
+    final rawSelected = widget.selectedBucket?.trim();
+    final activeBucket =
+        controlledIndex && rawSelected != null && indexBuckets.contains(rawSelected)
+        ? rawSelected
+        : null;
+    final showIndexRail = controlledIndex
+        ? (widget.view == ArtistDirectoryView.indexed && indexBuckets.length >= 2) ||
+              activeBucket != null
+        : widget.view == ArtistDirectoryView.indexed && sections.length >= 2;
+    final indexToken = _indexToken;
 
     final viewToggle = EdgeActions(
       kind: EdgeKind.card,
@@ -322,7 +421,7 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
                     ),
                   ),
                 ),
-                if (widget.view == ArtistDirectoryView.indexed && sections.length >= 2)
+                if (showIndexRail)
                   SliverPadding(
                     padding: const EdgeInsets.only(bottom: 12),
                     sliver: SliverToBoxAdapter(
@@ -331,21 +430,45 @@ class _ArtistDirectoryPageState extends State<ArtistDirectoryPage> {
                         label: s.libraryArtistIndexLabel,
                         child: MediaCollection.chips(
                           listKey: const ValueKey('artist-index-rail'),
-                          items: [
-                            for (final section in sections)
-                              MediaCardItem(
-                                key: ValueKey(('artist-index', section.letter)),
-                                title: section.letter,
-                                semanticLabel: s.libraryJumpToSection(section.letter),
-                                pressIdentity: ('artist-index', widget.scope, section.letter),
-                                onTap: () => _jumpToSection(
-                                  context,
-                                  section.letter,
-                                  sections,
-                                  headingHeight,
-                                ),
-                              ),
-                          ],
+                          items: controlledIndex
+                              ? [
+                                  for (final bucket in indexBuckets)
+                                    MediaCardItem(
+                                      key: ValueKey(('artist-index', bucket)),
+                                      title: bucket,
+                                      selected: activeBucket == bucket,
+                                      pressIdentity: (
+                                        'artist-index',
+                                        widget.scope,
+                                        widget.favoritesOnly,
+                                        bucket,
+                                        activeBucket,
+                                      ),
+                                      onTap: () => _toggleBucket(
+                                        token: indexToken,
+                                        expectedScope: widget.scope,
+                                        expectedFavoritesOnly: widget.favoritesOnly,
+                                        bucket: bucket,
+                                        expectedSelected: activeBucket,
+                                      ),
+                                    ),
+                                ]
+                              : [
+                                  for (final section in sections)
+                                    MediaCardItem(
+                                      key: ValueKey(('artist-index', section.letter)),
+                                      title: section.letter,
+                                      semanticLabel: s.libraryJumpToSection(section.letter),
+                                      pressIdentity: ('artist-index', widget.scope, section.letter),
+                                      onTap: () => _jumpToSection(
+                                        context,
+                                        expectedScope: widget.scope,
+                                        letter: section.letter,
+                                        sections: sections,
+                                        headingHeight: headingHeight,
+                                      ),
+                                    ),
+                                ],
                         ),
                       ),
                     ),

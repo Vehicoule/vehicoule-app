@@ -1794,6 +1794,373 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun artistIndexPopulatesOnlyFirstUnfilteredArtistPageAndArtistPageValidatesAndFences() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val album = destinationItem("alb-1", artist = false, title = "Discovery")
+                val artistA = destinationItem("art-a", artist = true, title = "Air", liked = false)
+                val artistB = destinationItem("art-b", artist = true, title = "Bicep", liked = true)
+                val indexCalls = mutableListOf<Boolean>()
+                val pageCalls = mutableListOf<List<Any>>()
+                runtime.readDirectory = { artists, favoritesOnly, _, _ ->
+                    if (!artists) {
+                        listOf(album)
+                    } else if (favoritesOnly) {
+                        listOf(artistB)
+                    } else {
+                        listOf(artistA, artistB)
+                    }
+                }
+                runtime.readArtistIndex = { favoritesOnly ->
+                    indexCalls += favoritesOnly
+                    if (favoritesOnly) listOf("B") else listOf("A", "B", "#")
+                }
+                runtime.readArtistPage = { bucket, favoritesOnly, offset, limit ->
+                    pageCalls += listOf(bucket, favoritesOnly, offset, limit)
+                    listOf(artistB)
+                }
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val dirGate = BlockingGate()
+                val indexGate = BlockingGate()
+                val pageGate = BlockingGate()
+                val detachGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    // Before listen, artistPage returns null without hitting host.
+                    assertNull(messenger.artistPage(0, "B"))
+                    assertTrue(indexCalls.isEmpty())
+                    assertTrue(pageCalls.isEmpty())
+
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // Album directory never queries artist index.
+                    val albums = requireNotNull(messenger.directoryPage(0, artists = false, favoritesOnly = false, offset = 0))
+                    assertNull(albums.artistIndex)
+                    assertTrue(indexCalls.isEmpty())
+
+                    // First unfiltered artist page populates artistIndex and honors favoritesOnly.
+                    val allArtists = requireNotNull(messenger.directoryPage(0, artists = true, favoritesOnly = false, offset = 0))
+                    assertEquals(listOf("A", "B", "#"), allArtists.artistIndex)
+                    val favArtists = requireNotNull(messenger.directoryPage(0, artists = true, favoritesOnly = true, offset = 0))
+                    assertEquals(listOf("B"), favArtists.artistIndex)
+                    assertEquals(listOf(false, true), indexCalls)
+
+                    // Later artist directory pages do not re-query artist index.
+                    val nextArtists = requireNotNull(messenger.directoryPage(0, artists = true, favoritesOnly = false, offset = 20))
+                    assertNull(nextArtists.artistIndex)
+                    assertEquals(listOf(false, true), indexCalls)
+
+                    // Filtered artistPage forwards arguments and never queries artist index.
+                    val bucketPage = requireNotNull(messenger.artistPage(0, "B", favoritesOnly = true, offset = 0, limit = 20))
+                    assertNull(bucketPage.problem)
+                    assertNull(bucketPage.artistIndex)
+                    assertEquals(listOf("art-b"), bucketPage.items.map { it.id })
+                    assertEquals(listOf(listOf<Any>("B", true, 0u, 20u)), pageCalls)
+                    assertEquals(listOf(false, true), indexCalls)
+
+                    // Stale revision returns null; invalid bounds or blank bucket fail locally without hitting host.
+                    assertNull(messenger.artistPage(99, "B"))
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "")?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "   ")?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "B", offset = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "B", offset = UInt.MAX_VALUE.toLong() + 1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "B", limit = 0)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.artistPage(0, "B", limit = 101)?.problem)
+                    assertEquals(1, pageCalls.size)
+
+                    // FfiException maps cleanly from both musicArtistIndex and musicArtistPage.
+                    runtime.readArtistIndex = { throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.directoryPage(0, artists = true, offset = 0)?.problem)
+                    runtime.readArtistPage = { _, _, _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.artistPage(0, "B")?.problem)
+
+                    // Revision bump while musicDirectory is in flight skips musicArtistIndex and discards result.
+                    val indexCallsBefore = indexCalls.size
+                    runtime.readArtistIndex = { favoritesOnly ->
+                        indexCalls += favoritesOnly
+                        listOf("A")
+                    }
+                    runtime.readDirectory = { _, _, _, _ ->
+                        dirGate.block()
+                        listOf(artistA)
+                    }
+                    val staleDir = async { messenger.directoryPage(0, artists = true, offset = 0) }
+                    dirGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    dirGate.release()
+                    assertNull(staleDir.await())
+                    assertEquals(indexCallsBefore, indexCalls.size)
+
+                    // Revision bump while musicArtistIndex or musicArtistPage is in flight discards stale results.
+                    runtime.readDirectory = { _, _, _, _ -> listOf(artistA) }
+                    runtime.readArtistIndex = {
+                        indexGate.block()
+                        listOf("A")
+                    }
+                    runtime.readArtistPage = { _, _, _, _ ->
+                        pageGate.block()
+                        listOf(artistB)
+                    }
+                    val staleIndex = async { messenger.directoryPage(1, artists = true, offset = 0) }
+                    val staleBucket = async { messenger.artistPage(1, "B") }
+                    indexGate.entered.await()
+                    pageGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    indexGate.release()
+                    pageGate.release()
+                    assertNull(staleIndex.await())
+                    assertNull(staleBucket.await())
+
+                    // Detach during an in-flight artistPage discards stale result; relisten restores reads.
+                    runtime.readArtistPage = { _, _, _, _ ->
+                        detachGate.block()
+                        listOf(artistB)
+                    }
+                    val detached = async { messenger.artistPage(2, "B") }
+                    detachGate.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    detachGate.release()
+                    assertNull(detached.await())
+
+                    runtime.readArtistPage = { _, _, _, _ -> listOf(artistB) }
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    val restored = requireNotNull(messenger.artistPage(2, "B"))
+                    assertEquals(listOf("art-b"), restored.items.map { it.id })
+                } finally {
+                    dirGate.release()
+                    indexGate.release()
+                    pageGate.release()
+                    detachGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun albumDiscsPopulateOnlyFirstUnfilteredAlbumDetailAndDiscPageAndShuffleDiscValidateAndFence() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val album = destinationItem("alb-1", artist = false, title = "Discovery")
+                val artist = destinationItem("art-1", artist = true, title = "Daft Punk")
+                runtime.destinations[album.id] = album
+                runtime.destinations[artist.id] = artist
+                val discTwoTrack = mediaItem("trk-d2-1").copy(discNumber = 2u, trackNumber = 1u)
+                val unnumberedTrack = mediaItem("trk-d0-1").copy(discNumber = null, trackNumber = 1u)
+                val discsCalls = mutableListOf<String>()
+                val discPageCalls = mutableListOf<List<Any>>()
+                val shuffleDiscCalls = mutableListOf<Triple<String, UInt, String?>>()
+                runtime.readDetail = { _, _, _ -> listOf(discTwoTrack) }
+                runtime.readDiscs = { parentId ->
+                    discsCalls += parentId
+                    listOf(1u, 2u, 0u)
+                }
+                runtime.readDiscPage = { parentId, disc, offset, limit ->
+                    discPageCalls += listOf(parentId, disc, offset, limit)
+                    if (disc == 0u) listOf(unnumberedTrack) else listOf(discTwoTrack)
+                }
+                runtime.readShuffleDisc = { parentId, disc, excluded ->
+                    shuffleDiscCalls += Triple(parentId, disc, excluded)
+                    val candidate = if (disc == 0u) unnumberedTrack else discTwoTrack
+                    candidate.takeUnless { excluded == it.id }
+                }
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val detailGate = BlockingGate()
+                val discsGate = BlockingGate()
+                val discPageGate = BlockingGate()
+                val shuffleGate = BlockingGate()
+                val detachGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    // Before listen, discPage and shuffleDisc return null without touching host.
+                    assertNull(messenger.discPage(0, album.id, 1))
+                    assertNull(messenger.shuffleDisc(0, album.id, 1, null))
+                    assertTrue(discsCalls.isEmpty())
+                    assertTrue(discPageCalls.isEmpty())
+                    assertTrue(shuffleDiscCalls.isEmpty())
+
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // First unfiltered album detail page populates discs (sorted with 0 last); later pages and artist details do not.
+                    val firstAlbum = requireNotNull(messenger.detailPage(0, album.id, offset = 0))
+                    assertEquals(listOf(1L, 2L, 0L), firstAlbum.discs)
+                    assertEquals(listOf(album.id), firstAlbum.tracks.map { it.parentId })
+
+                    val secondAlbum = requireNotNull(messenger.detailPage(0, album.id, offset = 40))
+                    assertNull(secondAlbum.discs)
+
+                    val artistDetail = requireNotNull(messenger.detailPage(0, artist.id, offset = 0))
+                    assertNull(artistDetail.discs)
+                    assertEquals(listOf(album.id), discsCalls)
+
+                    // Filtered discPage and shuffleDisc stamp parentId, allow disc 0, and never query musicDiscs.
+                    val discTwo = requireNotNull(messenger.discPage(0, album.id, disc = 2, offset = 0, limit = 40))
+                    assertNull(discTwo.problem)
+                    assertNull(discTwo.discs)
+                    assertEquals(listOf("trk-d2-1"), discTwo.tracks.map { it.id })
+                    assertEquals(listOf(album.id), discTwo.tracks.map { it.parentId })
+
+                    val discZero = requireNotNull(messenger.discPage(0, album.id, disc = 0, offset = 0, limit = 40))
+                    assertNull(discZero.problem)
+                    assertEquals(listOf("trk-d0-1"), discZero.tracks.map { it.id })
+                    assertEquals(listOf(album.id), discZero.tracks.map { it.parentId })
+
+                    val shuffledTwo = requireNotNull(messenger.shuffleDisc(0, album.id, disc = 2, excluded = "trk-other"))
+                    assertNull(shuffledTwo.problem)
+                    assertNull(shuffledTwo.discs)
+                    assertEquals(listOf("trk-d2-1"), shuffledTwo.tracks.map { it.id })
+                    assertEquals(listOf(album.id), shuffledTwo.tracks.map { it.parentId })
+
+                    val shuffledZero = requireNotNull(messenger.shuffleDisc(0, album.id, disc = 0, excluded = "   "))
+                    assertNull(shuffledZero.problem)
+                    assertEquals(listOf("trk-d0-1"), shuffledZero.tracks.map { it.id })
+                    assertEquals(listOf(album.id), shuffledZero.tracks.map { it.parentId })
+
+                    val emptyShuffle = requireNotNull(messenger.shuffleDisc(0, album.id, disc = 2, excluded = "trk-d2-1"))
+                    assertNull(emptyShuffle.problem)
+                    assertTrue(emptyShuffle.tracks.isEmpty())
+
+                    assertEquals(
+                        listOf(listOf<Any>(album.id, 2u, 0u, 40u), listOf<Any>(album.id, 0u, 0u, 40u)),
+                        discPageCalls,
+                    )
+                    assertEquals(
+                        listOf(
+                            Triple(album.id, 2u, "trk-other"),
+                            Triple(album.id, 0u, null),
+                            Triple(album.id, 2u, "trk-d2-1"),
+                        ),
+                        shuffleDiscCalls,
+                    )
+                    assertEquals(listOf(album.id), discsCalls)
+
+                    // Stale revision returns null; invalid bounds fail locally; blank/missing/artist parents return UNAVAILABLE.
+                    assertNull(messenger.discPage(99, album.id, 2))
+                    assertNull(messenger.shuffleDisc(99, album.id, 2))
+                    assertEquals(PlaybackProblem.FAILED, messenger.discPage(0, album.id, disc = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.discPage(0, album.id, disc = UInt.MAX_VALUE.toLong() + 1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.discPage(0, album.id, disc = 1, offset = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.discPage(0, album.id, disc = 1, limit = 0)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.discPage(0, album.id, disc = 1, limit = 101)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.shuffleDisc(0, album.id, disc = -1)?.problem)
+                    assertEquals(PlaybackProblem.FAILED, messenger.shuffleDisc(0, album.id, disc = UInt.MAX_VALUE.toLong() + 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.discPage(0, " ", disc = 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.discPage(0, "missing", disc = 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.discPage(0, artist.id, disc = 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.shuffleDisc(0, " ", disc = 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.shuffleDisc(0, "missing", disc = 1)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.shuffleDisc(0, artist.id, disc = 1)?.problem)
+                    assertEquals(2, discPageCalls.size)
+                    assertEquals(3, shuffleDiscCalls.size)
+
+                    // FfiException maps cleanly on musicDiscs, musicDiscPage, and shuffleDisc.
+                    runtime.readDiscs = { throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.detailPage(0, album.id, offset = 0)?.problem)
+                    runtime.readDiscPage = { _, _, _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.discPage(0, album.id, disc = 1)?.problem)
+                    runtime.readShuffleDisc = { _, _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.shuffleDisc(0, album.id, disc = 1)?.problem)
+
+                    // Revision bump while musicDetail is in flight skips musicDiscs and discards result.
+                    val discsCallsBefore = discsCalls.size
+                    runtime.readDiscs = { parentId ->
+                        discsCalls += parentId
+                        listOf(1u, 2u)
+                    }
+                    runtime.readDetail = { _, _, _ ->
+                        detailGate.block()
+                        listOf(discTwoTrack)
+                    }
+                    val staleDetail = async { messenger.detailPage(0, album.id, offset = 0) }
+                    detailGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    detailGate.release()
+                    assertNull(staleDetail.await())
+                    assertEquals(discsCallsBefore, discsCalls.size)
+
+                    // Revision bump while musicDiscs, musicDiscPage, or shuffleDisc is in flight discards stale results.
+                    runtime.readDetail = { _, _, _ -> listOf(discTwoTrack) }
+                    runtime.readDiscs = {
+                        discsGate.block()
+                        listOf(1u, 2u)
+                    }
+                    runtime.readDiscPage = { _, _, _, _ ->
+                        discPageGate.block()
+                        listOf(discTwoTrack)
+                    }
+                    runtime.readShuffleDisc = { _, _, _ ->
+                        shuffleGate.block()
+                        discTwoTrack
+                    }
+                    val staleDiscs = async { messenger.detailPage(1, album.id, offset = 0) }
+                    val staleDiscPage = async { messenger.discPage(1, album.id, disc = 2) }
+                    val staleShuffle = async { messenger.shuffleDisc(1, album.id, disc = 2, excluded = null) }
+                    discsGate.entered.await()
+                    discPageGate.entered.await()
+                    shuffleGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    discsGate.release()
+                    discPageGate.release()
+                    shuffleGate.release()
+                    assertNull(staleDiscs.await())
+                    assertNull(staleDiscPage.await())
+                    assertNull(staleShuffle.await())
+
+                    // Detach during in-flight discPage discards stale result; relisten restores reads.
+                    runtime.readDiscPage = { _, _, _, _ ->
+                        detachGate.block()
+                        listOf(discTwoTrack)
+                    }
+                    val detachedDisc = async { messenger.discPage(2, album.id, disc = 2) }
+                    detachGate.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    detachGate.release()
+                    assertNull(detachedDisc.await())
+
+                    runtime.readDiscPage = { _, _, _, _ -> listOf(discTwoTrack) }
+                    runtime.readShuffleDisc = { _, _, _ -> discTwoTrack }
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    val restoredDisc = requireNotNull(messenger.discPage(2, album.id, disc = 2))
+                    assertEquals(listOf("trk-d2-1"), restoredDisc.tracks.map { it.id })
+                    assertEquals(listOf(album.id), restoredDisc.tracks.map { it.parentId })
+                    val restoredShuffle = requireNotNull(messenger.shuffleDisc(2, album.id, disc = 2, excluded = null))
+                    assertEquals(listOf("trk-d2-1"), restoredShuffle.tracks.map { it.id })
+                    assertEquals(listOf(album.id), restoredShuffle.tracks.map { it.parentId })
+                } finally {
+                    detailGate.release()
+                    discsGate.release()
+                    discPageGate.release()
+                    shuffleGate.release()
+                    detachGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
         override val lifecycle: Lifecycle get() = registry
@@ -1841,6 +2208,17 @@ class PlaybackSessionTest {
             listOf(revision, artists, favoritesOnly, offset, limit),
         ) as DirectoryPage?
 
+        suspend fun artistPage(
+            revision: Long,
+            bucket: String,
+            favoritesOnly: Boolean = false,
+            offset: Long = 0,
+            limit: Long = 20,
+        ): DirectoryPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.artistPage",
+            listOf(revision, bucket, favoritesOnly, offset, limit),
+        ) as DirectoryPage?
+
         suspend fun detailPage(
             revision: Long,
             parentId: String,
@@ -1851,6 +2229,17 @@ class PlaybackSessionTest {
             listOf(revision, parentId, offset, limit),
         ) as MusicPage?
 
+        suspend fun discPage(
+            revision: Long,
+            parentId: String,
+            disc: Long,
+            offset: Long = 0,
+            limit: Long = 40,
+        ): MusicPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.discPage",
+            listOf(revision, parentId, disc, offset, limit),
+        ) as MusicPage?
+
         suspend fun shuffleDetail(
             revision: Long,
             parentId: String,
@@ -1858,6 +2247,16 @@ class PlaybackSessionTest {
         ): MusicPage? = call(
             "dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDetail",
             listOf(revision, parentId, excluded),
+        ) as MusicPage?
+
+        suspend fun shuffleDisc(
+            revision: Long,
+            parentId: String,
+            disc: Long,
+            excluded: String? = null,
+        ): MusicPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDisc",
+            listOf(revision, parentId, disc, excluded),
         ) as MusicPage?
 
         suspend fun favoriteDestination(
@@ -2039,8 +2438,13 @@ class PlaybackSessionTest {
 
         @Volatile var readMusic: (UInt, UInt) -> FfiMusicPage = { _, _ -> error("Unexpected library read") }
         @Volatile var readDirectory: (Boolean, Boolean, UInt, UInt) -> List<FfiMediaItem> = { _, _, _, _ -> emptyList() }
+        @Volatile var readArtistIndex: (Boolean) -> List<String> = { emptyList() }
+        @Volatile var readArtistPage: (String, Boolean, UInt, UInt) -> List<FfiMediaItem> = { _, _, _, _ -> emptyList() }
         @Volatile var readDetail: (String, UInt, UInt) -> List<FfiMediaItem> = { _, _, _ -> emptyList() }
+        @Volatile var readDiscs: (String) -> List<UInt> = { emptyList() }
+        @Volatile var readDiscPage: (String, UInt, UInt, UInt) -> List<FfiMediaItem> = { _, _, _, _ -> emptyList() }
         @Volatile var readShuffleDetail: (String, String?) -> FfiMediaItem? = { _, _ -> null }
+        @Volatile var readShuffleDisc: (String, UInt, String?) -> FfiMediaItem? = { _, _, _ -> null }
         val destinations = linkedMapOf<String, FfiMediaItem>()
         @Volatile var readDestination: (String) -> FfiMediaItem? = { id -> destinations[id] }
         val memberships = mutableSetOf<Pair<String, String>>()
@@ -2065,10 +2469,18 @@ class PlaybackSessionTest {
             override fun musicPage(offset: UInt, limit: UInt) = readMusic(offset, limit)
             override fun musicDirectory(artists: Boolean, favoritesOnly: Boolean, offset: UInt, limit: UInt) =
                 readDirectory(artists, favoritesOnly, offset, limit)
+            override fun musicArtistIndex(favoritesOnly: Boolean) = readArtistIndex(favoritesOnly)
+            override fun musicArtistPage(bucket: String, favoritesOnly: Boolean, offset: UInt, limit: UInt) =
+                readArtistPage(bucket, favoritesOnly, offset, limit)
             override fun musicDetail(parentId: String, offset: UInt, limit: UInt) =
                 readDetail(parentId, offset, limit)
+            override fun musicDiscs(parentId: String) = readDiscs(parentId)
+            override fun musicDiscPage(parentId: String, disc: UInt, offset: UInt, limit: UInt) =
+                readDiscPage(parentId, disc, offset, limit)
             override fun shuffleDetail(parentId: String, excluded: String?) =
                 readShuffleDetail(parentId, excluded)
+            override fun shuffleDisc(parentId: String, disc: UInt, excluded: String?) =
+                readShuffleDisc(parentId, disc, excluded)
             override fun musicDestination(id: String) = readDestination(id)
             override fun musicMember(parentId: String, trackId: String) = memberCheck(parentId, trackId)
 

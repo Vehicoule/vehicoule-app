@@ -8,7 +8,10 @@ import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player/player_sheet.dart';
 
 const _directoryChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.directoryPage';
+const _artistChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.artistPage';
 const _detailChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.detailPage';
+const _discChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.discPage';
+const _shuffleDiscChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDisc';
 const _favoriteChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.favoriteDestination';
 
 Player _snapshot({
@@ -59,7 +62,24 @@ void main() {
       DirectoryPage(
         items: [MusicDestination(id: 'art-1', title: 'Band', artist: true, liked: false)],
         problem: PlaybackProblem.storage,
+        artistIndex: ['A', 'B', '#'],
       ),
+      DirectoryPage(items: [], artistIndex: []),
+      MusicPage(
+        tracks: [
+          Track(
+            id: 'trk-2',
+            title: 'Disc Two Opener',
+            artist: 'Band',
+            liked: false,
+            discNumber: 2,
+            trackNumber: 1,
+            parentId: 'alb-1',
+          ),
+        ],
+        discs: [1, 2, 0],
+      ),
+      MusicPage(tracks: [], discs: []),
       PlaybackCommand(
         action: PlaybackAction.start,
         mediaId: 'trk-2',
@@ -383,6 +403,283 @@ void main() {
       expect(commands.last.action, PlaybackAction.toggle);
       expect(commands.last.mediaId, 'trk-album');
       expect(commands.last.parentId, isNull);
+    },
+  );
+
+  testWidgets(
+    'artistPage, discPage and shuffleDisc propagate metadata, parentId, and fence revisions, epochs, errors and disposal',
+    (tester) async {
+      final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+      addTearDown(() async {
+        if (!events.isClosed) await events.close();
+      });
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const codec = PlaybackApi.pigeonChannelCodec;
+      final dirRequests = <List<Object?>>[];
+      final artistRequests = <List<Object?>>[];
+      final detailRequests = <List<Object?>>[];
+      final discRequests = <List<Object?>>[];
+      final shuffleDiscRequests = <List<Object?>>[];
+      Completer<void>? artistGate;
+      Completer<void>? discGate;
+      Completer<void>? shuffleGate;
+
+      final artist = MusicDestination(id: 'art-b', title: 'Band', artist: true, liked: true);
+      final discTrack = Track(
+        id: 'trk-d2-1',
+        title: 'Disc Two Opener',
+        artist: 'Band',
+        liked: false,
+        discNumber: 2,
+        trackNumber: 1,
+        parentId: 'alb-1',
+      );
+      final unnumberedTrack = Track(
+        id: 'trk-d0-1',
+        title: 'Bonus',
+        artist: 'Band',
+        liked: false,
+        parentId: 'alb-1',
+      );
+
+      messenger.setMockMessageHandler(_directoryChannel, (message) async {
+        final args = codec.decodeMessage(message)! as List<Object?>;
+        dirRequests.add(args);
+        final artists = args[1]! as bool;
+        final favoritesOnly = args[2]! as bool;
+        final offset = args[3]! as int;
+        return codec.encodeMessage([
+          DirectoryPage(
+            items: [artist],
+            artistIndex: artists && offset == 0 ? (favoritesOnly ? ['B'] : ['A', 'B', '#']) : null,
+          ),
+        ]);
+      });
+      messenger.setMockMessageHandler(_artistChannel, (message) async {
+        final args = codec.decodeMessage(message)! as List<Object?>;
+        artistRequests.add(args);
+        await artistGate?.future;
+        return codec.encodeMessage([
+          DirectoryPage(items: [artist]),
+        ]);
+      });
+      messenger.setMockMessageHandler(_detailChannel, (message) async {
+        final args = codec.decodeMessage(message)! as List<Object?>;
+        detailRequests.add(args);
+        final offset = args[2]! as int;
+        return codec.encodeMessage([
+          MusicPage(tracks: [discTrack], discs: offset == 0 ? [1, 2, 0] : null),
+        ]);
+      });
+      messenger.setMockMessageHandler(_discChannel, (message) async {
+        final args = codec.decodeMessage(message)! as List<Object?>;
+        discRequests.add(args);
+        await discGate?.future;
+        final disc = args[2]! as int;
+        return codec.encodeMessage([
+          MusicPage(tracks: [disc == 0 ? unnumberedTrack : discTrack]),
+        ]);
+      });
+      messenger.setMockMessageHandler(_shuffleDiscChannel, (message) async {
+        final args = codec.decodeMessage(message)! as List<Object?>;
+        shuffleDiscRequests.add(args);
+        await shuffleGate?.future;
+        final disc = args[2]! as int;
+        return codec.encodeMessage([
+          MusicPage(tracks: [disc == 0 ? unnumberedTrack : discTrack]),
+        ]);
+      });
+      addTearDown(() {
+        messenger.setMockMessageHandler(_directoryChannel, null);
+        messenger.setMockMessageHandler(_artistChannel, null);
+        messenger.setMockMessageHandler(_detailChannel, null);
+        messenger.setMockMessageHandler(_discChannel, null);
+        messenger.setMockMessageHandler(_shuffleDiscChannel, null);
+      });
+
+      final commands = <PlaybackCommand>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PlaybackShell(
+            events: events.stream,
+            send: (command) async {
+              commands.add(command);
+              return null;
+            },
+          ),
+        ),
+      );
+      MusicLibraryScope scope() =>
+          MusicLibraryScope.scopeOf(tester.element(find.byType(PlayerSheet)))!;
+
+      events.add(_snapshot(revision: 3));
+      await tester.pump();
+      final library = scope().notifier!;
+      final first = library.value!;
+
+      // First unfiltered artist and album pages carry artistIndex and discs.
+      final artistsPage = await library.directoryPage(first, true, false, 0, 20);
+      expect(artistsPage, DirectoryPage(items: [artist], artistIndex: ['A', 'B', '#']));
+      final favArtistsPage = await library.directoryPage(first, true, true, 0, 20);
+      expect(favArtistsPage, DirectoryPage(items: [artist], artistIndex: ['B']));
+      final albumDetail = await library.detailPage(first, 'alb-1', 0, 40);
+      expect(albumDetail, MusicPage(tracks: [discTrack], discs: [1, 2, 0]));
+
+      // Filtered artistPage, discPage, and shuffleDisc forward positional args and preserve parentId.
+      expect(await library.artistPage(first, 'B', true, 0, 20), DirectoryPage(items: [artist]));
+      final discPage = await library.discPage(first, 'alb-1', 2, 0, 40);
+      expect(discPage, MusicPage(tracks: [discTrack]));
+      expect(discPage!.tracks.single.parentId, 'alb-1');
+      final shuffled = await library.shuffleDisc(first, 'alb-1', 2, 'trk-d2-9');
+      expect(shuffled, MusicPage(tracks: [discTrack]));
+      expect(shuffled!.tracks.single.parentId, 'alb-1');
+      final unnumberedShuffle = await library.shuffleDisc(first, 'alb-1', 0);
+      expect(unnumberedShuffle, MusicPage(tracks: [unnumberedTrack]));
+
+      // Track returned by discPage/shuffleDisc forwards parentId through scope.command.
+      expect(await scope().command(first, PlaybackAction.start, discPage.tracks.single), isTrue);
+      expect(await scope().command(first, PlaybackAction.favorite, shuffled.tracks.single), isTrue);
+      expect(commands[0].parentId, 'alb-1');
+      expect(commands[1].parentId, 'alb-1');
+
+      // In-flight reads expire when a new library revision arrives.
+      artistGate = Completer<void>();
+      discGate = Completer<void>();
+      shuffleGate = Completer<void>();
+      final pendingArtist = library.artistPage(first, 'B', false, 20, 20);
+      final pendingDisc = library.discPage(first, 'alb-1', 2, 40, 40);
+      final pendingShuffle = library.shuffleDisc(first, 'alb-1', 2, 'trk-d2-1');
+      events.add(_snapshot(revision: 4));
+      artistGate.complete();
+      discGate.complete();
+      shuffleGate.complete();
+      artistGate = null;
+      discGate = null;
+      shuffleGate = null;
+      expect(await pendingArtist, isNull);
+      expect(await pendingDisc, isNull);
+      expect(await pendingShuffle, isNull);
+
+      // Calling with a stale reader must not hit Pigeon.
+      expect(await library.artistPage(first, 'B', false, 0, 20), isNull);
+      expect(await library.discPage(first, 'alb-1', 2, 0, 40), isNull);
+      expect(await library.shuffleDisc(first, 'alb-1', 2, null), isNull);
+
+      // Stream loss bumps epoch and invalidates in-flight reads even before reattach.
+      final second = library.value!;
+      artistGate = Completer<void>();
+      discGate = Completer<void>();
+      shuffleGate = Completer<void>();
+      final epochArtist = library.artistPage(second, 'A', false, 0, 20);
+      final epochDisc = library.discPage(second, 'alb-1', 1, 0, 40);
+      final epochShuffle = library.shuffleDisc(second, 'alb-1', 1);
+      events.addError(StateError('disconnected'));
+      events.add(_snapshot(revision: 4));
+      artistGate.complete();
+      discGate.complete();
+      shuffleGate.complete();
+      artistGate = null;
+      discGate = null;
+      shuffleGate = null;
+      expect(await epochArtist, isNull);
+      expect(await epochDisc, isNull);
+      expect(await epochShuffle, isNull);
+
+      // Reattachment repeating the same revision invalidates the previous reader.
+      final third = library.value!;
+      events.add(Connection(ready: false));
+      events.add(_snapshot(revision: 4));
+      expect(await library.artistPage(third, 'B', false, 0, 20), isNull);
+      expect(await library.discPage(third, 'alb-1', 2, 0, 40), isNull);
+      expect(await library.shuffleDisc(third, 'alb-1', 2), isNull);
+      final restored = library.value!;
+      expect(await library.artistPage(restored, 'B', false, 0, 20), DirectoryPage(items: [artist]));
+      expect(await library.discPage(restored, 'alb-1', 2, 0, 40), MusicPage(tracks: [discTrack]));
+      expect(await library.shuffleDisc(restored, 'alb-1', 2), MusicPage(tracks: [discTrack]));
+
+      // PlatformException maps host errors vs missing channel cleanly, and expires if stale.
+      messenger.setMockMessageHandler(
+        _artistChannel,
+        (_) async => codec.encodeMessage(['host', 'boom', null]),
+      );
+      messenger.setMockMessageHandler(
+        _discChannel,
+        (_) async => codec.encodeMessage(['host', 'boom', null]),
+      );
+      messenger.setMockMessageHandler(
+        _shuffleDiscChannel,
+        (_) async => codec.encodeMessage(['host', 'boom', null]),
+      );
+      expect(
+        (await library.artistPage(restored, 'B', false, 0, 20))?.problem,
+        PlaybackProblem.failed,
+      );
+      expect(
+        (await library.discPage(restored, 'alb-1', 2, 0, 40))?.problem,
+        PlaybackProblem.failed,
+      );
+      expect((await library.shuffleDisc(restored, 'alb-1', 2))?.problem, PlaybackProblem.failed);
+
+      messenger.setMockMessageHandler(_artistChannel, (_) async => null);
+      messenger.setMockMessageHandler(_discChannel, (_) async => null);
+      messenger.setMockMessageHandler(_shuffleDiscChannel, (_) async => null);
+      expect(
+        (await library.artistPage(restored, 'B', false, 0, 20))?.problem,
+        PlaybackProblem.disconnected,
+      );
+      expect(
+        (await library.discPage(restored, 'alb-1', 2, 0, 40))?.problem,
+        PlaybackProblem.disconnected,
+      );
+      expect(
+        (await library.shuffleDisc(restored, 'alb-1', 2))?.problem,
+        PlaybackProblem.disconnected,
+      );
+
+      // A PlatformException arriving after invalidation returns null, not a stale error.
+      final errGate = Completer<void>();
+      messenger.setMockMessageHandler(_discChannel, (_) async {
+        await errGate.future;
+        return null;
+      });
+      final staleErr = library.discPage(restored, 'alb-1', 2, 0, 40);
+      events.add(_snapshot(revision: 5));
+      errGate.complete();
+      expect(await staleErr, isNull);
+
+      // Disposal invalidates the reader.
+      final latest = library.value!;
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(await library.artistPage(latest, 'B', false, 0, 20), isNull);
+      expect(await library.discPage(latest, 'alb-1', 2, 0, 40), isNull);
+      expect(await library.shuffleDisc(latest, 'alb-1', 2), isNull);
+
+      expect(dirRequests, [
+        [3, true, false, 0, 20],
+        [3, true, true, 0, 20],
+      ]);
+      expect(artistRequests, [
+        [3, 'B', true, 0, 20],
+        [3, 'B', false, 20, 20],
+        [4, 'A', false, 0, 20],
+        [4, 'B', false, 0, 20],
+      ]);
+      expect(detailRequests, [
+        [3, 'alb-1', 0, 40],
+      ]);
+      expect(discRequests, [
+        [3, 'alb-1', 2, 0, 40],
+        [3, 'alb-1', 2, 40, 40],
+        [4, 'alb-1', 1, 0, 40],
+        [4, 'alb-1', 2, 0, 40],
+      ]);
+      expect(shuffleDiscRequests, [
+        [3, 'alb-1', 2, 'trk-d2-9'],
+        [3, 'alb-1', 0, null],
+        [3, 'alb-1', 2, 'trk-d2-1'],
+        [4, 'alb-1', 1, null],
+        [4, 'alb-1', 2, null],
+      ]);
     },
   );
 }

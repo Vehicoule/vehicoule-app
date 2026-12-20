@@ -1,5 +1,7 @@
+import 'dart:async' show scheduleMicrotask;
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
@@ -34,7 +36,10 @@ class DestinationDetail extends StatefulWidget {
     required this.onLoadMore,
     required this.loading,
     required this.failed,
-    required this.onRetry,
+    this.onRetry,
+    this.discs,
+    this.selectedDisc,
+    this.onDiscChanged,
   });
 
   final MusicDestination destination;
@@ -50,7 +55,19 @@ class DestinationDetail extends StatefulWidget {
   final VoidCallback? onLoadMore;
   final bool loading;
   final bool failed;
-  final VoidCallback onRetry;
+  final VoidCallback? onRetry;
+
+  /// Optional complete disc list (positive disc numbers sorted ascending, with
+  /// `0` last for unnumbered tracks). When supplied, disc chips remain visible
+  /// even before later discs load or when the selected disc's rows are absent.
+  final List<int>? discs;
+
+  /// Controlled disc selection used when [onDiscChanged] is provided.
+  final int? selectedDisc;
+
+  /// Optional controlled disc-selection callback. When non-null, the parent
+  /// owns disc selection; when null, standalone internal selection is used.
+  final ValueChanged<int?>? onDiscChanged;
 
   @override
   State<DestinationDetail> createState() => _DestinationDetailState();
@@ -63,13 +80,53 @@ class _DestinationDetailState extends State<DestinationDetail> {
   static const double _favoriteGap = 12.0;
   static const double _favoriteSideSlot = _favoriteButtonSize + _favoriteGap;
 
-  /// Selected disc filter: `null` means all discs, `> 0` means that disc
-  /// number, and `0` means untagged tracks mixed into a multi-disc release.
+  /// Selected disc filter for standalone mode: `null` means all discs, `> 0`
+  /// means that disc number, and `0` means untagged tracks mixed into a
+  /// multi-disc release.
   int? _selectedDisc;
+  Object _discToken = Object();
+  bool _discTapDispatched = false;
   bool? _overPhoto;
   double? _heroRange;
   bool? _reduced;
   bool _solidSyncScheduled = false;
+
+  static int _trackDisc(Track track) {
+    final raw = track.discNumber;
+    return raw != null && raw > 0 ? raw : 0;
+  }
+
+  static List<int> _normalizeDiscs(List<int> raw) {
+    if (raw.isEmpty) return const [];
+    final positive = <int>{};
+    var hasUntagged = false;
+    for (final disc in raw) {
+      if (disc > 0) {
+        positive.add(disc);
+      } else {
+        hasUntagged = true;
+      }
+    }
+    if (positive.length < 2) return const [];
+    final sorted = positive.toList()..sort();
+    return [...sorted, if (hasUntagged) 0];
+  }
+
+  static Map<int, List<Track>> _bucketTracks(List<Track> tracks) {
+    final buckets = <int, List<Track>>{};
+    for (final track in tracks) {
+      final disc = _trackDisc(track);
+      (buckets[disc] ??= <Track>[]).add(track);
+    }
+    return buckets;
+  }
+
+  static List<int> _resolveDiscs(DestinationDetail widget) {
+    if (widget.destination.artist) return const [];
+    final explicit = widget.discs;
+    if (explicit != null) return _normalizeDiscs(explicit);
+    return [for (final group in _partitionDiscs(widget.tracks, isArtist: false)) group.disc];
+  }
 
   @override
   void didUpdateWidget(DestinationDetail oldWidget) {
@@ -77,16 +134,29 @@ class _DestinationDetailState extends State<DestinationDetail> {
     if (oldWidget.topBarSolid != widget.topBarSolid || oldWidget.scroll != widget.scroll) {
       if (widget.topBarSolid != null) _scheduleTopBarSolidSync();
     }
+    final oldControlled = oldWidget.onDiscChanged != null;
+    final newControlled = widget.onDiscChanged != null;
+    final oldDiscs = _resolveDiscs(oldWidget);
+    final newDiscs = _resolveDiscs(widget);
     if (oldWidget.destination.id != widget.destination.id ||
-        oldWidget.destination.artist != widget.destination.artist) {
+        oldWidget.destination.artist != widget.destination.artist ||
+        oldControlled != newControlled) {
       _selectedDisc = null;
+      _discToken = Object();
+      _discTapDispatched = false;
       return;
     }
-    if (_selectedDisc != null) {
-      final groups = _partitionDiscs(widget.tracks, isArtist: widget.destination.artist);
-      if (groups.isEmpty || !groups.any((g) => g.disc == _selectedDisc)) {
-        _selectedDisc = null;
-      }
+    if (!newControlled && _selectedDisc != null && !newDiscs.contains(_selectedDisc)) {
+      _selectedDisc = null;
+      _discToken = Object();
+      _discTapDispatched = false;
+      return;
+    }
+    if (oldWidget.selectedDisc != widget.selectedDisc ||
+        oldWidget.onDiscChanged != widget.onDiscChanged ||
+        !listEquals(oldDiscs, newDiscs)) {
+      _discToken = Object();
+      _discTapDispatched = false;
     }
   }
 
@@ -126,12 +196,7 @@ class _DestinationDetailState extends State<DestinationDetail> {
 
   static List<_DiscGroup> _partitionDiscs(List<Track> tracks, {required bool isArtist}) {
     if (isArtist || tracks.isEmpty) return const [];
-    final buckets = <int, List<Track>>{};
-    for (final track in tracks) {
-      final raw = track.discNumber;
-      final disc = raw != null && raw > 0 ? raw : 0;
-      (buckets[disc] ??= <Track>[]).add(track);
-    }
+    final buckets = _bucketTracks(tracks);
     final positive = buckets.keys.where((d) => d > 0).toList()..sort();
     if (positive.length < 2) return const [];
     return [
@@ -141,17 +206,42 @@ class _DestinationDetailState extends State<DestinationDetail> {
   }
 
   void _toggleDisc({
+    required Object token,
     required String destinationId,
     required int disc,
     required int? expectedSelected,
+    required bool expectedControlled,
   }) {
     if (!mounted) return;
+    if (!identical(token, _discToken)) return;
     if (widget.destination.id != destinationId || widget.destination.artist) return;
-    final discs = _partitionDiscs(widget.tracks, isArtist: widget.destination.artist);
-    if (discs.isEmpty || !discs.any((g) => g.disc == disc)) return;
-    final current = discs.any((g) => g.disc == _selectedDisc) ? _selectedDisc : null;
+    final controlled = widget.onDiscChanged != null;
+    if (controlled != expectedControlled) return;
+    final availableDiscs = _resolveDiscs(widget);
+    if (availableDiscs.isEmpty || !availableDiscs.contains(disc)) return;
+    final rawCurrent = controlled ? widget.selectedDisc : _selectedDisc;
+    final current = availableDiscs.contains(rawCurrent) ? rawCurrent : null;
     if (current != expectedSelected) return;
     final next = current == disc ? null : disc;
+    if (controlled) {
+      if (_discTapDispatched) return;
+      _discTapDispatched = true;
+      try {
+        widget.onDiscChanged!(next);
+      } finally {
+        final binding = WidgetsBinding.instance;
+        if (binding.hasScheduledFrame) {
+          binding.addPostFrameCallback((_) {
+            _discTapDispatched = false;
+          });
+        } else {
+          scheduleMicrotask(() {
+            _discTapDispatched = false;
+          });
+        }
+      }
+      return;
+    }
     if (_selectedDisc == next) return;
     setState(() => _selectedDisc = next);
   }
@@ -165,16 +255,20 @@ class _DestinationDetailState extends State<DestinationDetail> {
     final theme = Theme.of(context);
     final text = theme.textTheme;
     final destination = widget.destination;
-    final discs = _partitionDiscs(widget.tracks, isArtist: destination.artist);
-    final multiDisc = discs.isNotEmpty;
-    final selectedDisc = multiDisc && discs.any((g) => g.disc == _selectedDisc)
-        ? _selectedDisc
-        : null;
-    final positiveDiscCount = discs.where((g) => g.disc > 0).length;
+    final controlledDisc = widget.onDiscChanged != null;
+    final availableDiscs = _resolveDiscs(widget);
+    final multiDisc = availableDiscs.isNotEmpty;
+    final rawSelected = controlledDisc ? widget.selectedDisc : _selectedDisc;
+    final selectedDisc = multiDisc && availableDiscs.contains(rawSelected) ? rawSelected : null;
+    final positiveDiscCount = availableDiscs.where((d) => d > 0).length;
+    final discToken = _discToken;
 
     final metaParts = <String>[
       if (multiDisc) s.destinationDiscCount(positiveDiscCount),
-      if (widget.onLoadMore == null && widget.tracks.isNotEmpty) s.trackCount(widget.tracks.length),
+      if (widget.onLoadMore == null &&
+          widget.tracks.isNotEmpty &&
+          (!controlledDisc || selectedDisc == null))
+        s.trackCount(widget.tracks.length),
     ];
     final metaLine = metaParts.isEmpty ? null : metaParts.join(' · ');
 
@@ -256,27 +350,36 @@ class _DestinationDetailState extends State<DestinationDetail> {
               child: MediaCollection.chips(
                 listKey: const ValueKey('destination-disc-rail'),
                 items: [
-                  for (final group in discs)
+                  for (final disc in availableDiscs)
                     MediaCardItem(
-                      key: ValueKey(
-                        group.disc > 0
-                            ? 'destination-disc-${group.disc}'
-                            : 'destination-disc-other',
+                      key: ValueKey(disc > 0 ? 'destination-disc-$disc' : 'destination-disc-other'),
+                      title: _discLabel(s, disc),
+                      selected: selectedDisc == disc,
+                      pressIdentity: (
+                        'destination-disc',
+                        destination.id,
+                        disc,
+                        selectedDisc,
+                        controlledDisc,
                       ),
-                      title: _discLabel(s, group.disc),
-                      selected: selectedDisc == group.disc,
-                      pressIdentity: ('destination-disc', destination.id, group.disc, selectedDisc),
                       onTap: () => _toggleDisc(
+                        token: discToken,
                         destinationId: destination.id,
-                        disc: group.disc,
+                        disc: disc,
                         expectedSelected: selectedDisc,
+                        expectedControlled: controlledDisc,
                       ),
                     ),
                 ],
               ),
             ),
           ],
-          ..._trackSlivers(context, s: s, discs: discs, selectedDisc: selectedDisc),
+          ..._trackSlivers(
+            context,
+            s: s,
+            availableDiscs: availableDiscs,
+            selectedDisc: selectedDisc,
+          ),
         ];
 
         return Feed(
@@ -291,10 +394,56 @@ class _DestinationDetailState extends State<DestinationDetail> {
     );
   }
 
+  List<Widget> _emptyOrStatusSlivers(BuildContext context, {required Strings s}) {
+    final theme = Theme.of(context);
+    if (widget.loading) {
+      return [
+        FeedInset(
+          top: 24,
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: Semantics(
+                liveRegion: true,
+                child: Text(s.destinationLoading, style: theme.textTheme.bodyMedium),
+              ),
+            ),
+          ),
+        ),
+      ];
+    }
+    if (widget.failed) {
+      return [
+        FeedInset(
+          top: 24,
+          sliver: SliverToBoxAdapter(
+            child: _ErrorFooter(message: s.destinationLoadFailed, onRetry: widget.onRetry),
+          ),
+        ),
+      ];
+    }
+    if (widget.onLoadMore != null) {
+      return [
+        FeedInset(
+          top: 24,
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: TextButton(
+                key: const ValueKey('destination-load-more'),
+                onPressed: widget.onLoadMore,
+                child: Text(s.moreLikes),
+              ),
+            ),
+          ),
+        ),
+      ];
+    }
+    return [MediaCollection.empty(message: s.destinationEmpty(artist: widget.destination.artist))];
+  }
+
   List<Widget> _trackSlivers(
     BuildContext context, {
     required Strings s,
-    required List<_DiscGroup> discs,
+    required List<int> availableDiscs,
     required int? selectedDisc,
   }) {
     final destination = widget.destination;
@@ -302,38 +451,20 @@ class _DestinationDetailState extends State<DestinationDetail> {
     final theme = Theme.of(context);
 
     if (tracks.isEmpty) {
-      if (widget.loading) {
-        return [
-          FeedInset(
-            top: 24,
-            sliver: SliverToBoxAdapter(
-              child: Center(
-                child: Semantics(
-                  liveRegion: true,
-                  child: Text(s.destinationLoading, style: theme.textTheme.bodyMedium),
-                ),
-              ),
-            ),
-          ),
-        ];
-      }
-      if (widget.failed) {
-        return [
-          FeedInset(
-            top: 24,
-            sliver: SliverToBoxAdapter(
-              child: _ErrorFooter(message: s.destinationLoadFailed, onRetry: widget.onRetry),
-            ),
-          ),
-        ];
-      }
-      return [MediaCollection.empty(message: s.destinationEmpty(artist: destination.artist))];
+      return _emptyOrStatusSlivers(context, s: s);
     }
 
     final slivers = <Widget>[];
-    if (discs.isNotEmpty) {
+    if (availableDiscs.isNotEmpty) {
+      final buckets = _bucketTracks(tracks);
       if (selectedDisc == null) {
-        for (final (index, group) in discs.indexed) {
+        final loadedGroups = <_DiscGroup>[
+          for (final disc in availableDiscs)
+            if (buckets[disc] case final list?) (disc: disc, tracks: list),
+          for (final entry in buckets.entries)
+            if (!availableDiscs.contains(entry.key)) (disc: entry.key, tracks: entry.value),
+        ];
+        for (final (index, group) in loadedGroups.indexed) {
           slivers.add(
             MediaCollection.heading(
               title: _discLabel(s, group.disc),
@@ -351,13 +482,16 @@ class _DestinationDetailState extends State<DestinationDetail> {
           );
         }
       } else {
-        final activeGroup = discs.firstWhere((g) => g.disc == selectedDisc);
+        final activeTracks = buckets[selectedDisc];
+        if (activeTracks == null || activeTracks.isEmpty) {
+          return _emptyOrStatusSlivers(context, s: s);
+        }
         slivers.add(
           _DestinationTrackGroup(
-            tracks: activeGroup.tracks,
+            tracks: activeTracks,
             actions: widget.actions,
             destination: destination,
-            discScope: activeGroup.disc,
+            discScope: selectedDisc,
             top: 14,
           ),
         );
@@ -490,7 +624,7 @@ class _ErrorFooter extends StatelessWidget {
   const _ErrorFooter({required this.message, required this.onRetry});
 
   final String message;
-  final VoidCallback onRetry;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -510,12 +644,14 @@ class _ErrorFooter extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(height: 8),
-          TextButton(
-            key: const ValueKey('destination-retry'),
-            onPressed: onRetry,
-            child: Text(s.retry),
-          ),
+          if (onRetry != null) ...[
+            const SizedBox(height: 8),
+            TextButton(
+              key: const ValueKey('destination-retry'),
+              onPressed: onRetry,
+              child: Text(s.retry),
+            ),
+          ],
         ],
       ),
     );

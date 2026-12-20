@@ -668,7 +668,8 @@ data class MusicOverview (
 data class MusicPage (
   val tracks: List<Track>,
   val overview: MusicOverview? = null,
-  val problem: PlaybackProblem? = null
+  val problem: PlaybackProblem? = null,
+  val discs: List<Long>? = null
 )
  {
   companion object {
@@ -676,7 +677,8 @@ data class MusicPage (
       val tracks = pigeonVar_list[0] as List<Track>
       val overview = pigeonVar_list[1] as MusicOverview?
       val problem = pigeonVar_list[2] as PlaybackProblem?
-      return MusicPage(tracks, overview, problem)
+      val discs = pigeonVar_list[3] as List<Long>?
+      return MusicPage(tracks, overview, problem, discs)
     }
   }
   fun toList(): List<Any?> {
@@ -684,6 +686,7 @@ data class MusicPage (
       tracks,
       overview,
       problem,
+      discs,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -694,7 +697,7 @@ data class MusicPage (
       return true
     }
     val other = other as MusicPage
-    return PlaybackPigeonUtils.deepEquals(this.tracks, other.tracks) && PlaybackPigeonUtils.deepEquals(this.overview, other.overview) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+    return PlaybackPigeonUtils.deepEquals(this.tracks, other.tracks) && PlaybackPigeonUtils.deepEquals(this.overview, other.overview) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem) && PlaybackPigeonUtils.deepEquals(this.discs, other.discs)
   }
 
   override fun hashCode(): Int {
@@ -702,10 +705,11 @@ data class MusicPage (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.tracks)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.overview)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.discs)
     return result
   }
   override fun toString(): String {
-    return "MusicPage(tracks=$tracks, overview=$overview, problem=$problem)"
+    return "MusicPage(tracks=$tracks, overview=$overview, problem=$problem, discs=$discs)"
   }
 }
 
@@ -769,20 +773,23 @@ data class MusicDestination (
 /** Generated class from Pigeon that represents data sent in messages. */
 data class DirectoryPage (
   val items: List<MusicDestination>,
-  val problem: PlaybackProblem? = null
+  val problem: PlaybackProblem? = null,
+  val artistIndex: List<String>? = null
 )
  {
   companion object {
     fun fromList(pigeonVar_list: List<Any?>): DirectoryPage {
       val items = pigeonVar_list[0] as List<MusicDestination>
       val problem = pigeonVar_list[1] as PlaybackProblem?
-      return DirectoryPage(items, problem)
+      val artistIndex = pigeonVar_list[2] as List<String>?
+      return DirectoryPage(items, problem, artistIndex)
     }
   }
   fun toList(): List<Any?> {
     return listOf(
       items,
       problem,
+      artistIndex,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -793,17 +800,18 @@ data class DirectoryPage (
       return true
     }
     val other = other as DirectoryPage
-    return PlaybackPigeonUtils.deepEquals(this.items, other.items) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+    return PlaybackPigeonUtils.deepEquals(this.items, other.items) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem) && PlaybackPigeonUtils.deepEquals(this.artistIndex, other.artistIndex)
   }
 
   override fun hashCode(): Int {
     var result = javaClass.hashCode()
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.items)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.artistIndex)
     return result
   }
   override fun toString(): String {
-    return "DirectoryPage(items=$items, problem=$problem)"
+    return "DirectoryPage(items=$items, problem=$problem, artistIndex=$artistIndex)"
   }
 }
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
@@ -954,8 +962,11 @@ interface PlaybackApi {
   suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage?
   suspend fun listeningPage(revision: Long, offset: Long, limit: Long, view: ListeningView, excluded: String?): MusicPage?
   suspend fun directoryPage(revision: Long, artists: Boolean, favoritesOnly: Boolean, offset: Long, limit: Long): DirectoryPage?
+  suspend fun artistPage(revision: Long, bucket: String, favoritesOnly: Boolean, offset: Long, limit: Long): DirectoryPage?
   suspend fun detailPage(revision: Long, parentId: String, offset: Long, limit: Long): MusicPage?
+  suspend fun discPage(revision: Long, parentId: String, disc: Long, offset: Long, limit: Long): MusicPage?
   suspend fun shuffleDetail(revision: Long, parentId: String, excluded: String?): MusicPage?
+  suspend fun shuffleDisc(revision: Long, parentId: String, disc: Long, excluded: String?): MusicPage?
   suspend fun favoriteDestination(revision: Long, id: String, liked: Boolean): PlaybackProblem?
 
   companion object {
@@ -1054,6 +1065,29 @@ interface PlaybackApi {
         }
       }
       run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.artistPage$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val bucketArg = args[1] as String
+            val favoritesOnlyArg = args[2] as Boolean
+            val offsetArg = args[3] as Long
+            val limitArg = args[4] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.artistPage(revisionArg, bucketArg, favoritesOnlyArg, offsetArg, limitArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.detailPage$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
@@ -1076,6 +1110,29 @@ interface PlaybackApi {
         }
       }
       run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.discPage$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val parentIdArg = args[1] as String
+            val discArg = args[2] as Long
+            val offsetArg = args[3] as Long
+            val limitArg = args[4] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.discPage(revisionArg, parentIdArg, discArg, offsetArg, limitArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
         val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDetail$separatedMessageChannelSuffix", codec)
         if (api != null) {
           channel.setMessageHandler { message, reply ->
@@ -1086,6 +1143,28 @@ interface PlaybackApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.shuffleDetail(revisionArg, parentIdArg, excludedArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDisc$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val parentIdArg = args[1] as String
+            val discArg = args[2] as Long
+            val excludedArg = args[3] as String?
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.shuffleDisc(revisionArg, parentIdArg, discArg, excludedArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

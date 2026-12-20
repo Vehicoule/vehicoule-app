@@ -114,6 +114,14 @@ internal class PlaybackBridge(
         limit: Long,
     ): DirectoryPage? = active?.directoryPage(revision, artists, favoritesOnly, offset, limit)
 
+    override suspend fun artistPage(
+        revision: Long,
+        bucket: String,
+        favoritesOnly: Boolean,
+        offset: Long,
+        limit: Long,
+    ): DirectoryPage? = active?.artistPage(revision, bucket, favoritesOnly, offset, limit)
+
     override suspend fun detailPage(
         revision: Long,
         parentId: String,
@@ -121,11 +129,26 @@ internal class PlaybackBridge(
         limit: Long,
     ): MusicPage? = active?.detailPage(revision, parentId, offset, limit)
 
+    override suspend fun discPage(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? = active?.discPage(revision, parentId, disc, offset, limit)
+
     override suspend fun shuffleDetail(
         revision: Long,
         parentId: String,
         excluded: String?,
     ): MusicPage? = active?.shuffleDetail(revision, parentId, excluded)
+
+    override suspend fun shuffleDisc(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        excluded: String?,
+    ): MusicPage? = active?.shuffleDisc(revision, parentId, disc, excluded)
 
     override suspend fun favoriteDestination(
         revision: Long,

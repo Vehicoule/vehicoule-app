@@ -22,6 +22,8 @@ import 'track_actions.dart';
 
 enum _LibrarySection { likes, listening, albums, artists }
 
+typedef _BoundedRefreshResult<P, T> = ({bool failed, List<T> items, bool more, P? firstPage});
+
 class LibraryFlow extends StatefulWidget {
   const LibraryFlow({
     required this.builder,
@@ -104,6 +106,9 @@ class LibraryFlowState extends State<LibraryFlow> {
   AlbumGridDensity _albumDensity = AlbumGridDensity.standard;
   ArtistDirectoryView _artistView = ArtistDirectoryView.indexed;
   final _directoryItems = <MusicDestination>[];
+  List<String>? _artistIndex;
+  MusicReader? _artistIndexReader;
+  String? _selectedArtistBucket;
   MusicReader? _directoryReader;
   bool _directoryDirty = false;
   bool _directoryLoading = false;
@@ -116,7 +121,12 @@ class LibraryFlowState extends State<LibraryFlow> {
   // Nested Level 2 DestinationDetail state.
   MusicDestination? _detailDestination;
   final _detailTracks = <Track>[];
+  List<int>? _detailDiscs;
+  MusicReader? _detailDiscsReader;
+  int? _selectedDetailDisc;
   bool _detailLoading = false;
+  bool _detailRefreshing = false;
+  bool _detailRetryReplace = false;
   bool _detailFailed = false;
   bool _detailMore = false;
   int _detailRequest = 0;
@@ -166,6 +176,7 @@ class LibraryFlowState extends State<LibraryFlow> {
   void _open(ListeningView? view) {
     final target = view == null ? _LibrarySection.likes : _LibrarySection.listening;
     if (!widget.isActive() ||
+        _reader == null ||
         (!_hasDetail && _section == target && (target == _LibrarySection.likes || view == _view))) {
       return;
     }
@@ -183,7 +194,7 @@ class LibraryFlowState extends State<LibraryFlow> {
 
   void _openDirectory(_LibrarySection target) {
     assert(target == _LibrarySection.albums || target == _LibrarySection.artists);
-    if (!widget.isActive() || (!_hasDetail && _section == target)) return;
+    if (!widget.isActive() || _reader == null || (!_hasDetail && _section == target)) return;
     cancelPointers();
     setState(() {
       _visit++;
@@ -198,14 +209,19 @@ class LibraryFlowState extends State<LibraryFlow> {
   }
 
   void _openDestination(MusicDestination destination) {
-    if (!widget.isActive() || !_isDirectory || _hasDetail) return;
+    if (!widget.isActive() || !_isDirectory || _hasDetail || _reader == null || _library == null) {
+      return;
+    }
     cancelPointers();
     _detailTopBarSolid.value = !destination.artist && destination.artworkAsset != null ? 0.0 : 1.0;
     setState(() {
       _visit++;
       _favoriteError = false;
       _detailDestination = destination;
-      _resetDetail(load: true);
+      _detailDiscs = null;
+      _detailDiscsReader = null;
+      _selectedDetailDisc = null;
+      _resetDetailItems(load: true);
     });
   }
 
@@ -213,23 +229,71 @@ class LibraryFlowState extends State<LibraryFlow> {
     if (!widget.isActive() ||
         !_isDirectory ||
         _hasDetail ||
+        _reader == null ||
+        _library == null ||
         _directoryFavoritesOnly == favoritesOnly) {
       return;
     }
     cancelPointers();
     setState(() {
+      _visit++;
       _favoriteError = false;
       if (_directoryIsArtists) {
         _artistsFavoritesOnly = favoritesOnly;
+        _artistIndex = null;
+        _artistIndexReader = null;
+        _selectedArtistBucket = null;
       } else {
         _albumsFavoritesOnly = favoritesOnly;
       }
-      _resetDirectory(load: true);
+      _resetDirectoryItems(load: true);
     });
     final controller = _activeDirectoryScroll;
     if (controller.hasClients && controller.offset != 0) {
       controller.jumpTo(0);
     }
+  }
+
+  void _setArtistBucket(String? bucket) {
+    if (!widget.isActive() ||
+        _section != _LibrarySection.artists ||
+        _hasDetail ||
+        _reader == null ||
+        _library == null) {
+      return;
+    }
+    if (bucket != null && (_artistIndex == null || !_artistIndex!.contains(bucket))) return;
+    if (_selectedArtistBucket == bucket) return;
+    cancelPointers();
+    setState(() {
+      _visit++;
+      _favoriteError = false;
+      _selectedArtistBucket = bucket;
+      _resetDirectoryItems(load: true);
+    });
+    if (_artistsScroll.hasClients && _artistsScroll.offset != 0) {
+      _artistsScroll.jumpTo(0);
+    }
+  }
+
+  void _setDetailDisc(int? disc) {
+    final destination = _detailDestination;
+    if (!widget.isActive() ||
+        destination == null ||
+        destination.artist ||
+        _reader == null ||
+        _library == null) {
+      return;
+    }
+    if (disc != null && (_detailDiscs == null || !_detailDiscs!.contains(disc))) return;
+    if (_selectedDetailDisc == disc) return;
+    cancelPointers();
+    setState(() {
+      _visit++;
+      _favoriteError = false;
+      _selectedDetailDisc = disc;
+      _resetDetailItems(load: true);
+    });
   }
 
   void _setAlbumDensity(AlbumGridDensity density) {
@@ -250,16 +314,30 @@ class LibraryFlowState extends State<LibraryFlow> {
     if (_view != null && _reader != null) _readActivity();
   }
 
-  void _clearDirectory() {
+  void _clearDirectoryItems({bool markDirty = false}) {
     _directoryRequest++;
     _directoryItems.clear();
     _directoryReader = null;
-    _directoryDirty = false;
+    _directoryDirty = markDirty;
     _directoryLoading = false;
     _directoryRefreshing = false;
     _directoryRetryReplace = false;
     _directoryFailed = false;
     _directoryMore = false;
+  }
+
+  void _clearDirectory() {
+    _clearDirectoryItems();
+    _artistIndex = null;
+    _artistIndexReader = null;
+    _selectedArtistBucket = null;
+  }
+
+  void _resetDirectoryItems({required bool load}) {
+    _clearDirectoryItems();
+    if (load && _isDirectory && _reader != null && _library != null) {
+      _readDirectory();
+    }
   }
 
   void _resetDirectory({required bool load}) {
@@ -269,25 +347,71 @@ class LibraryFlowState extends State<LibraryFlow> {
     }
   }
 
-  void _clearDetail() {
+  void _clearDetailItems() {
     _detailRequest++;
-    _detailDestination = null;
-    _detailTopBarSolid.value = 1.0;
     _detailTracks.clear();
     _detailLoading = false;
+    _detailRefreshing = false;
+    _detailRetryReplace = false;
     _detailFailed = false;
     _detailMore = false;
   }
 
-  void _resetDetail({required bool load}) {
-    _detailRequest++;
-    _detailTracks.clear();
-    _detailLoading = false;
-    _detailFailed = false;
-    _detailMore = false;
+  void _clearDetail() {
+    _clearDetailItems();
+    _detailDestination = null;
+    _detailDiscs = null;
+    _detailDiscsReader = null;
+    _selectedDetailDisc = null;
+    _detailTopBarSolid.value = 1.0;
+  }
+
+  void _resetDetailItems({required bool load}) {
+    _clearDetailItems();
     if (load && _detailDestination != null && _reader != null && _library != null) {
       _readDetail();
     }
+  }
+
+  static bool _hasMultiDiscSelection(List<int> discs, int selectedDisc) {
+    if (!discs.contains(selectedDisc)) return false;
+    final positive = <int>{};
+    for (final disc in discs) {
+      if (disc > 0) positive.add(disc);
+    }
+    return positive.length >= 2;
+  }
+
+  Future<_BoundedRefreshResult<P, T>?> _fetchBoundedRefresh<P, T>({
+    required int loadedCount,
+    required bool Function() stale,
+    required Future<P?> Function(int offset, int limit) fetchPage,
+    required PlaybackProblem? Function(P page) problemOf,
+    required List<T> Function(P page) itemsOf,
+  }) async {
+    final desiredCount = math.max(_pageSize, loadedCount);
+    final staged = <T>[];
+    P? firstPage;
+    var more = false;
+    while (staged.length < desiredCount) {
+      final remaining = desiredCount - staged.length;
+      final chunkTarget = math.min(_maxPageLimit - 1, remaining);
+      final offset = staged.length;
+      final page = await fetchPage(offset, chunkTarget + 1);
+      if (stale()) return null;
+      // Null replies are expired reads; await the upcoming revision without failing.
+      if (page == null) return null;
+      if (problemOf(page) != null) {
+        return (failed: true, items: <T>[], more: false, firstPage: null);
+      }
+      if (offset == 0) firstPage = page;
+      final items = itemsOf(page);
+      final pageHasMore = items.length > chunkTarget;
+      staged.addAll(items.take(chunkTarget));
+      more = pageHasMore;
+      if (!pageHasMore) break;
+    }
+    return (failed: false, items: staged, more: more, firstPage: firstPage);
   }
 
   Future<void> _readActivity() async {
@@ -302,9 +426,11 @@ class LibraryFlowState extends State<LibraryFlow> {
     final history = view == ListeningView.history;
     final page = await reader(_activity.length, history ? 41 : 50, view);
     if (!mounted || request != _request || !identical(reader, _reader)) return;
+    // Null replies are expired reads; await the upcoming revision without failing.
+    if (page == null) return;
     setState(() {
       _reading = false;
-      if (page == null || page.problem != null) {
+      if (page.problem != null) {
         _readFailed = true;
         return;
       }
@@ -319,73 +445,310 @@ class LibraryFlowState extends State<LibraryFlow> {
     if (reader == null || library == null || !_isDirectory || _directoryLoading) return;
     final artists = _directoryIsArtists;
     final favoritesOnly = _directoryFavoritesOnly;
+    final bucket = artists ? _selectedArtistBucket : null;
     final request = ++_directoryRequest;
-    final offset = replace ? 0 : _directoryItems.length;
-    final pageTarget = replace
-        ? math.min(_maxPageLimit - 1, math.max(_pageSize, _directoryItems.length))
-        : _pageSize;
-    final limit = pageTarget + 1;
-    setState(() {
-      _directoryLoading = true;
-      _directoryRefreshing = replace;
-      _directoryFailed = false;
-    });
-    final page = await library.directoryPage(reader, artists, favoritesOnly, offset, limit);
-    if (!mounted ||
+
+    bool stale() =>
+        !mounted ||
         !_active ||
         request != _directoryRequest ||
         !identical(reader, _reader) ||
         !_isDirectory ||
         artists != _directoryIsArtists ||
-        favoritesOnly != _directoryFavoritesOnly) {
+        favoritesOnly != _directoryFavoritesOnly ||
+        (artists ? _selectedArtistBucket : null) != bucket;
+
+    Future<DirectoryPage?> fetchPage(int offset, int limit) => bucket != null
+        ? library.artistPage(reader, bucket, favoritesOnly, offset, limit)
+        : library.directoryPage(reader, artists, favoritesOnly, offset, limit);
+
+    setState(() {
+      _directoryLoading = true;
+      _directoryRefreshing = replace;
+      _directoryFailed = false;
+    });
+
+    final List<MusicDestination> staged;
+    final bool more;
+    final bool isFirstPage;
+    List<String>? capturedIndex;
+
+    if (replace) {
+      final result = await _fetchBoundedRefresh<DirectoryPage, MusicDestination>(
+        loadedCount: _directoryItems.length,
+        stale: stale,
+        fetchPage: fetchPage,
+        problemOf: (page) => page.problem,
+        itemsOf: (page) => page.items,
+      );
+      if (result == null) return;
+      if (result.failed) {
+        setState(() {
+          _directoryLoading = false;
+          _directoryRefreshing = false;
+          _directoryFailed = true;
+          _directoryRetryReplace = true;
+        });
+        return;
+      }
+      staged = result.items;
+      more = result.more;
+      isFirstPage = true;
+      if (artists) capturedIndex = result.firstPage?.artistIndex;
+    } else {
+      final offset = _directoryItems.length;
+      final page = await fetchPage(offset, _pageSize + 1);
+      if (stale()) return;
+      // Null replies are expired reads; await the upcoming revision without failing.
+      if (page == null) return;
+      if (page.problem != null) {
+        setState(() {
+          _directoryLoading = false;
+          _directoryRefreshing = false;
+          _directoryFailed = true;
+          _directoryRetryReplace = false;
+        });
+        return;
+      }
+      staged = page.items.take(_pageSize).toList();
+      more = page.items.length > _pageSize;
+      isFirstPage = offset == 0;
+      if (artists && isFirstPage) capturedIndex = page.artistIndex;
+    }
+
+    if (isFirstPage && staged.isEmpty && bucket != null) {
+      setState(() {
+        _directoryLoading = false;
+        _directoryRefreshing = false;
+        _directoryRetryReplace = false;
+        _directoryFailed = false;
+        _selectedArtistBucket = null;
+        _artistIndex = null;
+        _artistIndexReader = null;
+        _directoryItems.clear();
+        _directoryMore = false;
+      });
+      _readDirectory();
       return;
     }
+
+    final needsIndexRefresh =
+        artists &&
+        bucket != null &&
+        capturedIndex == null &&
+        (replace || (isFirstPage && !identical(_artistIndexReader, reader)));
+    if (needsIndexRefresh) {
+      final metaPage = await library.directoryPage(reader, true, favoritesOnly, 0, 1);
+      if (stale()) return;
+      // Null replies are expired reads; await the upcoming revision without failing.
+      if (metaPage == null) return;
+      if (metaPage.problem != null) {
+        setState(() {
+          _directoryLoading = false;
+          _directoryRefreshing = false;
+          _directoryFailed = true;
+          _directoryRetryReplace = replace;
+        });
+        return;
+      }
+      capturedIndex = metaPage.artistIndex;
+    }
+
+    if (bucket != null && capturedIndex != null && !capturedIndex.contains(bucket)) {
+      setState(() {
+        _directoryLoading = false;
+        _directoryRefreshing = false;
+        _directoryRetryReplace = false;
+        _directoryFailed = false;
+        _selectedArtistBucket = null;
+        _artistIndex = null;
+        _artistIndexReader = null;
+        _directoryItems.clear();
+        _directoryMore = false;
+      });
+      _readDirectory();
+      return;
+    }
+
     setState(() {
       _directoryLoading = false;
       _directoryRefreshing = false;
-      if (page == null || page.problem != null) {
-        _directoryFailed = true;
-        _directoryRetryReplace = replace;
-        return;
-      }
       _directoryRetryReplace = false;
+      _directoryFailed = false;
       _directoryReader = reader;
       _directoryDirty = false;
-      _directoryMore = page.items.length > pageTarget;
-      if (replace) _directoryItems.clear();
-      _directoryItems.addAll(page.items.take(pageTarget));
+      _directoryMore = more;
+      if (artists && (isFirstPage || needsIndexRefresh)) {
+        if (capturedIndex != null) {
+          _artistIndex = List.unmodifiable(capturedIndex);
+        }
+        if (bucket == null || needsIndexRefresh || capturedIndex != null) {
+          _artistIndexReader = reader;
+        }
+      }
+      if (replace) {
+        _directoryItems
+          ..clear()
+          ..addAll(staged);
+      } else {
+        _directoryItems.addAll(staged);
+      }
     });
   }
 
-  Future<void> _readDetail({bool retry = false}) async {
+  Future<void> _readDetail({bool replace = false, bool retry = false}) async {
     final reader = _reader;
     final library = _library;
     final destination = _detailDestination;
     if (reader == null || library == null || destination == null || _detailLoading) return;
-    if (!retry && _detailFailed) return;
+    if (!retry && !replace && _detailFailed) return;
+    final selectedDisc = destination.artist ? null : _selectedDetailDisc;
     final request = ++_detailRequest;
-    final offset = _detailTracks.length;
-    setState(() {
-      _detailLoading = true;
-      _detailFailed = false;
-    });
-    final page = await library.detailPage(reader, destination.id, offset, _pageSize + 1);
-    if (!mounted ||
+
+    bool stale() =>
+        !mounted ||
         !_active ||
         request != _detailRequest ||
         !identical(reader, _reader) ||
-        _detailDestination?.id != destination.id) {
-      return;
-    }
+        _detailDestination?.id != destination.id ||
+        (destination.artist ? null : _selectedDetailDisc) != selectedDisc;
+
+    Future<MusicPage?> fetchPage(int offset, int limit) => selectedDisc != null
+        ? library.discPage(reader, destination.id, selectedDisc, offset, limit)
+        : library.detailPage(reader, destination.id, offset, limit);
+
     setState(() {
-      _detailLoading = false;
-      if (page == null || page.problem != null) {
-        _detailFailed = true;
+      _detailLoading = true;
+      _detailRefreshing = replace;
+      _detailFailed = false;
+    });
+
+    final List<Track> staged;
+    final bool more;
+    final bool isFirstPage;
+    List<int>? capturedDiscs;
+
+    if (replace) {
+      final result = await _fetchBoundedRefresh<MusicPage, Track>(
+        loadedCount: _detailTracks.length,
+        stale: stale,
+        fetchPage: fetchPage,
+        problemOf: (page) => page.problem,
+        itemsOf: (page) => page.tracks,
+      );
+      if (result == null) return;
+      if (result.failed) {
+        setState(() {
+          _detailLoading = false;
+          _detailRefreshing = false;
+          _detailFailed = true;
+          _detailRetryReplace = true;
+        });
         return;
       }
-      _detailMore = page.tracks.length > _pageSize;
-      for (final track in page.tracks.take(_pageSize)) {
-        _detailTracks.add(_withParentId(track, destination.id));
+      staged = [for (final track in result.items) _withParentId(track, destination.id)];
+      more = result.more;
+      isFirstPage = true;
+      if (!destination.artist) capturedDiscs = result.firstPage?.discs;
+    } else {
+      final offset = _detailTracks.length;
+      final page = await fetchPage(offset, _pageSize + 1);
+      if (stale()) return;
+      // Null replies are expired reads; await the upcoming revision without failing.
+      if (page == null) return;
+      if (page.problem != null) {
+        setState(() {
+          _detailLoading = false;
+          _detailRefreshing = false;
+          _detailFailed = true;
+          _detailRetryReplace = false;
+        });
+        return;
+      }
+      staged = [
+        for (final track in page.tracks.take(_pageSize)) _withParentId(track, destination.id),
+      ];
+      more = page.tracks.length > _pageSize;
+      isFirstPage = offset == 0;
+      if (!destination.artist && isFirstPage) capturedDiscs = page.discs;
+    }
+
+    if (isFirstPage && staged.isEmpty && selectedDisc != null) {
+      setState(() {
+        _detailLoading = false;
+        _detailRefreshing = false;
+        _detailRetryReplace = false;
+        _detailFailed = false;
+        _selectedDetailDisc = null;
+        _detailDiscs = null;
+        _detailDiscsReader = null;
+        _detailTracks.clear();
+        _detailMore = false;
+      });
+      _readDetail();
+      return;
+    }
+
+    final needsDiscsRefresh =
+        !destination.artist &&
+        selectedDisc != null &&
+        capturedDiscs == null &&
+        (replace || (isFirstPage && !identical(_detailDiscsReader, reader)));
+    if (needsDiscsRefresh) {
+      final metaPage = await library.detailPage(reader, destination.id, 0, 1);
+      if (stale()) return;
+      // Null replies are expired reads; await the upcoming revision without failing.
+      if (metaPage == null) return;
+      if (metaPage.problem != null) {
+        setState(() {
+          _detailLoading = false;
+          _detailRefreshing = false;
+          _detailFailed = true;
+          _detailRetryReplace = replace;
+        });
+        return;
+      }
+      capturedDiscs = metaPage.discs;
+    }
+
+    if (selectedDisc != null &&
+        capturedDiscs != null &&
+        !_hasMultiDiscSelection(capturedDiscs, selectedDisc)) {
+      setState(() {
+        _detailLoading = false;
+        _detailRefreshing = false;
+        _detailRetryReplace = false;
+        _detailFailed = false;
+        _selectedDetailDisc = null;
+        _detailDiscs = null;
+        _detailDiscsReader = null;
+        _detailTracks.clear();
+        _detailMore = false;
+      });
+      _readDetail();
+      return;
+    }
+
+    setState(() {
+      _detailLoading = false;
+      _detailRefreshing = false;
+      _detailRetryReplace = false;
+      _detailFailed = false;
+      _detailMore = more;
+      if (!destination.artist && (isFirstPage || needsDiscsRefresh)) {
+        if (capturedDiscs != null) {
+          _detailDiscs = List.unmodifiable(capturedDiscs);
+        }
+        if (selectedDisc == null || needsDiscsRefresh || capturedDiscs != null) {
+          _detailDiscsReader = reader;
+        }
+      }
+      if (replace) {
+        _detailTracks
+          ..clear()
+          ..addAll(staged);
+      } else {
+        _detailTracks.addAll(staged);
       }
     });
   }
@@ -401,7 +764,12 @@ class LibraryFlowState extends State<LibraryFlow> {
         _clearDetail();
       });
       if (needsRefresh && _isDirectory && _reader != null && _library != null) {
-        _readDirectory(replace: true);
+        _directoryRequest++;
+        _directoryLoading = false;
+        _directoryRefreshing = false;
+        _directoryFailed = false;
+        _directoryRetryReplace = false;
+        _readDirectory(replace: _directoryItems.isNotEmpty);
       }
       return true;
     }
@@ -454,11 +822,14 @@ class LibraryFlowState extends State<LibraryFlow> {
           _readActivity();
         }
         if (_hasDetail && _detailLoading) {
+          final refreshing = _detailRefreshing;
           _detailLoading = false;
-          _readDetail();
+          _detailRefreshing = false;
+          _readDetail(replace: refreshing);
         } else if (!_hasDetail && _isDirectory && _directoryLoading) {
           final refreshing = _directoryRefreshing;
           _directoryLoading = false;
+          _directoryRefreshing = false;
           _readDirectory(replace: refreshing);
         }
       }
@@ -472,23 +843,41 @@ class LibraryFlowState extends State<LibraryFlow> {
     _loading = false;
     _favoriteError = false;
     if (reader == null) {
+      // Preserve route and active filters/disc selection for reattachment while
+      // clearing cached items and invalidating stale closures/in-flight reads.
+      _visit++;
       _hasHistory = false;
       _hasAlbums = false;
       _hasArtists = false;
       _removed = null;
-      _clearDirectory();
-      _detailRequest++;
-      _detailTracks.clear();
-      _detailLoading = false;
-      _detailFailed = false;
-      _detailMore = false;
+      _artistIndexReader = null;
+      _detailDiscsReader = null;
+      _clearDirectoryItems(markDirty: _isDirectory);
+      _clearDetailItems();
     } else {
       _load();
       if (_hasDetail) {
+        _directoryRequest++;
+        _directoryLoading = false;
+        _directoryRefreshing = false;
+        _directoryFailed = false;
+        _directoryRetryReplace = false;
         _directoryDirty = true;
-        _resetDetail(load: true);
+        final replace = _detailTracks.isNotEmpty;
+        _detailRequest++;
+        _detailLoading = false;
+        _detailRefreshing = false;
+        _detailFailed = false;
+        _detailRetryReplace = false;
+        _readDetail(replace: replace);
       } else if (_isDirectory) {
-        _readDirectory(replace: _directoryItems.isNotEmpty);
+        final replace = _directoryItems.isNotEmpty;
+        _directoryRequest++;
+        _directoryLoading = false;
+        _directoryRefreshing = false;
+        _directoryFailed = false;
+        _directoryRetryReplace = false;
+        _readDirectory(replace: replace);
       }
     }
   }
@@ -502,13 +891,10 @@ class LibraryFlowState extends State<LibraryFlow> {
     });
     final page = await reader(_tracks.length, 40);
     if (!mounted || !identical(reader, _reader)) return;
+    // Expired pages have no data; await the next attachment instead of failing.
+    if (page == null) return;
     setState(() {
       _loading = false;
-      // Expired pages have no data. The next attachment starts again at zero.
-      if (page == null) {
-        _failed = true;
-        return;
-      }
       final count = _total ?? page.overview?.likedTracks;
       if (page.problem != null ||
           count == null ||
@@ -577,7 +963,9 @@ class LibraryFlowState extends State<LibraryFlow> {
     setState(() {
       _saving = false;
       if (!ok) {
-        if (visit == _visit && widget.isActive()) _favoriteError = true;
+        if (visit == _visit && widget.isActive() && identical(reader, _reader)) {
+          _favoriteError = true;
+        }
         return;
       }
       if (_detailDestination?.id == destination.id) {
@@ -791,6 +1179,11 @@ class LibraryFlowState extends State<LibraryFlow> {
           )
         : null;
 
+    final directoryBusy =
+        (_directoryLoading && (!_directoryRefreshing || _directoryItems.isEmpty)) || reader == null;
+    final detailBusy =
+        (_detailLoading && (!_detailRefreshing || _detailTracks.isEmpty)) || reader == null;
+
     Widget? directoryLayer;
     if (_section == _LibrarySection.albums) {
       directoryLayer = AlbumDirectoryPage(
@@ -799,21 +1192,23 @@ class LibraryFlowState extends State<LibraryFlow> {
         albums: _directoryItems,
         favoritesOnly: _albumsFavoritesOnly,
         onFavoritesOnlyChanged: (next) {
-          if (validVisit()) _setDirectoryFavoritesOnly(next);
+          if (validVisit() && reader != null) _setDirectoryFavoritesOnly(next);
         },
         density: _albumDensity,
         onDensityChanged: (next) {
           if (validVisit()) _setAlbumDensity(next);
         },
         onOpenAlbum: (album) {
-          if (validVisit()) _openDestination(album);
+          if (validVisit() && reader != null) _openDestination(album);
         },
         scope: (reader, _albumsFavoritesOnly, visit),
-        busy: _directoryLoading || reader == null,
+        busy: directoryBusy,
         failed: _directoryFailed,
         more: _directoryMore,
         onLoadMore: () {
-          if (validVisit()) _readDirectory(replace: _directoryFailed && _directoryRetryReplace);
+          if (validVisit() && reader != null) {
+            _readDirectory(replace: _directoryFailed && _directoryRetryReplace);
+          }
         },
       );
     } else if (_section == _LibrarySection.artists) {
@@ -826,14 +1221,21 @@ class LibraryFlowState extends State<LibraryFlow> {
               artists: _directoryItems,
               favoritesOnly: _artistsFavoritesOnly,
               onFavoritesOnlyChanged: (next) {
-                if (validVisit()) _setDirectoryFavoritesOnly(next);
+                if (validVisit() && reader != null) _setDirectoryFavoritesOnly(next);
               },
               view: _artistView,
               onViewChanged: (next) {
                 if (validVisit()) _setArtistView(next);
               },
+              artistIndex: _artistIndex,
+              selectedBucket: _selectedArtistBucket,
+              onBucketChanged: _artistIndex == null
+                  ? null
+                  : (next) {
+                      if (validVisit() && reader != null) _setArtistBucket(next);
+                    },
               onOpenArtist: (artist) {
-                if (validVisit()) _openDestination(artist);
+                if (validVisit() && reader != null) _openDestination(artist);
               },
               onToggleFavorite: _saving || reader == null || _library == null
                   ? null
@@ -842,12 +1244,12 @@ class LibraryFlowState extends State<LibraryFlow> {
                         _toggleDestinationFavorite(reader, artist, fromDetail: false);
                       }
                     },
-              scope: (reader, _artistsFavoritesOnly, _artistView, visit),
-              busy: _directoryLoading || reader == null,
+              scope: (reader, _artistsFavoritesOnly, _selectedArtistBucket, _artistView, visit),
+              busy: directoryBusy,
               failed: _directoryFailed,
               more: _directoryMore,
               onLoadMore: () {
-                if (validVisit()) {
+                if (validVisit() && reader != null) {
                   _readDirectory(replace: _directoryFailed && _directoryRetryReplace);
                 }
               },
@@ -890,14 +1292,18 @@ class LibraryFlowState extends State<LibraryFlow> {
             scroll: _scroll,
             header: widget.header,
             view: view,
-            onChange: _open,
+            onChange: (next) {
+              if (validVisit() && reader != null) _open(next);
+            },
             tracks: _activity,
             actions: actions,
             scope: reader,
             busy: _reading || reader == null,
             failed: _readFailed,
             more: _more,
-            load: _readActivity,
+            load: () {
+              if (validVisit() && reader != null) _readActivity();
+            },
           )
         else if (_section == _LibrarySection.likes)
           Column(
@@ -997,6 +1403,13 @@ class LibraryFlowState extends State<LibraryFlow> {
                     header: widget.header,
                     scroll: _detailScroll,
                     topBarSolid: _detailTopBarSolid,
+                    discs: !detailDestination.artist ? _detailDiscs : null,
+                    selectedDisc: !detailDestination.artist ? _selectedDetailDisc : null,
+                    onDiscChanged: !detailDestination.artist && _detailDiscs != null
+                        ? (next) {
+                            if (validVisit() && reader != null) _setDetailDisc(next);
+                          }
+                        : null,
                     onFavorite: _saving || reader == null || _library == null
                         ? null
                         : () {
@@ -1008,15 +1421,21 @@ class LibraryFlowState extends State<LibraryFlow> {
                               );
                             }
                           },
-                    onLoadMore: _detailMore && !_detailLoading && !_detailFailed && reader != null
+                    onLoadMore:
+                        _detailMore &&
+                            (!_detailLoading || _detailRefreshing) &&
+                            !_detailFailed &&
+                            reader != null
                         ? () {
                             if (validVisit()) _readDetail();
                           }
                         : null,
-                    loading: _detailLoading || reader == null,
+                    loading: detailBusy,
                     failed: _detailFailed,
                     onRetry: () {
-                      if (validVisit()) _readDetail(retry: true);
+                      if (validVisit() && reader != null) {
+                        _readDetail(replace: _detailFailed && _detailRetryReplace, retry: true);
+                      }
                     },
                   ),
                 ),
@@ -1049,6 +1468,9 @@ class LibraryFlowState extends State<LibraryFlow> {
     }
 
     final detailDestination = _detailDestination;
+    final selectedDisc = detailDestination != null && !detailDestination.artist
+        ? _selectedDetailDisc
+        : null;
     final tracks = detailDestination != null
         ? _detailTracks
         : _section == _LibrarySection.likes
@@ -1078,7 +1500,7 @@ class LibraryFlowState extends State<LibraryFlow> {
           : null,
       playbackIdentity: actions.playbackIdentity,
       scope: detailDestination != null
-          ? (reader, 'detail', detailDestination.id, visit)
+          ? (reader, 'detail', detailDestination.id, selectedDisc, visit)
           : (reader, _section, _view, visit),
       leadId: lead?.id,
       leadActive: active,
@@ -1106,16 +1528,30 @@ class LibraryFlowState extends State<LibraryFlow> {
                 if (_detailMore) {
                   final library = scope.notifier;
                   if (library == null) return;
-                  final page = await library.shuffleDetail(reader, detailDestination.id, excluded);
+                  final page = selectedDisc != null
+                      ? await library.shuffleDisc(
+                          reader,
+                          detailDestination.id,
+                          selectedDisc,
+                          excluded,
+                        )
+                      : await library.shuffleDetail(reader, detailDestination.id, excluded);
                   final pick = page == null || page.problem != null
                       ? null
                       : page.tracks.firstOrNull;
                   final currentExcluded = widget.actions.playing ? widget.actions.currentId : null;
+                  final discMatches =
+                      selectedDisc == null ||
+                      (selectedDisc == 0
+                          ? (pick?.discNumber == null || pick!.discNumber! <= 0)
+                          : (pick?.discNumber == null || pick!.discNumber == selectedDisc));
                   if (valid() &&
                       _detailDestination?.id == detailDestination.id &&
+                      (detailDestination.artist ? null : _selectedDetailDisc) == selectedDisc &&
                       pick != null &&
                       pick.id != excluded &&
                       pick.id != currentExcluded &&
+                      discMatches &&
                       (pick.parentId == null || pick.parentId == detailDestination.id)) {
                     scope.command(reader, .start, _withParentId(pick, detailDestination.id));
                   }

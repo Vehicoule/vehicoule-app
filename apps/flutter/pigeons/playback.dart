@@ -123,10 +123,11 @@ class MusicOverview {
 }
 
 class MusicPage {
-  MusicPage(this.tracks, this.overview, this.problem);
+  MusicPage(this.tracks, this.overview, this.problem, this.discs);
   List<Track> tracks;
   MusicOverview? overview;
   PlaybackProblem? problem;
+  List<int>? discs;
 }
 
 class MusicDestination {
@@ -140,9 +141,10 @@ class MusicDestination {
 }
 
 class DirectoryPage {
-  DirectoryPage(this.items, this.problem);
+  DirectoryPage(this.items, this.problem, this.artistIndex);
   List<MusicDestination> items;
   PlaybackProblem? problem;
+  List<String>? artistIndex;
 }
 
 @HostApi()
@@ -172,10 +174,19 @@ abstract class PlaybackApi {
   );
 
   @async
+  DirectoryPage? artistPage(int revision, String bucket, bool favoritesOnly, int offset, int limit);
+
+  @async
   MusicPage? detailPage(int revision, String parentId, int offset, int limit);
 
   @async
+  MusicPage? discPage(int revision, String parentId, int disc, int offset, int limit);
+
+  @async
   MusicPage? shuffleDetail(int revision, String parentId, String? excluded);
+
+  @async
+  MusicPage? shuffleDisc(int revision, String parentId, int disc, String? excluded);
 
   @async
   PlaybackProblem? favoriteDestination(int revision, String id, bool liked);

@@ -312,14 +312,45 @@ internal class PlaybackSession(
         limit: Long,
     ): DirectoryPage? {
         if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
         if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
             return DirectoryPage(emptyList(), problem = PlaybackProblem.FAILED)
         }
-        val changes = libraryChanges ?: return null
-        if (changes.value != revision) return null
         val result = withContext(runtime.io) {
             try {
-                val items = runtime.host.musicDirectory(artists, favoritesOnly, offset.toUInt(), limit.toUInt())
+                val host = runtime.host
+                val items = host.musicDirectory(artists, favoritesOnly, offset.toUInt(), limit.toUInt())
+                val artistIndex = if (artists && offset == 0L) {
+                    if (!scope.isActive || changes.value != revision) return@withContext null
+                    host.musicArtistIndex(favoritesOnly)
+                } else {
+                    null
+                }
+                DirectoryPage(items.map { it.destination() }, artistIndex = artistIndex)
+            } catch (error: FfiException) {
+                DirectoryPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result?.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun artistPage(
+        revision: Long,
+        bucket: String,
+        favoritesOnly: Boolean,
+        offset: Long,
+        limit: Long,
+    ): DirectoryPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (bucket.isBlank() || offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return DirectoryPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        val result = withContext(runtime.io) {
+            try {
+                val items = runtime.host.musicArtistPage(bucket, favoritesOnly, offset.toUInt(), limit.toUInt())
                 DirectoryPage(items.map { it.destination() })
             } catch (error: FfiException) {
                 DirectoryPage(emptyList(), problem = error.problem())
@@ -335,26 +366,66 @@ internal class PlaybackSession(
         limit: Long,
     ): MusicPage? {
         if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
         if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
             return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
         }
-        val changes = libraryChanges ?: return null
-        if (changes.value != revision) return null
         if (parentId.isBlank()) return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
         val result = withContext(runtime.io) {
             try {
                 val host = runtime.host
-                if (host.musicDestination(parentId) == null) {
+                val destination = host.musicDestination(parentId)
+                if (destination == null) {
                     MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
                 } else {
+                    if (!scope.isActive || changes.value != revision) return@withContext null
                     val tracks = host.musicDetail(parentId, offset.toUInt(), limit.toUInt())
+                    val discs = if (offset == 0L && destination.kind == FfiMediaKind.ALBUM) {
+                        if (!scope.isActive || changes.value != revision) return@withContext null
+                        host.musicDiscs(parentId).map { it.toLong() }
+                    } else {
+                        null
+                    }
+                    MusicPage(tracks.map { it.track(parentId) }, discs = discs)
+                }
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result?.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun discPage(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (disc !in 0L..UInt.MAX_VALUE.toLong() || offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        if (parentId.isBlank()) return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        val result = withContext(runtime.io) {
+            try {
+                val host = runtime.host
+                val destination = host.musicDestination(parentId)
+                if (destination == null || destination.kind != FfiMediaKind.ALBUM) {
+                    MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+                } else {
+                    if (!scope.isActive || changes.value != revision) return@withContext null
+                    val tracks = host.musicDiscPage(parentId, disc.toUInt(), offset.toUInt(), limit.toUInt())
                     MusicPage(tracks.map { it.track(parentId) })
                 }
             } catch (error: FfiException) {
                 MusicPage(emptyList(), problem = error.problem())
             }
         }
-        return result.takeIf { scope.isActive && changes.value == revision }
+        return result?.takeIf { scope.isActive && changes.value == revision }
     }
 
     suspend fun shuffleDetail(
@@ -372,6 +443,7 @@ internal class PlaybackSession(
                 if (host.musicDestination(parentId) == null) {
                     MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
                 } else {
+                    if (!scope.isActive || changes.value != revision) return@withContext null
                     val track = host.shuffleDetail(parentId, excluded?.ifBlank { null })
                     MusicPage(listOfNotNull(track?.track(parentId)))
                 }
@@ -379,7 +451,38 @@ internal class PlaybackSession(
                 MusicPage(emptyList(), problem = error.problem())
             }
         }
-        return result.takeIf { scope.isActive && changes.value == revision }
+        return result?.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun shuffleDisc(
+        revision: Long,
+        parentId: String,
+        disc: Long,
+        excluded: String?,
+    ): MusicPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (disc !in 0L..UInt.MAX_VALUE.toLong()) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        if (parentId.isBlank()) return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        val result = withContext(runtime.io) {
+            try {
+                val host = runtime.host
+                val destination = host.musicDestination(parentId)
+                if (destination == null || destination.kind != FfiMediaKind.ALBUM) {
+                    MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+                } else {
+                    if (!scope.isActive || changes.value != revision) return@withContext null
+                    val track = host.shuffleDisc(parentId, disc.toUInt(), excluded?.ifBlank { null })
+                    MusicPage(listOfNotNull(track?.track(parentId)))
+                }
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result?.takeIf { scope.isActive && changes.value == revision }
     }
 
     suspend fun favoriteDestination(

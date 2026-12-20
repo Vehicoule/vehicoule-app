@@ -602,7 +602,7 @@ class MusicOverview {
 }
 
 class MusicPage {
-  MusicPage({required this.tracks, this.overview, this.problem});
+  MusicPage({required this.tracks, this.overview, this.problem, this.discs});
 
   List<Track> tracks;
 
@@ -610,8 +610,10 @@ class MusicPage {
 
   PlaybackProblem? problem;
 
+  List<int>? discs;
+
   List<Object?> _toList() {
-    return <Object?>[tracks, overview, problem];
+    return <Object?>[tracks, overview, problem, discs];
   }
 
   Object encode() {
@@ -624,6 +626,7 @@ class MusicPage {
       tracks: (result[0]! as List<Object?>).cast<Track>(),
       overview: result[1] as MusicOverview?,
       problem: result[2] as PlaybackProblem?,
+      discs: (result[3] as List<Object?>?)?.cast<int>(),
     );
   }
 
@@ -638,7 +641,8 @@ class MusicPage {
     }
     return _deepEquals(tracks, other.tracks) &&
         _deepEquals(overview, other.overview) &&
-        _deepEquals(problem, other.problem);
+        _deepEquals(problem, other.problem) &&
+        _deepEquals(discs, other.discs);
   }
 
   @override
@@ -647,7 +651,7 @@ class MusicPage {
 
   @override
   String toString() {
-    return 'MusicPage(tracks: $tracks, overview: $overview, problem: $problem)';
+    return 'MusicPage(tracks: $tracks, overview: $overview, problem: $problem, discs: $discs)';
   }
 }
 
@@ -721,14 +725,16 @@ class MusicDestination {
 }
 
 class DirectoryPage {
-  DirectoryPage({required this.items, this.problem});
+  DirectoryPage({required this.items, this.problem, this.artistIndex});
 
   List<MusicDestination> items;
 
   PlaybackProblem? problem;
 
+  List<String>? artistIndex;
+
   List<Object?> _toList() {
-    return <Object?>[items, problem];
+    return <Object?>[items, problem, artistIndex];
   }
 
   Object encode() {
@@ -740,6 +746,7 @@ class DirectoryPage {
     return DirectoryPage(
       items: (result[0]! as List<Object?>).cast<MusicDestination>(),
       problem: result[1] as PlaybackProblem?,
+      artistIndex: (result[2] as List<Object?>?)?.cast<String>(),
     );
   }
 
@@ -752,7 +759,9 @@ class DirectoryPage {
     if (identical(this, other)) {
       return true;
     }
-    return _deepEquals(items, other.items) && _deepEquals(problem, other.problem);
+    return _deepEquals(items, other.items) &&
+        _deepEquals(problem, other.problem) &&
+        _deepEquals(artistIndex, other.artistIndex);
   }
 
   @override
@@ -761,7 +770,7 @@ class DirectoryPage {
 
   @override
   String toString() {
-    return 'DirectoryPage(items: $items, problem: $problem)';
+    return 'DirectoryPage(items: $items, problem: $problem, artistIndex: $artistIndex)';
   }
 }
 
@@ -977,6 +986,36 @@ class PlaybackApi {
     return pigeonVar_replyValue as DirectoryPage?;
   }
 
+  Future<DirectoryPage?> artistPage(
+    int revision,
+    String bucket,
+    bool favoritesOnly,
+    int offset,
+    int limit,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.artistPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      bucket,
+      favoritesOnly,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as DirectoryPage?;
+  }
+
   Future<MusicPage?> detailPage(int revision, String parentId, int offset, int limit) async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.vehicoule.PlaybackApi.detailPage$pigeonVar_messageChannelSuffix';
@@ -1000,6 +1039,36 @@ class PlaybackApi {
     return pigeonVar_replyValue as MusicPage?;
   }
 
+  Future<MusicPage?> discPage(
+    int revision,
+    String parentId,
+    int disc,
+    int offset,
+    int limit,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.discPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      disc,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
   Future<MusicPage?> shuffleDetail(int revision, String parentId, String? excluded) async {
     final pigeonVar_channelName =
         'dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDetail$pigeonVar_messageChannelSuffix';
@@ -1011,6 +1080,29 @@ class PlaybackApi {
     final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
       revision,
       parentId,
+      excluded,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<MusicPage?> shuffleDisc(int revision, String parentId, int disc, String? excluded) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.shuffleDisc$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      parentId,
+      disc,
       excluded,
     ]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;

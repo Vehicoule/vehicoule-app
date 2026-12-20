@@ -28,9 +28,13 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
 
   int? _revisionFor(MusicReader reader) => identical(value, reader) ? _revision : null;
 
+  bool _isCurrent(MusicReader reader, int revision, int epoch) =>
+      identical(value, reader) && _revision == revision && _epoch == epoch;
+
   void attach(int revision) {
+    final epoch = _epoch;
     Future<MusicPage?> read(int offset, int limit, [ListeningView? view, String? excluded]) async {
-      if (!identical(value, read)) return null;
+      if (!_isCurrent(read, revision, epoch)) return null;
       MusicPage? page;
       try {
         page = view == null
@@ -42,11 +46,49 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
           problem: error.code == 'channel-error' ? .disconnected : .failed,
         );
       }
-      return identical(value, read) ? page : null;
+      return _isCurrent(read, revision, epoch) ? page : null;
     }
 
     _revision = revision;
     super.value = read;
+  }
+
+  Future<DirectoryPage?> _readDirectory(
+    MusicReader reader,
+    Future<DirectoryPage?> Function(int revision) call,
+  ) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    DirectoryPage? page;
+    try {
+      page = await call(revision);
+    } on PlatformException catch (error) {
+      page = DirectoryPage(
+        items: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
+  }
+
+  Future<MusicPage?> _readMusic(
+    MusicReader reader,
+    Future<MusicPage?> Function(int revision) call,
+  ) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    MusicPage? page;
+    try {
+      page = await call(revision);
+    } on PlatformException catch (error) {
+      page = MusicPage(
+        tracks: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
   }
 
   Future<DirectoryPage?> directoryPage(
@@ -55,50 +97,42 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
     bool favoritesOnly,
     int offset,
     int limit,
-  ) async {
-    final revision = _revisionFor(reader);
-    if (revision == null) return null;
-    DirectoryPage? page;
-    try {
-      page = await _api.directoryPage(revision, artists, favoritesOnly, offset, limit);
-    } on PlatformException catch (error) {
-      page = DirectoryPage(
-        items: [],
-        problem: error.code == 'channel-error' ? .disconnected : .failed,
-      );
-    }
-    return identical(value, reader) ? page : null;
-  }
+  ) => _readDirectory(
+    reader,
+    (revision) => _api.directoryPage(revision, artists, favoritesOnly, offset, limit),
+  );
 
-  Future<MusicPage?> detailPage(MusicReader reader, String parentId, int offset, int limit) async {
-    final revision = _revisionFor(reader);
-    if (revision == null) return null;
-    MusicPage? page;
-    try {
-      page = await _api.detailPage(revision, parentId, offset, limit);
-    } on PlatformException catch (error) {
-      page = MusicPage(
-        tracks: [],
-        problem: error.code == 'channel-error' ? .disconnected : .failed,
-      );
-    }
-    return identical(value, reader) ? page : null;
-  }
+  Future<DirectoryPage?> artistPage(
+    MusicReader reader,
+    String bucket,
+    bool favoritesOnly,
+    int offset,
+    int limit,
+  ) => _readDirectory(
+    reader,
+    (revision) => _api.artistPage(revision, bucket, favoritesOnly, offset, limit),
+  );
 
-  Future<MusicPage?> shuffleDetail(MusicReader reader, String parentId, [String? excluded]) async {
-    final revision = _revisionFor(reader);
-    if (revision == null) return null;
-    MusicPage? page;
-    try {
-      page = await _api.shuffleDetail(revision, parentId, excluded);
-    } on PlatformException catch (error) {
-      page = MusicPage(
-        tracks: [],
-        problem: error.code == 'channel-error' ? .disconnected : .failed,
-      );
-    }
-    return identical(value, reader) ? page : null;
-  }
+  Future<MusicPage?> detailPage(MusicReader reader, String parentId, int offset, int limit) =>
+      _readMusic(reader, (revision) => _api.detailPage(revision, parentId, offset, limit));
+
+  Future<MusicPage?> discPage(
+    MusicReader reader,
+    String parentId,
+    int disc,
+    int offset,
+    int limit,
+  ) => _readMusic(reader, (revision) => _api.discPage(revision, parentId, disc, offset, limit));
+
+  Future<MusicPage?> shuffleDetail(MusicReader reader, String parentId, [String? excluded]) =>
+      _readMusic(reader, (revision) => _api.shuffleDetail(revision, parentId, excluded));
+
+  Future<MusicPage?> shuffleDisc(
+    MusicReader reader,
+    String parentId,
+    int disc, [
+    String? excluded,
+  ]) => _readMusic(reader, (revision) => _api.shuffleDisc(revision, parentId, disc, excluded));
 
   Future<bool> favoriteDestination(MusicReader reader, String id, bool liked) async {
     final revision = _revisionFor(reader);

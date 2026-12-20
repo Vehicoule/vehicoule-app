@@ -820,6 +820,61 @@ impl VehicouleHost {
         Ok(self.store.music_destination(&MediaId(id))?.map(Into::into))
     }
 
+    /// Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
+    pub fn music_artist_index(&self, favorites_only: bool) -> Result<Vec<String>, FfiError> {
+        Ok(self.store.music_artist_index(favorites_only)?)
+    }
+
+    /// Read up to 100 validated local Music artists in normalized bucket `bucket` (`A`–`Z` or `#`).
+    pub fn music_artist_page(
+        &self,
+        bucket: String,
+        favorites_only: bool,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .music_artist_page(&bucket, favorites_only, offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Read sorted distinct disc numbers for a validated local Music album (`0` for unnumbered last).
+    pub fn music_discs(&self, parent_id: String) -> Result<Vec<u32>, FfiError> {
+        Ok(self.store.music_discs(&MediaId(parent_id))?)
+    }
+
+    /// Read up to 100 local Music tracks for one disc (`0` for unnumbered) of a validated local album.
+    pub fn music_disc_page(
+        &self,
+        parent_id: String,
+        disc: u32,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .music_disc_page(&MediaId(parent_id), disc, offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Sample one local Music track from `disc` (`0` for unnumbered) of a validated local album, excluding `excluded`.
+    pub fn shuffle_disc(
+        &self,
+        parent_id: String,
+        disc: u32,
+        excluded: Option<String>,
+    ) -> Result<Option<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .shuffle_disc(&MediaId(parent_id), disc, excluded.as_deref())?
+            .map(Into::into))
+    }
+
     /// Fetch up to 100 liked items. Restart at offset zero when Library changes.
     pub fn list_liked_page(
         &self,
@@ -2144,6 +2199,267 @@ mod tests {
                 .shuffle_detail(album.id.clone(), Some(d1t1))
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn music_artist_buckets_and_album_discs_through_host() {
+        let dir = TempDirGuard::new("ffi-music-buckets-discs");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let import_dir = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&import_dir).unwrap();
+
+        let mut next_digest = 1u64;
+        let mut stage_import = |tags: FfiAudioTags| -> String {
+            let digest = format!("{next_digest:064x}");
+            next_digest += 1;
+            std::fs::write(import_dir.join(&digest), b"audio-fixture").unwrap();
+            host.import_audio(digest, tags).unwrap()
+        };
+
+        // Empty host returns empty buckets and empty/None disc responses.
+        assert!(host.music_artist_index(false).unwrap().is_empty());
+        assert!(host.music_artist_index(true).unwrap().is_empty());
+        assert!(
+            host.music_artist_page("A".into(), false, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Seed >100 disc 1 tracks on one album and >100 'A' artists so disc 2, unnumbered disc 0,
+        // deep letter 'Z', accented letters, and '#' sit beyond page 1.
+        for idx in 1..=101u32 {
+            stage_import(FfiAudioTags {
+                title: format!("Movement {idx:03}"),
+                artist: Some(format!("Artist {idx:03}")),
+                duration_ms: 30_000,
+                album: Some("Complete Works".into()),
+                album_artist: Some("Orchestra".into()),
+                disc_number: Some(1),
+                track_number: Some(idx),
+            });
+        }
+        let d2t1 = stage_import(FfiAudioTags {
+            title: "Disc Two Opener".into(),
+            artist: Some("Édith Piaf".into()),
+            duration_ms: 40_000,
+            album: Some("Complete Works".into()),
+            album_artist: Some("Orchestra".into()),
+            disc_number: Some(2),
+            track_number: Some(1),
+        });
+        let d2t2 = stage_import(FfiAudioTags {
+            title: "Disc Two Closer".into(),
+            artist: Some("Željko".into()),
+            duration_ms: 42_000,
+            album: Some("Complete Works".into()),
+            album_artist: Some("Orchestra".into()),
+            disc_number: Some(2),
+            track_number: Some(2),
+        });
+        let un1 = stage_import(FfiAudioTags {
+            title: "Bonus A".into(),
+            artist: Some("21 Savage".into()),
+            duration_ms: 25_000,
+            album: Some("Complete Works".into()),
+            album_artist: Some("Orchestra".into()),
+            disc_number: None,
+            track_number: Some(1),
+        });
+        let un2 = stage_import(FfiAudioTags {
+            title: "Bonus B".into(),
+            artist: Some("Œdipus".into()),
+            duration_ms: 26_000,
+            album: Some("Complete Works".into()),
+            album_artist: Some("Orchestra".into()),
+            disc_number: Some(0),
+            track_number: Some(2),
+        });
+
+        let album = host.music_directory(false, false, 0, 10).unwrap().remove(0);
+
+        // Remote artist/album/track must remain isolated across all 5 endpoints.
+        let mut remote_artist: MediaItem = sample_ffi_item("rem-art-q", "Queen").into();
+        remote_artist.kind = vehicoule_core::MediaKind::Artist;
+        let remote_artist = host
+            .store
+            .ingest_provider_item("remote", "art-q", false, remote_artist)
+            .unwrap();
+        host.set_liked(remote_artist.id.0.clone(), true, 1).unwrap();
+        let mut remote_album: MediaItem = sample_ffi_item("rem-alb", "Remote Box").into();
+        remote_album.kind = vehicoule_core::MediaKind::Album;
+        let remote_album = host
+            .store
+            .ingest_provider_item("remote", "alb-rem", false, remote_album)
+            .unwrap();
+        let mut remote_d3: MediaItem = sample_ffi_item("rem-trk-d3", "Remote Disc 3").into();
+        remote_d3.album_id = Some(album.id.clone());
+        remote_d3.disc_number = Some(3);
+        remote_d3.track_number = Some(1);
+        host.store
+            .ingest_provider_item("remote", "trk-d3", true, remote_d3)
+            .unwrap();
+
+        // Artist index & bucket pages (all vs favorites).
+        assert_eq!(
+            host.music_artist_index(false).unwrap(),
+            vec!["A", "E", "O", "Z", "#"]
+        );
+        assert!(host.music_artist_index(true).unwrap().is_empty());
+
+        assert_eq!(
+            host.music_artist_page("A".into(), false, 0, 100)
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(
+            host.music_artist_page("A".into(), false, 100, 100)
+                .unwrap()
+                .len(),
+            1
+        );
+        let edith = host
+            .music_artist_page("E".into(), false, 0, 10)
+            .unwrap()
+            .remove(0);
+        assert_eq!(edith.title, "Édith Piaf");
+        let zeljko = host
+            .music_artist_page("Z".into(), false, 0, 10)
+            .unwrap()
+            .remove(0);
+        assert_eq!(zeljko.title, "Željko");
+        let hash_artist = host
+            .music_artist_page("#".into(), false, 0, 10)
+            .unwrap()
+            .remove(0);
+        assert_eq!(hash_artist.title, "21 Savage");
+
+        host.set_liked(zeljko.id.clone(), true, 50).unwrap();
+        host.set_liked(hash_artist.id.clone(), true, 51).unwrap();
+        assert_eq!(host.music_artist_index(true).unwrap(), vec!["Z", "#"]);
+        assert_eq!(
+            host.music_artist_page("Z".into(), true, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|a| a.id)
+                .collect::<Vec<_>>(),
+            vec![zeljko.id.clone()]
+        );
+        assert!(
+            host.music_artist_page("E".into(), true, 0, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Multi-disc beyond page 1 + unnumbered 0 last + disc-scoped shuffle.
+        assert_eq!(host.music_discs(album.id.clone()).unwrap(), vec![1, 2, 0]);
+        assert_eq!(
+            host.music_disc_page(album.id.clone(), 1, 0, 100)
+                .unwrap()
+                .len(),
+            100
+        );
+        assert_eq!(
+            host.music_disc_page(album.id.clone(), 1, 100, 100)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            host.music_disc_page(album.id.clone(), 2, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![d2t1.clone(), d2t2.clone()]
+        );
+        assert_eq!(
+            host.music_disc_page(album.id.clone(), 0, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            vec![un1.clone(), un2.clone()]
+        );
+        assert_eq!(
+            host.shuffle_disc(album.id.clone(), 2, Some(d2t1.clone()))
+                .unwrap()
+                .unwrap()
+                .id,
+            d2t2
+        );
+        assert_eq!(
+            host.shuffle_disc(album.id.clone(), 0, Some(un1.clone()))
+                .unwrap()
+                .unwrap()
+                .id,
+            un2
+        );
+        assert!(
+            host.shuffle_disc(album.id.clone(), 3, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Artist parent, remote album, track ID, and missing ID yield empty/None for disc APIs.
+        for bad_parent in [
+            edith.id.clone(),
+            remote_album.id.0.clone(),
+            d2t1.clone(),
+            "missing".to_string(),
+        ] {
+            assert!(host.music_discs(bad_parent.clone()).unwrap().is_empty());
+            assert!(
+                host.music_disc_page(bad_parent.clone(), 1, 0, 10)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(host.shuffle_disc(bad_parent, 1, None).unwrap().is_none());
+        }
+
+        // Invalid bucket and page limits map to FfiError::InvalidArgument.
+        for bad_bucket in ["", "a", "AB", "É", "1"] {
+            assert!(matches!(
+                host.music_artist_page(bad_bucket.into(), false, 0, 10),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+        for bad_limit in [0, 101] {
+            assert!(matches!(
+                host.music_artist_page("A".into(), false, 0, bad_limit),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+            assert!(matches!(
+                host.music_disc_page(album.id.clone(), 1, 0, bad_limit),
+                Err(FfiError::InvalidArgument { .. })
+            ));
+        }
+
+        // Persisted title_bucket and disc state survive host reopen.
+        let reopened = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        assert_eq!(reopened.music_artist_index(true).unwrap(), vec!["Z", "#"]);
+        assert_eq!(
+            reopened.music_discs(album.id.clone()).unwrap(),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            reopened
+                .shuffle_disc(album.id, 2, Some(d2t2))
+                .unwrap()
+                .unwrap()
+                .id,
+            d2t1
         );
     }
 
