@@ -133,11 +133,13 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
           child: _WeightedCard(item: item, heroWidth: cardWidth, useReveal: false),
         ),
       );
-      return Padding(
-        padding: EdgeInsets.symmetric(horizontal: gutter),
-        child: items.length == 1
-            ? staticCard(items.first)
-            : Column(spacing: 10, children: [for (final item in items) staticCard(item)]),
+      return RepaintBoundary(
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: gutter),
+          child: items.length == 1
+              ? staticCard(items.first)
+              : Column(spacing: 10, children: [for (final item in items) staticCard(item)]),
+        ),
       );
     }
 
@@ -163,60 +165,63 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
         ? AxisDirection.left
         : AxisDirection.right;
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: EdgeInsets.symmetric(horizontal: gutter),
-          child: SizedBox(
-            height: effectiveHeight,
-            child: Scrollable(
-              key: widget.carouselKey,
-              axisDirection: axisDirection,
-              controller: controller,
-              physics: StepSnapPhysics(step: step),
-              viewportBuilder: (context, offset) => CustomMultiChildLayout(
-                delegate: _WeightedCarouselLayout(
-                  position: offset as _CarouselPosition,
-                  heroShare: heroShare,
-                  gap: _gap,
-                  step: step,
-                  textDirection: textDirection,
-                  count: items.length,
-                ),
-                children: [
-                  for (var i = 0; i < items.length; i++)
-                    LayoutId(
-                      id: i,
-                      child: _CarouselSlot(
-                        child: EdgeActions(
-                          kind: EdgeKind.card,
-                          radius: AppRadius.hero,
-                          child: _WeightedCard(
-                            item: items[i],
-                            heroWidth: heroWidth,
-                            hero: _heroes[i],
-                            onFocus: () => _focusItem(i),
-                            useReveal: true,
+    return RepaintBoundary(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: gutter),
+            child: SizedBox(
+              height: effectiveHeight,
+              child: Scrollable(
+                key: widget.carouselKey,
+                axisDirection: axisDirection,
+                controller: controller,
+                physics: StepSnapPhysics(step: step),
+                viewportBuilder: (context, offset) => CustomMultiChildLayout(
+                  delegate: _WeightedCarouselLayout(
+                    position: offset as _CarouselPosition,
+                    heroShare: heroShare,
+                    gap: _gap,
+                    step: step,
+                    textDirection: textDirection,
+                    count: items.length,
+                  ),
+                  children: [
+                    for (var i = 0; i < items.length; i++)
+                      LayoutId(
+                        id: i,
+                        child: _CarouselSlot(
+                          child: EdgeActions(
+                            kind: EdgeKind.card,
+                            radius: AppRadius.hero,
+                            child: _WeightedCard(
+                              item: items[i],
+                              heroWidth: heroWidth,
+                              hero: _heroes[i],
+                              onFocus: () => _focusItem(i),
+                              useReveal: true,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-        EdgeTuck(
-          kind: EdgeKind.label,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: ExcludeSemantics(
-              child: _CarouselIndicator(controller: controller, count: items.length, step: step),
+          EdgeTuck(
+            kind: EdgeKind.label,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: ExcludeSemantics(
+                child: _CarouselIndicator(controller: controller, count: items.length, step: step),
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -263,6 +268,14 @@ class _CarouselPosition extends ScrollPositionWithSingleContext {
 
   void applyGeometry(double width, double newStep, int count) {
     final maxExtent = (count - 1) * newStep;
+    if (hasViewportDimension &&
+        hasContentDimensions &&
+        viewportDimension == width &&
+        step == newStep &&
+        minScrollExtent == 0.0 &&
+        maxScrollExtent == maxExtent) {
+      return;
+    }
     final resized = step != newStep;
     final shrunk = hasContentDimensions && maxExtent < maxScrollExtent;
     applyViewportDimension(width);
@@ -553,8 +566,12 @@ class _RenderCarouselSlot extends RenderProxyBox {
 
   @override
   void performLayout() {
-    super.performLayout();
-    final next = size.width >= 1.0;
+    final next = constraints.maxWidth >= 1.0;
+    if (next) {
+      super.performLayout();
+    } else {
+      size = constraints.biggest;
+    }
     if (next == _visible) return;
     _visible = next;
     markNeedsPaint();
@@ -586,6 +603,12 @@ class _WeightedCard extends StatelessWidget {
     this.onFocus,
   });
 
+  static const _heroRadius = BorderRadius.all(Radius.circular(AppRadius.hero));
+  static final _badgeDecoration = ShapeDecoration(
+    color: Colors.black.withValues(alpha: 0.58),
+    shape: g2Border(BorderRadius.circular(AppRadius.concentric(AppRadius.hero, 14))),
+  );
+
   final MediaCardItem item;
   final double heroWidth;
   final bool useReveal;
@@ -609,10 +632,7 @@ class _WeightedCard extends StatelessWidget {
             child: Align(
               alignment: AlignmentDirectional.topStart,
               child: DecoratedBox(
-                decoration: ShapeDecoration(
-                  color: Colors.black.withValues(alpha: 0.58),
-                  shape: g2Border(BorderRadius.circular(AppRadius.concentric(AppRadius.hero, 14))),
-                ),
+                decoration: _badgeDecoration,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   child: ellipsizedText(
@@ -647,9 +667,7 @@ class _WeightedCard extends StatelessWidget {
     final visuals = Stack(
       fit: StackFit.expand,
       children: [
-        RepaintBoundary(
-          child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
-        ),
+        CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
         if (item.active) ActiveEqualizer(card: true),
         if (useReveal)
           _WidthRevealOpacity(
@@ -658,7 +676,7 @@ class _WeightedCard extends StatelessWidget {
               minWidth: heroWidth,
               maxWidth: heroWidth,
               alignment: AlignmentDirectional.topStart,
-              child: overlay,
+              child: RepaintBoundary(child: overlay),
             ),
           )
         else
@@ -673,7 +691,7 @@ class _WeightedCard extends StatelessWidget {
         onTap: isHero ? item.onTap : onFocus,
         onTapHint: isHero ? null : s.focusCard,
         child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(AppRadius.hero),
+          borderRadius: _heroRadius,
           child: Stack(
             fit: StackFit.expand,
             children: [

@@ -75,23 +75,25 @@ class ExploreHub extends StatelessWidget {
       slivers: (regionChip) => [
         FeedInset(
           sliver: SliverToBoxAdapter(
-            child: ConnectedButtonGroup(
-              segments: [
-                ConnectedButtonSegment(
-                  key: const ValueKey('explore-open-releases'),
-                  label: s.newReleases,
-                  icon: Icons.new_releases_rounded,
-                  actionIdentity: const ('explore-shortcut', 'releases'),
-                  onPressed: onOpenReleases,
-                ),
-                ConnectedButtonSegment(
-                  key: const ValueKey('explore-open-charts'),
-                  label: s.charts,
-                  icon: Icons.trending_up_rounded,
-                  actionIdentity: const ('explore-shortcut', 'charts'),
-                  onPressed: onOpenCharts,
-                ),
-              ],
+            child: RepaintBoundary(
+              child: ConnectedButtonGroup(
+                segments: [
+                  ConnectedButtonSegment(
+                    key: const ValueKey('explore-open-releases'),
+                    label: s.newReleases,
+                    icon: Icons.new_releases_rounded,
+                    actionIdentity: const ('explore-shortcut', 'releases'),
+                    onPressed: onOpenReleases,
+                  ),
+                  ConnectedButtonSegment(
+                    key: const ValueKey('explore-open-charts'),
+                    label: s.charts,
+                    icon: Icons.trending_up_rounded,
+                    actionIdentity: const ('explore-shortcut', 'charts'),
+                    onPressed: onOpenCharts,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
