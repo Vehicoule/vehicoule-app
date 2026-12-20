@@ -35,8 +35,15 @@ final class EmptyExploreCatalogSource implements ExploreCatalogSource {
   );
 }
 
-Track _cloneTrack(Track t) =>
-    Track(id: t.id, title: t.title, artist: t.artist, liked: t.liked, artworkAsset: t.artworkAsset);
+Track _cloneTrack(Track t) => Track(
+  id: t.id,
+  title: t.title,
+  artist: t.artist,
+  liked: t.liked,
+  artworkAsset: t.artworkAsset,
+  discNumber: t.discNumber,
+  trackNumber: t.trackNumber,
+);
 
 // Excludes `liked` so favorite toggles do not rebuild the catalog or reset cache state.
 bool _metadataMatches(List<Track> incoming, List<Track> cached) {
@@ -47,7 +54,9 @@ bool _metadataMatches(List<Track> incoming, List<Track> cached) {
     if (a.id != b.id ||
         a.title != b.title ||
         a.artist != b.artist ||
-        a.artworkAsset != b.artworkAsset) {
+        a.artworkAsset != b.artworkAsset ||
+        a.discNumber != b.discNumber ||
+        a.trackNumber != b.trackNumber) {
       return false;
     }
   }

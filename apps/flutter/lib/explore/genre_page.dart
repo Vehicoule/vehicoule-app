@@ -19,6 +19,8 @@ class GenrePage extends StatelessWidget {
     required this.categoryId,
     required this.actions,
     required this.onOpenCategory,
+    this.onOpenAlbum,
+    this.onOpenArtist,
     this.region,
     this.onRegionChanged,
   });
@@ -29,6 +31,8 @@ class GenrePage extends StatelessWidget {
   final String categoryId;
   final TrackActions actions;
   final ValueChanged<String> onOpenCategory;
+  final ValueChanged<String>? onOpenAlbum;
+  final ValueChanged<String>? onOpenArtist;
   final ExploreRegion? region;
   final ValueChanged<ExploreRegion>? onRegionChanged;
 
@@ -86,11 +90,23 @@ class GenrePage extends StatelessWidget {
           MediaCollection.empty(message: s.exploreEmpty),
         if (artists.isNotEmpty) ...[
           MediaCollection.heading(title: s.artists, top: AppSpace.sectionGap),
-          exploreArtists(artists, actions, (id) => ('category-artist', categoryId, region, id)),
+          exploreArtists(
+            artists,
+            actions,
+            s,
+            (id) => ('category-artist', categoryId, region, id),
+            onOpenArtist: onOpenArtist,
+          ),
         ],
         if (albums.isNotEmpty) ...[
           MediaCollection.heading(title: s.recentReleases, top: AppSpace.sectionGap),
-          exploreAlbums(albums, actions, s, (id) => ('category-album', categoryId, region, id)),
+          exploreAlbums(
+            albums,
+            actions,
+            s,
+            (id) => ('category-album', categoryId, region, id),
+            onOpenAlbum: onOpenAlbum,
+          ),
         ],
         if (related.isNotEmpty) ...[
           MediaCollection.heading(

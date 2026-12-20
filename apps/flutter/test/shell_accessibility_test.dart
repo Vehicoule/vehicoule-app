@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/home/music_home.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music/media_row.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
@@ -141,6 +142,10 @@ void main() {
     expect(find.byType(NavigationBar), findsOneWidget);
   });
 
+  final feedScroller = find.byWidgetPredicate(
+    (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
+  );
+
   for (final explore in [false, true]) {
     testWidgets('opening player cancels a held play command on ${explore ? "Explore" : "Home"}', (
       t,
@@ -151,16 +156,44 @@ void main() {
       if (explore) {
         await t.tap(find.byIcon(Icons.explore_outlined));
         await t.pumpAndSettle();
+        final scroll = t.widget<CustomScrollView>(feedScroller).controller!;
+        final trending = find.descendant(
+          of: find.byKey(const ValueKey('explore-trending-carousel')),
+          matching: find.byType(ListTile),
+        );
+        for (
+          var offset = 0.0;
+          offset <= scroll.position.maxScrollExtent + 160 && trending.evaluate().isEmpty;
+          offset += 160
+        ) {
+          scroll.jumpTo(offset.clamp(0.0, scroll.position.maxScrollExtent));
+          await t.pump();
+        }
+        scroll.jumpTo(
+          (scroll.offset + t.getCenter(trending.first).dy - 400).clamp(
+            0.0,
+            scroll.position.maxScrollExtent,
+          ),
+        );
+        await t.pumpAndSettle();
       }
       final target = explore
           ? find
                 .descendant(
-                  of: find.byKey(const ValueKey('explore-new-releases-shelf')),
-                  matching: find.byType(InkWell),
+                  of: find.byKey(const ValueKey('explore-trending-carousel')),
+                  matching: find.byType(ListTile),
                 )
                 .hitTestable()
                 .first
           : find.text('Listen');
+      final expectedTrackId = explore
+          ? t
+                .widget<TrackMediaRow>(
+                  find.ancestor(of: target, matching: find.byType(TrackMediaRow)),
+                )
+                .track
+                .id
+          : tracks.first.id;
       final finger = await t.startGesture(t.getCenter(target));
       await t.tap(find.bySemanticsLabel('Open player'));
       await finger.up();
@@ -172,6 +205,8 @@ void main() {
       await t.tap(target);
       await t.pump();
       expect(calls, hasLength(1));
+      expect(calls.single.action, anyOf(PlaybackAction.start, PlaybackAction.toggle));
+      expect(calls.single.mediaId, expectedTrackId);
     });
   }
 
@@ -499,10 +534,6 @@ void main() {
     expect(find.bySemanticsLabel('Open player').hitTestable(), findsOneWidget);
     expect(calls, isEmpty);
   });
-
-  final feedScroller = find.byWidgetPredicate(
-    (w) => w is CustomScrollView && w.scrollDirection == Axis.vertical,
-  );
 
   for (final top in [true, false]) {
     final edge = top ? 'header' : 'navigation';

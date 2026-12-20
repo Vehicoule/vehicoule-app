@@ -5,6 +5,8 @@ final class Strings {
 
   final bool _fr;
 
+  bool get isFrench => _fr;
+
   static Strings of(BuildContext context) =>
       Strings._(Localizations.localeOf(context).languageCode == 'fr');
 

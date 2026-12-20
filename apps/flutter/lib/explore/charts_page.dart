@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../music/destination_detail_strings.dart';
 import '../music/media_card.dart';
 import '../music/media_collection.dart';
 import '../music/media_row.dart';
@@ -21,6 +22,7 @@ class ChartsPage extends StatelessWidget {
     required this.rankedGenres,
     required this.actions,
     required this.onOpenCategory,
+    this.onOpenAlbum,
     this.region,
     this.kind,
     this.onRegionChanged,
@@ -33,6 +35,7 @@ class ChartsPage extends StatelessWidget {
   final List<String> rankedGenres;
   final TrackActions actions;
   final ValueChanged<String> onOpenCategory;
+  final ValueChanged<String>? onOpenAlbum;
   final ExploreRegion? region;
   final ChartKind? kind;
   final ValueChanged<ExploreRegion>? onRegionChanged;
@@ -49,19 +52,36 @@ class ChartsPage extends StatelessWidget {
     final albumEntries = view.topAlbums;
     final isEmpty = trackEntries.isEmpty && albumEntries.isEmpty;
 
-    MediaCardItem rankedAlbum(ExploreAlbum album, int rank, {bool podium = false}) =>
-        playableMediaCard(
-          actions,
-          album.leadTrack,
-          scope: podium
-              ? ('charts-podium', kind, region, rank)
-              : ('charts-tail-album', region, rank),
+    MediaCardItem rankedAlbum(ExploreAlbum album, int rank, {bool podium = false}) {
+      final scope = podium
+          ? ('charts-podium', kind, region, rank)
+          : ('charts-tail-album', region, rank);
+      final badge = s.rankLabel(rank);
+      final semanticLabel = '${s.rankLabel(rank)}, ${album.title}, ${album.artist}';
+      if (onOpenAlbum != null) {
+        return MediaCardItem(
           title: album.title,
           subtitle: album.artist,
           artworkAsset: album.artworkAsset,
-          badge: s.rankLabel(rank),
-          semanticLabel: '${s.rankLabel(rank)}, ${album.title}, ${album.artist}',
+          badge: badge,
+          semanticLabel: semanticLabel,
+          onTapHint: s.exploreOpenAlbum,
+          pressIdentity: scope,
+          onTap: () => onOpenAlbum!(album.id),
         );
+      }
+      return playableMediaCard(
+        actions,
+        album.leadTrack,
+        scope: scope,
+        title: album.title,
+        subtitle: album.artist,
+        artworkAsset: album.artworkAsset,
+        badge: badge,
+        semanticLabel: semanticLabel,
+      );
+    }
+
     final podiumItems = [
       if (kind == ChartKind.tracks)
         for (final entry in trackEntries.take(3))

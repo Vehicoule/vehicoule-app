@@ -10,6 +10,7 @@ import 'package:vehicoule/explore/explore_repository.dart';
 import 'package:vehicoule/explore/genre_page.dart';
 import 'package:vehicoule/explore/moods_genres_page.dart';
 import 'package:vehicoule/explore/releases_page.dart';
+import 'package:vehicoule/music/destination_detail.dart';
 import 'package:vehicoule/music/media_card.dart';
 import 'package:vehicoule/music/media_row.dart';
 import 'package:vehicoule/music/media_collection.dart';
@@ -667,7 +668,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      expect(find.byType(DestinationDetail), findsOneWidget);
+      expect(host.played, isEmpty);
+      await _tapListen(tester);
       expect(host.played, [view.albums.first.leadTrack!.id]);
+      await _tapBack(tester);
+      expect(find.byType(ExploreHub), findsOneWidget);
 
       // Trending carousel
       await _scrollToFind(tester, find.byKey(const ValueKey('explore-trending-carousel')));
@@ -1300,7 +1306,11 @@ void main() {
       expect(tailTile, findsOneWidget);
       await tester.tap(tailTile);
       await tester.pumpAndSettle();
+      expect(find.byType(DestinationDetail), findsOneWidget);
+      await _tapListen(tester);
       expect(host.played.last, worldAlbums[3].leadTrack!.id);
+      await _tapBack(tester);
+      expect(find.byType(ChartsPage), findsOneWidget);
       _expectClean(tester, 'charts albums world');
 
       await _jumpTo(tester, 0);
