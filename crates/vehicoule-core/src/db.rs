@@ -619,29 +619,43 @@ impl LibraryStore {
                 }
                 // A digest identifies immutable bytes. Never downgrade an existing
                 // album credit to a guest performer on a sparse second inspection.
-                if prev.album_id.is_some() {
-                    item.album = prev.album;
-                    item.album_id = prev.album_id;
-                } else {
-                    item.album = item.album.or(prev.album);
+                item.album = item.album.or(prev.album.clone());
+                if let Some(id) = prev.album_id {
+                    let linked: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM media_items m
+                         JOIN provider_refs r ON r.media_id = m.id
+                         WHERE m.id = ?1 AND m.kind = 'album' AND m.universe = 'music'
+                         AND r.plugin_id = 'local' AND r.role = 'catalog')",
+                        [&id],
+                        |row| row.get(0),
+                    )?;
+                    if linked {
+                        item.album = prev.album;
+                        item.album_id = Some(id);
+                    } else {
+                        // The normal upsert preserves absent tags via COALESCE.
+                        tx.execute(
+                            "UPDATE media_items SET album_id = NULL WHERE id = ?1",
+                            [item.id.as_str()],
+                        )?;
+                    }
                 }
             }
         }
 
         if let Some(credit) = credit {
-            let artist = credit
-                .album_artist
-                .or_else(|| item.artists.first().map(String::as_str));
-            for name in item.artists.iter().map(String::as_str).chain(
-                credit
-                    .album_artist
-                    .filter(|name| !item.artists.iter().any(|a| a == name)),
-            ) {
+            for name in &item.artists {
                 local_credit(&tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
             }
             if item.album_id.is_none()
-                && let (Some(album), Some(name)) = (&item.album, artist)
+                && let Some(album) = &item.album
+                && let Some(name) = credit
+                    .album_artist
+                    .or_else(|| item.artists.first().map(String::as_str))
             {
+                if !item.artists.iter().any(|a| a == name) {
+                    local_credit(&tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
+                }
                 item.album_id = Some(
                     local_credit(&tx, MediaKind::Album, album, Some(name), item.updated_at_ms)?.0,
                 );
@@ -3086,6 +3100,38 @@ mod tests {
         let page = store.music_page(0, 10).unwrap();
         assert_eq!(page.tracks, [again]);
         assert_eq!(page.overview.unwrap().saved_tracks, 3);
+    }
+
+    #[test]
+    fn reimport_links_missing_credits_and_repairs_deleted_albums() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+        let song = |artist| sample_track("One", artist, music, MediaKind::Track);
+        let import = |credit, track| store.ingest_audio_import("/one", credit, track).unwrap();
+        assert!(import(None, song("")).album_id.is_none());
+        let mut sparse = song("Guest");
+        sparse.album = None;
+        let linked = import(Some("Band"), sparse);
+        let album = MediaId(linked.album_id.clone().unwrap());
+        for credit in [None, Some("Unrelated")] {
+            assert_eq!(import(credit, song("Guest")).album_id, linked.album_id);
+        }
+        assert_eq!(
+            store
+                .list_media_items(music, Some(MediaKind::Artist), 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(store.delete_media_item(&album).unwrap());
+        let repaired = import(Some("Band"), song("Guest"));
+        assert_eq!(repaired.id, linked.id);
+        let replacement = MediaId(repaired.album_id.unwrap());
+        assert_ne!(replacement, album);
+        assert_eq!(
+            store.get_media_item(&replacement).unwrap().unwrap().artists,
+            ["Band"]
+        );
     }
 
     #[test]
