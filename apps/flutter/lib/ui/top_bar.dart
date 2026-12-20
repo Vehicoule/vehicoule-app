@@ -27,20 +27,89 @@ class TopBarCapsule extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget material(Color? color, Widget? content) =>
-        Material(key: materialKey, animationDuration: Duration.zero, color: color, child: content);
-    final padded = Padding(padding: const EdgeInsets.all(AppSpace.topCapsulePadding), child: child);
-    return ClipRSuperellipse(
-      borderRadius: BorderRadius.circular(AppRadius.capsule),
-      child: solid != null && chrome != null
-          ? ValueListenableBuilder<double>(
-              valueListenable: solid!,
-              child: padded,
-              builder: (_, value, content) => material(chrome!.capsuleFill(value), content),
-            )
-          : material(color, padded),
+    final content = RepaintBoundary(
+      child: Padding(padding: const EdgeInsets.all(AppSpace.topCapsulePadding), child: child),
+    );
+    return RepaintBoundary(
+      child: ClipRSuperellipse(
+        borderRadius: BorderRadius.circular(AppRadius.capsule),
+        child: solid != null && chrome != null
+            ? _TopBarCapsuleTint(
+                materialKey: materialKey,
+                chrome: chrome!,
+                solid: solid!,
+                child: content,
+              )
+            : Material(
+                key: materialKey,
+                animateColor: false,
+                animationDuration: Duration.zero,
+                color: color,
+                child: content,
+              ),
+      ),
     );
   }
+}
+
+class _TopBarCapsuleTint extends StatefulWidget {
+  const _TopBarCapsuleTint({
+    required this.materialKey,
+    required this.chrome,
+    required this.solid,
+    required this.child,
+  });
+
+  final Key? materialKey;
+  final ShellChromeColors chrome;
+  final ValueListenable<double> solid;
+  final Widget child;
+
+  @override
+  State<_TopBarCapsuleTint> createState() => _TopBarCapsuleTintState();
+}
+
+class _TopBarCapsuleTintState extends State<_TopBarCapsuleTint> {
+  late Color _color;
+
+  Color _resolve() => widget.chrome.capsuleFill(widget.solid.value);
+
+  void _onChanged() {
+    final next = _resolve();
+    if (next != _color) setState(() => _color = next);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _color = _resolve();
+    widget.solid.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(_TopBarCapsuleTint oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.solid != widget.solid) {
+      oldWidget.solid.removeListener(_onChanged);
+      widget.solid.addListener(_onChanged);
+    }
+    _color = _resolve();
+  }
+
+  @override
+  void dispose() {
+    widget.solid.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Material(
+    key: widget.materialKey,
+    animateColor: false,
+    animationDuration: Duration.zero,
+    color: _color,
+    child: widget.child,
+  );
 }
 
 /// Expressive 48 x 48 icon button sized concentrically inside [TopBarCapsule].
