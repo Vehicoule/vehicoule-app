@@ -149,6 +149,62 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
     }
   }
 
+  Future<PlaylistDirectory?> playlists(MusicReader reader, int offset, int limit) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    PlaylistDirectory? page;
+    try {
+      page = await _api.playlists(revision, offset, limit);
+    } on PlatformException catch (error) {
+      page = PlaylistDirectory(
+        items: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
+  }
+
+  Future<PlaylistPage?> playlistPage(MusicReader reader, String id, int offset, int limit) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    PlaylistPage? page;
+    try {
+      page = await _api.playlistPage(revision, id, offset, limit);
+    } on PlatformException catch (error) {
+      page = PlaylistPage(
+        tracks: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
+  }
+
+  Future<MusicPage?> playlistCandidates(MusicReader reader, int offset, int limit) =>
+      _readMusic(reader, (revision) => _api.playlistCandidates(revision, offset, limit));
+
+  Future<MusicPage?> shufflePlaylist(MusicReader reader, String id, String? excluded) =>
+      _readMusic(reader, (revision) => _api.shufflePlaylist(revision, id, excluded));
+
+  Future<PlaylistResult?> editPlaylist(MusicReader reader, PlaylistEdit edit) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    PlaylistResult? result;
+    try {
+      result = await _api.editPlaylist(revision, edit);
+    } on PlatformException catch (error) {
+      result = PlaylistResult(
+        stale: false,
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    } catch (_) {
+      result = PlaylistResult(stale: false, problem: .failed);
+    }
+    return value != null && epoch == _epoch ? result : null;
+  }
+
   @override
   void dispose() {
     value = null;

@@ -40,6 +40,7 @@ class Track {
     this.discNumber,
     this.trackNumber,
     this.parentId,
+    this.playlistId,
   );
   String id;
   String title;
@@ -51,6 +52,7 @@ class Track {
   int? discNumber;
   int? trackNumber;
   String? parentId;
+  String? playlistId;
 }
 
 class Player extends PlaybackEvent {
@@ -94,6 +96,7 @@ class PlaybackCommand {
     this.fromLikedTracks,
     this.fromListening,
     this.parentId,
+    this.playlistId,
   );
   PlaybackAction action;
   String mediaId;
@@ -105,6 +108,7 @@ class PlaybackCommand {
   bool? fromLikedTracks;
   bool? fromListening;
   String? parentId;
+  String? playlistId;
 }
 
 class MusicOverview {
@@ -145,6 +149,56 @@ class DirectoryPage {
   List<MusicDestination> items;
   PlaybackProblem? problem;
   List<String>? artistIndex;
+}
+
+class MusicPlaylist {
+  MusicPlaylist(this.id, this.title, this.version, this.count, this.artworkAsset);
+  String id;
+  String title;
+  String version;
+  int count;
+  String? artworkAsset;
+}
+
+class PlaylistDirectory {
+  PlaylistDirectory(this.items, this.problem);
+  List<MusicPlaylist> items;
+  PlaybackProblem? problem;
+}
+
+class PlaylistPage {
+  PlaylistPage(this.playlist, this.tracks, this.problem);
+  MusicPlaylist? playlist;
+  List<Track> tracks;
+  PlaybackProblem? problem;
+}
+
+enum PlaylistAction { create, rename, append, remove, move, delete }
+
+class PlaylistEdit {
+  PlaylistEdit(
+    this.action,
+    this.id,
+    this.version,
+    this.title,
+    this.trackId,
+    this.position,
+    this.target,
+  );
+  PlaylistAction action;
+  String? id;
+  String? version;
+  String? title;
+  String? trackId;
+  int? position;
+  int? target;
+}
+
+class PlaylistResult {
+  PlaylistResult(this.stale, this.id, this.problem);
+  bool stale;
+  String? id;
+  PlaybackProblem? problem;
 }
 
 @HostApi()
@@ -190,6 +244,21 @@ abstract class PlaybackApi {
 
   @async
   PlaybackProblem? favoriteDestination(int revision, String id, bool liked);
+
+  @async
+  PlaylistDirectory? playlists(int revision, int offset, int limit);
+
+  @async
+  PlaylistPage? playlistPage(int revision, String id, int offset, int limit);
+
+  @async
+  MusicPage? playlistCandidates(int revision, int offset, int limit);
+
+  @async
+  MusicPage? shufflePlaylist(int revision, String id, String? excluded);
+
+  @async
+  PlaylistResult? editPlaylist(int revision, PlaylistEdit edit);
 }
 
 @EventChannelApi()

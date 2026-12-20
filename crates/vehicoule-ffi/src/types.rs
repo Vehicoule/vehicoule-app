@@ -6,9 +6,10 @@ use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput, Track
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
     DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, MediaId,
-    MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot,
-    PlayheadSnapshot, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode, UnifiedSearchResults,
-    Universe,
+    MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, PlayHistoryEntry, PlaybackProgress,
+    PlaybackState, PlayerSnapshot, PlayheadSnapshot, PlaylistAction, PlaylistEdit,
+    PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode,
+    UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -782,6 +783,105 @@ impl From<vehicoule_core::db::ListeningEntry> for FfiListeningEntry {
 pub struct FfiMusicPage {
     pub tracks: Vec<FfiMediaItem>,
     pub overview: Option<FfiMusicOverview>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMusicPlaylist {
+    pub id: String,
+    pub title: String,
+    pub version: String,
+    pub count: u32,
+    pub cover_id: Option<String>,
+}
+
+impl From<MusicPlaylist> for FfiMusicPlaylist {
+    fn from(playlist: MusicPlaylist) -> Self {
+        Self {
+            id: playlist.id,
+            title: playlist.title,
+            version: playlist.version,
+            count: playlist.count,
+            cover_id: playlist.cover_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiMusicPlaylistPage {
+    pub playlist: FfiMusicPlaylist,
+    pub tracks: Vec<FfiMediaItem>,
+}
+
+impl From<MusicPlaylistPage> for FfiMusicPlaylistPage {
+    fn from(page: MusicPlaylistPage) -> Self {
+        Self {
+            playlist: page.playlist.into(),
+            tracks: page.tracks.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPlaylistAction {
+    Create,
+    Rename,
+    Append,
+    Remove,
+    Move,
+    Delete,
+}
+
+impl From<FfiPlaylistAction> for PlaylistAction {
+    fn from(action: FfiPlaylistAction) -> Self {
+        match action {
+            FfiPlaylistAction::Create => Self::Create,
+            FfiPlaylistAction::Rename => Self::Rename,
+            FfiPlaylistAction::Append => Self::Append,
+            FfiPlaylistAction::Remove => Self::Remove,
+            FfiPlaylistAction::Move => Self::Move,
+            FfiPlaylistAction::Delete => Self::Delete,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPlaylistEdit {
+    pub action: FfiPlaylistAction,
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub title: Option<String>,
+    pub track_id: Option<String>,
+    pub position: Option<u32>,
+    pub target: Option<u32>,
+}
+
+impl From<FfiPlaylistEdit> for PlaylistEdit {
+    fn from(edit: FfiPlaylistEdit) -> Self {
+        Self {
+            action: edit.action.into(),
+            id: edit.id,
+            version: edit.version,
+            title: edit.title,
+            track_id: edit.track_id,
+            position: edit.position,
+            target: edit.target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPlaylistResult {
+    pub stale: bool,
+    pub id: Option<String>,
+}
+
+impl From<PlaylistEditResult> for FfiPlaylistResult {
+    fn from(result: PlaylistEditResult) -> Self {
+        Self {
+            stale: result.stale,
+            id: result.id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

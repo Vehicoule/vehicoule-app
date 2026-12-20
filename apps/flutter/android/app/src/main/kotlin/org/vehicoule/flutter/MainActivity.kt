@@ -159,6 +159,36 @@ internal class PlaybackBridge(
         return session.favoriteDestination(revision, id, liked)
     }
 
+    override suspend fun playlists(
+        revision: Long,
+        offset: Long,
+        limit: Long,
+    ): PlaylistDirectory? = active?.playlists(revision, offset, limit)
+
+    override suspend fun playlistPage(
+        revision: Long,
+        id: String,
+        offset: Long,
+        limit: Long,
+    ): PlaylistPage? = active?.playlistPage(revision, id, offset, limit)
+
+    override suspend fun playlistCandidates(
+        revision: Long,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? = active?.playlistCandidates(revision, offset, limit)
+
+    override suspend fun shufflePlaylist(
+        revision: Long,
+        id: String,
+        excluded: String?,
+    ): MusicPage? = active?.shufflePlaylist(revision, id, excluded)
+
+    override suspend fun editPlaylist(
+        revision: Long,
+        edit: PlaylistEdit,
+    ): PlaylistResult? = active?.editPlaylist(revision, edit)
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

@@ -101,6 +101,8 @@ enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
 enum ListeningView { history, days30, months6, year, shuffleHistory }
 
+enum PlaylistAction { create, rename, append, remove, move, delete }
+
 enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
 sealed class PlaybackEvent {}
@@ -211,6 +213,7 @@ class Track {
     this.discNumber,
     this.trackNumber,
     this.parentId,
+    this.playlistId,
   });
 
   String id;
@@ -233,6 +236,8 @@ class Track {
 
   String? parentId;
 
+  String? playlistId;
+
   List<Object?> _toList() {
     return <Object?>[
       id,
@@ -245,6 +250,7 @@ class Track {
       discNumber,
       trackNumber,
       parentId,
+      playlistId,
     ];
   }
 
@@ -265,6 +271,7 @@ class Track {
       discNumber: result[7] as int?,
       trackNumber: result[8] as int?,
       parentId: result[9] as String?,
+      playlistId: result[10] as String?,
     );
   }
 
@@ -286,7 +293,8 @@ class Track {
         _deepEquals(listening, other.listening) &&
         _deepEquals(discNumber, other.discNumber) &&
         _deepEquals(trackNumber, other.trackNumber) &&
-        _deepEquals(parentId, other.parentId);
+        _deepEquals(parentId, other.parentId) &&
+        _deepEquals(playlistId, other.playlistId);
   }
 
   @override
@@ -295,7 +303,7 @@ class Track {
 
   @override
   String toString() {
-    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening, discNumber: $discNumber, trackNumber: $trackNumber, parentId: $parentId)';
+    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening, discNumber: $discNumber, trackNumber: $trackNumber, parentId: $parentId, playlistId: $playlistId)';
   }
 }
 
@@ -449,6 +457,7 @@ class PlaybackCommand {
     this.fromLikedTracks,
     this.fromListening,
     this.parentId,
+    this.playlistId,
   });
 
   PlaybackAction action;
@@ -471,6 +480,8 @@ class PlaybackCommand {
 
   String? parentId;
 
+  String? playlistId;
+
   List<Object?> _toList() {
     return <Object?>[
       action,
@@ -483,6 +494,7 @@ class PlaybackCommand {
       fromLikedTracks,
       fromListening,
       parentId,
+      playlistId,
     ];
   }
 
@@ -503,6 +515,7 @@ class PlaybackCommand {
       fromLikedTracks: result[7] as bool?,
       fromListening: result[8] as bool?,
       parentId: result[9] as String?,
+      playlistId: result[10] as String?,
     );
   }
 
@@ -524,7 +537,8 @@ class PlaybackCommand {
         _deepEquals(positionMs, other.positionMs) &&
         _deepEquals(fromLikedTracks, other.fromLikedTracks) &&
         _deepEquals(fromListening, other.fromListening) &&
-        _deepEquals(parentId, other.parentId);
+        _deepEquals(parentId, other.parentId) &&
+        _deepEquals(playlistId, other.playlistId);
   }
 
   @override
@@ -533,7 +547,7 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId)';
   }
 }
 
@@ -774,6 +788,289 @@ class DirectoryPage {
   }
 }
 
+class MusicPlaylist {
+  MusicPlaylist({
+    required this.id,
+    required this.title,
+    required this.version,
+    required this.count,
+    this.artworkAsset,
+  });
+
+  String id;
+
+  String title;
+
+  String version;
+
+  int count;
+
+  String? artworkAsset;
+
+  List<Object?> _toList() {
+    return <Object?>[id, title, version, count, artworkAsset];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static MusicPlaylist decode(Object result) {
+    result as List<Object?>;
+    return MusicPlaylist(
+      id: result[0]! as String,
+      title: result[1]! as String,
+      version: result[2]! as String,
+      count: result[3]! as int,
+      artworkAsset: result[4] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! MusicPlaylist || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(count, other.count) &&
+        _deepEquals(artworkAsset, other.artworkAsset);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'MusicPlaylist(id: $id, title: $title, version: $version, count: $count, artworkAsset: $artworkAsset)';
+  }
+}
+
+class PlaylistDirectory {
+  PlaylistDirectory({required this.items, this.problem});
+
+  List<MusicPlaylist> items;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[items, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PlaylistDirectory decode(Object result) {
+    result as List<Object?>;
+    return PlaylistDirectory(
+      items: (result[0]! as List<Object?>).cast<MusicPlaylist>(),
+      problem: result[1] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PlaylistDirectory || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(items, other.items) && _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PlaylistDirectory(items: $items, problem: $problem)';
+  }
+}
+
+class PlaylistPage {
+  PlaylistPage({this.playlist, required this.tracks, this.problem});
+
+  MusicPlaylist? playlist;
+
+  List<Track> tracks;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[playlist, tracks, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PlaylistPage decode(Object result) {
+    result as List<Object?>;
+    return PlaylistPage(
+      playlist: result[0] as MusicPlaylist?,
+      tracks: (result[1]! as List<Object?>).cast<Track>(),
+      problem: result[2] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PlaylistPage || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(playlist, other.playlist) &&
+        _deepEquals(tracks, other.tracks) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PlaylistPage(playlist: $playlist, tracks: $tracks, problem: $problem)';
+  }
+}
+
+class PlaylistEdit {
+  PlaylistEdit({
+    required this.action,
+    this.id,
+    this.version,
+    this.title,
+    this.trackId,
+    this.position,
+    this.target,
+  });
+
+  PlaylistAction action;
+
+  String? id;
+
+  String? version;
+
+  String? title;
+
+  String? trackId;
+
+  int? position;
+
+  int? target;
+
+  List<Object?> _toList() {
+    return <Object?>[action, id, version, title, trackId, position, target];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PlaylistEdit decode(Object result) {
+    result as List<Object?>;
+    return PlaylistEdit(
+      action: result[0]! as PlaylistAction,
+      id: result[1] as String?,
+      version: result[2] as String?,
+      title: result[3] as String?,
+      trackId: result[4] as String?,
+      position: result[5] as int?,
+      target: result[6] as int?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PlaylistEdit || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(action, other.action) &&
+        _deepEquals(id, other.id) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(trackId, other.trackId) &&
+        _deepEquals(position, other.position) &&
+        _deepEquals(target, other.target);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PlaylistEdit(action: $action, id: $id, version: $version, title: $title, trackId: $trackId, position: $position, target: $target)';
+  }
+}
+
+class PlaylistResult {
+  PlaylistResult({required this.stale, this.id, this.problem});
+
+  bool stale;
+
+  String? id;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[stale, id, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PlaylistResult decode(Object result) {
+    result as List<Object?>;
+    return PlaylistResult(
+      stale: result[0]! as bool,
+      id: result[1] as String?,
+      problem: result[2] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PlaylistResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(stale, other.stale) &&
+        _deepEquals(id, other.id) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PlaylistResult(stale: $stale, id: $id, problem: $problem)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -790,38 +1087,56 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is ListeningView) {
       buffer.putUint8(131);
       writeValue(buffer, value.index);
-    } else if (value is AudioImportResult) {
+    } else if (value is PlaylistAction) {
       buffer.putUint8(132);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is AudioImportResult) {
       buffer.putUint8(133);
-      writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(134);
       writeValue(buffer, value.encode());
-    } else if (value is Track) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is Track) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Player) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Position) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is MusicPage) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(142);
+      writeValue(buffer, value.encode());
+    } else if (value is DirectoryPage) {
+      buffer.putUint8(143);
+      writeValue(buffer, value.encode());
+    } else if (value is MusicPlaylist) {
+      buffer.putUint8(144);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistDirectory) {
+      buffer.putUint8(145);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistPage) {
+      buffer.putUint8(146);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistEdit) {
+      buffer.putUint8(147);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistResult) {
+      buffer.putUint8(148);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -842,27 +1157,40 @@ class _PigeonCodec extends StandardMessageCodec {
         return value == null ? null : ListeningView.values[value];
       case 132:
         final value = readValue(buffer) as int?;
-        return value == null ? null : AudioImportResult.values[value];
+        return value == null ? null : PlaylistAction.values[value];
       case 133:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : AudioImportResult.values[value];
       case 134:
-        return ListeningInfo.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 135:
-        return Track.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 136:
-        return Player.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 137:
-        return Position.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 138:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 139:
-        return MusicOverview.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 140:
-        return MusicPage.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 141:
-        return MusicDestination.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 142:
+        return MusicDestination.decode(readValue(buffer)!);
+      case 143:
         return DirectoryPage.decode(readValue(buffer)!);
+      case 144:
+        return MusicPlaylist.decode(readValue(buffer)!);
+      case 145:
+        return PlaylistDirectory.decode(readValue(buffer)!);
+      case 146:
+        return PlaylistPage.decode(readValue(buffer)!);
+      case 147:
+        return PlaylistEdit.decode(readValue(buffer)!);
+      case 148:
+        return PlaylistResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -1134,6 +1462,113 @@ class PlaybackApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as PlaybackProblem?;
+  }
+
+  Future<PlaylistDirectory?> playlists(int revision, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.playlists$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as PlaylistDirectory?;
+  }
+
+  Future<PlaylistPage?> playlistPage(int revision, String id, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.playlistPage$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      id,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as PlaylistPage?;
+  }
+
+  Future<MusicPage?> playlistCandidates(int revision, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.playlistCandidates$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<MusicPage?> shufflePlaylist(int revision, String id, String? excluded) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.shufflePlaylist$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      id,
+      excluded,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
+
+  Future<PlaylistResult?> editPlaylist(int revision, PlaylistEdit edit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.editPlaylist$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[revision, edit]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as PlaylistResult?;
   }
 }
 
