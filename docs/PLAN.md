@@ -32,11 +32,16 @@ The [compact Library design](DESIGN.md#music-library) is a target. M2 remains op
 
 L1–L8 are integrated. The L9 audit covered the consolidated changes through L8.
 Keep M2 open until a physical phone confirms clean-install import, playback and
-restoration, folder permission recovery and offline-copy persistence. Repeat the
-[three L0 runs](../apps/flutter/test/bench/README.md#comparing-l0-and-l9-runs)
-on the same Xiaomi 25113PN0EG at 120 Hz. Report the existing UI and raster
-gate failures alongside any changes. Measure Library interactions separately
-because the reference workload covers Home, Explore and the player.
+restoration, folder permission recovery and offline-copy persistence.
+
+The [three-run comparison](../apps/flutter/test/bench/README.md#comparing-l0-and-l9-runs)
+on the Xiaomi 25113PN0EG at 120 Hz covers Home, Explore and the player.
+Both L0 (`207a2ab6`) and L9 (`3a3b8270`) exceeded the **1.00 ms UI p95**
+target in all 11 interactions. L9 median UI p95 ranged from 1.928 ms for tab
+switching to 4.339 ms for Explore scrolling. Median raster misses were three
+for Home flings and four for Explore scrolling. Paused idle produced zero
+frames. Keep the per-interaction target and repeat the same workload after
+optimization. Measure Library separately with its own profile workload.
 
 ## 2. Sources and identity
 
