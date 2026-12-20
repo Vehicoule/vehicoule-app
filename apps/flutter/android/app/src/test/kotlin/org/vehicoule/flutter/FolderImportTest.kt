@@ -683,13 +683,20 @@ class FolderImportTest {
         assertEquals(FolderResult.COMPLETED, manager.trackAndScan(uri))
         val folderId = store.folders.keys.single()
 
-        // Oversized file (> maxFileBytes) fails scan without pruning t1.
+        // A known oversize is skipped before opening. Unknown sizes hit the stream limit.
+        // Neither one prevents importing the later track, and the partial scan keeps t1.
+        docs.openedDocuments.clear()
         docs.children[uri to "root"] = listOf(
             TreeDocument("t2", "huge.mp3", "audio/mpeg", 10L, 200L, isDirectory = false),
+            TreeDocument("unknown", "large.mp3", "audio/mpeg", null, 200L, isDirectory = false),
+            TreeDocument("later", "later.mp3", "audio/mpeg", 2L, 200L, isDirectory = false),
         )
-        docs.payloads[uri to "t2"] = byteArrayOf(1, 2, 3, 4, 5)
+        docs.payloads[uri to "unknown"] = byteArrayOf(1, 2, 3, 4, 5)
+        docs.payloads[uri to "later"] = byteArrayOf(6, 7)
         assertEquals(FolderResult.FAILED, manager.rescanFolder(folderId))
-        assertEquals(setOf("t1"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(listOf("unknown", "later"), docs.openedDocuments)
+        assertEquals(setOf("t1", "later"), store.entriesByFolder.getValue(folderId).keys)
+        assertTrue(dir.list()!!.none { it.endsWith(".part") })
 
         // Provider runtime error mid-read fails without pruning t1 and leaves no .part files.
         docs.children[uri to "root"] = listOf(
@@ -697,7 +704,7 @@ class FolderImportTest {
         )
         docs.openDocumentHook = { _, _ -> throw RuntimeException("provider died") }
         assertEquals(FolderResult.FAILED, manager.rescanFolder(folderId))
-        assertEquals(setOf("t1"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(setOf("t1", "later"), store.entriesByFolder.getValue(folderId).keys)
         assertTrue(dir.list()!!.none { it.endsWith(".part") })
     }
 

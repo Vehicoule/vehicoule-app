@@ -706,6 +706,7 @@ internal class FolderImportManager(
         visitedDirs.add(root.documentId)
         var directoriesVisited = 0
         var entriesVisited = 0
+        var incomplete = false
 
         return try {
             while (queue.isNotEmpty()) {
@@ -742,6 +743,11 @@ internal class FolderImportManager(
                     }
                     if (!seenDocuments.add(entry.id)) continue
 
+                    // An oversized document must not starve later files or permit pruning.
+                    if (entry.size != null && entry.size > bounds.maxFileBytes) {
+                        incomplete = true
+                        continue
+                    }
                     val stamp = folderDocumentStamp(entry.size, entry.lastModified)
                     if (store.touchFolderDocument(folder.id, scan, entry.id, stamp)) {
                         continue
@@ -761,14 +767,16 @@ internal class FolderImportManager(
                     }
                     when (imported) {
                         AudioImportResult.IMPORTED, AudioImportResult.INVALID_AUDIO -> Unit
-                        AudioImportResult.FAILED, AudioImportResult.CANCELLED -> {
+                        // Streams with missing or inaccurate sizes still hit the copy limit.
+                        AudioImportResult.FAILED -> incomplete = true
+                        AudioImportResult.CANCELLED -> {
                             return finish(revoked = false, failed = true)
                         }
                     }
                 }
             }
             currentCoroutineContext().ensureActive()
-            finish(revoked = false, failed = false)
+            finish(revoked = false, failed = incomplete)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: SecurityException) {
