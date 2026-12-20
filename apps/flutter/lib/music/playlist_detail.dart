@@ -63,6 +63,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   final _scroll = _RestorableScrollController();
   final _editScroll = ScrollController(keepScrollOffset: false);
   final _pickerScroll = ScrollController(keepScrollOffset: false);
+  final _dragProxyKey = GlobalKey();
   final _reorderListKey = GlobalKey<SliverReorderableListState>(
     debugLabel: 'playlist-reorder-list',
   );
@@ -1049,29 +1050,27 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     _dragPlaylistId = widget.playlistId;
   }
 
-  void _onReorderEnd(int insertIndex) {
-    final start = _dragStartIndex;
-    final dragValid =
-        _dragging &&
-        start != null &&
-        _dragVersion != null &&
-        _dragVisit == _visit &&
-        _dragPlaylistId == widget.playlistId;
-    if (!dragValid) {
-      _clearDragState();
+  void _onReorderEnd(int _) {
+    if (!_dragging || !_active || !widget.isActive() || !_editing || _picking) {
+      _clearDragState(cancelListDrag: true);
       _flushPendingExternalRefresh();
       return;
     }
-    final adjusted = insertIndex > start ? insertIndex - 1 : insertIndex;
-    final willMove = adjusted != start;
-    if (willMove && mounted && _active && widget.isActive() && _editing && !_picking) {
-      _dropPending = true;
-      return;
+    // Edge scrolling can still change the destination during the drop animation.
+    // Flutter removes the proxy without calling onReorderItem for a final no-op.
+    _dropPending = true;
+    final generation = _dragGeneration;
+    void finishDrop(Duration _) {
+      if (!mounted || generation != _dragGeneration || !_dropPending) return;
+      if (_dragProxyKey.currentContext != null) {
+        WidgetsBinding.instance.addPostFrameCallback(finishDrop);
+        return;
+      }
+      _clearDragState();
+      _flushPendingExternalRefresh();
     }
-    // No move will be dispatched by SliverReorderableList (or view is no longer
-    // active/editing); flush any deferred external revision if active, or retain it.
-    _clearDragState(cancelListDrag: willMove);
-    _flushPendingExternalRefresh();
+
+    WidgetsBinding.instance.addPostFrameCallback(finishDrop);
   }
 
   void _onPointerCancel() {
@@ -1659,6 +1658,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
                     onReorderEnd: _onReorderEnd,
                     onReorderItem: _onReorderItem,
                     proxyDecorator: (child, index, animation) => AnimatedBuilder(
+                      key: _dragProxyKey,
                       animation: animation,
                       builder: (context, content) {
                         final t = Curves.easeInOut.transform(animation.value);

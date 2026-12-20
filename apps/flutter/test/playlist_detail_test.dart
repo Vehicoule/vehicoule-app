@@ -1707,6 +1707,18 @@ void main() {
       expect(find.text('Playlist changed elsewhere. Reloaded latest version.'), findsOneWidget);
       expect(find.text('Guards Remote v3'), findsOneWidget);
       expect(find.byTooltip('Track actions for Remote Lead, position 1'), findsOneWidget);
+
+      // A predicted move can settle back in its original slot after autoscroll.
+      // Model Flutter dropping the proxy without an onReorderItem callback.
+      final currentList = tester.widget<SliverReorderableList>(find.byType(SliverReorderableList));
+      currentList.onReorderStart!(0);
+      currentList.onReorderEnd!(3);
+      final reads = host.pageCalls.length;
+      host.externalEdit(title: 'Settled', tracks: tracks);
+      await tester.pumpAndSettle();
+      expect(host.pageCalls.length, greaterThan(reads));
+      expect(find.text('Settled'), findsOneWidget);
+      expect(host.edits, hasLength(2));
     },
   );
 }
