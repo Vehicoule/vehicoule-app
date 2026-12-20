@@ -35,6 +35,7 @@ import org.vehicoule.ffi.FfiAccentSeed
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
+import org.vehicoule.ffi.FfiListeningEntry
 import org.vehicoule.ffi.FfiMusicOverview
 import org.vehicoule.ffi.FfiMusicPage
 import org.vehicoule.ffi.FfiPlaybackState
@@ -57,6 +58,17 @@ class PlaybackSessionTest {
         } finally {
             Dispatchers.resetMain()
         }
+    }
+
+    @Test
+    fun chartBoundariesUseLocalCalendarAndTheSameAnchor() {
+        val end = java.time.ZonedDateTime.parse("2024-08-31T12:00:00+02:00[Europe/Paris]")
+        val (previous, current, until) = ListeningView.MONTHS6.windows(end)
+        assertEquals(end.minusMonths(12).toInstant().toEpochMilli(), previous)
+        assertEquals(end.minusMonths(6).toInstant().toEpochMilli(), current)
+        assertEquals(end.toInstant().toEpochMilli(), until)
+        assertEquals(end.minusYears(2).toInstant().toEpochMilli(), ListeningView.YEAR.windows(end).first)
+        assertEquals(end.minusDays(30).toInstant().toEpochMilli(), ListeningView.DAYS30.windows(end).second)
     }
 
     @Test
@@ -413,6 +425,15 @@ class PlaybackSessionTest {
                 assertEquals(PlaybackProblem.UNAVAILABLE, session.send(remove.copy(liked = false, fromLikedTracks = null)))
                 assertNull(session.send(remove.copy(liked = false)))
                 assertEquals(listOf(false, false, true), runtime.likeCalls.map { it.liked })
+                val heard = remove.copy(fromLikedTracks = null, fromListening = true)
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(heard))
+                runtime.heardIds = setOf(id)
+                assertNull(session.send(heard))
+                assertEquals(PlaybackProblem.UNAVAILABLE, session.send(heard))
+                assertNull(session.send(heard.copy(action = PlaybackAction.START, liked = false)))
+                assertEquals(listOf(id), runtime.setQueueCalls.last().mediaIds)
+                assertNull(session.send(heard.copy(liked = false)))
+                assertEquals(listOf(false, true), runtime.likeCalls.takeLast(2).map { it.liked })
             } finally {
                 observer.cancelAndJoin()
             }
@@ -1257,7 +1278,7 @@ class PlaybackSessionTest {
                 bridge.attach(messenger)
                 try {
                     val first = listen(4_000L, 0L)
-                    val page = FfiMusicPage(listOf(item), FfiMusicOverview(2, 1))
+                    val page = FfiMusicPage(listOf(item), FfiMusicOverview(2, 1, true))
                     runtime.readMusic = { offset, limit ->
                         assertEquals(0u, offset)
                         assertEquals(4u, limit)
@@ -1287,8 +1308,12 @@ class PlaybackSessionTest {
                     detached.release()
                     assertNull(old.await())
                     val fresh = requireNotNull(messenger.musicPage(1))
-                    assertEquals(MusicOverview(2, 1), fresh.overview)
+                    assertEquals(MusicOverview(2, 1, true), fresh.overview)
                     assertEquals(item.id, fresh.tracks.single().id)
+                    assertNull(messenger.history(0))
+                    val history = requireNotNull(messenger.history(1))
+                    assertEquals(listOf(42L, 41L), history.tracks.map { it.listening?.occurrence })
+                    assertTrue(history.tracks.all { it.id == item.id && it.liked })
                     assertTrue(runtime.toggleCalls.isEmpty())
                     assertTrue(runtime.setQueueCalls.isEmpty())
                 } finally {
@@ -1328,6 +1353,10 @@ class PlaybackSessionTest {
         suspend fun sendCommand(command: PlaybackCommand): PlaybackProblem? {
             return call(SEND_CHANNEL, listOf(command)) as PlaybackProblem?
         }
+
+        suspend fun history(revision: Long): MusicPage? =
+            call("dev.flutter.pigeon.vehicoule.PlaybackApi.listeningPage",
+                listOf(revision, 0L, 40L, ListeningView.HISTORY, "")) as MusicPage?
 
         suspend fun musicPage(revision: Long, offset: Long = 0, limit: Long = 4): MusicPage? =
             call("dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage", listOf(revision, offset, limit)) as MusicPage?
@@ -1481,6 +1510,7 @@ class PlaybackSessionTest {
         override val io: CoroutineDispatcher = dispatcher,
     ) : PlaybackRuntime {
         override val changes = PlaybackChanges()
+        var heardIds = emptySet<String>()
         var imported = emptyList<String>()
         var importReads = 0
         override fun imports(): List<String> {
@@ -1514,6 +1544,9 @@ class PlaybackSessionTest {
         val likeCalls = mutableListOf<LikeCall>()
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
+            override fun heardTrack(id: String) = id in heardIds
+            override fun musicHistory(offset: UInt, limit: UInt) =
+                listOf(42L, 41L).map { FfiListeningEntry(items.getValue("saved"), it, 123L, 1L, null) }
             override fun musicPage(offset: UInt, limit: UInt) = readMusic(offset, limit)
 
             override fun playerSnapshot(): FfiPlayerSnapshot =

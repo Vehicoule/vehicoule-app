@@ -1,9 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../music/media_card.dart';
 import '../music/media_collection.dart';
-import '../music/track_actions.dart';
-import '../playback.g.dart';
 import '../ui/feed.dart';
 import '../ui/tokens.dart';
 import 'explore_model.dart';
@@ -62,26 +59,3 @@ class ExploreFeed extends StatelessWidget {
     );
   }
 }
-
-MediaCardItem playableMediaCard(
-  TrackActions actions,
-  Track? track, {
-  required Object scope,
-  required String title,
-  required String? artworkAsset,
-  String? subtitle,
-  String? badge,
-  String? semanticLabel,
-}) => MediaCardItem(
-  title: title,
-  subtitle: subtitle,
-  artworkAsset: artworkAsset,
-  badge: badge,
-  semanticLabel: semanticLabel,
-  pressIdentity: track == null
-      ? (actions.playbackIdentity, scope)
-      : actions.playIdentity(track, scope),
-  onTap: track == null ? null : actions.play(track),
-  selected: track != null && actions.isSelected(track),
-  active: track != null && actions.isActive(track),
-);

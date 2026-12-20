@@ -7,8 +7,10 @@ import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/feed.dart';
 import '../ui/press.dart';
+import '../ui/tokens.dart';
 import '../ui/top_bar.dart';
 import 'audio_import.dart';
+import 'listening_feed.dart';
 import 'media_card.dart';
 import 'media_collection.dart';
 import 'media_row.dart';
@@ -57,6 +59,55 @@ class LibraryFlowState extends State<LibraryFlow> {
   final _tracks = <Track>[];
   int? _total;
   bool _detail = false;
+  bool _hasHistory = false;
+  ListeningView? _view;
+  final _activity = <Track>[];
+  bool _reading = false;
+  bool _readFailed = false;
+  bool _more = false;
+  int _request = 0;
+
+  void _open(ListeningView? view) {
+    if (!widget.isActive() || (_detail && (_view == null || view == _view))) return;
+    cancelPointers();
+    setState(() {
+      _visit++;
+      _detail = true;
+      _view = view;
+      _resetActivity();
+    });
+  }
+
+  void _resetActivity() {
+    _request++;
+    _activity.clear();
+    _more = _reading = _readFailed = false;
+    if (_view != null && _reader != null) _readActivity();
+  }
+
+  Future<void> _readActivity() async {
+    final reader = _reader;
+    final view = _view;
+    if (reader == null || view == null || _reading) return;
+    final request = ++_request;
+    setState(() {
+      _reading = true;
+      _readFailed = false;
+    });
+    final history = view == ListeningView.history;
+    final page = await reader(_activity.length, history ? 41 : 50, view);
+    if (!mounted || request != _request || reader != _reader) return;
+    setState(() {
+      _reading = false;
+      if (page == null || page.problem != null) {
+        _readFailed = true;
+        return;
+      }
+      _more = history && page.tracks.length > 40;
+      _activity.addAll(page.tracks.take(history ? 40 : 50));
+    });
+  }
+
   int _visit = 0;
   bool _loading = false;
   bool _failed = false;
@@ -68,6 +119,8 @@ class LibraryFlowState extends State<LibraryFlow> {
     cancelPointers();
     setState(() {
       _detail = false;
+      _view = null;
+      _resetActivity();
       _visit++;
       _removed = null;
     });
@@ -87,16 +140,26 @@ class LibraryFlowState extends State<LibraryFlow> {
   }
 
   void _syncReader() {
+    final wasActive = _active;
     _active = widget.isActive();
     if (!_active) {
+      _request++;
       _visit++;
       _removed = null;
       return;
     }
     _visited = true;
     final reader = MusicLibraryScope.of(context);
-    if (identical(reader, _reader)) return;
+    if (identical(reader, _reader)) {
+      // Resume an interrupted page at its original offset, preserving completed pages.
+      if (!wasActive && _reading) {
+        _reading = false;
+        _readActivity();
+      }
+      return;
+    }
     _reader = reader;
+    _resetActivity();
     _tracks.clear();
     _total = null;
     _failed = false;
@@ -133,6 +196,7 @@ class LibraryFlowState extends State<LibraryFlow> {
       }
       // A removal can reach SQLite before the new revision reaches the shell.
       _total = page.tracks.isEmpty ? _tracks.length : count;
+      if (page.overview != null) _hasHistory = page.overview!.hasHistory == true;
       _tracks.addAll(page.tracks);
       if (_removed != null && page.tracks.any((item) => item.id == _removed!.id)) {
         _removed = null;
@@ -150,7 +214,7 @@ class LibraryFlowState extends State<LibraryFlow> {
     if (!mounted) return;
     setState(() {
       _saving = false;
-      if (visit != _visit) return;
+      if (visit != _visit || track.listening != null) return;
       if (!track.liked) {
         if (success) _removed = null;
       } else if (success) {
@@ -191,26 +255,43 @@ class LibraryFlowState extends State<LibraryFlow> {
             liveRegion: true,
             child: Text(s.loadingLibrary, style: theme.textTheme.bodyMedium),
           );
+    final view = _view;
+    Widget link(String title, IconData icon, ListeningView? target, {String? subtitle}) =>
+        TileMediaRow(
+          first: target == null,
+          last: !_hasHistory || target == ListeningView.days30,
+          tileMinHeight: 64,
+          titleMaxLines: 2,
+          item: MediaCardItem(
+            title: title,
+            subtitle: subtitle,
+            semanticLabel: subtitle == null ? title : '$title, $subtitle',
+            icon: icon,
+            pressIdentity: ('library', target, reader),
+            onTap: () => _open(target),
+          ),
+        );
     final entry = total == null
         ? status
-        : TileMediaRow(
-            first: true,
-            last: true,
-            tileMinHeight: 64,
-            titleMaxLines: 2,
-            item: MediaCardItem(
-              title: s.likedTracks,
-              subtitle: s.trackCount(total),
-              semanticLabel: '${s.likedTracks}, ${s.trackCount(total)}',
-              icon: Icons.favorite_rounded,
-              pressIdentity: ('library-likes', reader),
-              onTap: () {
-                if (!widget.isActive() || _detail) return;
-                cancelPointers();
-                setState(() => _detail = true);
-              },
-            ),
+        : Column(
+            children: [
+              link(s.likedTracks, Icons.favorite_rounded, null, subtitle: s.trackCount(total)),
+              if (_hasHistory) ...[
+                const SizedBox(height: AppSpace.groupGap),
+                link(s.listeningHistory, Icons.history_rounded, ListeningView.history),
+                const SizedBox(height: AppSpace.groupGap),
+                link(s.myTop, Icons.leaderboard_rounded, ListeningView.days30),
+              ],
+            ],
           );
+    final actions = TrackActions(
+      current: widget.actions.current,
+      playing: widget.actions.playing,
+      playbackIdentity: widget.actions.playbackIdentity,
+      play: (item) =>
+          reader == null || scope == null ? null : () => scope.command(reader, .start, item),
+      favorite: (item) => _saving || reader == null ? null : () => _favorite(reader, item),
+    );
     final page = Stack(
       fit: StackFit.expand,
       children: [
@@ -225,14 +306,30 @@ class LibraryFlowState extends State<LibraryFlow> {
                 header: widget.header,
                 tracks: widget.tracks,
                 actions: widget.actions,
-                likedEntry: total == 0 && widget.tracks.every((t) => t.imported != true)
+                likedEntry:
+                    total == 0 && !_hasHistory && widget.tracks.every((t) => t.imported != true)
                     ? null
                     : entry,
               ),
             ),
           ),
         ),
-        if (_detail)
+        if (view != null)
+          ListeningFeed(
+            key: PageStorageKey(('music', 'library', view)),
+            scroll: _scroll,
+            header: widget.header,
+            view: view,
+            onChange: _open,
+            tracks: _activity,
+            actions: actions,
+            scope: reader,
+            busy: _reading || reader == null,
+            failed: _readFailed,
+            more: _more,
+            load: _readActivity,
+          )
+        else if (_detail)
           Column(
             children: [
               Expanded(
@@ -250,18 +347,7 @@ class LibraryFlowState extends State<LibraryFlow> {
                     ),
                     if (total == 0) MediaCollection.empty(message: s.noLikes),
                     if (reader != null && scope != null && _tracks.isNotEmpty)
-                      MediaCollection.rows(
-                        tracks: _tracks,
-                        scope: reader,
-                        actions: TrackActions(
-                          current: widget.actions.current,
-                          playing: widget.actions.playing,
-                          playbackIdentity: widget.actions.playbackIdentity,
-                          play: (item) =>
-                              () => scope.command(reader, .start, item),
-                          favorite: (item) => _saving ? null : () => _favorite(reader, item),
-                        ),
-                      ),
+                      MediaCollection.rows(tracks: _tracks, scope: reader, actions: actions),
                     if (_failed || _loading || total == null)
                       FeedInset(top: 16, sliver: SliverToBoxAdapter(child: status))
                     else if (_tracks.length < total)
@@ -315,14 +401,16 @@ class LibraryFlowState extends State<LibraryFlow> {
   }
 
   TopBarSpec _bar(Strings s, MusicLibraryScope? scope) {
-    final lead = _tracks.firstOrNull;
+    final tracks = _view == null ? _tracks : _activity;
+    final lead = tracks.firstOrNull;
     final reader = _reader;
     final actions = widget.actions;
     final excluded = actions.playing ? actions.currentId : null;
     final active = lead != null && lead.id == excluded;
     final visit = _visit;
     bool valid() => mounted && widget.isActive() && _detail && visit == _visit && reader == _reader;
-    final total = _total ?? 0;
+    final total = _view == null ? _total ?? 0 : tracks.length;
+    final history = _view == ListeningView.history;
     final enabled = lead != null && reader != null && scope != null;
     return TopBarSpec.playable(
       s,
@@ -330,7 +418,7 @@ class LibraryFlowState extends State<LibraryFlow> {
         if (valid()) pop();
       },
       playbackIdentity: actions.playbackIdentity,
-      scope: reader,
+      scope: (reader, _view, visit),
       leadId: lead?.id,
       leadActive: active,
       excludedId: excluded,
@@ -339,19 +427,26 @@ class LibraryFlowState extends State<LibraryFlow> {
           : () {
               if (valid()) scope.command(reader, .start, lead);
             },
-      shuffleAction: !enabled || (active && total == 1)
+      shuffleAction:
+          !enabled ||
+              (active && !_more && total == tracks.length && tracks.every((t) => t.id == excluded))
           ? null
           : () async {
               if (!valid()) return;
-              // Draw from all liked tracks, including pages that have not been opened.
+              if (history) {
+                final pick = (await reader(0, 1, .shuffleHistory, excluded))?.tracks.firstOrNull;
+                if (valid() && pick != null) scope.command(reader, .start, pick);
+                return;
+              }
+              // Liked tracks may include pages that have not been opened.
               final index = math.Random().nextInt(total);
-              final pick = index < _tracks.length
-                  ? _tracks[index]
+              final pick = index < tracks.length
+                  ? tracks[index]
                   : (await reader(index, 1))?.tracks.firstOrNull;
               if (!valid() || pick == null) return;
               final target = pick.id != excluded
                   ? pick
-                  : _tracks.where((t) => t.id != excluded).firstOrNull;
+                  : tracks.where((t) => t.id != excluded).firstOrNull;
               if (target != null) scope.command(reader, .start, target);
             },
     );

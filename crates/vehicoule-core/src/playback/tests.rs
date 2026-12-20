@@ -497,7 +497,11 @@ impl ProviderGateway for MockGateway {
     }
 }
 
-fn make_track(store: &LibraryStore, title: &str, playback_id: Option<&str>) -> MediaItem {
+pub(super) fn make_track(
+    store: &LibraryStore,
+    title: &str,
+    playback_id: Option<&str>,
+) -> MediaItem {
     let item = MediaItem {
         id: MediaId::new(),
         universe: Universe::Music,
@@ -909,6 +913,7 @@ async fn coordinator_persists_coalesced_progress_and_history_off_command_loop() 
     let backend = Arc::new(FakeBackend::new());
     let hub = SnapshotHub::new();
     let mut player_rx = hub.subscribe_player();
+    let library = hub.subscribe_library();
 
     let coord = PlaybackCoordinator::spawn(
         store.clone(),
@@ -933,11 +938,14 @@ async fn coordinator_persists_coalesced_progress_and_history_off_command_loop() 
     assert_eq!(prog[0].1.position_ms, 30_000);
     assert!(store.recent_history(Universe::Music, 5).unwrap().is_empty());
 
+    assert!(!library.has_changed().unwrap());
     // Ending the track records exactly one completed history entry.
     backend.emit_ended();
     wait_watch(&mut player_rx, |s| s.state == PlaybackState::Idle).await;
     coord.flush_persistence().await;
     let hist = store.recent_history(Universe::Music, 5).unwrap();
+    assert!(library.has_changed().unwrap());
+    assert_eq!(library.borrow().recent_history[0].1.id, t1.id);
     assert_eq!(hist.len(), 1);
     assert!(hist[0].0.completed);
     assert_eq!(hist[0].1.id, t1.id);

@@ -1,5 +1,6 @@
 package org.vehicoule.flutter
 
+import java.time.ZonedDateTime
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -247,7 +248,7 @@ internal class PlaybackSession(
     }
 
     // A Pigeon call can outlive the STARTED session and a synchronous SQLite read.
-    suspend fun musicPage(revision: Long, offset: Long, limit: Long): MusicPage? {
+    suspend fun musicPage(revision: Long, offset: Long, limit: Long, view: ListeningView? = null, excluded: String? = null): MusicPage? {
         if (!scope.isActive) return null
         if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
             return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
@@ -256,11 +257,26 @@ internal class PlaybackSession(
         if (changes.value != revision) return null
         val result = withContext(runtime.io) {
             try {
-                val page = runtime.host.musicPage(offset.toUInt(), limit.toUInt())
-                MusicPage(
-                    tracks = page.tracks.map { it.track() },
-                    overview = page.overview?.let { MusicOverview(it.savedTracks, it.likedTracks) },
-                )
+                val host = runtime.host
+                if (view == null) {
+                    val page = host.musicPage(offset.toUInt(), limit.toUInt())
+                    MusicPage(
+                        tracks = page.tracks.map { it.track() },
+                        overview = page.overview?.let { MusicOverview(it.savedTracks, it.likedTracks, it.hasHistory) },
+                    )
+                } else {
+                    val entries = if (view == ListeningView.SHUFFLE_HISTORY) {
+                        listOfNotNull(host.shuffleHistory(excluded))
+                    } else if (view == ListeningView.HISTORY) {
+                        host.musicHistory(offset.toUInt(), limit.toUInt())
+                    } else {
+                        val (previous, current, end) = view.windows(ZonedDateTime.now())
+                        host.musicChart(previous, current, end)
+                    }
+                    MusicPage(entries.map {
+                        it.track.track().copy(listening = ListeningInfo(it.occurrence, it.startedAtMs, it.plays, it.delta))
+                    })
+                }
             } catch (error: FfiException) {
                 MusicPage(emptyList(), problem = error.problem())
             }
@@ -305,9 +321,11 @@ internal class PlaybackSession(
                 return PlaybackProblem.UNAVAILABLE
             }
             val id = command.mediaId
+            val heard = command.fromListening == true && host.heardTrack(id)
+            if (command.fromListening == true && !heard) return PlaybackProblem.UNAVAILABLE
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds &&
+                    if (id !in runtime.preview && id !in importedIds && !heard &&
                         (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
                     ) {
                         return PlaybackProblem.UNAVAILABLE
@@ -334,14 +352,15 @@ internal class PlaybackSession(
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     // Liked tracks offers undo only for a removal this command performed.
-                    if (command.fromLikedTracks == true && item.liked != command.liked) {
+                    if ((command.fromLikedTracks == true || heard) && item.liked != command.liked) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds &&
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {
+                        if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                         host.setLiked(id, !command.liked, System.currentTimeMillis())
                         if (item.isLikedTrack() && command.fromLikedTracks == true) removedId = id
                         if (!command.liked && id == removedId) removedId = null
@@ -399,4 +418,15 @@ private fun FfiPlayerError.problem() = when (this) {
     FfiPlayerError.NoActiveProvider, FfiPlayerError.NoMatch, FfiPlayerError.MatchNeedsReview,
     FfiPlayerError.Revoked, FfiPlayerError.PolicyDenied -> PlaybackProblem.UNAVAILABLE
     else -> PlaybackProblem.FAILED
+}
+
+// Anchor both boundaries at the same local time, including leap days and DST changes.
+internal fun ListeningView.windows(end: ZonedDateTime): Triple<Long, Long, Long> {
+    fun boundary(n: Long) = when (this) {
+        ListeningView.DAYS30 -> end.minusDays(30 * n)
+        ListeningView.MONTHS6 -> end.minusMonths(6 * n)
+        ListeningView.YEAR -> end.minusYears(n)
+        ListeningView.SHUFFLE_HISTORY, ListeningView.HISTORY -> error("History has no comparison window")
+    }.toInstant().toEpochMilli()
+    return Triple(boundary(2), boundary(1), end.toInstant().toEpochMilli())
 }

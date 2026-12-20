@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
+import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
@@ -328,20 +329,37 @@ class MediaCard extends StatelessWidget {
     final subtitle = item.subtitle;
     final hasSub = subtitle != null && subtitle.isNotEmpty;
 
+    final colors = Theme.of(context).colorScheme;
+    final fallback = item.artworkAsset == null;
     final titleStyle = (isHero ? text.titleLarge! : text.titleMedium!).copyWith(
-      color: Colors.white,
+      color: fallback ? colors.onSurface : Colors.white,
       fontWeight: FontWeight.w600,
     );
-    final subStyle = text.bodyMedium!.copyWith(color: Colors.white);
+    final subStyle = text.bodyMedium!.copyWith(
+      color: fallback ? colors.onSurfaceVariant : Colors.white,
+    );
 
     return ClipRSuperellipse(
       borderRadius: radius,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          RepaintBoundary(
-            child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
-          ),
+          if (fallback)
+            ColoredBox(
+              color: colors.surface,
+              child: Align(
+                alignment: AlignmentDirectional.topEnd,
+                child: Icon(
+                  Icons.album_rounded,
+                  size: isHero ? 144 : 100,
+                  color: colors.onSurface.withValues(alpha: .08),
+                ),
+              ),
+            )
+          else
+            RepaintBoundary(
+              child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
+            ),
           if (item.active) ActiveEqualizer(card: true),
           if (badge != null && badge.isNotEmpty) _badge(context, badge),
           Padding(
@@ -364,3 +382,26 @@ class MediaCard extends StatelessWidget {
     );
   }
 }
+
+MediaCardItem playableMediaCard(
+  TrackActions actions,
+  Track? track, {
+  required Object scope,
+  required String title,
+  required String? artworkAsset,
+  String? subtitle,
+  String? badge,
+  String? semanticLabel,
+}) => MediaCardItem(
+  title: title,
+  subtitle: subtitle,
+  artworkAsset: artworkAsset,
+  badge: badge,
+  semanticLabel: semanticLabel,
+  pressIdentity: track == null
+      ? (actions.playbackIdentity, scope)
+      : actions.playIdentity(track, scope),
+  onTap: track == null ? null : actions.play(track),
+  selected: track != null && actions.isSelected(track),
+  active: track != null && actions.isActive(track),
+);
