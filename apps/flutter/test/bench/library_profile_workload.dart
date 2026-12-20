@@ -93,6 +93,7 @@ class _InMemoryLibraryApi extends PlaybackApi {
   List<Track> tracks;
   List<MusicDestination> albums;
   List<MusicDestination> artists;
+  int? lastDirectoryRevision;
   Duration pageDelay = Duration.zero;
 
   Future<void> _yield() =>
@@ -124,6 +125,7 @@ class _InMemoryLibraryApi extends PlaybackApi {
     int limit,
   ) async {
     await _yield();
+    lastDirectoryRevision = revision;
     final base = isArtists ? artists : albums;
     final items = favoritesOnly ? base.where((d) => d.liked).toList() : base;
     return DirectoryPage(items: _slice(items, offset, limit));
@@ -438,6 +440,7 @@ Future<Map<String, Object>> runLibraryProfileWorkload(
     scenarios['refresh_during_scroll'] = await recordScenario('refresh_during_scroll', (
       windows,
     ) async {
+      final revisionBefore = largeApi.lastDirectoryRevision!;
       largeApi.pageDelay = Duration(milliseconds: liveTimings ? 40 : 20);
       final controller = albumPage().scroll;
       final start = controller.offset;
@@ -471,7 +474,11 @@ Future<Map<String, Object>> runLibraryProfileWorkload(
         controller.removeListener(onScroll);
         largeApi.pageDelay = Duration.zero;
       }
-      return {'revision_before': 1, 'revision_after': 2, 'items_loaded': albumPage().albums.length};
+      return {
+        'revision_before': revisionBefore,
+        'revision_after': largeApi.lastDirectoryRevision!,
+        'items_loaded': albumPage().albums.length,
+      };
     });
   } finally {
     for (final library in libraries) {

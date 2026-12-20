@@ -155,37 +155,28 @@ Use these measurements for comparisons between Library runs only.
 
 ## Comparing L0 and L9 runs
 
-Use `test/bench/compare.py` (Python stdlib, calling sibling `test/bench/scroll.py`
-directly) to compare three comparable baseline runs against three comparable
-candidate runs from `apps/flutter` in the Flutter shell. Each side accepts
-either three complete attempt directories / `scroll_frames.json` reports under
-`build/bench/runs/` or a three-run `measurements.csv` series:
+Run the comparison from `apps/flutter` in the Flutter shell. Pass three complete
+attempt directories or `scroll_frames.json` reports per side. Replace the
+example directory names with the six run IDs.
 
 ```sh
 python3 test/bench/compare.py \
-  --baseline build/bench/<baseline-dir>/measurements.csv \
-  --candidate \
-    build/bench/runs/<candidate-1> \
-    build/bench/runs/<candidate-2> \
-    build/bench/runs/<candidate-3> \
+  --baseline build/bench/runs/baseline-{1,2,3} \
+  --candidate build/bench/runs/candidate-{1,2,3} \
   --expected-refresh-hz 120
 ```
 
-When raw runs exist on both sides (preferred, because full JSON metadata is
-checked), pass three attempt directories for each side. You can also self-check
-a `measurements.csv` export against its own three raw runs (expecting zero
-deltas across all 14 phases and unchanged prior gate failures):
+The original L0 recording also has a local CSV summary. To check that summary
+against the three original runs on the recording machine, use the following
+command. All 14 phases should have zero deltas and unchanged gate failures.
+New recordings need only the JSON reports.
 
 ```sh
 python3 test/bench/compare.py \
-  --baseline \
-    build/bench/runs/<baseline-1> \
-    build/bench/runs/<baseline-2> \
-    build/bench/runs/<baseline-3> \
-  --candidate \
-    build/bench/runs/<candidate-1> \
-    build/bench/runs/<candidate-2> \
-    build/bench/runs/<candidate-3> \
+  --baseline build/bench/library-baseline-207a2ab6/measurements.csv \
+  --candidate build/bench/runs/2026-12-19T203746Z-fr0vlogq \
+    build/bench/runs/2026-12-19T204455Z-9wa9zg6i \
+    build/bench/runs/2026-12-19T204708Z-974mcinv \
   --expected-refresh-hz 120
 ```
 
