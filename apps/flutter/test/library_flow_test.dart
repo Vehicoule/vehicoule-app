@@ -306,6 +306,8 @@ void main() {
       await tap(find.text(dark ? 'Mon Top 50' : 'My Top 50'));
       expect(find.byType(MediaPodium), findsOneWidget);
       await tap(find.text(dark ? '6 mois' : '6 months'));
+      await tap(find.byIcon(Icons.home_outlined));
+      await tap(find.byIcon(Icons.library_books_outlined));
       await tap(find.text(dark ? '1 an' : '1 year'));
       delayed.complete();
       await tester.pumpAndSettle();
@@ -320,6 +322,7 @@ void main() {
         ListeningView.history,
         ListeningView.shuffleHistory,
         ListeningView.days30,
+        ListeningView.months6,
         ListeningView.months6,
         ListeningView.year,
       ]);

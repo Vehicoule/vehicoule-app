@@ -6,11 +6,11 @@ import '../music_library.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/feed.dart';
-import '../ui/tokens.dart';
-import 'listening_feed.dart';
 import '../ui/press.dart';
+import '../ui/tokens.dart';
 import '../ui/top_bar.dart';
 import 'audio_import.dart';
+import 'listening_feed.dart';
 import 'media_card.dart';
 import 'media_collection.dart';
 import 'media_row.dart';
@@ -140,15 +140,24 @@ class LibraryFlowState extends State<LibraryFlow> {
   }
 
   void _syncReader() {
+    final wasActive = _active;
     _active = widget.isActive();
     if (!_active) {
+      _request++;
       _visit++;
       _removed = null;
       return;
     }
     _visited = true;
     final reader = MusicLibraryScope.of(context);
-    if (identical(reader, _reader)) return;
+    if (identical(reader, _reader)) {
+      // Resume an interrupted page at its original offset, preserving completed pages.
+      if (!wasActive && _reading) {
+        _reading = false;
+        _readActivity();
+      }
+      return;
+    }
     _reader = reader;
     _resetActivity();
     _tracks.clear();

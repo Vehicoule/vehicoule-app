@@ -497,7 +497,11 @@ impl ProviderGateway for MockGateway {
     }
 }
 
-fn make_track(store: &LibraryStore, title: &str, playback_id: Option<&str>) -> MediaItem {
+pub(super) fn make_track(
+    store: &LibraryStore,
+    title: &str,
+    playback_id: Option<&str>,
+) -> MediaItem {
     let item = MediaItem {
         id: MediaId::new(),
         universe: Universe::Music,
