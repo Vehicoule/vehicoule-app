@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
@@ -18,7 +19,12 @@ import 'playlist_detail_strings.dart';
 import 'playlist_editor.dart';
 import 'track_actions.dart';
 
-typedef _BoundedRefreshResult<P, T> = ({bool failed, List<T> items, bool more, P? firstPage});
+typedef _BoundedRefreshResult<P, T> = ({
+  PlaybackProblem? problem,
+  List<T> items,
+  bool more,
+  P? firstPage,
+});
 typedef _PlaylistNotice = ({String message, PlaylistNoticeTone tone});
 
 /// Stateful playlist detail and inline editor view.
@@ -57,6 +63,9 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   final _scroll = _RestorableScrollController();
   final _editScroll = ScrollController(keepScrollOffset: false);
   final _pickerScroll = ScrollController(keepScrollOffset: false);
+  final _reorderListKey = GlobalKey<SliverReorderableListState>(
+    debugLabel: 'playlist-reorder-list',
+  );
   final _topBarSolid = ValueNotifier<double>(1.0);
   final _pointers = PagePointers();
   double? _savedDetailOffset;
@@ -95,6 +104,10 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   bool _dropPending = false;
   int? _dragStartIndex;
   String? _dragVersion;
+  String? _dragTrackId;
+  int? _dragVisit;
+  String? _dragPlaylistId;
+  int _dragGeneration = 0;
   bool _pendingExternalRefresh = false;
 
   _PlaylistNotice? _notice;
@@ -125,24 +138,30 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   /// and returns `false` at the root detail view.
   bool pop() {
     if (!mounted || !widget.isActive()) return false;
-    cancelPointers();
     if (_confirmingDelete) {
+      _clearDragState(cancelListDrag: true);
+      cancelPointers();
       setState(() {
         _visit++;
         _confirmingDelete = false;
         _deleteBaseVersion = null;
       });
+      _flushPendingExternalRefresh();
       return true;
     }
     if (_renaming) {
+      _clearDragState(cancelListDrag: true);
+      cancelPointers();
       setState(() {
         _visit++;
         _renaming = false;
         _renameBaseVersion = null;
       });
+      _flushPendingExternalRefresh();
       return true;
     }
     if (_picking) {
+      cancelPointers();
       setState(() {
         _visit++;
         _closePickerState();
@@ -154,14 +173,40 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _exitEditMode();
       return true;
     }
+    cancelPointers();
     return false;
   }
 
-  void _clearDragState() {
+  void _scheduleCancelReorder() {
+    final generation = _dragGeneration;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || generation != _dragGeneration) return;
+      _reorderListKey.currentState?.cancelReorder();
+    });
+  }
+
+  void _clearDragState({bool cancelListDrag = false}) {
+    final wasDragging = _dragging || _dropPending;
+    _dragGeneration++;
     _dragging = false;
     _dropPending = false;
     _dragStartIndex = null;
     _dragVersion = null;
+    _dragTrackId = null;
+    _dragVisit = null;
+    _dragPlaylistId = null;
+    if (cancelListDrag && wasDragging) {
+      _scheduleCancelReorder();
+    }
+  }
+
+  void _flushPendingExternalRefresh() {
+    if (!_pendingExternalRefresh) return;
+    if (!mounted || !_active || !widget.isActive() || _reader == null || _library == null) {
+      return;
+    }
+    _pendingExternalRefresh = false;
+    _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
   }
 
   void _closePickerState() {
@@ -203,8 +248,8 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   void didUpdateWidget(PlaylistDetail oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.playlistId != widget.playlistId) {
-      cancelPointers();
       _resetAllForPlaylistChange();
+      cancelPointers();
       _syncReader(forceLoad: true);
       return;
     }
@@ -234,7 +279,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     _favoriting = false;
     _favoriteError = false;
     _shuffling = false;
-    _clearDragState();
+    _clearDragState(cancelListDrag: true);
     _pendingExternalRefresh = false;
     _notice = null;
     _closePickerState();
@@ -250,6 +295,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     final scope = MusicLibraryScope.scopeOf(context);
     _library = scope?.notifier;
     if (!_active) {
+      _clearDragState(cancelListDrag: true);
       cancelPointers();
       _request++;
       _pickerRequest++;
@@ -258,7 +304,6 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _favoriteError = false;
       _shuffling = false;
       _syncingEdit = false;
-      _clearDragState();
       return;
     }
 
@@ -266,8 +311,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     if (!forceLoad && identical(reader, _reader)) {
       if (!wasActive) {
         if (_pendingExternalRefresh && reader != null) {
-          _pendingExternalRefresh = false;
-          _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
+          _flushPendingExternalRefresh();
         } else if (_loading) {
           final refreshing = _refreshing;
           _loading = false;
@@ -302,7 +346,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _more = false;
       _mutating = false;
       _syncingEdit = false;
-      _clearDragState();
+      _clearDragState(cancelListDrag: true);
       _pendingExternalRefresh = false;
       _pickerTracks.clear();
       _pickerLoading = false;
@@ -324,6 +368,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     }
 
     final replace = _tracks.isNotEmpty || _playlist != null;
+    _pendingExternalRefresh = false;
     _request++;
     _loading = false;
     _refreshing = false;
@@ -361,8 +406,9 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       if (stale()) return null;
       // Null replies are expired reads; await the upcoming revision without failing.
       if (page == null) return null;
-      if (problemOf(page) != null) {
-        return (failed: true, items: <T>[], more: false, firstPage: null);
+      final problem = problemOf(page);
+      if (problem != null) {
+        return (problem: problem, items: <T>[], more: false, firstPage: null);
       }
       if (offset == 0) firstPage = page;
       final items = itemsOf(page);
@@ -371,7 +417,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       more = pageHasMore;
       if (!pageHasMore) break;
     }
-    return (failed: false, items: staged, more: more, firstPage: firstPage);
+    return (problem: null, items: staged, more: more, firstPage: firstPage);
   }
 
   Future<void> _readPlaylist({
@@ -387,10 +433,12 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     if (!force && _loading) return;
     if (!retry && !replace && !force && _failed) return;
     final request = ++_request;
+    if (replace) _pendingExternalRefresh = false;
 
     bool stale() =>
         !mounted ||
         !_active ||
+        !widget.isActive() ||
         request != _request ||
         !identical(reader, _reader) ||
         widget.playlistId != playlistId;
@@ -415,7 +463,14 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         itemsOf: (page) => page.tracks,
       );
       if (result == null) return;
-      if (result.failed) {
+      if (_dragging) {
+        _loading = false;
+        _refreshing = false;
+        _syncingEdit = false;
+        _pendingExternalRefresh = true;
+        return;
+      }
+      if (result.problem != null && result.problem != PlaybackProblem.unavailable) {
         setState(() {
           _loading = false;
           _refreshing = false;
@@ -434,7 +489,14 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       if (stale()) return;
       // Null replies are expired reads; await the upcoming revision without failing.
       if (page == null) return;
-      if (page.problem != null) {
+      if (_dragging) {
+        _loading = false;
+        _refreshing = false;
+        _syncingEdit = false;
+        _pendingExternalRefresh = true;
+        return;
+      }
+      if (page.problem != null && page.problem != PlaybackProblem.unavailable) {
         setState(() {
           _loading = false;
           _refreshing = false;
@@ -525,7 +587,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         itemsOf: (page) => page.tracks,
       );
       if (result == null) return;
-      if (result.failed) {
+      if (result.problem != null) {
         setState(() {
           _pickerLoading = false;
           _pickerRefreshing = false;
@@ -583,9 +645,9 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   }
 
   void _exitEditMode() {
-    if (!widget.isActive() || !_editing) return;
+    if (!mounted || !_active || !widget.isActive() || !_editing) return;
+    _clearDragState(cancelListDrag: true);
     cancelPointers();
-    final flushPending = _pendingExternalRefresh;
     final restoreOffset = _savedDetailOffset ?? 0.0;
     _savedDetailOffset = null;
     _scroll.setNextInitialOffset(restoreOffset);
@@ -596,19 +658,16 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _renameBaseVersion = null;
       _confirmingDelete = false;
       _deleteBaseVersion = null;
-      _clearDragState();
-      _pendingExternalRefresh = false;
     });
     _publishTopBarSolid(restoreOffset);
     _scheduleTopBarSolidSync();
-    if (flushPending && _reader != null && _library != null) {
-      _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
-    }
+    _flushPendingExternalRefresh();
   }
 
   void _openRename() {
     final playlist = _playlist;
     if (!widget.isActive() || playlist == null || _mutating || _syncingEdit) return;
+    _clearDragState(cancelListDrag: true);
     cancelPointers();
     setState(() {
       _visit++;
@@ -618,11 +677,13 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _renameBaseVersion = playlist.version;
       _notice = null;
     });
+    _flushPendingExternalRefresh();
   }
 
   void _openDeleteConfirm() {
     final playlist = _playlist;
     if (!widget.isActive() || playlist == null || _mutating || _syncingEdit) return;
+    _clearDragState(cancelListDrag: true);
     cancelPointers();
     setState(() {
       _visit++;
@@ -632,6 +693,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _deleteBaseVersion = playlist.version;
       _notice = null;
     });
+    _flushPendingExternalRefresh();
   }
 
   void _openPicker() {
@@ -642,6 +704,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         _picking) {
       return;
     }
+    _clearDragState(cancelListDrag: true);
     cancelPointers();
     setState(() {
       _visit++;
@@ -661,33 +724,84 @@ class PlaylistDetailState extends State<PlaylistDetail> {
       _pickerRequest++;
     });
     _topBarSolid.value = 1.0;
+    _flushPendingExternalRefresh();
     _readCandidates();
   }
 
-  Future<void> _submitEdit(
+  bool _submitEdit(
     PlaylistEdit edit, {
     String? addedTrackId,
     String? addedTrackTitle,
-    List<Track>? rollbackTracks,
+    ({int fromIndex, int toIndex})? optimisticMove,
     bool ensureExtraLoaded = false,
-  }) async {
+  }) {
     final reader = _reader;
     final library = _library;
-    if (!mounted || !widget.isActive() || reader == null || library == null) return;
-    if (_mutating || _syncingEdit) return;
+    if (!mounted || !_active || !widget.isActive() || reader == null || library == null) {
+      return false;
+    }
+    if (_mutating || _syncingEdit) return false;
+
+    List<Track>? rollbackTracks;
+    if (optimisticMove != null) {
+      final (:fromIndex, :toIndex) = optimisticMove;
+      if (fromIndex < 0 ||
+          fromIndex >= _tracks.length ||
+          toIndex < 0 ||
+          toIndex >= _tracks.length ||
+          fromIndex == toIndex) {
+        return false;
+      }
+      rollbackTracks = List<Track>.of(_tracks);
+    }
+
+    final hadPendingRefresh = _pendingExternalRefresh;
+    _pendingExternalRefresh = false;
 
     final s = Strings.of(context);
-    final startReader = reader;
-    final sentVersion = edit.version;
     setState(() {
       _mutating = true;
       _notice = null;
       if (_picking) _pickerNotice = null;
       _favoriteError = false;
+      if (optimisticMove != null) {
+        final moved = _tracks.removeAt(optimisticMove.fromIndex);
+        _tracks.insert(optimisticMove.toIndex, moved);
+      }
     });
 
+    unawaited(
+      _completeEdit(
+        startReader: reader,
+        library: library,
+        edit: edit,
+        strings: s,
+        addedTrackId: addedTrackId,
+        addedTrackTitle: addedTrackTitle,
+        rollbackTracks: rollbackTracks,
+        ensureExtraLoaded: ensureExtraLoaded,
+        hadPendingRefresh: hadPendingRefresh,
+      ),
+    );
+    return true;
+  }
+
+  Future<void> _completeEdit({
+    required MusicReader startReader,
+    required MusicLibrary library,
+    required PlaylistEdit edit,
+    required Strings strings,
+    String? addedTrackId,
+    String? addedTrackTitle,
+    List<Track>? rollbackTracks,
+    bool ensureExtraLoaded = false,
+    bool hadPendingRefresh = false,
+  }) async {
+    final sentVersion = edit.version;
     final result = await library.editPlaylist(startReader, edit);
     if (!mounted || widget.playlistId != edit.id) return;
+
+    final isActive = _active && widget.isActive();
 
     if (result == null) {
       setState(() {
@@ -698,7 +812,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
             ..addAll(rollbackTracks);
         }
       });
-      if (_reader != null && widget.isActive()) {
+      if (_reader != null && isActive) {
         _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
       } else if (_reader != null) {
         _pendingExternalRefresh = true;
@@ -707,7 +821,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     }
 
     if (result.problem != null) {
-      final notice = (message: s.playlistEditFailed, tone: PlaylistNoticeTone.error);
+      final notice = (message: strings.playlistEditFailed, tone: PlaylistNoticeTone.error);
       setState(() {
         _mutating = false;
         if (rollbackTracks != null && identical(_reader, startReader)) {
@@ -718,11 +832,14 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         _notice = notice;
         if (_picking) _pickerNotice = notice;
       });
+      if (hadPendingRefresh && _reader != null) {
+        _pendingExternalRefresh = true;
+      }
       return;
     }
 
     if (result.stale) {
-      final notice = (message: s.playlistConflict, tone: PlaylistNoticeTone.conflict);
+      final notice = (message: strings.playlistConflict, tone: PlaylistNoticeTone.conflict);
       setState(() {
         _mutating = false;
         _renaming = false;
@@ -737,7 +854,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         _notice = notice;
         if (_picking) _pickerNotice = notice;
       });
-      if (_reader != null && widget.isActive()) {
+      if (_reader != null && isActive) {
         _readPlaylist(replace: true, force: true);
       } else if (_reader != null) {
         _pendingExternalRefresh = true;
@@ -772,16 +889,16 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         _pickerAddedCounts[addedTrackId] = (_pickerAddedCounts[addedTrackId] ?? 0) + 1;
         if (addedTrackTitle != null) {
           _pickerNotice = (
-            message: s.playlistPickerAdded(addedTrackTitle),
+            message: strings.playlistPickerAdded(addedTrackTitle),
             tone: PlaylistNoticeTone.info,
           );
         }
       }
-      _syncingEdit = !alreadyLoadedNextVersion && _reader != null && widget.isActive();
+      _syncingEdit = !alreadyLoadedNextVersion && _reader != null && isActive;
     });
 
     if (!alreadyLoadedNextVersion && !refreshAlreadyInFlight && _reader != null) {
-      if (widget.isActive()) {
+      if (isActive) {
         _readPlaylist(replace: true, force: true, extraCount: ensureExtraLoaded && !_more ? 1 : 0);
       } else {
         _pendingExternalRefresh = true;
@@ -841,24 +958,16 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     );
   }
 
-  void _moveOccurrence(int fromIndex, int toIndex, {String? versionOverride}) {
+  bool _moveOccurrence(int fromIndex, int toIndex, {String? versionOverride}) {
     final version = versionOverride ?? _playlist?.version;
     if (version == null || fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) {
-      return;
+      return false;
     }
     final sameVersion = version == _playlist?.version;
     if (sameVersion && (fromIndex >= _tracks.length || toIndex >= _tracks.length)) {
-      return;
+      return false;
     }
-    List<Track>? previous;
-    if (sameVersion) {
-      previous = List<Track>.of(_tracks);
-      setState(() {
-        final moved = _tracks.removeAt(fromIndex);
-        _tracks.insert(toIndex, moved);
-      });
-    }
-    _submitEdit(
+    return _submitEdit(
       PlaylistEdit(
         action: PlaylistAction.move,
         id: widget.playlistId,
@@ -866,7 +975,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         position: fromIndex,
         target: toIndex,
       ),
-      rollbackTracks: previous,
+      optimisticMove: sameVersion ? (fromIndex: fromIndex, toIndex: toIndex) : null,
     );
   }
 
@@ -877,6 +986,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   }) {
     final playlist = _playlist;
     if (!mounted ||
+        !_active ||
         !widget.isActive() ||
         !_editing ||
         _picking ||
@@ -915,56 +1025,94 @@ class PlaylistDetailState extends State<PlaylistDetail> {
   }
 
   void _onReorderStart(int index) {
+    final version = _playlist?.version;
+    if (!mounted ||
+        !_active ||
+        !widget.isActive() ||
+        !_editing ||
+        _picking ||
+        !_canMutate ||
+        version == null ||
+        index < 0 ||
+        index >= _tracks.length) {
+      _clearDragState();
+      _scheduleCancelReorder();
+      return;
+    }
+    _dragGeneration++;
     _dragging = true;
     _dropPending = false;
     _dragStartIndex = index;
-    _dragVersion = _playlist?.version;
+    _dragVersion = version;
+    _dragTrackId = _tracks[index].id;
+    _dragVisit = _visit;
+    _dragPlaylistId = widget.playlistId;
   }
 
   void _onReorderEnd(int insertIndex) {
     final start = _dragStartIndex;
-    final adjusted = start != null && insertIndex > start ? insertIndex - 1 : insertIndex;
-    final willMove = start != null && adjusted != start;
-    if (willMove) {
+    final dragValid =
+        _dragging &&
+        start != null &&
+        _dragVersion != null &&
+        _dragVisit == _visit &&
+        _dragPlaylistId == widget.playlistId;
+    if (!dragValid) {
+      _clearDragState();
+      _flushPendingExternalRefresh();
+      return;
+    }
+    final adjusted = insertIndex > start ? insertIndex - 1 : insertIndex;
+    final willMove = adjusted != start;
+    if (willMove && mounted && _active && widget.isActive() && _editing && !_picking) {
       _dropPending = true;
       return;
     }
-    // No move will be dispatched by SliverReorderableList; flush any deferred
-    // external revision right away.
-    final flushPending = _pendingExternalRefresh;
-    _clearDragState();
-    _pendingExternalRefresh = false;
-    if (flushPending && mounted && widget.isActive() && _reader != null) {
-      _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
-    }
+    // No move will be dispatched by SliverReorderableList (or view is no longer
+    // active/editing); flush any deferred external revision if active, or retain it.
+    _clearDragState(cancelListDrag: willMove);
+    _flushPendingExternalRefresh();
   }
 
   void _onPointerCancel() {
     if (!_dragging || _dropPending) return;
-    final flushPending = _pendingExternalRefresh;
     _clearDragState();
-    _pendingExternalRefresh = false;
-    if (flushPending && mounted && widget.isActive() && _reader != null) {
-      _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
-    }
+    _flushPendingExternalRefresh();
   }
 
   void _onReorderItem(int oldIndex, int targetIndex) {
-    final capturedVersion = _dragVersion ?? _playlist?.version;
-    final hadPendingRefresh = _pendingExternalRefresh;
+    final capturedVersion = _dragVersion;
+    final capturedTrackId = _dragTrackId;
+    final dragValid =
+        _dragging &&
+        capturedVersion != null &&
+        capturedTrackId != null &&
+        _dragStartIndex == oldIndex &&
+        _dragVisit == _visit &&
+        _dragPlaylistId == widget.playlistId;
     _clearDragState();
-    _pendingExternalRefresh = false;
-    if (oldIndex == targetIndex ||
+
+    if (!dragValid ||
+        !mounted ||
+        !_active ||
+        !widget.isActive() ||
+        !_editing ||
+        _picking ||
+        capturedVersion != _playlist?.version ||
+        oldIndex == targetIndex ||
         oldIndex < 0 ||
         oldIndex >= _tracks.length ||
         targetIndex < 0 ||
-        targetIndex >= _tracks.length) {
-      if (hadPendingRefresh && mounted && widget.isActive() && _reader != null) {
-        _readPlaylist(replace: _tracks.isNotEmpty || _playlist != null, force: true);
-      }
+        targetIndex >= _tracks.length ||
+        _tracks[oldIndex].id != capturedTrackId) {
+      _flushPendingExternalRefresh();
       return;
     }
-    _moveOccurrence(oldIndex, targetIndex, versionOverride: capturedVersion);
+
+    final submitted = _moveOccurrence(oldIndex, targetIndex, versionOverride: capturedVersion);
+    if (!submitted) {
+      _flushPendingExternalRefresh();
+    }
   }
 
   Future<void> _favoriteTrack(MusicReader reader, Track track) async {
@@ -1503,8 +1651,9 @@ class PlaylistDetailState extends State<PlaylistDetail> {
                 FeedInset(bottom: 12, sliver: SliverToBoxAdapter(child: noticeWidget)),
               if (_tracks.isNotEmpty)
                 FeedInset(
+                  key: const ValueKey('playlist-reorder-list'),
                   sliver: SliverReorderableList(
-                    key: const ValueKey('playlist-reorder-list'),
+                    key: _reorderListKey,
                     itemCount: _tracks.length,
                     onReorderStart: _onReorderStart,
                     onReorderEnd: _onReorderEnd,

@@ -460,8 +460,18 @@ class _PlaylistDirectoryPageState extends State<PlaylistDirectoryPage> {
                             ? Semantics(liveRegion: true, child: Text(s.loadingLibrary))
                             : Column(
                                 children: [
-                                  if (widget.failed) Text(s.libraryPlaylistsFailed),
+                                  if (widget.failed)
+                                    Semantics(
+                                      liveRegion: true,
+                                      child: Text(s.libraryPlaylistsFailed),
+                                    ),
                                   TextButton(
+                                    key: ValueKey(
+                                      widget.failed
+                                          ? 'playlist-directory-retry'
+                                          : 'playlist-directory-more',
+                                    ),
+                                    style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
                                     onPressed: widget.onLoadMore,
                                     child: Text(widget.failed ? s.retry : s.moreLikes),
                                   ),

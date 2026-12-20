@@ -79,10 +79,10 @@ class PlaylistFlowState extends State<PlaylistFlow> {
   int _request = 0;
 
   bool _creating = false;
+  bool _submittingCreate = false;
   String? _openPlaylistId;
 
-  bool get hasDetail => _openPlaylistId != null;
-
+  bool get _createBusy => _creating || _submittingCreate;
   void cancelPointers() => _detailKey.currentState?.cancelPointers();
 
   @override
@@ -143,6 +143,24 @@ class PlaylistFlowState extends State<PlaylistFlow> {
     _more = false;
   }
 
+  void _refreshDirectoryNow() {
+    if (!mounted ||
+        !_open ||
+        !_active ||
+        !widget.isTabActive() ||
+        _openPlaylistId != null ||
+        _reader == null ||
+        _library == null) {
+      return;
+    }
+    _request++;
+    _loading = false;
+    _refreshing = false;
+    _failed = false;
+    _retryReplace = false;
+    _readPlaylists(replace: _items.isNotEmpty);
+  }
+
   void _syncReader() {
     final wasActive = _active;
     _active = widget.isTabActive();
@@ -156,13 +174,13 @@ class PlaylistFlowState extends State<PlaylistFlow> {
     final reader = scope?.notifier?.value;
     if (identical(reader, _reader)) {
       if (!wasActive && _open && _openPlaylistId == null && reader != null && _library != null) {
-        if (_loading) {
+        if (_dirty || !identical(_loadedReader, reader)) {
+          _refreshDirectoryNow();
+        } else if (_loading) {
           final refreshing = _refreshing;
           _loading = false;
           _refreshing = false;
           _readPlaylists(replace: refreshing);
-        } else if (_dirty || !identical(_loadedReader, reader)) {
-          _readPlaylists(replace: _items.isNotEmpty);
         }
       }
       return;
@@ -183,13 +201,7 @@ class PlaylistFlowState extends State<PlaylistFlow> {
       _dirty = true;
       return;
     }
-    final replace = _items.isNotEmpty;
-    _request++;
-    _loading = false;
-    _refreshing = false;
-    _failed = false;
-    _retryReplace = false;
-    _readPlaylists(replace: replace);
+    _refreshDirectoryNow();
   }
 
   Future<void> _readPlaylists({bool replace = false}) async {
@@ -292,7 +304,7 @@ class PlaylistFlowState extends State<PlaylistFlow> {
   /// When invoked from the Library hub, pass [onEnterSection] so [LibraryFlow]
   /// switches into the Playlists section as the new detail opens.
   Future<void> startCreate({VoidCallback? onEnterSection}) async {
-    if (_creating || !mounted || !widget.isTabActive()) return;
+    if (_createBusy || !mounted || !widget.isTabActive()) return;
     final library = _library;
     if (library == null || library.value == null) return;
     final fromHub = onEnterSection != null;
@@ -300,9 +312,16 @@ class PlaylistFlowState extends State<PlaylistFlow> {
     setState(() => _creating = true);
     try {
       final createdId = await showCreatePlaylistSheet(context, onCreate: _submitCreate);
-      if (!mounted || !widget.isTabActive()) return;
+      if (!mounted) return;
       if (createdId == null || createdId.isEmpty) return;
-      if (!fromHub && (!_open || _openPlaylistId != null)) return;
+      if (!widget.isTabActive()) {
+        if (_open) _dirty = true;
+        return;
+      }
+      if (!fromHub && (!_open || _openPlaylistId != null)) {
+        if (_open) _dirty = true;
+        return;
+      }
       setState(() {
         _visit++;
         _openPlaylistId = createdId;
@@ -325,19 +344,42 @@ class PlaylistFlowState extends State<PlaylistFlow> {
   }
 
   Future<PlaylistCreateOutcome> _submitCreate(String title) async {
-    if (!mounted || !widget.isTabActive()) return const PlaylistCreateOutcome.cancelled();
+    if (_submittingCreate || !mounted || !widget.isTabActive()) {
+      return const PlaylistCreateOutcome.cancelled();
+    }
     final library = _library;
     final reader = library?.value;
     if (library == null || reader == null) {
       return const PlaylistCreateOutcome.unavailable();
     }
-    final result = await library.editPlaylist(
-      reader,
-      PlaylistEdit(action: PlaylistAction.create, title: title),
-    );
-    if (!mounted || !widget.isTabActive()) return const PlaylistCreateOutcome.cancelled();
+    setState(() => _submittingCreate = true);
+    final PlaylistResult? result;
+    try {
+      result = await library.editPlaylist(
+        reader,
+        PlaylistEdit(action: PlaylistAction.create, title: title),
+      );
+    } finally {
+      if (mounted && _submittingCreate) {
+        setState(() => _submittingCreate = false);
+      }
+    }
+    final committed =
+        result != null &&
+        result.problem == null &&
+        !result.stale &&
+        result.id != null &&
+        result.id!.isNotEmpty;
+    if (!mounted) return const PlaylistCreateOutcome.cancelled();
+    if (committed && _open) {
+      _dirty = true;
+      if (!_creating && _active && widget.isTabActive() && _openPlaylistId == null) {
+        _refreshDirectoryNow();
+      }
+    }
+    if (!widget.isTabActive()) return const PlaylistCreateOutcome.cancelled();
     if (result == null) return const PlaylistCreateOutcome.unavailable();
-    if (result.problem != null || result.stale || result.id == null || result.id!.isEmpty) {
+    if (!committed) {
       return const PlaylistCreateOutcome.failed();
     }
     return PlaylistCreateOutcome.created(result.id!);
@@ -356,6 +398,9 @@ class PlaylistFlowState extends State<PlaylistFlow> {
     widget.onCancelPointers?.call();
     setState(() {
       _visit++;
+      _request++;
+      _loading = false;
+      _refreshing = false;
       _openPlaylistId = playlistId;
       _detailKey = GlobalKey<PlaylistDetailState>();
     });
@@ -370,13 +415,8 @@ class PlaylistFlowState extends State<PlaylistFlow> {
       _visit++;
       _openPlaylistId = null;
     });
-    if (needsRefresh && _active && _reader != null && _library != null) {
-      _request++;
-      _loading = false;
-      _refreshing = false;
-      _failed = false;
-      _retryReplace = false;
-      _readPlaylists(replace: _items.isNotEmpty);
+    if (needsRefresh) {
+      _refreshDirectoryNow();
     }
   }
 
@@ -392,14 +432,7 @@ class PlaylistFlowState extends State<PlaylistFlow> {
       _dirty = true;
       _items.removeWhere((playlist) => playlist.id == deletedId);
     });
-    if (_active && _reader != null && _library != null) {
-      _request++;
-      _loading = false;
-      _refreshing = false;
-      _failed = false;
-      _retryReplace = false;
-      _readPlaylists(replace: _items.isNotEmpty);
-    }
+    _refreshDirectoryNow();
   }
 
   /// Handles system Back within the Playlists flow.
@@ -439,8 +472,8 @@ class PlaylistFlowState extends State<PlaylistFlow> {
           key: const ValueKey('playlist-directory-create'),
           tooltip: s.libraryCreatePlaylist,
           icon: Icons.playlist_add_rounded,
-          actionIdentity: ('playlist-directory-create', reader, visit, _creating),
-          onPressed: _creating || reader == null || _library == null
+          actionIdentity: ('playlist-directory-create', reader, visit, _createBusy),
+          onPressed: _createBusy || reader == null || _library == null
               ? null
               : () {
                   if (valid()) startCreate();
@@ -489,7 +522,7 @@ class PlaylistFlowState extends State<PlaylistFlow> {
             onOpenPlaylist: (playlist) {
               if (validDirectoryVisit() && reader != null) _openPlaylist(playlist.id);
             },
-            onCreate: _creating || reader == null || _library == null
+            onCreate: _createBusy || reader == null || _library == null
                 ? null
                 : () {
                     if (validDirectoryVisit()) startCreate();

@@ -487,10 +487,13 @@ void main() {
         await tester.pumpWidget(buildPage(busy: false, failed: true));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
+        final message = dark ? 'Playlists indisponibles' : 'Playlists unavailable';
         expect(
-          find.text(dark ? 'Playlists indisponibles' : 'Playlists unavailable'),
-          findsOneWidget,
+          tester.getSemantics(find.text(message)),
+          isSemantics(label: message, isLiveRegion: true),
         );
+        final retry = tester.getSize(find.byKey(const ValueKey('playlist-directory-retry')));
+        expect(retry.shortestSide, greaterThanOrEqualTo(48));
         expect(find.byKey(const ValueKey('playlist-view-grid')), findsNothing);
         expect(find.byKey(const ValueKey('playlist-view-list')), findsNothing);
         await tester.tap(find.text(dark ? 'Réessayer' : 'Try again'));
@@ -1210,6 +1213,605 @@ void main() {
       expect(find.byKey(const ValueKey('library-open-playlists')), findsOneWidget);
       expect(find.text('Field Recording'), findsOneWidget);
     });
+  });
+
+  group('PlaylistFlow concurrency and deactivation regressions', () {
+    /// Deterministic fake backend over the real Pigeon channels with per-request
+    /// gates for playlist directory reads and playlist creation writes.
+    Future<
+      ({
+        MusicLibrary library,
+        GlobalKey<_PlaylistFlowHostState> hostKey,
+        List<MusicPlaylist> storedPlaylists,
+        List<(int rev, int offset, int limit)> directoryRequests,
+        List<PlaylistEdit> editCalls,
+        void Function(bool active) setActive,
+        void Function(Future<PlaylistDirectory?> Function(int rev, int offset, int limit)? handler)
+        setDirectoryHandler,
+        void Function(Completer<void>? gate) setCreateGate,
+        void Function(bool bump) setBumpRevisionOnCreate,
+      })
+    >
+    mountFlow(WidgetTester tester, {required List<MusicPlaylist> initialPlaylists}) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(780, 860);
+      addTearDown(tester.view.reset);
+
+      const musicPageChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage';
+      const playlistsChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.playlists';
+      const playlistPageChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.playlistPage';
+      const editPlaylistChannel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.editPlaylist';
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final codec = PlaybackApi.pigeonChannelCodec;
+
+      final storedPlaylists = List<MusicPlaylist>.of(initialPlaylists);
+      final directoryRequests = <(int rev, int offset, int limit)>[];
+      final editCalls = <PlaylistEdit>[];
+      var revision = 1;
+      var nextCreatedNumber = 1;
+      var bumpRevisionOnCreate = true;
+      Future<PlaylistDirectory?> Function(int rev, int offset, int limit)? directoryHandler;
+      Completer<void>? createGate;
+
+      final library = MusicLibrary(PlaybackApi());
+      addTearDown(library.dispose);
+
+      messenger.setMockMessageHandler(musicPageChannel, (data) async {
+        final args = codec.decodeMessage(data) as List;
+        final offset = args[1] as int;
+        return codec.encodeMessage([
+          MusicPage(
+            tracks: const [],
+            overview: offset == 0
+                ? MusicOverview(
+                    savedTracks: 0,
+                    likedTracks: 0,
+                    hasHistory: false,
+                    hasAlbums: false,
+                    hasArtists: false,
+                  )
+                : null,
+          ),
+        ]);
+      });
+
+      messenger.setMockMessageHandler(playlistsChannel, (data) async {
+        final args = codec.decodeMessage(data) as List;
+        final rev = args[0] as int;
+        final offset = args[1] as int;
+        final limit = args[2] as int;
+        directoryRequests.add((rev, offset, limit));
+        expect(limit, inInclusiveRange(1, 100));
+        if (directoryHandler != null) {
+          final custom = await directoryHandler!(rev, offset, limit);
+          return codec.encodeMessage([custom]);
+        }
+        return codec.encodeMessage([
+          PlaylistDirectory(items: storedPlaylists.skip(offset).take(limit).toList()),
+        ]);
+      });
+
+      messenger.setMockMessageHandler(playlistPageChannel, (data) async {
+        final args = codec.decodeMessage(data) as List;
+        final id = args[1] as String;
+        final found = storedPlaylists.where((p) => p.id == id).firstOrNull;
+        return codec.encodeMessage([PlaylistPage(playlist: found, tracks: const [])]);
+      });
+
+      messenger.setMockMessageHandler(editPlaylistChannel, (data) async {
+        final args = codec.decodeMessage(data) as List;
+        final edit = args[1] as PlaylistEdit;
+        editCalls.add(edit);
+        final gate = createGate;
+        if (gate != null) {
+          createGate = null;
+          await gate.future;
+        }
+        if (edit.action == PlaylistAction.create) {
+          final id = 'pl-created-${nextCreatedNumber++}';
+          storedPlaylists.insert(
+            0,
+            MusicPlaylist(id: id, title: edit.title!, version: 'v1', count: 0),
+          );
+          if (bumpRevisionOnCreate) {
+            revision++;
+            library.attach(revision);
+          }
+          return codec.encodeMessage([PlaylistResult(stale: false, id: id)]);
+        }
+        return codec.encodeMessage([PlaylistResult(stale: false, id: edit.id)]);
+      });
+
+      addTearDown(() {
+        if (createGate != null && !createGate!.isCompleted) {
+          createGate!.complete();
+        }
+        messenger.setMockMessageHandler(musicPageChannel, null);
+        messenger.setMockMessageHandler(playlistsChannel, null);
+        messenger.setMockMessageHandler(playlistPageChannel, null);
+        messenger.setMockMessageHandler(editPlaylistChannel, null);
+      });
+
+      library.attach(revision);
+
+      final hostKey = GlobalKey<_PlaylistFlowHostState>();
+      var active = true;
+      late void Function(VoidCallback) setHostState;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            setHostState = setState;
+            return _harness(
+              child: _PlaylistFlowHost(
+                key: hostKey,
+                library: library,
+                active: active,
+                onCommand: (_, _, _) async => true,
+              ),
+            );
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      return (
+        library: library,
+        hostKey: hostKey,
+        storedPlaylists: storedPlaylists,
+        directoryRequests: directoryRequests,
+        editCalls: editCalls,
+        setActive: (next) => setHostState(() => active = next),
+        setDirectoryHandler: (handler) => directoryHandler = handler,
+        setCreateGate: (gate) => createGate = gate,
+        setBumpRevisionOnCreate: (bump) => bumpRevisionOnCreate = bump,
+      );
+    }
+
+    testWidgets(
+      'opening detail while page 2 is in flight discards reply, resets loading on Back, preserves depth and scroll, and lets page 2 load',
+      (tester) async {
+        final playlists = List.generate(45, (i) => _playlist(i, title: 'Mix $i', count: i + 1));
+        final env = await mountFlow(tester, initialPlaylists: playlists);
+
+        // Open Playlists directory -> page 1 (40 items) loads.
+        await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('playlist-view-list')));
+        await tester.pumpAndSettle();
+
+        final page2Gates = <Completer<PlaylistDirectory?>>[];
+        addTearDown(() {
+          for (final gate in page2Gates) {
+            if (!gate.isCompleted) {
+              gate.complete(PlaylistDirectory(items: const []));
+            }
+          }
+        });
+        env.setDirectoryHandler((rev, offset, limit) {
+          if (offset == 40) {
+            final gate = Completer<PlaylistDirectory?>();
+            page2Gates.add(gate);
+            return gate.future;
+          }
+          return Future.value(
+            PlaylistDirectory(items: env.storedPlaylists.skip(offset).take(limit).toList()),
+          );
+        });
+
+        final dirScrollable = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(PlaylistDirectoryPage),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pump();
+        await tester.pump();
+
+        expect(page2Gates, hasLength(1));
+        expect(find.text('Loading library…'), findsOneWidget);
+
+        // Scroll slightly above the 300px auto-load threshold while page 2 is still in flight
+        // so returning from detail does not auto-fire page 2 and we can assert idle state directly.
+        final scrollBeforeOpen = dirScrollable.position.maxScrollExtent - 400;
+        expect(scrollBeforeOpen, greaterThan(0));
+        dirScrollable.position.jumpTo(scrollBeforeOpen);
+        await tester.pump();
+
+        // Open detail while page 2 is still in flight.
+        final allRows = find.byType(TileMediaRow);
+        await tester.tap(allRows.at(allRows.evaluate().length ~/ 2));
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsOneWidget);
+
+        // Page 2 reply arrives while detail is open -> must be discarded cleanly.
+        page2Gates[0].complete(PlaylistDirectory(items: playlists.skip(40).take(41).toList()));
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsOneWidget);
+
+        // Back to directory: loading must NOT be stuck, depth/scroll preserved, no offset-0 reset.
+        final offsetZeroBeforeBack = env.directoryRequests.where((r) => r.$2 == 0).length;
+        expect(env.hostKey.currentState!.flowKey.currentState!.pop(), isTrue);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(find.text('Loading library…'), findsNothing);
+        expect(page2Gates, hasLength(1));
+        expect(find.byType(TileMediaRow), findsWidgets);
+        expect(dirScrollable.position.pixels, closeTo(scrollBeforeOpen, 2));
+        expect(env.directoryRequests.where((r) => r.$2 == 0).length, offsetZeroBeforeBack);
+
+        // Scrolling back to bottom triggers a fresh page 2 load (proving _loading was not stuck).
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pump();
+        await tester.pump();
+        expect(page2Gates, hasLength(2));
+        expect(find.text('Loading library…'), findsOneWidget);
+        expect(find.text('Mix 40'), findsNothing);
+
+        page2Gates[1].complete(PlaylistDirectory(items: playlists.skip(40).take(41).toList()));
+        await tester.pumpAndSettle();
+
+        expect(find.text('Loading library…'), findsNothing);
+        expect(find.byKey(const ValueKey('playlist-directory-more')), findsNothing);
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(find.text('Mix 44'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'delayed page 2 replies arriving after returning from detail are discarded without corrupting directory or blocking fresh page 2',
+      (tester) async {
+        final playlists = List.generate(45, (i) => _playlist(i, title: 'Mix $i', count: i + 1));
+        final env = await mountFlow(tester, initialPlaylists: playlists);
+
+        await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('playlist-view-list')));
+        await tester.pumpAndSettle();
+
+        final page2Gates = <Completer<PlaylistDirectory?>>[];
+        addTearDown(() {
+          for (final gate in page2Gates) {
+            if (!gate.isCompleted) {
+              gate.complete(PlaylistDirectory(items: const []));
+            }
+          }
+        });
+        env.setDirectoryHandler((rev, offset, limit) {
+          if (offset == 40) {
+            final gate = Completer<PlaylistDirectory?>();
+            page2Gates.add(gate);
+            return gate.future;
+          }
+          return Future.value(
+            PlaylistDirectory(items: env.storedPlaylists.skip(offset).take(limit).toList()),
+          );
+        });
+
+        final dirScrollable = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(PlaylistDirectoryPage),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pump();
+        await tester.pump();
+        expect(page2Gates, hasLength(1));
+
+        // 1. Scroll above auto-load threshold, open detail and return BEFORE request #1 resolves.
+        final midScroll = dirScrollable.position.maxScrollExtent - 400;
+        dirScrollable.position.jumpTo(midScroll);
+        await tester.pump();
+        final rows1 = find.byType(TileMediaRow);
+        await tester.tap(rows1.at(rows1.evaluate().length ~/ 2));
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsOneWidget);
+        expect(env.hostKey.currentState!.flowKey.currentState!.pop(), isTrue);
+        await tester.pumpAndSettle();
+
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(find.text('Loading library…'), findsNothing);
+        expect(page2Gates, hasLength(1));
+        expect(dirScrollable.position.pixels, closeTo(midScroll, 2));
+
+        // Delayed reply #1 arrives AFTER Back while idle -> discarded (no stale item appended).
+        page2Gates[0].complete(
+          PlaylistDirectory(
+            items: [_playlist(40, id: 'pl-stale', title: 'Stale Mix 40')],
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('Stale Mix 40'), findsNothing);
+
+        // 2. Scroll to maxScrollExtent to trigger request #2, open detail while in flight,
+        // return to idle directory at the same scroll position, then start fresh request #3.
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(page2Gates, hasLength(2));
+        final bottomScroll = dirScrollable.position.pixels;
+        expect(bottomScroll, greaterThan(0));
+
+        final rows2 = find.byType(TileMediaRow);
+        await tester.tap(rows2.at(rows2.evaluate().length ~/ 2));
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsOneWidget);
+
+        expect(env.hostKey.currentState!.flowKey.currentState!.pop(), isTrue);
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(dirScrollable.position.pixels, closeTo(bottomScroll, 2));
+        expect(find.text('Loading library…'), findsNothing);
+        expect(find.byKey(const ValueKey('playlist-directory-more')), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-more')));
+        await tester.pump();
+        expect(page2Gates, hasLength(3));
+        expect(find.text('Loading library…'), findsOneWidget);
+
+        // Delayed error reply from invalidated request #2 arrives while fresh request #3 is in flight:
+        // must be discarded without flashing failure or clearing loading for #3.
+        page2Gates[1].complete(PlaylistDirectory(items: const [], problem: PlaybackProblem.failed));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Playlists unavailable'), findsNothing);
+        expect(find.text('Loading library…'), findsOneWidget);
+
+        // Fresh request #3 resolves cleanly with real page 2 items.
+        page2Gates[2].complete(PlaylistDirectory(items: playlists.skip(40).take(41).toList()));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Playlists unavailable'), findsNothing);
+        expect(find.byKey(const ValueKey('playlist-directory-more')), findsNothing);
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+        expect(find.text('Mix 44'), findsOneWidget);
+        expect(find.text('Stale Mix 40'), findsNothing);
+      },
+    );
+
+    for (final bumpRevision in [false, true]) {
+      testWidgets(
+        'committed create from directory during tab deactivation closes sheet without hijacking navigation or duplicating writes and refreshes on return (bumpRevision=$bumpRevision)',
+        (tester) async {
+          final env = await mountFlow(
+            tester,
+            initialPlaylists: [
+              _playlist(0, title: 'Mix 0'),
+              _playlist(1, title: 'Mix 1'),
+            ],
+          );
+          env.setBumpRevisionOnCreate(bumpRevision);
+
+          await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+          await tester.pumpAndSettle();
+          expect(find.text('Mix 0'), findsOneWidget);
+
+          final createGate = Completer<void>();
+          env.setCreateGate(createGate);
+
+          await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+          await tester.pumpAndSettle();
+          await tester.enterText(find.byKey(const ValueKey('playlist-create-input')), 'Quiet Mix');
+          await tester.tap(find.byKey(const ValueKey('playlist-create-submit')));
+          await tester.pump();
+
+          expect(env.editCalls, hasLength(1));
+          expect(env.editCalls.single.action, PlaylistAction.create);
+          expect(env.editCalls.single.title, 'Quiet Mix');
+
+          // Deactivate Library tab while create write is in flight.
+          env.setActive(false);
+          await tester.pump();
+          final dirRequestsWhileInactive = env.directoryRequests.length;
+
+          // Backend commits the create while the tab is inactive.
+          createGate.complete();
+          await tester.pumpAndSettle();
+
+          expect(tester.takeException(), isNull);
+          expect(env.editCalls, hasLength(1));
+          expect(find.byKey(const ValueKey('playlist-create-input')), findsNothing);
+          expect(find.byType(PlaylistDetail), findsNothing);
+          expect(env.hostKey.currentState!.lastBar, isNull);
+          expect(env.directoryRequests.length, dirRequestsWhileInactive);
+
+          // Reactivate Library tab: stays in directory (no hijacked detail) and loads fresh items.
+          env.setActive(true);
+          await tester.pumpAndSettle();
+
+          expect(tester.takeException(), isNull);
+          expect(env.editCalls, hasLength(1));
+          expect(find.byType(PlaylistDetail), findsNothing);
+          expect(find.byKey(const ValueKey('playlist-directory-create')), findsOneWidget);
+          expect(env.directoryRequests.length, greaterThan(dirRequestsWhileInactive));
+          expect(find.text('Quiet Mix'), findsOneWidget);
+          expect(find.text('Mix 0'), findsOneWidget);
+        },
+      );
+    }
+
+    testWidgets(
+      'committed create from directory during tab deactivation while page 2 is in flight refreshes from offset 0 on return',
+      (tester) async {
+        final playlists = List.generate(45, (i) => _playlist(i, title: 'Mix $i', count: i + 1));
+        final env = await mountFlow(tester, initialPlaylists: playlists);
+        env.setBumpRevisionOnCreate(false);
+
+        await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('playlist-view-list')));
+        await tester.pumpAndSettle();
+
+        final page2Gate = Completer<PlaylistDirectory?>();
+        addTearDown(() {
+          if (!page2Gate.isCompleted) {
+            page2Gate.complete(PlaylistDirectory(items: const []));
+          }
+        });
+        var gatedPage2 = false;
+        env.setDirectoryHandler((rev, offset, limit) {
+          if (offset == 40 && !gatedPage2) {
+            gatedPage2 = true;
+            return page2Gate.future;
+          }
+          return Future.value(
+            PlaylistDirectory(items: env.storedPlaylists.skip(offset).take(limit).toList()),
+          );
+        });
+
+        final dirScrollable = tester.state<ScrollableState>(
+          find.descendant(
+            of: find.byType(PlaylistDirectoryPage),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        dirScrollable.position.jumpTo(dirScrollable.position.maxScrollExtent);
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('Loading library…'), findsOneWidget);
+
+        // Start create while page 2 is still in flight, then deactivate tab before commit.
+        final createGate = Completer<void>();
+        env.setCreateGate(createGate);
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byKey(const ValueKey('playlist-create-input')), 'Fresh Top');
+        await tester.tap(find.byKey(const ValueKey('playlist-create-submit')));
+        await tester.pump();
+
+        env.setActive(false);
+        await tester.pump();
+        final offsetZeroBeforeReturn = env.directoryRequests.where((r) => r.$2 == 0).length;
+
+        page2Gate.complete(PlaylistDirectory(items: playlists.skip(40).take(41).toList()));
+        createGate.complete();
+        await tester.pumpAndSettle();
+
+        // Return to active tab: must refresh from offset 0 (not just resume page 2).
+        env.setActive(true);
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(
+          env.directoryRequests.where((r) => r.$2 == 0).length,
+          greaterThan(offsetZeroBeforeReturn),
+        );
+        dirScrollable.position.jumpTo(0);
+        await tester.pumpAndSettle();
+        expect(find.text('Fresh Top'), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'committed create from Library hub during tab deactivation does not hijack inactive navigation and shows fresh directory when opened',
+      (tester) async {
+        final env = await mountFlow(tester, initialPlaylists: const []);
+        env.setBumpRevisionOnCreate(false);
+
+        final createGate = Completer<void>();
+        env.setCreateGate(createGate);
+
+        await tester.tap(find.byKey(const ValueKey('library-create-playlist')));
+        await tester.pumpAndSettle();
+        await tester.enterText(find.byKey(const ValueKey('playlist-create-input')), 'Hub Mix');
+        await tester.tap(find.byKey(const ValueKey('playlist-create-submit')));
+        await tester.pump();
+        expect(env.editCalls, hasLength(1));
+
+        env.setActive(false);
+        await tester.pump();
+        final dirRequestsBeforeCommit = env.directoryRequests.length;
+
+        createGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(env.editCalls, hasLength(1));
+        expect(find.byKey(const ValueKey('playlist-create-input')), findsNothing);
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(env.directoryRequests.length, dirRequestsBeforeCommit);
+
+        // Return to Library tab: stays on Hub without hijacked detail/section switch.
+        env.setActive(true);
+        await tester.pumpAndSettle();
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(env.hostKey.currentState!.lastBar, isNull);
+        expect(find.byKey(const ValueKey('library-open-playlists')), findsOneWidget);
+
+        // Opening Playlists loads fresh directory containing the committed playlist.
+        await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+        await tester.pumpAndSettle();
+        expect(find.text('Hub Mix'), findsOneWidget);
+        expect(env.editCalls, hasLength(1));
+      },
+    );
+
+    testWidgets(
+      'dismissing create sheet while create is in flight blocks duplicate writes and refreshes directory on completion',
+      (tester) async {
+        final env = await mountFlow(tester, initialPlaylists: [_playlist(0, title: 'Mix 0')]);
+        env.setBumpRevisionOnCreate(false);
+
+        await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+        await tester.pumpAndSettle();
+
+        final createGate = Completer<void>();
+        env.setCreateGate(createGate);
+
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('playlist-create-input')),
+          'In Flight Mix',
+        );
+        await tester.tap(find.byKey(const ValueKey('playlist-create-submit')));
+        await tester.pump();
+        expect(env.editCalls, hasLength(1));
+
+        // Dismiss modal sheet while create write is still in flight.
+        Navigator.of(tester.element(find.byKey(const ValueKey('playlist-create-input')))).pop();
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('playlist-create-input')), findsNothing);
+
+        // Create button stays disabled while write is in flight (even across tab bounce).
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('playlist-create-input')), findsNothing);
+        expect(env.editCalls, hasLength(1));
+
+        env.setActive(false);
+        await tester.pump();
+        env.setActive(true);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('playlist-create-input')), findsNothing);
+        expect(env.editCalls, hasLength(1));
+
+        // When the in-flight create commits, directory refreshes in place and re-enables create.
+        createGate.complete();
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        expect(env.editCalls, hasLength(1));
+        expect(find.byType(PlaylistDetail), findsNothing);
+        expect(find.text('In Flight Mix'), findsOneWidget);
+        expect(find.text('Mix 0'), findsOneWidget);
+
+        // Create button is usable again after the in-flight write settles.
+        await tester.tap(find.byKey(const ValueKey('playlist-directory-create')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('playlist-create-input')), findsOneWidget);
+        Navigator.of(tester.element(find.byKey(const ValueKey('playlist-create-input')))).pop();
+        await tester.pumpAndSettle();
+      },
+    );
   });
 
   group('PlaylistDirectoryStrings localization', () {

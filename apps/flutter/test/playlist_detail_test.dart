@@ -104,7 +104,9 @@ class _FakePlaylistHost {
         return codec.encodeMessage([PlaylistPage(tracks: [], problem: pageProblem)]);
       }
       if (_deleted || id != playlistId) {
-        return codec.encodeMessage([PlaylistPage(playlist: null, tracks: [])]);
+        return codec.encodeMessage([
+          PlaylistPage(tracks: [], problem: PlaybackProblem.unavailable),
+        ]);
       }
       final slice = offset >= _tracks.length
           ? <Track>[]
@@ -230,6 +232,7 @@ class _DetailHost extends StatefulWidget {
     this.current,
     this.playing = false,
     this.active = true,
+    this.isActiveOverride,
     this.locale = const Locale('en'),
     this.brightness = Brightness.light,
     this.textScale = 1.0,
@@ -244,6 +247,7 @@ class _DetailHost extends StatefulWidget {
   final Track? current;
   final bool playing;
   final bool active;
+  final bool Function()? isActiveOverride;
   final Locale locale;
   final Brightness brightness;
   final double textScale;
@@ -272,7 +276,7 @@ class _DetailHostState extends State<_DetailHost> {
             key: widget.detailKey,
             playlistId: widget.playlistId,
             header: 72,
-            isActive: () => widget.active,
+            isActive: widget.isActiveOverride ?? () => widget.active,
             onBack: widget.onBack,
             onDeleted: widget.onDeleted,
             actions: TrackActions(
@@ -1364,6 +1368,345 @@ void main() {
       } finally {
         semantics.dispose();
       }
+    },
+  );
+
+  testWidgets(
+    'deactivating tab during 200ms drop animation does not optimistically mutate order or mis-target next duplicate edit',
+    (tester) async {
+      final library = MusicLibrary(PlaybackApi());
+      addTearDown(library.dispose);
+      final tracks = [_track('dup', 'Echo'), _track('mid', 'Bridge'), _track('dup', 'Echo')];
+      final host = _FakePlaylistHost(
+        library: library,
+        playlistId: 'pl-drop-race',
+        title: 'Duplicate Race',
+        tracks: tracks,
+        candidates: tracks,
+      )..install(tester);
+
+      var active = true;
+      final detailKey = GlobalKey<PlaylistDetailState>();
+      Future<void> pumpHost() => tester.pumpWidget(
+        _DetailHost(
+          detailKey: detailKey,
+          library: library,
+          playlistId: 'pl-drop-race',
+          active: active,
+          isActiveOverride: () => active,
+          onCommand: (_, _, _) async => true,
+          onBack: () {},
+          onDeleted: () {},
+        ),
+      );
+
+      await pumpHost();
+      host.attachInitial();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('playlist-edit-button')));
+      await tester.pumpAndSettle();
+
+      Future<void> startDragRow0ToRow2AndRelease() async {
+        final handle0 = find.byKey(const ValueKey('playlist-drag-handle-0'));
+        final row2Rect = tester.getRect(find.byKey(const ValueKey('playlist-edit-row-2')));
+        final startCenter = tester.getCenter(handle0);
+        final drag = await tester.startGesture(startCenter);
+        await tester.pump(const Duration(milliseconds: 50));
+        final delta = row2Rect.center.dy - startCenter.dy;
+        for (var step = 1; step <= 6; step++) {
+          await drag.moveTo(Offset(startCenter.dx, startCenter.dy + delta * step / 6));
+          await tester.pump(const Duration(milliseconds: 30));
+        }
+        await drag.up();
+      }
+
+      // Case 1: release drag, then deactivate tab (with widget rebuild) mid-drop animation.
+      await startDragRow0ToRow2AndRelease();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(host.edits, isEmpty);
+
+      active = false;
+      await pumpHost();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+
+      expect(host.edits, isEmpty);
+      expect(host.tracks.map((t) => t.id).toList(), ['dup', 'mid', 'dup']);
+
+      // Reactivate tab: displayed order must still match storage [Echo, Bridge, Echo].
+      active = true;
+      await pumpHost();
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Track actions for Echo, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Bridge, position 2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 3'), findsOneWidget);
+
+      // Case 2: exact-frame race where isActive() flips false before didUpdateWidget runs,
+      // allowing SliverReorderableList's drop animation to invoke onReorderItem while inactive.
+      await startDragRow0ToRow2AndRelease();
+      await tester.pump(const Duration(milliseconds: 50));
+      active = false;
+      // Do NOT call pumpHost() yet so SliverReorderableList finishes its 250ms drop animation
+      // and calls _onReorderItem while widget.isActive() is already false.
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+
+      expect(host.edits, isEmpty);
+      expect(host.tracks.map((t) => t.id).toList(), ['dup', 'mid', 'dup']);
+
+      await pumpHost();
+      active = true;
+      await pumpHost();
+      await tester.pumpAndSettle();
+
+      expect(find.byTooltip('Track actions for Echo, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Bridge, position 2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 3'), findsOneWidget);
+
+      // Next occurrence edit: remove the first duplicate (position 0 -> Echo), NOT Bridge!
+      await tester.tap(find.byKey(const ValueKey('playlist-row-actions-0')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('playlist-remove-0')));
+      await tester.pumpAndSettle();
+
+      expect(host.edits, hasLength(1));
+      expect(host.edits.last.action, PlaylistAction.remove);
+      expect(host.edits.last.version, 'v1');
+      expect(host.edits.last.position, 0);
+      expect(host.tracks.map((t) => t.id).toList(), ['mid', 'dup']);
+      expect(find.byTooltip('Track actions for Bridge, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 2'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'deactivating during drop or drag retains pending mid-drag external refresh until reactivation',
+    (tester) async {
+      final library = MusicLibrary(PlaybackApi());
+      addTearDown(library.dispose);
+      final tracks = [_track('dup', 'Echo'), _track('mid', 'Bridge'), _track('dup', 'Echo')];
+      final host = _FakePlaylistHost(
+        library: library,
+        playlistId: 'pl-drop-pending',
+        title: 'Pending Sync',
+        tracks: tracks,
+        candidates: tracks,
+      )..install(tester);
+
+      var active = true;
+      final detailKey = GlobalKey<PlaylistDetailState>();
+      Future<void> pumpHost() => tester.pumpWidget(
+        _DetailHost(
+          detailKey: detailKey,
+          library: library,
+          playlistId: 'pl-drop-pending',
+          active: active,
+          isActiveOverride: () => active,
+          onCommand: (_, _, _) async => true,
+          onBack: () {},
+          onDeleted: () {},
+        ),
+      );
+
+      await pumpHost();
+      host.attachInitial();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('playlist-edit-button')));
+      await tester.pumpAndSettle();
+
+      // Start drag on v1, receive external revision v2 mid-drag, release, then deactivate
+      // during the 200ms drop animation.
+      final handle0 = find.byKey(const ValueKey('playlist-drag-handle-0'));
+      final row2Rect = tester.getRect(find.byKey(const ValueKey('playlist-edit-row-2')));
+      final startCenter = tester.getCenter(handle0);
+      final drag = await tester.startGesture(startCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      final delta = row2Rect.center.dy - startCenter.dy;
+      for (var step = 1; step <= 6; step++) {
+        await drag.moveTo(Offset(startCenter.dx, startCenter.dy + delta * step / 6));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+
+      host.externalEdit(
+        title: 'Pending Sync v2',
+        tracks: [_track('remote', 'Remote Lead'), ...tracks],
+      );
+      await tester.pump();
+
+      await drag.up();
+      await tester.pump(const Duration(milliseconds: 50));
+      active = false;
+      await pumpHost();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pumpAndSettle();
+
+      // No move was submitted while inactive.
+      expect(host.edits, isEmpty);
+      expect(host.tracks.map((t) => t.id).toList(), ['remote', 'dup', 'mid', 'dup']);
+
+      // Reactivate -> retained pending refresh must reload v2 cleanly.
+      active = true;
+      await pumpHost();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Pending Sync v2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Remote Lead, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Bridge, position 3'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 4'), findsOneWidget);
+
+      // Next occurrence edit removes the trailing duplicate Echo (index 3) at v2.
+      await tester.tap(find.byKey(const ValueKey('playlist-row-actions-3')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('playlist-remove-3')));
+      await tester.pumpAndSettle();
+
+      expect(host.edits, hasLength(1));
+      expect(host.edits.last.action, PlaylistAction.remove);
+      expect(host.edits.last.version, 'v2');
+      expect(host.edits.last.position, 3);
+      expect(host.tracks.map((t) => t.id).toList(), ['remote', 'dup', 'mid']);
+
+      // Also verify mid-drag external revision + deactivation BEFORE releasing pointer
+      // (so cancelPointers() runs while inactive) still retains pending refresh.
+      final activeDrag = await tester.startGesture(
+        tester.getCenter(find.byKey(const ValueKey('playlist-drag-handle-0'))),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      await activeDrag.moveBy(const Offset(0, 30));
+      await tester.pump(const Duration(milliseconds: 50));
+
+      host.externalEdit(title: 'Synced After Inactive Pointer Cancel');
+      await tester.pump();
+
+      active = false;
+      await pumpHost();
+      await activeDrag.cancel();
+      await tester.pumpAndSettle();
+
+      active = true;
+      await pumpHost();
+      await tester.pumpAndSettle();
+
+      expect(find.text('Synced After Inactive Pointer Cancel'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'cancelled or rejected reorder callbacks never fall back to current version or mutate tracks, while active drop-window CAS conflict is preserved',
+    (tester) async {
+      final library = MusicLibrary(PlaybackApi());
+      addTearDown(library.dispose);
+      final tracks = [_track('dup', 'Echo'), _track('mid', 'Bridge'), _track('dup', 'Echo')];
+      final host = _FakePlaylistHost(
+        library: library,
+        playlistId: 'pl-guards',
+        title: 'Guards',
+        tracks: tracks,
+        candidates: tracks,
+      )..install(tester);
+
+      var active = true;
+      final detailKey = GlobalKey<PlaylistDetailState>();
+      Future<void> pumpHost() => tester.pumpWidget(
+        _DetailHost(
+          detailKey: detailKey,
+          library: library,
+          playlistId: 'pl-guards',
+          active: active,
+          isActiveOverride: () => active,
+          onCommand: (_, _, _) async => true,
+          onBack: () {},
+          onDeleted: () {},
+        ),
+      );
+
+      await pumpHost();
+      host.attachInitial();
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const ValueKey('playlist-edit-button')));
+      await tester.pumpAndSettle();
+
+      // Case A: stray/cancelled onReorderItem after reactivation without an active drag
+      // must NOT fall back to _playlist.version or mutate tracks.
+      final reorderList = tester.widget<SliverReorderableList>(find.byType(SliverReorderableList));
+      reorderList.onReorderItem!(0, 2);
+      await tester.pumpAndSettle();
+
+      expect(host.edits, isEmpty);
+      expect(find.byTooltip('Track actions for Echo, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Bridge, position 2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 3'), findsOneWidget);
+
+      // Case B: a drag started before another edit begins is rejected by _submitEdit when
+      // _mutating is true, with zero optimistic mutation to _tracks.
+      final editGate = Completer<void>();
+      host.editGate = editGate;
+      await tester.tap(find.byKey(const ValueKey('playlist-rename-button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const ValueKey('playlist-rename-input')), 'Guards v2');
+      await tester.pump();
+
+      final listBeforeMutating = tester.widget<SliverReorderableList>(
+        find.byType(SliverReorderableList),
+      );
+      listBeforeMutating.onReorderStart?.call(0);
+
+      await tester.tap(find.byKey(const ValueKey('playlist-rename-save')));
+      await tester.pump();
+      expect(host.edits, hasLength(1));
+      expect(host.edits.last.action, PlaylistAction.rename);
+
+      final listWhileMutating = tester.widget<SliverReorderableList>(
+        find.byType(SliverReorderableList),
+      );
+      listWhileMutating.onReorderItem?.call(0, 2);
+      await tester.pump();
+
+      // No optimistic mutation occurred and no second edit was submitted.
+      expect(host.edits, hasLength(1));
+      expect(find.byTooltip('Track actions for Echo, position 1'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Bridge, position 2'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Echo, position 3'), findsOneWidget);
+
+      editGate.complete();
+      host.editGate = null;
+      await tester.pumpAndSettle();
+      expect(find.text('Guards v2'), findsOneWidget);
+
+      // Case C: active CAS conflict when an external edit arrives during the 200ms drop
+      // animation is preserved (submits displayed v2, surfaces conflict, reloads v3).
+      final handle0 = find.byKey(const ValueKey('playlist-drag-handle-0'));
+      final row2Rect = tester.getRect(find.byKey(const ValueKey('playlist-edit-row-2')));
+      final startCenter = tester.getCenter(handle0);
+      final drag = await tester.startGesture(startCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      final delta = row2Rect.center.dy - startCenter.dy;
+      for (var step = 1; step <= 6; step++) {
+        await drag.moveTo(Offset(startCenter.dx, startCenter.dy + delta * step / 6));
+        await tester.pump(const Duration(milliseconds: 30));
+      }
+      await drag.up();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // External edit arrives mid-drop animation while tab remains active.
+      host.externalEdit(
+        title: 'Guards Remote v3',
+        tracks: [_track('remote', 'Remote Lead'), ...tracks],
+      );
+      await tester.pump();
+      await tester.pumpAndSettle();
+
+      expect(host.edits, hasLength(2));
+      expect(host.edits.last.action, PlaylistAction.move);
+      expect(host.edits.last.version, 'v2');
+      expect(find.text('Playlist changed elsewhere. Reloaded latest version.'), findsOneWidget);
+      expect(find.text('Guards Remote v3'), findsOneWidget);
+      expect(find.byTooltip('Track actions for Remote Lead, position 1'), findsOneWidget);
     },
   );
 }

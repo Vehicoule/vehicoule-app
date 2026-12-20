@@ -89,7 +89,9 @@ class _FakePlaylistHost {
       if (rev != _revision) return codec.encodeMessage([null]);
       final stored = playlists[id];
       if (stored == null || stored.deleted) {
-        return codec.encodeMessage([PlaylistPage(playlist: null, tracks: [])]);
+        return codec.encodeMessage([
+          PlaylistPage(tracks: [], problem: PlaybackProblem.unavailable),
+        ]);
       }
       final slice = offset >= stored.tracks.length
           ? <Track>[]
