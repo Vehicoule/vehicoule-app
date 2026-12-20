@@ -951,7 +951,7 @@ class LibraryFlowState extends State<LibraryFlow> {
   }) async {
     if (_saving || !widget.isActive()) return;
     final library = _library;
-    if (library == null || !identical(reader, _reader)) return;
+    if (library == null || !identical(reader, _reader) || !identical(reader, library.value)) return;
     final visit = _visit;
     final desired = !destination.liked;
     setState(() {
@@ -963,7 +963,7 @@ class LibraryFlowState extends State<LibraryFlow> {
     setState(() {
       _saving = false;
       if (!ok) {
-        if (visit == _visit && widget.isActive() && identical(reader, _reader)) {
+        if (visit == _visit && widget.isActive() && identical(reader, library.value)) {
           _favoriteError = true;
         }
         return;
@@ -975,6 +975,16 @@ class LibraryFlowState extends State<LibraryFlow> {
       if (idx >= 0) {
         if (_directoryFavoritesOnly && !desired && !fromDetail) {
           _directoryItems.removeAt(idx);
+          if (destination.artist && identical(reader, _artistIndexReader)) {
+            _artistIndexReader = null;
+            // Only a complete page can prove this was the last artist under this initial.
+            if (!_directoryMore && _selectedArtistBucket == null && _artistIndex != null) {
+              final letter = artistIndexBucket(destination.title);
+              if (!_directoryItems.any((item) => artistIndexBucket(item.title) == letter)) {
+                _artistIndex = _artistIndex!.where((item) => item != letter).toList();
+              }
+            }
+          }
         } else {
           _directoryItems[idx] = _copyDestination(_directoryItems[idx], liked: desired);
         }
