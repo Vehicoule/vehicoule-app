@@ -237,21 +237,26 @@ class _Banner extends StatelessWidget {
         children: [
           Positioned.fill(
             bottom: 28,
-            // Composite the scrim after clipping so the antialiased edge
-            // also disappears when the artwork fades fully into the canvas.
-            child: CustomPaint(
-              foregroundPainter: _BannerScrimPainter(color: canvas, bannerAlpha: progress.artwork),
+            child: RepaintBoundary(
               child: ClipRSuperellipse(
                 borderRadius: const BorderRadius.vertical(
                   bottom: Radius.circular(AppRadius.banner),
                 ),
-                child: RepaintBoundary(
-                  child: CoverBackdrop(
-                    artworkAsset: lead.artworkAsset,
-                    banner: true,
-                    decodeWidth: feed.width,
-                  ),
+                child: CoverBackdrop(
+                  artworkAsset: lead.artworkAsset,
+                  banner: true,
+                  decodeWidth: feed.width,
                 ),
+              ),
+            ),
+          ),
+          // Composite the scrim after clipping so the antialiased edge
+          // also disappears when the artwork fades fully into the canvas.
+          Positioned.fill(
+            bottom: 28,
+            child: IgnorePointer(
+              child: CustomPaint(
+                painter: _BannerScrimPainter(color: canvas, bannerAlpha: progress.artwork),
               ),
             ),
           ),

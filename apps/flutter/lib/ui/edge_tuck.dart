@@ -205,10 +205,46 @@ class RenderEdgeTuck extends RenderProxyBox {
 
   final _opacity = LayerHandle<OpacityLayer>();
   final _clip = LayerHandle<ClipRSuperellipseLayer>();
+  final _childLayer = LayerHandle<OffsetLayer>();
   RenderAbstractViewport? _viewport;
   EdgeGeometry? _painted;
   double _origin = 0, _height = 0;
-  bool _semantic = false, _focusAllowed = false, _pending = false;
+  bool _hasOrigin = false, _semantic = false, _focusAllowed = false, _pending = false;
+  bool _compositing = false, _childDirty = true;
+
+  @override
+  bool get alwaysNeedsCompositing => _compositing;
+
+  bool _wantsChildLayer(EdgeGeometry? g) =>
+      g != null &&
+      paintEffects &&
+      kind != EdgeKind.label &&
+      g.visible &&
+      g.opacity > 0 &&
+      (g.corners != null || g.opacity < 254) &&
+      child != null &&
+      !child!.isRepaintBoundary;
+
+  void _setCompositing(bool value) {
+    if (_compositing == value) return;
+    _compositing = value;
+    _childDirty = true;
+    markNeedsCompositingBitsUpdate();
+  }
+
+  @override
+  void markNeedsPaint() {
+    _childDirty = true;
+    super.markNeedsPaint();
+  }
+
+  @override
+  void markNeedsCompositingBitsUpdate() {
+    _childDirty = true;
+    super.markNeedsCompositingBitsUpdate();
+  }
+
+  void _markNeedsEdgePaint() => super.markNeedsPaint();
 
   void configure(BuildContext context, EdgeTuck next) {
     final scope = FeedScope.of(context);
@@ -269,6 +305,10 @@ class RenderEdgeTuck extends RenderProxyBox {
   void detach() {
     _unsubscribe();
     _viewport = null;
+    _hasOrigin = false;
+    _painted = null;
+    _compositing = false;
+    _clearLayers();
     super.detach();
   }
 
@@ -282,6 +322,8 @@ class RenderEdgeTuck extends RenderProxyBox {
   void performLayout() {
     super.performLayout();
     _painted = null;
+    _hasOrigin = false;
+    _childDirty = true;
     _syncAfterLayout();
   }
 
@@ -298,6 +340,7 @@ class RenderEdgeTuck extends RenderProxyBox {
     if (cacheOrigin) {
       _origin = y + _metrics.pixels;
       _height = height;
+      _hasOrigin = true;
     }
     return _resolve(y, height);
   }
@@ -307,11 +350,14 @@ class RenderEdgeTuck extends RenderProxyBox {
     // needs a new origin for prediction, but its pixels are still valid.
     final previous = _painted;
     final current = _measure(cacheOrigin: true);
-    if (previous != null &&
-        current != null &&
+    if (current != null &&
         _semantic == current.visible &&
-        current.paintsLike(previous)) {
-      _painted = current;
+        _focusAllowed == current.visible &&
+        (previous == null ? !current.nearCutoff : current.paintsLike(previous))) {
+      if (previous != null) {
+        _painted = current;
+        _setCompositing(_wantsChildLayer(current));
+      }
       return;
     }
     _invalidate();
@@ -325,25 +371,47 @@ class RenderEdgeTuck extends RenderProxyBox {
   }
 
   void _scroll() {
-    final old = _painted;
-    if (old == null || _viewport?.paintBounds.height != _height) {
+    if (!_hasOrigin || _viewport?.paintBounds.height != _height) {
       _invalidate();
       return;
     }
     final y = _origin - _metrics.scrollPixels;
+    final old = _painted;
+    if (old == null) {
+      final cutoff = edgeCutoff(kind, size.height);
+      if (!_semantic &&
+          !_compositing &&
+          (y + size.height < header + cutoff - 2 || y > _height - cutoff + 2)) {
+        return;
+      }
+      final next = _resolve(y, _height);
+      _setCompositing(_wantsChildLayer(next));
+      if (next.nearCutoff || next.visible != _semantic) {
+        _setSemantic(next.visible, force: next.nearCutoff);
+        _syncAfterLayout();
+      }
+      return;
+    }
     // Skip geometry allocations on the hot path, including the row corner
     // transition just outside the fade band.
-    final margin = kind == EdgeKind.row ? edgeFadeEnd(kind, size.height) + 2 : 0.0;
-    if (old.interior && _semantic && y >= header + margin && y + size.height <= _height - margin) {
+    final rowMargin = kind == EdgeKind.row ? edgeFadeEnd(kind, size.height) + 2 : 0.0;
+    final topMargin = first ? 0.0 : rowMargin;
+    final bottomMargin = last ? 0.0 : rowMargin;
+    if (old.interior &&
+        _semantic &&
+        !_compositing &&
+        y >= header + topMargin &&
+        y + size.height <= _height - bottomMargin) {
       return;
     }
     final next = _resolve(y, _height);
+    _setCompositing(_wantsChildLayer(next));
     if (next.nearCutoff || next.visible != _semantic) {
       _setSemantic(next.visible, force: next.nearCutoff);
       _syncAfterLayout();
     }
-    if (old.visible != next.visible || (next.visible && !(old.interior && next.interior))) {
-      markNeedsPaint();
+    if (old.visible != next.visible || (next.visible && !old.paintsLike(next))) {
+      _markNeedsEdgePaint();
     }
   }
 
@@ -361,7 +429,14 @@ class RenderEdgeTuck extends RenderProxyBox {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pending = false;
       if (!attached) return;
-      final visible = _measure()?.visible ?? false;
+      final g = _measure(cacheOrigin: true);
+      final visible = g?.visible ?? false;
+      final wants = _painted != null && _wantsChildLayer(g);
+      _setCompositing(wants);
+      if (!wants) {
+        _childLayer.layer = null;
+        _childDirty = true;
+      }
       _setSemantic(visible);
       if (_focusAllowed != visible) {
         _focusAllowed = visible;
@@ -387,6 +462,29 @@ class RenderEdgeTuck extends RenderProxyBox {
   void _clearLayers() {
     _opacity.layer = null;
     _clip.layer = null;
+    _childLayer.layer = null;
+    _childDirty = true;
+  }
+
+  void _paintContent(PaintingContext context, Offset offset) {
+    final g = _painted!;
+    if (_compositing && needsCompositing && _wantsChildLayer(g)) {
+      var layer = _childLayer.layer;
+      if (_childDirty || layer == null) {
+        layer ??= OffsetLayer();
+        layer.offset = offset;
+        context.pushLayer(layer, super.paint, Offset.zero, childPaintBounds: paintBounds);
+        _childLayer.layer = layer;
+        _childDirty = false;
+      } else {
+        layer.offset = offset;
+        context.addLayer(layer);
+      }
+    } else {
+      _childLayer.layer = null;
+      _childDirty = true;
+      super.paint(context, offset);
+    }
   }
 
   void _paintChild(PaintingContext context, Offset offset) {
@@ -394,14 +492,14 @@ class RenderEdgeTuck extends RenderProxyBox {
     final corners = g.corners;
     if (corners == null) {
       _clip.layer = null;
-      super.paint(context, offset);
+      _paintContent(context, offset);
     } else {
       _clip.layer = context.pushClipRSuperellipse(
         needsCompositing,
         offset,
         g.clip,
         corners.toRSuperellipse(g.clip),
-        super.paint,
+        _paintContent,
         oldLayer: _clip.layer,
       );
     }
@@ -412,7 +510,9 @@ class RenderEdgeTuck extends RenderProxyBox {
     final g = _painted = _measure(cacheOrigin: true);
     final visible = g?.visible ?? false;
     _setSemantic(visible);
-    if (visible != _focusAllowed) _syncAfterLayout();
+    if (visible != _focusAllowed || _wantsChildLayer(g) != _compositing) {
+      _syncAfterLayout();
+    }
     if (g == null || g.opacity == 0) {
       _clearLayers();
     } else if (g.opacity >= 254) {

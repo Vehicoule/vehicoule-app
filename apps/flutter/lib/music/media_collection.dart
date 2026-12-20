@@ -165,7 +165,7 @@ class MediaColumns extends _TrackCollection {
         spacing: AppSpace.groupGap,
         children: [
           for (var i = 0; i < count; i++)
-            KeyedSubtree(
+            RepaintBoundary(
               key: ValueKey(tracks[start + i].id),
               child: _row(track: tracks[start + i], index: i, count: count),
             ),
@@ -197,7 +197,12 @@ class MediaColumns extends _TrackCollection {
         scrollDirection: Axis.horizontal,
         physics: StepSnapPhysics(step: columnWidth + gap),
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addRepaintBoundaries: false,
         itemCount: columnCount,
+        itemExtentBuilder: (index, _) {
+          if (index >= columnCount) return null;
+          return index + 1 == columnCount ? columnWidth : columnWidth + gap;
+        },
         itemBuilder: (_, index) => Padding(
           padding: EdgeInsetsDirectional.only(end: index + 1 == columnCount ? 0 : gap),
           child: SizedBox(
@@ -248,15 +253,21 @@ class MediaShelf extends MediaCollection {
 
     return SizedBox(
       height: shelfHeight,
-      child: ListView.separated(
+      child: ListView.builder(
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
         itemCount: items.length,
-        separatorBuilder: (_, _) => SizedBox(width: gap),
-        itemBuilder: (_, i) => artistCards
-            ? MediaCard.artist(item: items[i], size: itemSize)
-            : MediaCard.cover(item: items[i], size: itemSize),
+        itemExtentBuilder: (index, _) {
+          if (index >= items.length) return null;
+          return index + 1 == items.length ? itemSize : itemSize + gap;
+        },
+        itemBuilder: (_, i) => Padding(
+          padding: EdgeInsetsDirectional.only(end: i + 1 == items.length ? 0 : gap),
+          child: artistCards
+              ? MediaCard.artist(item: items[i], size: itemSize)
+              : MediaCard.cover(item: items[i], size: itemSize),
+        ),
       ),
     );
   }
@@ -373,17 +384,19 @@ class MediaPodium extends MediaCollection {
         mainAxisSize: MainAxisSize.min,
         spacing: AppSpace.bentoGap,
         children: [
-          card(0),
+          RepaintBoundary(child: card(0)),
           if (paired)
-            Row(
-              spacing: AppSpace.bentoGap,
-              children: [
-                Expanded(child: card(1)),
-                Expanded(child: card(2)),
-              ],
+            RepaintBoundary(
+              child: Row(
+                spacing: AppSpace.bentoGap,
+                children: [
+                  Expanded(child: card(1)),
+                  Expanded(child: card(2)),
+                ],
+              ),
             )
           else
-            for (var i = 1; i < visible.length; i++) card(i),
+            for (var i = 1; i < visible.length; i++) RepaintBoundary(child: card(i)),
         ],
       ),
     );
@@ -411,50 +424,54 @@ class MediaChipRail extends MediaCollection {
 
     return SizedBox(
       height: railHeight,
-      child: ListView.separated(
+      child: ListView.builder(
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
         itemCount: items.length,
-        separatorBuilder: (_, _) => const SizedBox(width: AppSpace.chipGap),
         itemBuilder: (_, index) {
           final item = items[index];
           final fg = item.selected ? colors.onPrimary : colors.onSurface;
           final bg = item.selected ? colors.primary : colors.surface;
           final iconColor = item.selected ? colors.onPrimary : colors.onSurfaceVariant;
-          return Center(
-            child: EdgeActions(
-              kind: EdgeKind.card,
-              radius: AppRadius.chip,
-              child: MergeSemantics(
-                child: Semantics(
-                  label: item.semanticLabel,
-                  child: ExpressivePillButton(
-                    key: item.key,
-                    selected: item.selected,
-                    onPressed: item.onTap,
-                    actionIdentity: item.pressIdentity,
-                    minimumSize: const Size(48, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    background: bg,
-                    foreground: fg,
-                    disabledBackground: bg.withValues(alpha: 0.5),
-                    disabledForeground: fg.withValues(alpha: 0.38),
-                    textStyle: labelStyle,
-                    restingRadius: AppRadius.chip,
-                    pressedRadius: AppRadius.pressedTight,
-                    child: ExcludeSemantics(
-                      excluding: item.semanticLabel != null,
-                      child: item.icon != null
-                          ? Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(item.icon, size: 18, color: iconColor),
-                                const SizedBox(width: 8),
-                                ellipsizedText(item.title, null),
-                              ],
-                            )
-                          : ellipsizedText(item.title, null),
+          return Padding(
+            padding: EdgeInsetsDirectional.only(
+              end: index + 1 == items.length ? 0 : AppSpace.chipGap,
+            ),
+            child: Center(
+              child: EdgeActions(
+                kind: EdgeKind.card,
+                radius: AppRadius.chip,
+                child: MergeSemantics(
+                  child: Semantics(
+                    label: item.semanticLabel,
+                    child: ExpressivePillButton(
+                      key: item.key,
+                      selected: item.selected,
+                      onPressed: item.onTap,
+                      actionIdentity: item.pressIdentity,
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      background: bg,
+                      foreground: fg,
+                      disabledBackground: bg.withValues(alpha: 0.5),
+                      disabledForeground: fg.withValues(alpha: 0.38),
+                      textStyle: labelStyle,
+                      restingRadius: AppRadius.chip,
+                      pressedRadius: AppRadius.pressedTight,
+                      child: ExcludeSemantics(
+                        excluding: item.semanticLabel != null,
+                        child: item.icon != null
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(item.icon, size: 18, color: iconColor),
+                                  const SizedBox(width: 8),
+                                  ellipsizedText(item.title, null),
+                                ],
+                              )
+                            : ellipsizedText(item.title, null),
+                      ),
                     ),
                   ),
                 ),
