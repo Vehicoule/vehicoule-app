@@ -105,6 +105,8 @@ enum PlaylistAction { create, rename, append, remove, move, delete }
 
 enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
+enum FolderResult { completed, cancelled, revoked, failed }
+
 sealed class PlaybackEvent {}
 
 class Connection extends PlaybackEvent {
@@ -214,6 +216,7 @@ class Track {
     this.trackNumber,
     this.parentId,
     this.playlistId,
+    this.localOrigin,
   });
 
   String id;
@@ -238,6 +241,8 @@ class Track {
 
   String? playlistId;
 
+  String? localOrigin;
+
   List<Object?> _toList() {
     return <Object?>[
       id,
@@ -251,6 +256,7 @@ class Track {
       trackNumber,
       parentId,
       playlistId,
+      localOrigin,
     ];
   }
 
@@ -272,6 +278,7 @@ class Track {
       trackNumber: result[8] as int?,
       parentId: result[9] as String?,
       playlistId: result[10] as String?,
+      localOrigin: result[11] as String?,
     );
   }
 
@@ -294,7 +301,8 @@ class Track {
         _deepEquals(discNumber, other.discNumber) &&
         _deepEquals(trackNumber, other.trackNumber) &&
         _deepEquals(parentId, other.parentId) &&
-        _deepEquals(playlistId, other.playlistId);
+        _deepEquals(playlistId, other.playlistId) &&
+        _deepEquals(localOrigin, other.localOrigin);
   }
 
   @override
@@ -303,7 +311,7 @@ class Track {
 
   @override
   String toString() {
-    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening, discNumber: $discNumber, trackNumber: $trackNumber, parentId: $parentId, playlistId: $playlistId)';
+    return 'Track(id: $id, title: $title, artist: $artist, liked: $liked, artworkAsset: $artworkAsset, imported: $imported, listening: $listening, discNumber: $discNumber, trackNumber: $trackNumber, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin)';
   }
 }
 
@@ -458,6 +466,7 @@ class PlaybackCommand {
     this.fromListening,
     this.parentId,
     this.playlistId,
+    this.localOrigin,
   });
 
   PlaybackAction action;
@@ -482,6 +491,8 @@ class PlaybackCommand {
 
   String? playlistId;
 
+  String? localOrigin;
+
   List<Object?> _toList() {
     return <Object?>[
       action,
@@ -495,6 +506,7 @@ class PlaybackCommand {
       fromListening,
       parentId,
       playlistId,
+      localOrigin,
     ];
   }
 
@@ -516,6 +528,7 @@ class PlaybackCommand {
       fromListening: result[8] as bool?,
       parentId: result[9] as String?,
       playlistId: result[10] as String?,
+      localOrigin: result[11] as String?,
     );
   }
 
@@ -538,7 +551,8 @@ class PlaybackCommand {
         _deepEquals(fromLikedTracks, other.fromLikedTracks) &&
         _deepEquals(fromListening, other.fromListening) &&
         _deepEquals(parentId, other.parentId) &&
-        _deepEquals(playlistId, other.playlistId);
+        _deepEquals(playlistId, other.playlistId) &&
+        _deepEquals(localOrigin, other.localOrigin);
   }
 
   @override
@@ -547,7 +561,7 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin)';
   }
 }
 
@@ -1071,6 +1085,115 @@ class PlaylistResult {
   }
 }
 
+class LocalFolder {
+  LocalFolder({
+    required this.id,
+    required this.title,
+    required this.count,
+    required this.revoked,
+    required this.failed,
+  });
+
+  String id;
+
+  String title;
+
+  int count;
+
+  bool revoked;
+
+  bool failed;
+
+  List<Object?> _toList() {
+    return <Object?>[id, title, count, revoked, failed];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static LocalFolder decode(Object result) {
+    result as List<Object?>;
+    return LocalFolder(
+      id: result[0]! as String,
+      title: result[1]! as String,
+      count: result[2]! as int,
+      revoked: result[3]! as bool,
+      failed: result[4]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! LocalFolder || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(count, other.count) &&
+        _deepEquals(revoked, other.revoked) &&
+        _deepEquals(failed, other.failed);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'LocalFolder(id: $id, title: $title, count: $count, revoked: $revoked, failed: $failed)';
+  }
+}
+
+class FolderPage {
+  FolderPage({required this.items, this.problem});
+
+  List<LocalFolder> items;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[items, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static FolderPage decode(Object result) {
+    result as List<Object?>;
+    return FolderPage(
+      items: (result[0]! as List<Object?>).cast<LocalFolder>(),
+      problem: result[1] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! FolderPage || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(items, other.items) && _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'FolderPage(items: $items, problem: $problem)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -1093,50 +1216,59 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is AudioImportResult) {
       buffer.putUint8(133);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is FolderResult) {
       buffer.putUint8(134);
-      writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(135);
       writeValue(buffer, value.encode());
-    } else if (value is Track) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(136);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is Track) {
       buffer.putUint8(137);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Player) {
       buffer.putUint8(138);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Position) {
       buffer.putUint8(139);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is MusicPage) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPlaylist) {
+    } else if (value is DirectoryPage) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistDirectory) {
+    } else if (value is MusicPlaylist) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistPage) {
+    } else if (value is PlaylistDirectory) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistEdit) {
+    } else if (value is PlaylistPage) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistResult) {
+    } else if (value is PlaylistEdit) {
       buffer.putUint8(148);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistResult) {
+      buffer.putUint8(149);
+      writeValue(buffer, value.encode());
+    } else if (value is LocalFolder) {
+      buffer.putUint8(150);
+      writeValue(buffer, value.encode());
+    } else if (value is FolderPage) {
+      buffer.putUint8(151);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1162,35 +1294,42 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : AudioImportResult.values[value];
       case 134:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : FolderResult.values[value];
       case 135:
-        return ListeningInfo.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 136:
-        return Track.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 137:
-        return Player.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 138:
-        return Position.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 139:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 140:
-        return MusicOverview.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 141:
-        return MusicPage.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 142:
-        return MusicDestination.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 143:
-        return DirectoryPage.decode(readValue(buffer)!);
+        return MusicDestination.decode(readValue(buffer)!);
       case 144:
-        return MusicPlaylist.decode(readValue(buffer)!);
+        return DirectoryPage.decode(readValue(buffer)!);
       case 145:
-        return PlaylistDirectory.decode(readValue(buffer)!);
+        return MusicPlaylist.decode(readValue(buffer)!);
       case 146:
-        return PlaylistPage.decode(readValue(buffer)!);
+        return PlaylistDirectory.decode(readValue(buffer)!);
       case 147:
-        return PlaylistEdit.decode(readValue(buffer)!);
+        return PlaylistPage.decode(readValue(buffer)!);
       case 148:
+        return PlaylistEdit.decode(readValue(buffer)!);
+      case 149:
         return PlaylistResult.decode(readValue(buffer)!);
+      case 150:
+        return LocalFolder.decode(readValue(buffer)!);
+      case 151:
+        return FolderPage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -1570,6 +1709,51 @@ class PlaybackApi {
     );
     return pigeonVar_replyValue as PlaylistResult?;
   }
+
+  Future<FolderPage?> localFolders(int revision, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.localFolders$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as FolderPage?;
+  }
+
+  Future<MusicPage?> localTracks(int revision, String? folderId, int offset, int limit) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.localTracks$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      revision,
+      folderId,
+      offset,
+      limit,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as MusicPage?;
+  }
 }
 
 /// Returns a broadcast [Stream] of events from the `playbackEvents` event channel.
@@ -1622,5 +1806,59 @@ class AudioImportApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as AudioImportResult;
+  }
+
+  Future<FolderResult> pickFolder() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.AudioImportApi.pickFolder$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as FolderResult;
+  }
+
+  Future<FolderResult> rescanFolder(String id) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.AudioImportApi.rescanFolder$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[id]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as FolderResult;
+  }
+
+  Future<FolderResult> stopFolder(String id) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.AudioImportApi.stopFolder$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[id]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as FolderResult;
   }
 }

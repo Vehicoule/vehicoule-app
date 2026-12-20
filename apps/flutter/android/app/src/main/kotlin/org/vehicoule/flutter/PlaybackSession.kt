@@ -23,6 +23,7 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.vehicoule.ffi.FfiException
+import org.vehicoule.ffi.FfiLocalFolder
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
 import org.vehicoule.ffi.FfiMusicPlaylist
@@ -39,7 +40,11 @@ import org.vehicoule.maintainPlaybackConnection
 
 internal data class Sampling(val id: String, val load: Long?, val playing: Boolean, val duration: ULong?)
 
-private fun FfiMediaItem.track(parentId: String? = null, playlistId: String? = null) = Track(
+private fun FfiMediaItem.track(
+    parentId: String? = null,
+    playlistId: String? = null,
+    localOrigin: String? = null,
+) = Track(
     id = id,
     title = title,
     artist = artists.joinToString(", "),
@@ -49,6 +54,7 @@ private fun FfiMediaItem.track(parentId: String? = null, playlistId: String? = n
     trackNumber = trackNumber?.toLong(),
     parentId = parentId,
     playlistId = playlistId,
+    localOrigin = localOrigin,
 )
 
 private fun FfiMediaItem.destination() = MusicDestination(
@@ -66,6 +72,14 @@ private fun FfiMusicPlaylist.playlist() = MusicPlaylist(
     version = version,
     count = count.toLong(),
     artworkAsset = coverId?.let(::artworkAsset),
+)
+
+private fun FfiLocalFolder.folder() = LocalFolder(
+    id = id,
+    title = title,
+    count = count.toLong(),
+    revoked = revoked,
+    failed = failed,
 )
 
 private fun Long?.toPlaylistIndex(): UInt? =
@@ -703,6 +717,63 @@ internal class PlaybackSession(
         return result?.takeIf { scope.isActive }
     }
 
+    suspend fun localFolders(
+        revision: Long,
+        offset: Long,
+        limit: Long,
+    ): FolderPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return FolderPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        val result = withContext(runtime.io) {
+            try {
+                val items = runtime.host.localFolders(offset.toUInt(), limit.toUInt())
+                FolderPage(items.map { it.folder() })
+            } catch (error: FfiException) {
+                FolderPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result.takeIf { scope.isActive && changes.value == revision }
+    }
+
+    suspend fun localTracks(
+        revision: Long,
+        folderId: String?,
+        offset: Long,
+        limit: Long,
+    ): MusicPage? {
+        if (!scope.isActive) return null
+        val changes = libraryChanges ?: return null
+        if (changes.value != revision) return null
+        if (offset !in 0L..UInt.MAX_VALUE.toLong() || limit !in 1L..100L) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.FAILED)
+        }
+        if (folderId != null && folderId.isBlank()) {
+            return MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+        }
+        val result = withContext(runtime.io) {
+            try {
+                val host = runtime.host
+                val origin = if (folderId == null) {
+                    ""
+                } else {
+                    val folder = host.localFolder(folderId)
+                        ?: return@withContext MusicPage(emptyList(), problem = PlaybackProblem.UNAVAILABLE)
+                    if (!scope.isActive || changes.value != revision) return@withContext null
+                    folder.id
+                }
+                val tracks = host.localTracks(folderId, offset.toUInt(), limit.toUInt())
+                MusicPage(tracks.map { it.track(localOrigin = origin) })
+            } catch (error: FfiException) {
+                MusicPage(emptyList(), problem = error.problem())
+            }
+        }
+        return result?.takeIf { scope.isActive && changes.value == revision }
+    }
+
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {
         // Only a first selection can wait for Media3. Never replay a tap across reconnection.
         if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
@@ -742,11 +813,13 @@ internal class PlaybackSession(
             val id = command.mediaId
             val parent = command.parentId
             val playlist = command.playlistId
+            val local = command.localOrigin
             val origins = listOf(
                 command.fromLikedTracks == true,
                 command.fromListening == true,
                 parent != null,
                 playlist != null,
+                local != null,
             ).count { it }
             if (origins > 1) return PlaybackProblem.UNAVAILABLE
             val heard = command.fromListening == true && host.heardTrack(id)
@@ -767,9 +840,22 @@ internal class PlaybackSession(
             } else {
                 false
             }
+            val localMember = if (local != null) {
+                val folderId = when {
+                    local.isEmpty() -> null
+                    local.isBlank() -> return PlaybackProblem.UNAVAILABLE
+                    else -> local
+                }
+                val ok = host.localTrackMember(folderId, id)
+                if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
+                if (!ok) return PlaybackProblem.UNAVAILABLE
+                true
+            } else {
+                false
+            }
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember &&
+                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember &&
                         (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
                     ) {
                         return PlaybackProblem.UNAVAILABLE
@@ -796,11 +882,11 @@ internal class PlaybackSession(
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     // Liked tracks offers undo only for a removal this command performed.
-                    if ((command.fromLikedTracks == true || heard || member || playlistMember) && item.liked != command.liked) {
+                    if ((command.fromLikedTracks == true || heard || member || playlistMember || localMember) && item.liked != command.liked) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember &&
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {

@@ -277,6 +277,21 @@ enum class AudioImportResult(val raw: Int) {
   }
 }
 
+enum class FolderResult(val raw: Int) {
+  COMPLETED(0),
+  CANCELLED(1),
+  REVOKED(2),
+  FAILED(3);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): FolderResult? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /**
  * Generated class from Pigeon that represents data sent in messages.
  * This class should not be extended by any user class outside of the generated file.
@@ -380,7 +395,8 @@ data class Track (
   val discNumber: Long? = null,
   val trackNumber: Long? = null,
   val parentId: String? = null,
-  val playlistId: String? = null
+  val playlistId: String? = null,
+  val localOrigin: String? = null
 )
  {
   companion object {
@@ -396,7 +412,8 @@ data class Track (
       val trackNumber = pigeonVar_list[8] as Long?
       val parentId = pigeonVar_list[9] as String?
       val playlistId = pigeonVar_list[10] as String?
-      return Track(id, title, artist, liked, artworkAsset, imported, listening, discNumber, trackNumber, parentId, playlistId)
+      val localOrigin = pigeonVar_list[11] as String?
+      return Track(id, title, artist, liked, artworkAsset, imported, listening, discNumber, trackNumber, parentId, playlistId, localOrigin)
     }
   }
   fun toList(): List<Any?> {
@@ -412,6 +429,7 @@ data class Track (
       trackNumber,
       parentId,
       playlistId,
+      localOrigin,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -422,7 +440,7 @@ data class Track (
       return true
     }
     val other = other as Track
-    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.artist, other.artist) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.artworkAsset, other.artworkAsset) && PlaybackPigeonUtils.deepEquals(this.imported, other.imported) && PlaybackPigeonUtils.deepEquals(this.listening, other.listening) && PlaybackPigeonUtils.deepEquals(this.discNumber, other.discNumber) && PlaybackPigeonUtils.deepEquals(this.trackNumber, other.trackNumber) && PlaybackPigeonUtils.deepEquals(this.parentId, other.parentId) && PlaybackPigeonUtils.deepEquals(this.playlistId, other.playlistId)
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.artist, other.artist) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.artworkAsset, other.artworkAsset) && PlaybackPigeonUtils.deepEquals(this.imported, other.imported) && PlaybackPigeonUtils.deepEquals(this.listening, other.listening) && PlaybackPigeonUtils.deepEquals(this.discNumber, other.discNumber) && PlaybackPigeonUtils.deepEquals(this.trackNumber, other.trackNumber) && PlaybackPigeonUtils.deepEquals(this.parentId, other.parentId) && PlaybackPigeonUtils.deepEquals(this.playlistId, other.playlistId) && PlaybackPigeonUtils.deepEquals(this.localOrigin, other.localOrigin)
   }
 
   override fun hashCode(): Int {
@@ -438,10 +456,11 @@ data class Track (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.trackNumber)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.parentId)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playlistId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.localOrigin)
     return result
   }
   override fun toString(): String {
-    return "Track(id=$id, title=$title, artist=$artist, liked=$liked, artworkAsset=$artworkAsset, imported=$imported, listening=$listening, discNumber=$discNumber, trackNumber=$trackNumber, parentId=$parentId, playlistId=$playlistId)"
+    return "Track(id=$id, title=$title, artist=$artist, liked=$liked, artworkAsset=$artworkAsset, imported=$imported, listening=$listening, discNumber=$discNumber, trackNumber=$trackNumber, parentId=$parentId, playlistId=$playlistId, localOrigin=$localOrigin)"
   }
 }
 
@@ -571,7 +590,8 @@ data class PlaybackCommand (
   val fromLikedTracks: Boolean? = null,
   val fromListening: Boolean? = null,
   val parentId: String? = null,
-  val playlistId: String? = null
+  val playlistId: String? = null,
+  val localOrigin: String? = null
 )
  {
   companion object {
@@ -587,7 +607,8 @@ data class PlaybackCommand (
       val fromListening = pigeonVar_list[8] as Boolean?
       val parentId = pigeonVar_list[9] as String?
       val playlistId = pigeonVar_list[10] as String?
-      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked, positionMs, fromLikedTracks, fromListening, parentId, playlistId)
+      val localOrigin = pigeonVar_list[11] as String?
+      return PlaybackCommand(action, mediaId, selectedId, loadId, playing, liked, positionMs, fromLikedTracks, fromListening, parentId, playlistId, localOrigin)
     }
   }
   fun toList(): List<Any?> {
@@ -603,6 +624,7 @@ data class PlaybackCommand (
       fromListening,
       parentId,
       playlistId,
+      localOrigin,
     )
   }
   override fun equals(other: Any?): Boolean {
@@ -613,7 +635,7 @@ data class PlaybackCommand (
       return true
     }
     val other = other as PlaybackCommand
-    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs) && PlaybackPigeonUtils.deepEquals(this.fromLikedTracks, other.fromLikedTracks) && PlaybackPigeonUtils.deepEquals(this.fromListening, other.fromListening) && PlaybackPigeonUtils.deepEquals(this.parentId, other.parentId) && PlaybackPigeonUtils.deepEquals(this.playlistId, other.playlistId)
+    return PlaybackPigeonUtils.deepEquals(this.action, other.action) && PlaybackPigeonUtils.deepEquals(this.mediaId, other.mediaId) && PlaybackPigeonUtils.deepEquals(this.selectedId, other.selectedId) && PlaybackPigeonUtils.deepEquals(this.loadId, other.loadId) && PlaybackPigeonUtils.deepEquals(this.playing, other.playing) && PlaybackPigeonUtils.deepEquals(this.liked, other.liked) && PlaybackPigeonUtils.deepEquals(this.positionMs, other.positionMs) && PlaybackPigeonUtils.deepEquals(this.fromLikedTracks, other.fromLikedTracks) && PlaybackPigeonUtils.deepEquals(this.fromListening, other.fromListening) && PlaybackPigeonUtils.deepEquals(this.parentId, other.parentId) && PlaybackPigeonUtils.deepEquals(this.playlistId, other.playlistId) && PlaybackPigeonUtils.deepEquals(this.localOrigin, other.localOrigin)
   }
 
   override fun hashCode(): Int {
@@ -629,10 +651,11 @@ data class PlaybackCommand (
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.fromListening)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.parentId)
     result = 31 * result + PlaybackPigeonUtils.deepHash(this.playlistId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.localOrigin)
     return result
   }
   override fun toString(): String {
-    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs, fromLikedTracks=$fromLikedTracks, fromListening=$fromListening, parentId=$parentId, playlistId=$playlistId)"
+    return "PlaybackCommand(action=$action, mediaId=$mediaId, selectedId=$selectedId, loadId=$loadId, playing=$playing, liked=$liked, positionMs=$positionMs, fromLikedTracks=$fromLikedTracks, fromListening=$fromListening, parentId=$parentId, playlistId=$playlistId, localOrigin=$localOrigin)"
   }
 }
 
@@ -1084,6 +1107,100 @@ data class PlaylistResult (
     return "PlaylistResult(stale=$stale, id=$id, problem=$problem)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class LocalFolder (
+  val id: String,
+  val title: String,
+  val count: Long,
+  val revoked: Boolean,
+  val failed: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): LocalFolder {
+      val id = pigeonVar_list[0] as String
+      val title = pigeonVar_list[1] as String
+      val count = pigeonVar_list[2] as Long
+      val revoked = pigeonVar_list[3] as Boolean
+      val failed = pigeonVar_list[4] as Boolean
+      return LocalFolder(id, title, count, revoked, failed)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      title,
+      count,
+      revoked,
+      failed,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as LocalFolder
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.count, other.count) && PlaybackPigeonUtils.deepEquals(this.revoked, other.revoked) && PlaybackPigeonUtils.deepEquals(this.failed, other.failed)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.id)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.title)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.count)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.revoked)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.failed)
+    return result
+  }
+  override fun toString(): String {
+    return "LocalFolder(id=$id, title=$title, count=$count, revoked=$revoked, failed=$failed)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class FolderPage (
+  val items: List<LocalFolder>,
+  val problem: PlaybackProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): FolderPage {
+      val items = pigeonVar_list[0] as List<LocalFolder>
+      val problem = pigeonVar_list[1] as PlaybackProblem?
+      return FolderPage(items, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      items,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as FolderPage
+    return PlaybackPigeonUtils.deepEquals(this.items, other.items) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.items)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "FolderPage(items=$items, problem=$problem)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -1113,78 +1230,93 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         }
       }
       134.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          Connection.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          FolderResult.ofRaw(it.toInt())
         }
       }
       135.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          ListeningInfo.fromList(it)
+          Connection.fromList(it)
         }
       }
       136.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Track.fromList(it)
+          ListeningInfo.fromList(it)
         }
       }
       137.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Player.fromList(it)
+          Track.fromList(it)
         }
       }
       138.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Position.fromList(it)
+          Player.fromList(it)
         }
       }
       139.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaybackCommand.fromList(it)
+          Position.fromList(it)
         }
       }
       140.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicOverview.fromList(it)
+          PlaybackCommand.fromList(it)
         }
       }
       141.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPage.fromList(it)
+          MusicOverview.fromList(it)
         }
       }
       142.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicDestination.fromList(it)
+          MusicPage.fromList(it)
         }
       }
       143.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DirectoryPage.fromList(it)
+          MusicDestination.fromList(it)
         }
       }
       144.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPlaylist.fromList(it)
+          DirectoryPage.fromList(it)
         }
       }
       145.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistDirectory.fromList(it)
+          MusicPlaylist.fromList(it)
         }
       }
       146.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistPage.fromList(it)
+          PlaylistDirectory.fromList(it)
         }
       }
       147.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistEdit.fromList(it)
+          PlaylistPage.fromList(it)
         }
       }
       148.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
+          PlaylistEdit.fromList(it)
+        }
+      }
+      149.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
           PlaylistResult.fromList(it)
+        }
+      }
+      150.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          LocalFolder.fromList(it)
+        }
+      }
+      151.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          FolderPage.fromList(it)
         }
       }
       else -> super.readValueOfType(type, buffer)
@@ -1212,64 +1344,76 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(133)
         writeValue(stream, value.raw.toLong())
       }
-      is Connection -> {
+      is FolderResult -> {
         stream.write(134)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is ListeningInfo -> {
+      is Connection -> {
         stream.write(135)
         writeValue(stream, value.toList())
       }
-      is Track -> {
+      is ListeningInfo -> {
         stream.write(136)
         writeValue(stream, value.toList())
       }
-      is Player -> {
+      is Track -> {
         stream.write(137)
         writeValue(stream, value.toList())
       }
-      is Position -> {
+      is Player -> {
         stream.write(138)
         writeValue(stream, value.toList())
       }
-      is PlaybackCommand -> {
+      is Position -> {
         stream.write(139)
         writeValue(stream, value.toList())
       }
-      is MusicOverview -> {
+      is PlaybackCommand -> {
         stream.write(140)
         writeValue(stream, value.toList())
       }
-      is MusicPage -> {
+      is MusicOverview -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is MusicDestination -> {
+      is MusicPage -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is DirectoryPage -> {
+      is MusicDestination -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is MusicPlaylist -> {
+      is DirectoryPage -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is PlaylistDirectory -> {
+      is MusicPlaylist -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is PlaylistPage -> {
+      is PlaylistDirectory -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is PlaylistEdit -> {
+      is PlaylistPage -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is PlaylistResult -> {
+      is PlaylistEdit -> {
         stream.write(148)
+        writeValue(stream, value.toList())
+      }
+      is PlaylistResult -> {
+        stream.write(149)
+        writeValue(stream, value.toList())
+      }
+      is LocalFolder -> {
+        stream.write(150)
+        writeValue(stream, value.toList())
+      }
+      is FolderPage -> {
+        stream.write(151)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -1297,6 +1441,8 @@ interface PlaybackApi {
   suspend fun playlistCandidates(revision: Long, offset: Long, limit: Long): MusicPage?
   suspend fun shufflePlaylist(revision: Long, id: String, excluded: String?): MusicPage?
   suspend fun editPlaylist(revision: Long, edit: PlaylistEdit): PlaylistResult?
+  suspend fun localFolders(revision: Long, offset: Long, limit: Long): FolderPage?
+  suspend fun localTracks(revision: Long, folderId: String?, offset: Long, limit: Long): MusicPage?
 
   companion object {
     /** The codec used by PlaybackApi. */
@@ -1630,6 +1776,49 @@ interface PlaybackApi {
           channel.setMessageHandler(null)
         }
       }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.localFolders$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val offsetArg = args[1] as Long
+            val limitArg = args[2] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.localFolders(revisionArg, offsetArg, limitArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.localTracks$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val revisionArg = args[0] as Long
+            val folderIdArg = args[1] as String?
+            val offsetArg = args[2] as Long
+            val limitArg = args[3] as Long
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.localTracks(revisionArg, folderIdArg, offsetArg, limitArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
     }
   }
 }
@@ -1718,6 +1907,9 @@ abstract class PlaybackEventsStreamHandler : PlaybackPigeonEventChannelWrapper<P
 /** Generated interface from Pigeon that represents a handler of messages from Flutter. */
 interface AudioImportApi {
   suspend fun pickAudio(): AudioImportResult
+  suspend fun pickFolder(): FolderResult
+  suspend fun rescanFolder(id: String): FolderResult
+  suspend fun stopFolder(id: String): FolderResult
 
   companion object {
     /** The codec used by AudioImportApi. */
@@ -1735,6 +1927,61 @@ interface AudioImportApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.pickAudio())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.AudioImportApi.pickFolder$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.pickFolder())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.AudioImportApi.rescanFolder$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val idArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.rescanFolder(idArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.AudioImportApi.stopFolder$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val idArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.stopFolder(idArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

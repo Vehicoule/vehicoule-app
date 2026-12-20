@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use vehicoule_egress::EgressError;
 
 use crate::error::CoreError;
 use crate::model::{
@@ -14,7 +15,7 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 const TITLE_BUCKET_BACKFILL_BATCH_SIZE: usize = 512;
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
@@ -359,6 +360,16 @@ pub struct PlaylistEditResult {
     pub mutated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFolder {
+    pub id: String,
+    pub title: String,
+    pub uri: String,
+    pub count: u64,
+    pub revoked: bool,
+    pub failed: bool,
+}
+
 pub(crate) struct StoredPlaybackSession {
     pub queue: SessionQueue,
     pub position_ms: u64,
@@ -516,6 +527,44 @@ impl LibraryStore {
                      WHERE cas_version = '';",
                 )?;
             }
+            if current_version < 8 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS local_folders (
+                         id TEXT PRIMARY KEY NOT NULL,
+                         uri TEXT NOT NULL UNIQUE,
+                         title TEXT NOT NULL,
+                         revoked INTEGER NOT NULL DEFAULT 0,
+                         failed INTEGER NOT NULL DEFAULT 0,
+                         scan_generation INTEGER NOT NULL DEFAULT 0,
+                         active_scan TEXT,
+                         created_at_ms INTEGER NOT NULL,
+                         updated_at_ms INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS local_folder_documents (
+                         folder_id TEXT NOT NULL REFERENCES local_folders(id) ON DELETE CASCADE,
+                         document_id TEXT NOT NULL,
+                         media_id TEXT NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                         stamp TEXT NOT NULL,
+                         seen_scan TEXT NOT NULL,
+                         updated_at_ms INTEGER NOT NULL,
+                         PRIMARY KEY (folder_id, document_id)
+                     );
+                     CREATE TABLE IF NOT EXISTS local_individual_imports (
+                         media_id TEXT PRIMARY KEY NOT NULL REFERENCES media_items(id) ON DELETE CASCADE,
+                         imported_at_ms INTEGER NOT NULL
+                     );
+                     INSERT OR IGNORE INTO local_individual_imports (media_id, imported_at_ms)
+                     SELECT m.id, MAX(r.updated_at_ms)
+                     FROM media_items m
+                     INNER JOIN provider_refs r ON r.media_id = m.id
+                     WHERE m.universe = 'music'
+                       AND m.kind = 'track'
+                       AND r.plugin_id = 'local'
+                       AND r.role = 'local_file'
+                       AND r.pinned_by_user = 1
+                     GROUP BY m.id;",
+                )?;
+            }
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_music_tracks
                  ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
@@ -540,11 +589,20 @@ impl LibraryStore {
                  WHERE universe = 'music' AND kind = 'track' AND album_id IS NOT NULL;
                  CREATE INDEX IF NOT EXISTS idx_provider_refs_media_plugin_role
                  ON provider_refs(media_id, plugin_id, role);
+                 CREATE INDEX IF NOT EXISTS idx_provider_refs_local_pinned
+                 ON provider_refs(media_id)
+                 WHERE plugin_id = 'local' AND role = 'local_file' AND pinned_by_user = 1;
                  CREATE INDEX IF NOT EXISTS idx_music_playlists
                  ON collections(updated_at_ms DESC, created_at_ms DESC, id ASC)
                  WHERE universe = 'music' AND kind = 'playlist';
                  CREATE INDEX IF NOT EXISTS idx_collection_items_collection_media
                  ON collection_items(collection_id, media_id);
+                 CREATE INDEX IF NOT EXISTS idx_local_folders_title
+                 ON local_folders(title COLLATE NOCASE, title, id);
+                 CREATE INDEX IF NOT EXISTS idx_local_folder_docs_folder_media
+                 ON local_folder_documents(folder_id, media_id);
+                 CREATE INDEX IF NOT EXISTS idx_local_folder_docs_media
+                 ON local_folder_documents(media_id);
                  CREATE TRIGGER IF NOT EXISTS collections_ai_cas
                  AFTER INSERT ON collections BEGIN
                      UPDATE collections
@@ -873,128 +931,504 @@ impl LibraryStore {
         canonical_path: &str,
         item: MediaItem,
     ) -> Result<MediaItem, CoreError> {
-        self.ingest_file(canonical_path, item, None)
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let persisted = ingest_file_tx(&tx, canonical_path, item, None)?;
+        tx.commit()?;
+        Ok(persisted)
     }
 
-    /// Register the track and its local catalog identities in the same transaction.
-    /// The immutable private copy may be inspected again with fewer available tags.
+    /// Register the track, its local catalog identities, and explicit individual import
+    /// provenance in the same transaction. The immutable private copy may be inspected
+    /// again with fewer available tags.
     pub fn ingest_audio_import(
         &self,
         canonical_path: &str,
         album_artist: Option<&str>,
-        mut item: MediaItem,
+        item: MediaItem,
     ) -> Result<MediaItem, CoreError> {
-        if item.kind != MediaKind::Track || item.album_id.is_some() {
-            return Err(CoreError::InvalidInput(
-                "expected an unlinked audio track".into(),
-            ));
-        }
-        item.artists = item
-            .artists
-            .iter()
-            .map(|name| name.trim())
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-            .collect();
-        item.album = item
-            .album
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned);
-        self.ingest_file(
-            canonical_path,
-            item,
-            Some(ImportCredit {
-                album_artist: album_artist.map(str::trim).filter(|name| !name.is_empty()),
-            }),
-        )
-    }
-
-    fn ingest_file(
-        &self,
-        canonical_path: &str,
-        mut item: MediaItem,
-        credit: Option<ImportCredit<'_>>,
-    ) -> Result<MediaItem, CoreError> {
+        let (item, credit) = normalize_audio_import(album_artist, item)?;
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        if let Some(prev) =
-            find_by_provider_ref_conn(&tx, "local", RefRole::LocalFile, canonical_path)?
-        {
-            item.id = prev.id;
-            item.created_at_ms = prev.created_at_ms;
-            item.liked = item.liked || prev.liked;
-            item.liked_at_ms = item.liked_at_ms.or(prev.liked_at_ms);
-            if credit.is_some() {
-                if item.artists.is_empty() {
-                    item.artists = prev.artists;
-                }
-                // A digest identifies immutable bytes. Never downgrade an existing
-                // album credit to a guest performer on a sparse second inspection.
-                item.album = item.album.or(prev.album.clone());
-                if let Some(id) = prev.album_id {
-                    let linked: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM media_items m
-                         JOIN provider_refs r ON r.media_id = m.id
-                         WHERE m.id = ?1 AND m.kind = 'album' AND m.universe = 'music'
-                         AND r.plugin_id = 'local' AND r.role = 'catalog')",
-                        [&id],
-                        |row| row.get(0),
-                    )?;
-                    if linked {
-                        item.album = prev.album;
-                        item.album_id = Some(id);
-                    } else {
-                        // The normal upsert preserves absent tags via COALESCE.
-                        tx.execute(
-                            "UPDATE media_items SET album_id = NULL WHERE id = ?1",
-                            [item.id.as_str()],
-                        )?;
-                    }
-                }
-            }
-        }
-
-        if let Some(credit) = credit {
-            for name in &item.artists {
-                local_credit(&tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
-            }
-            if item.album_id.is_none()
-                && let Some(album) = &item.album
-                && let Some(name) = credit
-                    .album_artist
-                    .or_else(|| item.artists.first().map(String::as_str))
-            {
-                if !item.artists.iter().any(|a| a == name) {
-                    local_credit(&tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
-                }
-                item.album_id = Some(
-                    local_credit(&tx, MediaKind::Album, album, Some(name), item.updated_at_ms)?.0,
-                );
-            }
-        }
-
-        upsert_media_item_conn(&tx, &item)?;
         let now_ms = item.updated_at_ms;
-        attach_provider_ref_conn(
-            &tx,
-            &ProviderRef {
-                media_id: item.id.clone(),
-                plugin_id: "local".into(),
-                role: RefRole::LocalFile,
-                provider_item_id: canonical_path.to_string(),
-                pinned_by_user: true,
-                extra_json: None,
-                updated_at_ms: now_ms,
-            },
-            false,
+        let persisted = ingest_file_tx(&tx, canonical_path, item, Some(credit))?;
+        tx.execute(
+            "INSERT INTO local_individual_imports (media_id, imported_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(media_id) DO UPDATE SET
+                 imported_at_ms = MAX(local_individual_imports.imported_at_ms, excluded.imported_at_ms)",
+            params![persisted.id.as_str(), now_ms],
         )?;
-
-        let persisted = get_media_item_conn(&tx, &item.id)?.unwrap_or(item);
         tx.commit()?;
         Ok(persisted)
+    }
+
+    /// Lists up to 100 tracked local folders in deterministic case-insensitive title order.
+    pub fn local_folders(&self, offset: u32, limit: u32) -> Result<Vec<LocalFolder>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "local folder page size must be between 1 and 100".into(),
+            ));
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.id,
+                    f.title,
+                    f.uri,
+                    (SELECT COUNT(DISTINCT d.media_id)
+                     FROM local_folder_documents d
+                     INNER JOIN media_items m ON m.id = d.media_id
+                     WHERE d.folder_id = f.id
+                       AND m.universe = 'music'
+                       AND m.kind = 'track'
+                       AND EXISTS (
+                           SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                           WHERE r.media_id = m.id
+                             AND r.plugin_id = 'local'
+                             AND r.role = 'local_file'
+                             AND r.pinned_by_user = 1
+                       )),
+                    f.revoked,
+                    f.failed
+             FROM local_folders f INDEXED BY idx_local_folders_title
+             ORDER BY f.title COLLATE NOCASE ASC, f.title ASC, f.id ASC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        stmt.query_map(params![limit, offset], row_to_local_folder)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Fetches one tracked local folder by opaque ID with its current distinct track count.
+    pub fn local_folder(&self, id: &str) -> Result<Option<LocalFolder>, CoreError> {
+        let conn = self.lock();
+        local_folder_conn(&conn, id)
+    }
+
+    /// Persists a tracked local folder URI idempotently (reusing the same folder ID on repeat
+    /// grants and clearing revoked/failed flags on recovery). Returns `(folder, mutated)`.
+    pub fn track_folder(
+        &self,
+        uri: &str,
+        title: &str,
+        now_ms: i64,
+    ) -> Result<(LocalFolder, bool), CoreError> {
+        if uri.trim().is_empty() {
+            return Err(CoreError::InvalidInput(
+                "folder uri must not be empty".into(),
+            ));
+        }
+        let trimmed_title = title.trim();
+        if trimmed_title.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "folder title must not be empty".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String, i64, i64)> = tx
+            .query_row(
+                "SELECT id, title, revoked, failed FROM local_folders WHERE uri = ?1",
+                params![uri],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, existing_title, revoked, failed)) = existing {
+            let changed = existing_title != trimmed_title || revoked != 0 || failed != 0;
+            if changed {
+                tx.execute(
+                    "UPDATE local_folders
+                     SET title = ?1, revoked = 0, failed = 0, updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![trimmed_title, now_ms, &id],
+                )?;
+            }
+            let folder = local_folder_conn(&tx, &id)?.ok_or_else(|| {
+                CoreError::Storage("tracked folder vanished in transaction".into())
+            })?;
+            tx.commit()?;
+            return Ok((folder, changed));
+        }
+        let id = Uuid::new_v4().to_string();
+        tx.execute(
+            "INSERT INTO local_folders (
+                 id, uri, title, revoked, failed, scan_generation, active_scan,
+                 created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, 0, 0, 0, NULL, ?4, ?4)",
+            params![&id, uri, trimmed_title, now_ms],
+        )?;
+        tx.commit()?;
+        Ok((
+            LocalFolder {
+                id,
+                title: trimmed_title.to_owned(),
+                uri: uri.to_owned(),
+                count: 0,
+                revoked: false,
+                failed: false,
+            },
+            true,
+        ))
+    }
+
+    /// Stops tracking a local folder and clears its folder-document associations without deleting
+    /// imported media items, private copies, likes, history, or playlists.
+    pub fn stop_folder(&self, id: &str) -> Result<bool, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute("DELETE FROM local_folders WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    /// Starts a new scan generation for tracked folder `id`, fencing any prior in-flight scan.
+    pub fn begin_folder_scan(&self, id: &str) -> Result<String, CoreError> {
+        if id.is_empty() {
+            return Err(CoreError::InvalidInput("folder id is required".into()));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT scan_generation FROM local_folders WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_gen) = current_gen else {
+            return Err(CoreError::NotFound(format!("local folder not found: {id}")));
+        };
+        let next_gen = current_gen.saturating_add(1);
+        let scan = format!("{next_gen}:{}", Uuid::new_v4());
+        tx.execute(
+            "UPDATE local_folders
+             SET scan_generation = ?1, active_scan = ?2
+             WHERE id = ?3",
+            params![next_gen, &scan, id],
+        )?;
+        tx.commit()?;
+        Ok(scan)
+    }
+
+    /// Marks `(id, document)` seen in `scan` and returns `true` iff `stamp` is non-empty, matches
+    /// the stored stamp, and the linked track has a complete existing local copy verified by
+    /// `copy_exists`. Empty stamps always force reimport (`Ok(false)`).
+    pub fn touch_folder_document(
+        &self,
+        id: &str,
+        scan: &str,
+        document: &str,
+        stamp: &str,
+        now_ms: i64,
+        copy_exists: impl Fn(&str) -> bool,
+    ) -> Result<bool, CoreError> {
+        if id.is_empty() || scan.is_empty() || document.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "folder id, scan, and document are required".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_active_folder_scan(&tx, id, scan)?;
+        if stamp.is_empty() {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let existing: Option<(String, String)> = tx
+            .prepare_cached(
+                "SELECT d.stamp, d.media_id
+                 FROM local_folder_documents d
+                 INNER JOIN media_items m ON m.id = d.media_id
+                 WHERE d.folder_id = ?1
+                   AND d.document_id = ?2
+                   AND m.universe = 'music'
+                   AND m.kind = 'track'",
+            )?
+            .query_row(params![id, document], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((existing_stamp, media_id)) = existing else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if existing_stamp != stamp {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let has_complete_copy = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT provider_item_id
+                 FROM provider_refs
+                 WHERE media_id = ?1
+                   AND plugin_id = 'local'
+                   AND role = 'local_file'
+                   AND pinned_by_user = 1",
+            )?;
+            let mut rows = stmt.query(params![&media_id])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                if copy_exists(&path) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_complete_copy {
+            tx.commit()?;
+            return Ok(false);
+        }
+        tx.prepare_cached(
+            "UPDATE local_folder_documents
+             SET seen_scan = ?1, updated_at_ms = ?2
+             WHERE folder_id = ?3 AND document_id = ?4",
+        )?
+        .execute(params![scan, now_ms, id, document])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Atomically validates the active scan generation, ingests the local audio track and its
+    /// local album/artist catalog links, and registers `(id, document)` provenance in one
+    /// `BEGIN IMMEDIATE` transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_folder_audio(
+        &self,
+        id: &str,
+        scan: &str,
+        document: &str,
+        stamp: &str,
+        canonical_path: &str,
+        album_artist: Option<&str>,
+        item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        if id.is_empty() || scan.is_empty() || document.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "folder id, scan, and document are required".into(),
+            ));
+        }
+        let (item, credit) = normalize_audio_import(album_artist, item)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_active_folder_scan(&tx, id, scan)?;
+        let now_ms = item.updated_at_ms;
+        let persisted = ingest_file_tx(&tx, canonical_path, item, Some(credit))?;
+        tx.prepare_cached(
+            "INSERT INTO local_folder_documents (
+                 folder_id, document_id, media_id, stamp, seen_scan, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(folder_id, document_id) DO UPDATE SET
+                 media_id = excluded.media_id,
+                 stamp = excluded.stamp,
+                 seen_scan = excluded.seen_scan,
+                 updated_at_ms = excluded.updated_at_ms",
+        )?
+        .execute(params![
+            id,
+            document,
+            persisted.id.as_str(),
+            stamp,
+            scan,
+            now_ms,
+        ])?;
+        tx.commit()?;
+        Ok(persisted)
+    }
+
+    /// Finishes an active folder scan. Prunes unseen document associations ONLY when both
+    /// `revoked` and `failed` are false. Stale or stopped scans are fenced into a no-op
+    /// (`Ok(false)`). Returns `Ok(true)` when the scan result was committed.
+    pub fn finish_folder_scan(
+        &self,
+        id: &str,
+        scan: &str,
+        revoked: bool,
+        failed: bool,
+        now_ms: i64,
+    ) -> Result<bool, CoreError> {
+        if id.is_empty() || scan.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "folder id and scan are required".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active_scan: Option<Option<String>> = tx
+            .query_row(
+                "SELECT active_scan FROM local_folders WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(Some(current_scan)) = active_scan else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        if current_scan != scan {
+            tx.commit()?;
+            return Ok(false);
+        }
+        if !revoked && !failed {
+            tx.execute(
+                "DELETE FROM local_folder_documents
+                 WHERE folder_id = ?1 AND seen_scan != ?2",
+                params![id, scan],
+            )?;
+        }
+        tx.execute(
+            "UPDATE local_folders
+             SET revoked = ?1, failed = ?2, active_scan = NULL, updated_at_ms = ?3
+             WHERE id = ?4",
+            params![i64::from(revoked), i64::from(failed), now_ms, id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Lists up to 100 local Music tracks in deterministic title order.
+    /// When `folder_id` is `Some(id)`, returns distinct tracks tracked by that folder.
+    /// When `folder_id` is `None`, returns individual imports plus retained copies no longer
+    /// associated with any tracked folder.
+    pub fn local_tracks(
+        &self,
+        folder_id: Option<&str>,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "local track page size must be between 1 and 100".into(),
+            ));
+        }
+        let conn = self.lock();
+        match folder_id {
+            Some(fid) => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json,
+                            m.album, m.album_id, m.track_number, m.disc_number, m.duration_ms,
+                            m.isrc, m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked,
+                            m.liked_at_ms, m.created_at_ms, m.updated_at_ms
+                     FROM media_items m INDEXED BY idx_music_tracks_title
+                     WHERE m.universe = 'music' AND m.kind = 'track'
+                       AND EXISTS (SELECT 1 FROM local_folders f WHERE f.id = ?1)
+                       AND EXISTS (
+                           SELECT 1 FROM local_folder_documents d
+                           WHERE d.folder_id = ?1 AND d.media_id = m.id
+                       )
+                       AND EXISTS (
+                           SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                           WHERE r.media_id = m.id
+                             AND r.plugin_id = 'local'
+                             AND r.role = 'local_file'
+                             AND r.pinned_by_user = 1
+                       )
+                     ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                              m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+                     LIMIT ?2 OFFSET ?3",
+                )?;
+                stmt.query_map(params![fid, limit, offset], row_to_media_item)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(CoreError::from)
+            }
+            None => {
+                let mut stmt = conn.prepare_cached(
+                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json,
+                            m.album, m.album_id, m.track_number, m.disc_number, m.duration_ms,
+                            m.isrc, m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked,
+                            m.liked_at_ms, m.created_at_ms, m.updated_at_ms
+                     FROM media_items m INDEXED BY idx_music_tracks_title
+                     WHERE m.universe = 'music' AND m.kind = 'track'
+                       AND EXISTS (
+                           SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                           WHERE r.media_id = m.id
+                             AND r.plugin_id = 'local'
+                             AND r.role = 'local_file'
+                             AND r.pinned_by_user = 1
+                       )
+                       AND (
+                           EXISTS (
+                               SELECT 1 FROM local_individual_imports i
+                               WHERE i.media_id = m.id
+                           )
+                           OR NOT EXISTS (
+                               SELECT 1 FROM local_folder_documents d
+                               WHERE d.media_id = m.id
+                           )
+                       )
+                     ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                              m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+                     LIMIT ?1 OFFSET ?2",
+                )?;
+                stmt.query_map(params![limit, offset], row_to_media_item)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(CoreError::from)
+            }
+        }
+    }
+
+    /// Validates whether `media_id` is a local Music track belonging to `folder_id` (or to
+    /// individual imports / retained copies when `folder_id` is `None`).
+    pub fn local_track_member(
+        &self,
+        folder_id: Option<&str>,
+        media_id: &MediaId,
+    ) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        match folder_id {
+            Some(fid) => conn
+                .prepare_cached(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM media_items m
+                         WHERE m.id = ?2
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                           AND EXISTS (SELECT 1 FROM local_folders f WHERE f.id = ?1)
+                           AND EXISTS (
+                               SELECT 1 FROM local_folder_documents d
+                               WHERE d.folder_id = ?1 AND d.media_id = m.id
+                           )
+                           AND EXISTS (
+                               SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                               WHERE r.media_id = m.id
+                                 AND r.plugin_id = 'local'
+                                 AND r.role = 'local_file'
+                                 AND r.pinned_by_user = 1
+                           )
+                     )",
+                )?
+                .query_row(params![fid, media_id.as_str()], |row| row.get(0))
+                .map_err(CoreError::from),
+            None => conn
+                .prepare_cached(
+                    "SELECT EXISTS (
+                         SELECT 1
+                         FROM media_items m
+                         WHERE m.id = ?1
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                           AND EXISTS (
+                               SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                               WHERE r.media_id = m.id
+                                 AND r.plugin_id = 'local'
+                                 AND r.role = 'local_file'
+                                 AND r.pinned_by_user = 1
+                           )
+                           AND (
+                               EXISTS (
+                                   SELECT 1 FROM local_individual_imports i
+                                   WHERE i.media_id = m.id
+                               )
+                               OR NOT EXISTS (
+                                   SELECT 1 FROM local_folder_documents d
+                                   WHERE d.media_id = m.id
+                               )
+                           )
+                     )",
+                )?
+                .query_row(params![media_id.as_str()], |row| row.get(0))
+                .map_err(CoreError::from),
+        }
     }
 
     /// Bounded selection for the Android local import surface. Preview refs are not pinned.
@@ -3303,6 +3737,174 @@ fn music_destination_conn(conn: &Connection, id: &MediaId) -> Result<Option<Medi
 
 struct ImportCredit<'a> {
     album_artist: Option<&'a str>,
+}
+
+fn normalize_audio_import<'a>(
+    album_artist: Option<&'a str>,
+    mut item: MediaItem,
+) -> Result<(MediaItem, ImportCredit<'a>), CoreError> {
+    if item.universe != Universe::Music || item.kind != MediaKind::Track || item.album_id.is_some()
+    {
+        return Err(CoreError::InvalidInput(
+            "expected an unlinked audio track".into(),
+        ));
+    }
+    item.artists = item
+        .artists
+        .iter()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    item.album = item
+        .album
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    Ok((
+        item,
+        ImportCredit {
+            album_artist: album_artist.map(str::trim).filter(|name| !name.is_empty()),
+        },
+    ))
+}
+
+fn ingest_file_tx(
+    tx: &rusqlite::Transaction<'_>,
+    canonical_path: &str,
+    mut item: MediaItem,
+    credit: Option<ImportCredit<'_>>,
+) -> Result<MediaItem, CoreError> {
+    if let Some(prev) = find_by_provider_ref_conn(tx, "local", RefRole::LocalFile, canonical_path)?
+    {
+        item.id = prev.id;
+        item.created_at_ms = prev.created_at_ms;
+        item.liked = item.liked || prev.liked;
+        item.liked_at_ms = item.liked_at_ms.or(prev.liked_at_ms);
+        if credit.is_some() {
+            if item.artists.is_empty() {
+                item.artists = prev.artists;
+            }
+            // A digest identifies immutable bytes. Never downgrade an existing
+            // album credit to a guest performer on a sparse second inspection.
+            item.album = item.album.or(prev.album.clone());
+            if let Some(id) = prev.album_id {
+                let linked: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_items m
+                     JOIN provider_refs r ON r.media_id = m.id
+                     WHERE m.id = ?1 AND m.kind = 'album' AND m.universe = 'music'
+                     AND r.plugin_id = 'local' AND r.role = 'catalog')",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                if linked {
+                    item.album = prev.album;
+                    item.album_id = Some(id);
+                } else {
+                    // The normal upsert preserves absent tags via COALESCE.
+                    tx.execute(
+                        "UPDATE media_items SET album_id = NULL WHERE id = ?1",
+                        [item.id.as_str()],
+                    )?;
+                }
+            }
+        }
+    }
+
+    if let Some(credit) = credit {
+        for name in &item.artists {
+            local_credit(tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
+        }
+        if item.album_id.is_none()
+            && let Some(album) = &item.album
+            && let Some(name) = credit
+                .album_artist
+                .or_else(|| item.artists.first().map(String::as_str))
+        {
+            if !item.artists.iter().any(|a| a == name) {
+                local_credit(tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
+            }
+            item.album_id =
+                Some(local_credit(tx, MediaKind::Album, album, Some(name), item.updated_at_ms)?.0);
+        }
+    }
+
+    upsert_media_item_conn(tx, &item)?;
+    let now_ms = item.updated_at_ms;
+    attach_provider_ref_conn(
+        tx,
+        &ProviderRef {
+            media_id: item.id.clone(),
+            plugin_id: "local".into(),
+            role: RefRole::LocalFile,
+            provider_item_id: canonical_path.to_string(),
+            pinned_by_user: true,
+            extra_json: None,
+            updated_at_ms: now_ms,
+        },
+        false,
+    )?;
+
+    Ok(get_media_item_conn(tx, &item.id)?.unwrap_or(item))
+}
+
+fn require_active_folder_scan(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    scan: &str,
+) -> Result<(), CoreError> {
+    let active_scan: Option<Option<String>> = tx
+        .prepare_cached("SELECT active_scan FROM local_folders WHERE id = ?1")?
+        .query_row(params![id], |row| row.get(0))
+        .optional()?;
+    match active_scan {
+        None => Err(CoreError::NotFound(format!("local folder not found: {id}"))),
+        Some(Some(current)) if current == scan => Ok(()),
+        Some(_) => Err(CoreError::Egress(EgressError::Cancelled)),
+    }
+}
+
+fn local_folder_conn(conn: &Connection, id: &str) -> Result<Option<LocalFolder>, CoreError> {
+    conn.prepare_cached(
+        "SELECT f.id,
+                f.title,
+                f.uri,
+                (SELECT COUNT(DISTINCT d.media_id)
+                 FROM local_folder_documents d
+                 INNER JOIN media_items m ON m.id = d.media_id
+                 WHERE d.folder_id = f.id
+                   AND m.universe = 'music'
+                   AND m.kind = 'track'
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                       WHERE r.media_id = m.id
+                         AND r.plugin_id = 'local'
+                         AND r.role = 'local_file'
+                         AND r.pinned_by_user = 1
+                   )),
+                f.revoked,
+                f.failed
+         FROM local_folders f
+         WHERE f.id = ?1",
+    )?
+    .query_row(params![id], row_to_local_folder)
+    .optional()
+    .map_err(CoreError::from)
+}
+
+fn row_to_local_folder(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFolder> {
+    let count_raw: i64 = r.get(3)?;
+    let count = u64::try_from(count_raw)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, count_raw))?;
+    Ok(LocalFolder {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        uri: r.get(2)?,
+        count,
+        revoked: r.get::<_, i64>(4)? != 0,
+        failed: r.get::<_, i64>(5)? != 0,
+    })
 }
 
 // Structured keys keep delimiters in tags unambiguous. Local catalog references
@@ -8280,5 +8882,917 @@ mod tests {
             .unwrap();
         assert!(moved_back.mutated && !moved_back.stale);
         assert_eq!(raw_collection_rows(&store, &pl_id), initial_rows);
+    }
+
+    fn local_track_fixture(
+        title: &str,
+        artist: &str,
+        album: Option<&str>,
+        now_ms: i64,
+    ) -> MediaItem {
+        MediaItem {
+            id: MediaId::new(),
+            universe: Universe::Music,
+            kind: MediaKind::Track,
+            title: title.into(),
+            subtitle: None,
+            artists: vec![artist.into()],
+            album: album.map(str::to_owned),
+            album_id: None,
+            track_number: Some(1),
+            disc_number: Some(1),
+            duration_ms: Some(180_000),
+            isrc: None,
+            artwork_url: None,
+            artwork_plugin_id: None,
+            explicit: false,
+            liked: false,
+            liked_at_ms: None,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        }
+    }
+
+    #[test]
+    fn schema_v7_to_v8_migration_backfills_legacy_imports_and_backup_compat() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE media_items ADD COLUMN title_bucket TEXT NOT NULL DEFAULT '#';
+             ALTER TABLE collections ADD COLUMN version TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+
+        let legacy_path =
+            "/app/imports/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let preview_path =
+            "/app/imports/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let video_path =
+            "/app/imports/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        conn.execute(
+            "INSERT INTO media_items (
+                 id, universe, kind, title, artists_json, album, duration_ms,
+                 liked, liked_at_ms, created_at_ms, updated_at_ms, artist_text, title_bucket
+             ) VALUES
+             ('legacy-track', 'music', 'track', 'Legacy Single', '[\"Solo Artist\"]', 'Debut', 180000, 1, 500, 100, 100, 'Solo Artist', 'L'),
+             ('preview-track', 'music', 'track', 'Debug Preview', '[\"Sample\"]', NULL, 90000, 0, NULL, 100, 100, 'Sample', 'D'),
+             ('local-video', 'video', 'movie', 'Clip', '[]', NULL, 60000, 0, NULL, 100, 100, '', 'C')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_refs (
+                 media_id, plugin_id, role, provider_item_id, pinned_by_user, updated_at_ms
+             ) VALUES
+             ('legacy-track', 'local', 'local_file', ?1, 1, 100),
+             ('preview-track', 'local', 'local_file', ?2, 0, 100),
+             ('local-video', 'local', 'local_file', ?3, 1, 100)",
+            params![legacy_path, preview_path, video_path],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO collections (id, universe, kind, title, created_at_ms, updated_at_ms, version)
+             VALUES ('pl-legacy', 'music', 'playlist', 'Roadtrip', 100, 100, 'v1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+             VALUES ('pl-legacy', 'legacy-track', 0, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO play_history (media_id, started_at_ms, played_ms, completed)
+             VALUES ('legacy-track', 900, 180000, 1)",
+            [],
+        )
+        .unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        let version: i32 = store
+            .lock()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        // Only legacy pinned Music track is backfilled as an individual local import.
+        let individual = store.local_tracks(None, 0, 10).unwrap();
+        assert_eq!(individual.len(), 1);
+        assert_eq!(individual[0].id.0, "legacy-track");
+        assert!(individual[0].liked);
+        assert!(
+            store
+                .local_track_member(None, &MediaId("legacy-track".into()))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .local_track_member(None, &MediaId("preview-track".into()))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .local_track_member(None, &MediaId("local-video".into()))
+                .unwrap()
+        );
+
+        // Later tracking a folder containing the same file keeps legacy track in BOTH views
+        // and preserves its ID, like, history, and playlist membership.
+        let (folder, mutated) = store
+            .track_folder("content://tree/music", "Music", 200)
+            .unwrap();
+        assert!(mutated);
+        let scan = store.begin_folder_scan(&folder.id).unwrap();
+        let imported = store
+            .ingest_folder_audio(
+                &folder.id,
+                &scan,
+                "doc-legacy",
+                "1000:1234",
+                legacy_path,
+                Some("Solo Artist"),
+                local_track_fixture("Legacy Single", "Solo Artist", Some("Debut"), 250),
+            )
+            .unwrap();
+        assert_eq!(imported.id.0, "legacy-track");
+        assert!(imported.liked);
+        assert!(
+            store
+                .finish_folder_scan(&folder.id, &scan, false, false, 260)
+                .unwrap()
+        );
+
+        assert!(
+            store
+                .local_track_member(None, &MediaId("legacy-track".into()))
+                .unwrap()
+        );
+        assert!(
+            store
+                .local_track_member(Some(&folder.id), &MediaId("legacy-track".into()))
+                .unwrap()
+        );
+        assert!(store.heard_track(&MediaId("legacy-track".into())).unwrap());
+        assert!(
+            store
+                .music_playlist_member("pl-legacy", &MediaId("legacy-track".into()))
+                .unwrap()
+        );
+
+        // Existing v1 backup export/import stays portable (no SAF URI leaked) and restores pinned
+        // local Music tracks cleanly into individual/retained local tracks.
+        let backup = store.export_backup_json(300).unwrap();
+        assert!(!backup.contains("content://tree/music"));
+        let restored = LibraryStore::open_in_memory().unwrap();
+        restored.import_backup_json(&backup).unwrap();
+        assert!(restored.local_folders(0, 10).unwrap().is_empty());
+        let restored_tracks = restored.local_tracks(None, 0, 10).unwrap();
+        assert_eq!(restored_tracks.len(), 1);
+        assert_eq!(restored_tracks[0].id.0, "legacy-track");
+        assert!(restored_tracks[0].liked);
+        assert!(
+            restored
+                .music_playlist_member("pl-legacy", &MediaId("legacy-track".into()))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn local_folders_lifecycle_fast_path_revocation_failure_overlap_and_orphans() {
+        let store = LibraryStore::open_in_memory().unwrap();
+
+        // Validation errors.
+        for (uri, title) in [
+            ("", "Music"),
+            ("   ", "Music"),
+            ("content://a", ""),
+            ("content://a", "   "),
+        ] {
+            assert!(matches!(
+                store.track_folder(uri, title, 10),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            store.begin_folder_scan("missing-folder"),
+            Err(CoreError::NotFound(_))
+        ));
+        assert!(matches!(
+            store.begin_folder_scan(""),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(!store.stop_folder("missing-folder").unwrap());
+
+        // Idempotent track_folder on same URI and title update.
+        let (f1, mutated1) = store
+            .track_folder("content://tree/albums", "  Albums  ", 100)
+            .unwrap();
+        assert!(mutated1);
+        assert_eq!(f1.title, "Albums");
+        assert_eq!(f1.count, 0);
+        assert!(!f1.revoked && !f1.failed);
+
+        let (f1_repeat, mutated_repeat) = store
+            .track_folder("content://tree/albums", "Albums", 110)
+            .unwrap();
+        assert!(!mutated_repeat);
+        assert_eq!(f1_repeat.id, f1.id);
+
+        let (f1_renamed, mutated_rename) = store
+            .track_folder("content://tree/albums", "Lossless Albums", 120)
+            .unwrap();
+        assert!(mutated_rename);
+        assert_eq!(f1_renamed.id, f1.id);
+        assert_eq!(f1_renamed.title, "Lossless Albums");
+
+        let p1 = "/app/imports/1111111111111111111111111111111111111111111111111111111111111111";
+        let p2 = "/app/imports/2222222222222222222222222222222222222222222222222222222222222222";
+        let p3 = "/app/imports/3333333333333333333333333333333333333333333333333333333333333333";
+
+        // Scan 1: two distinct tracks + duplicate document referencing p1.
+        let scan1 = store.begin_folder_scan(&f1.id).unwrap();
+        let t1 = store
+            .ingest_folder_audio(
+                &f1.id,
+                &scan1,
+                "doc-1",
+                "100:5000",
+                p1,
+                Some("Band A"),
+                local_track_fixture("Alpha", "Band A", Some("LP1"), 130),
+            )
+            .unwrap();
+        let t1_dup = store
+            .ingest_folder_audio(
+                &f1.id,
+                &scan1,
+                "doc-1-copy",
+                "100:5000",
+                p1,
+                Some("Band A"),
+                local_track_fixture("Alpha", "Band A", Some("LP1"), 131),
+            )
+            .unwrap();
+        assert_eq!(t1_dup.id, t1.id);
+        let t2 = store
+            .ingest_folder_audio(
+                &f1.id,
+                &scan1,
+                "doc-2",
+                "", // empty stamp stored intentionally to test empty-stamp reimport rule
+                p2,
+                Some("Band B"),
+                local_track_fixture("Beta", "Band B", Some("LP2"), 132),
+            )
+            .unwrap();
+        assert!(
+            store
+                .finish_folder_scan(&f1.id, &scan1, false, false, 140)
+                .unwrap()
+        );
+
+        // Folder count deduplicates by media_id; folder tracks stay out of individual imports.
+        let f1_after = store.local_folder(&f1.id).unwrap().unwrap();
+        assert_eq!(f1_after.count, 2);
+        let f1_tracks = store.local_tracks(Some(&f1.id), 0, 10).unwrap();
+        assert_eq!(
+            f1_tracks
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Alpha", "Beta"]
+        );
+        assert!(store.local_tracks(None, 0, 10).unwrap().is_empty());
+        assert!(store.local_track_member(Some(&f1.id), &t1.id).unwrap());
+        assert!(!store.local_track_member(None, &t1.id).unwrap());
+
+        // Attach like, play history, and playlist entry to t1 to verify retention across disappearance.
+        store.set_liked(&t1.id, true, 150).unwrap();
+        store
+            .record_play_history(&t1.id, 155, 180_000, true)
+            .unwrap();
+        let pl_id = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    title: Some("Keepers".into()),
+                    ..playlist_edit(PlaylistAction::Create)
+                },
+                160,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        let pl_ver = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(pl_ver),
+                    track_id: Some(t1.id.0.clone()),
+                    ..playlist_edit(PlaylistAction::Append)
+                },
+                165,
+            )
+            .unwrap();
+
+        // Scan 2: test unchanged metadata fast path, empty stamp, missing copy, changed stamp,
+        // and partial scan failure (must NOT prune unseen documents).
+        let scan2 = store.begin_folder_scan(&f1.id).unwrap();
+        // Matching non-empty stamp with missing copy -> false.
+        assert!(
+            !store
+                .touch_folder_document(&f1.id, &scan2, "doc-1", "100:5000", 170, |_| false)
+                .unwrap()
+        );
+        // Changed stamp -> false.
+        assert!(
+            !store
+                .touch_folder_document(&f1.id, &scan2, "doc-1", "101:5000", 170, |_| true)
+                .unwrap()
+        );
+        // Matching non-empty stamp with complete copy -> true (marks seen).
+        assert!(
+            store
+                .touch_folder_document(&f1.id, &scan2, "doc-1", "100:5000", 171, |p| p == p1)
+                .unwrap()
+        );
+        // Empty stamp always returns false even when stored stamp is empty and copy exists.
+        assert!(
+            !store
+                .touch_folder_document(&f1.id, &scan2, "doc-2", "", 172, |_| true)
+                .unwrap()
+        );
+        // Partial failure leaves unseen docs intact and marks failed = true.
+        assert!(
+            store
+                .finish_folder_scan(&f1.id, &scan2, false, true, 175)
+                .unwrap()
+        );
+        let f1_failed = store.local_folder(&f1.id).unwrap().unwrap();
+        assert!(f1_failed.failed && !f1_failed.revoked);
+        assert_eq!(f1_failed.count, 2);
+
+        // Scan 3: revocation preserves associations and marks revoked = true.
+        let scan3 = store.begin_folder_scan(&f1.id).unwrap();
+        assert!(
+            store
+                .finish_folder_scan(&f1.id, &scan3, true, false, 180)
+                .unwrap()
+        );
+        let f1_revoked = store.local_folder(&f1.id).unwrap().unwrap();
+        assert!(f1_revoked.revoked && !f1_revoked.failed);
+        assert_eq!(f1_revoked.count, 2);
+
+        // Recovery via track_folder clears revoked/failed without losing associations.
+        let (f1_recovered, mutated_rec) = store
+            .track_folder("content://tree/albums", "Lossless Albums", 185)
+            .unwrap();
+        assert!(mutated_rec);
+        assert!(!f1_recovered.revoked && !f1_recovered.failed);
+        assert_eq!(f1_recovered.count, 2);
+
+        // Scan 4: clean rescan where doc-1-copy disappears, doc-1 stays, doc-2 disappears.
+        let scan4 = store.begin_folder_scan(&f1.id).unwrap();
+        assert!(
+            store
+                .touch_folder_document(&f1.id, &scan4, "doc-1", "100:5000", 190, |p| p == p1)
+                .unwrap()
+        );
+        assert!(
+            store
+                .finish_folder_scan(&f1.id, &scan4, false, false, 195)
+                .unwrap()
+        );
+        assert_eq!(store.local_folder(&f1.id).unwrap().unwrap().count, 1);
+        assert!(store.local_track_member(Some(&f1.id), &t1.id).unwrap());
+        assert!(!store.local_track_member(Some(&f1.id), &t2.id).unwrap());
+        // Disappeared track t2 is retained as an orphan local copy accessible under None.
+        assert!(store.local_track_member(None, &t2.id).unwrap());
+        assert_eq!(
+            store
+                .local_tracks(None, 0, 10)
+                .unwrap()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            vec![t2.id.clone()]
+        );
+
+        // Overlap with explicit individual import (p3 imported individually, then seen in folder).
+        let t3 = store
+            .ingest_audio_import(
+                p3,
+                Some("Solo"),
+                local_track_fixture("Gamma", "Solo", Some("EP"), 200),
+            )
+            .unwrap();
+        assert!(store.local_track_member(None, &t3.id).unwrap());
+        let scan5 = store.begin_folder_scan(&f1.id).unwrap();
+        assert!(
+            store
+                .touch_folder_document(&f1.id, &scan5, "doc-1", "100:5000", 205, |_| true)
+                .unwrap()
+        );
+        let t3_in_f1 = store
+            .ingest_folder_audio(
+                &f1.id,
+                &scan5,
+                "doc-3",
+                "200:3000",
+                p3,
+                Some("Solo"),
+                local_track_fixture("Gamma", "Solo", Some("EP"), 206),
+            )
+            .unwrap();
+        assert_eq!(t3_in_f1.id, t3.id);
+        assert!(
+            store
+                .finish_folder_scan(&f1.id, &scan5, false, false, 210)
+                .unwrap()
+        );
+        // t3 appears in BOTH individual imports and folder f1.
+        assert!(store.local_track_member(None, &t3.id).unwrap());
+        assert!(store.local_track_member(Some(&f1.id), &t3.id).unwrap());
+
+        // Overlap across two folders (f1 and f2 both contain t1).
+        let (f2, _) = store
+            .track_folder("content://tree/backup", "Backup", 220)
+            .unwrap();
+        let scan_f2 = store.begin_folder_scan(&f2.id).unwrap();
+        let t1_in_f2 = store
+            .ingest_folder_audio(
+                &f2.id,
+                &scan_f2,
+                "doc-b1",
+                "100:5000",
+                p1,
+                Some("Band A"),
+                local_track_fixture("Alpha", "Band A", Some("LP1"), 225),
+            )
+            .unwrap();
+        assert_eq!(t1_in_f2.id, t1.id);
+        assert!(
+            store
+                .finish_folder_scan(&f2.id, &scan_f2, false, false, 230)
+                .unwrap()
+        );
+        assert!(store.local_track_member(Some(&f1.id), &t1.id).unwrap());
+        assert!(store.local_track_member(Some(&f2.id), &t1.id).unwrap());
+        assert!(!store.local_track_member(None, &t1.id).unwrap());
+
+        // Stopping f1 keeps t1 in f2 (still NOT in None), while t3 stays in None.
+        assert!(store.stop_folder(&f1.id).unwrap());
+        assert!(store.local_folder(&f1.id).unwrap().is_none());
+        assert!(!store.local_track_member(Some(&f1.id), &t1.id).unwrap());
+        assert!(store.local_track_member(Some(&f2.id), &t1.id).unwrap());
+        assert!(!store.local_track_member(None, &t1.id).unwrap());
+        assert!(store.local_track_member(None, &t3.id).unwrap());
+
+        // Stopping f2 moves t1 to None (retained orphan copy) with like/history/playlist/album intact.
+        assert!(store.stop_folder(&f2.id).unwrap());
+        assert!(store.local_track_member(None, &t1.id).unwrap());
+        let retained_t1 = store.get_media_item(&t1.id).unwrap().unwrap();
+        assert!(retained_t1.liked);
+        assert!(retained_t1.album_id.is_some());
+        assert!(store.heard_track(&t1.id).unwrap());
+        assert!(store.music_playlist_member(&pl_id, &t1.id).unwrap());
+        assert_eq!(store.local_tracks(None, 0, 10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn local_folders_paging_bounds_and_query_plans() {
+        let store = LibraryStore::open_in_memory().unwrap();
+
+        for bad_limit in [0, 101] {
+            assert!(matches!(
+                store.local_folders(0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.local_tracks(None, 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.local_tracks(Some("any"), 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        // Seed 105 folders and 105 tracks (60 in folder 0, 45 individual).
+        let mut first_folder_id = String::new();
+        for i in 0..105u32 {
+            let (folder, _) = store
+                .track_folder(
+                    &format!("content://tree/folder-{i:03}"),
+                    &format!("Folder {i:03}"),
+                    100 + i64::from(i),
+                )
+                .unwrap();
+            if i == 0 {
+                first_folder_id = folder.id;
+            }
+        }
+        let scan = store.begin_folder_scan(&first_folder_id).unwrap();
+        for i in 0..105u32 {
+            let path = format!("/app/imports/{i:064x}");
+            let title = format!("Track {i:03}");
+            if i < 60 {
+                store
+                    .ingest_folder_audio(
+                        &first_folder_id,
+                        &scan,
+                        &format!("doc-{i:03}"),
+                        "1:1",
+                        &path,
+                        None,
+                        local_track_fixture(&title, "Artist", None, 200 + i64::from(i)),
+                    )
+                    .unwrap();
+            } else {
+                store
+                    .ingest_audio_import(
+                        &path,
+                        None,
+                        local_track_fixture(&title, "Artist", None, 200 + i64::from(i)),
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(
+            store
+                .finish_folder_scan(&first_folder_id, &scan, false, false, 400)
+                .unwrap()
+        );
+
+        let f_page1 = store.local_folders(0, 100).unwrap();
+        let f_page2 = store.local_folders(100, 100).unwrap();
+        assert_eq!(f_page1.len(), 100);
+        assert_eq!(f_page2.len(), 5);
+        assert_eq!(f_page1[0].title, "Folder 000");
+        assert_eq!(f_page1[0].count, 60);
+        assert_eq!(f_page2[4].title, "Folder 104");
+
+        let t_folder_p1 = store.local_tracks(Some(&first_folder_id), 0, 40).unwrap();
+        let t_folder_p2 = store.local_tracks(Some(&first_folder_id), 40, 40).unwrap();
+        assert_eq!(t_folder_p1.len(), 40);
+        assert_eq!(t_folder_p2.len(), 20);
+        assert_eq!(t_folder_p1[0].title, "Track 000");
+        assert_eq!(t_folder_p2[19].title, "Track 059");
+
+        let t_indiv = store.local_tracks(None, 0, 100).unwrap();
+        assert_eq!(t_indiv.len(), 45);
+        assert_eq!(t_indiv[0].title, "Track 060");
+        assert_eq!(t_indiv[44].title, "Track 104");
+
+        // Verify EXPLAIN QUERY PLAN uses dedicated indexes with zero temporary B-tree sorts.
+        let conn = store.lock();
+        let explain_folders: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT f.id, f.title, f.uri,
+                        (SELECT COUNT(DISTINCT d.media_id)
+                         FROM local_folder_documents d
+                         INNER JOIN media_items m ON m.id = d.media_id
+                         WHERE d.folder_id = f.id
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                           AND EXISTS (
+                               SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                               WHERE r.media_id = m.id
+                                 AND r.plugin_id = 'local'
+                                 AND r.role = 'local_file'
+                                 AND r.pinned_by_user = 1
+                           )),
+                        f.revoked, f.failed
+                 FROM local_folders f INDEXED BY idx_local_folders_title
+                 ORDER BY f.title COLLATE NOCASE ASC, f.title ASC, f.id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .unwrap()
+            .query_map(params![100i64, 0i64], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            explain_folders
+                .iter()
+                .any(|p| p.contains("idx_local_folders_title")),
+            "unexpected local_folders plan: {explain_folders:?}"
+        );
+        assert!(
+            explain_folders
+                .iter()
+                .any(|p| p.contains("idx_local_folder_docs_folder_media")),
+            "unexpected local_folders count plan: {explain_folders:?}"
+        );
+        assert!(
+            explain_folders
+                .iter()
+                .any(|p| p.contains("idx_provider_refs_local_pinned (media_id=?)")),
+            "unexpected local_folders ref plan: {explain_folders:?}"
+        );
+        assert!(
+            !explain_folders.iter().any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in local_folders plan: {explain_folders:?}"
+        );
+
+        let explain_folder_tracks: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.id
+                 FROM media_items m INDEXED BY idx_music_tracks_title
+                 WHERE m.universe = 'music' AND m.kind = 'track'
+                   AND EXISTS (SELECT 1 FROM local_folders f WHERE f.id = ?1)
+                   AND EXISTS (
+                       SELECT 1 FROM local_folder_documents d
+                       WHERE d.folder_id = ?1 AND d.media_id = m.id
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                       WHERE r.media_id = m.id
+                         AND r.plugin_id = 'local'
+                         AND r.role = 'local_file'
+                         AND r.pinned_by_user = 1
+                   )
+                 ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                          m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+                 LIMIT ?2 OFFSET ?3",
+            )
+            .unwrap()
+            .query_map(params![&first_folder_id, 100i64, 0i64], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            explain_folder_tracks
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_title")),
+            "unexpected folder tracks plan: {explain_folder_tracks:?}"
+        );
+        assert!(
+            explain_folder_tracks
+                .iter()
+                .any(|p| p.contains("idx_local_folder_docs_folder_media")),
+            "unexpected folder tracks membership plan: {explain_folder_tracks:?}"
+        );
+        assert!(
+            explain_folder_tracks
+                .iter()
+                .any(|p| p.contains("idx_provider_refs_local_pinned (media_id=?)")),
+            "unexpected folder tracks ref plan: {explain_folder_tracks:?}"
+        );
+        assert!(
+            !explain_folder_tracks
+                .iter()
+                .any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in folder tracks plan: {explain_folder_tracks:?}"
+        );
+
+        let explain_indiv_tracks: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.id
+                 FROM media_items m INDEXED BY idx_music_tracks_title
+                 WHERE m.universe = 'music' AND m.kind = 'track'
+                   AND EXISTS (
+                       SELECT 1 FROM provider_refs r INDEXED BY idx_provider_refs_local_pinned
+                       WHERE r.media_id = m.id
+                         AND r.plugin_id = 'local'
+                         AND r.role = 'local_file'
+                         AND r.pinned_by_user = 1
+                   )
+                   AND (
+                       EXISTS (SELECT 1 FROM local_individual_imports i WHERE i.media_id = m.id)
+                       OR NOT EXISTS (SELECT 1 FROM local_folder_documents d WHERE d.media_id = m.id)
+                   )
+                 ORDER BY m.title COLLATE NOCASE ASC, m.title ASC,
+                          m.artist_text COLLATE NOCASE ASC, m.artist_text ASC, m.id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .unwrap()
+            .query_map(params![100i64, 0i64], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            explain_indiv_tracks
+                .iter()
+                .any(|p| p.contains("idx_music_tracks_title")),
+            "unexpected individual tracks plan: {explain_indiv_tracks:?}"
+        );
+        assert!(
+            explain_indiv_tracks
+                .iter()
+                .any(|p| p.contains("idx_provider_refs_local_pinned (media_id=?)")),
+            "unexpected individual tracks ref plan: {explain_indiv_tracks:?}"
+        );
+        assert!(
+            explain_indiv_tracks
+                .iter()
+                .any(|p| p.contains("idx_local_folder_docs_media")),
+            "unexpected individual tracks exclusion plan: {explain_indiv_tracks:?}"
+        );
+        assert!(
+            !explain_indiv_tracks
+                .iter()
+                .any(|p| p.contains("TEMP B-TREE")),
+            "unexpected temp sort in individual tracks plan: {explain_indiv_tracks:?}"
+        );
+    }
+
+    #[test]
+    fn local_folders_concurrent_scan_stop_and_restart_fencing() {
+        let root = std::env::temp_dir().join(format!("vehicoule-db-l7-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirGuard(root.clone());
+        let db_path = root.join("library.sqlite");
+
+        let store_a = LibraryStore::open(&db_path).unwrap();
+        let store_b = LibraryStore::open(&db_path).unwrap();
+        let (folder, _) = store_a
+            .track_folder("content://tree/race", "Race Folder", 100)
+            .unwrap();
+
+        // Race 1: scan1 started, then scan2 supersedes scan1 before scan1 tries to import/finish.
+        let scan1 = store_a.begin_folder_scan(&folder.id).unwrap();
+        let scan2 = store_b.begin_folder_scan(&folder.id).unwrap();
+        assert_ne!(scan1, scan2);
+
+        let p1 = "/app/imports/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let p2 = "/app/imports/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let t_stale = {
+            let store = store_a.clone();
+            let fid = folder.id.clone();
+            let scan = scan1.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let touch = store.touch_folder_document(&fid, &scan, "doc-1", "1:1", 200, |_| true);
+                let import = store.ingest_folder_audio(
+                    &fid,
+                    &scan,
+                    "doc-stale",
+                    "1:1",
+                    p1,
+                    None,
+                    local_track_fixture("Stale", "A", None, 200),
+                );
+                let finish = store.finish_folder_scan(&fid, &scan, true, true, 205);
+                (touch, import, finish)
+            })
+        };
+        let t_fresh = {
+            let store = store_b.clone();
+            let fid = folder.id.clone();
+            let scan = scan2.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let imported = store
+                    .ingest_folder_audio(
+                        &fid,
+                        &scan,
+                        "doc-fresh",
+                        "2:2",
+                        p2,
+                        Some("Fresh Artist"),
+                        local_track_fixture("Fresh", "Fresh Artist", Some("Fresh LP"), 210),
+                    )
+                    .unwrap();
+                let committed = store
+                    .finish_folder_scan(&fid, &scan, false, false, 215)
+                    .unwrap();
+                (imported, committed)
+            })
+        };
+
+        let (stale_touch, stale_import, stale_finish) = t_stale.join().unwrap();
+        let (fresh_item, fresh_committed) = t_fresh.join().unwrap();
+        assert!(matches!(
+            stale_touch,
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        assert!(matches!(
+            stale_import,
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+        assert!(!stale_finish.unwrap());
+        assert!(fresh_committed);
+
+        // Stale scan neither ingested p1 nor marked folder revoked/failed.
+        let persisted_folder = store_a.local_folder(&folder.id).unwrap().unwrap();
+        assert_eq!(persisted_folder.count, 1);
+        assert!(!persisted_folder.revoked && !persisted_folder.failed);
+        assert!(
+            store_a
+                .local_track_member(Some(&folder.id), &fresh_item.id)
+                .unwrap()
+        );
+        assert!(
+            store_a
+                .find_by_provider_ref("local", RefRole::LocalFile, p1)
+                .unwrap()
+                .is_none()
+        );
+
+        // Race 2: concurrent stop_folder vs ingest_folder_audio + finish_folder_scan.
+        let scan3 = store_a.begin_folder_scan(&folder.id).unwrap();
+        let p3 = "/app/imports/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let race_barrier = Arc::new(std::sync::Barrier::new(2));
+        let t_stop = {
+            let store = store_b.clone();
+            let fid = folder.id.clone();
+            let barrier = Arc::clone(&race_barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                store.stop_folder(&fid).unwrap()
+            })
+        };
+        let t_import = {
+            let store = store_a.clone();
+            let fid = folder.id.clone();
+            let scan = scan3.clone();
+            let barrier = Arc::clone(&race_barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let res = store.ingest_folder_audio(
+                    &fid,
+                    &scan,
+                    "doc-race",
+                    "3:3",
+                    p3,
+                    None,
+                    local_track_fixture("Race Track", "Artist", None, 250),
+                );
+                let finished = store
+                    .finish_folder_scan(&fid, &scan, false, false, 255)
+                    .unwrap();
+                (res, finished)
+            })
+        };
+
+        assert!(t_stop.join().unwrap());
+        let (import_res, finish_committed) = t_import.join().unwrap();
+        assert!(!finish_committed || store_a.local_folder(&folder.id).unwrap().is_none());
+        match import_res {
+            Ok(item) => {
+                // Committed before stop: track is retained under None, zero dangling folder docs.
+                assert!(store_a.local_track_member(None, &item.id).unwrap());
+            }
+            Err(CoreError::NotFound(_)) => {
+                // Stopped before import: atomically rejected with no partial track inserted.
+                assert!(
+                    store_a
+                        .find_by_provider_ref("local", RefRole::LocalFile, p3)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            other => panic!("unexpected race outcome: {other:?}"),
+        }
+        let dangling_docs: i64 = store_a
+            .lock()
+            .query_row("SELECT COUNT(*) FROM local_folder_documents", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(dangling_docs, 0);
+
+        // Restart persistence: re-track a folder, close all handles, and reopen from disk.
+        let (retracked, _) = store_a
+            .track_folder("content://tree/persisted", "Persisted", 300)
+            .unwrap();
+        let scan_p = store_a.begin_folder_scan(&retracked.id).unwrap();
+        assert!(
+            store_a
+                .finish_folder_scan(&retracked.id, &scan_p, false, true, 305)
+                .unwrap()
+        );
+        drop(store_a);
+        drop(store_b);
+
+        let reopened = LibraryStore::open(&db_path).unwrap();
+        let folders = reopened.local_folders(0, 10).unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id, retracked.id);
+        assert!(folders[0].failed && !folders[0].revoked);
+        assert!(reopened.local_track_member(None, &fresh_item.id).unwrap());
     }
 }

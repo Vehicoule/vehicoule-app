@@ -14,7 +14,10 @@ import org.vehicoule.ffi.FfiAudioTags
 internal fun audioOrdinal(raw: String?): UInt? =
     raw?.substringBefore('/')?.trim()?.toUIntOrNull()?.takeIf { it > 0u }
 
-private fun tags(file: File, fallback: String): FfiAudioTags? {
+internal fun fallbackAudioTitle(displayName: String?): String =
+    displayName?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
+
+internal fun audioTags(file: File, fallback: String): FfiAudioTags? {
     val reader = MediaMetadataRetriever()
     try {
         file.inputStream().use { reader.setDataSource(it.fd) }
@@ -32,11 +35,16 @@ private fun tags(file: File, fallback: String): FfiAudioTags? {
             audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)),
             audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)),
         )
-    } catch (_: IllegalArgumentException) {
+    } catch (_: RuntimeException) {
         return null
     } finally {
-        reader.release()
+        runCatching { reader.release() }
     }
+}
+
+internal fun cleanupStaleAudioParts(directory: File) {
+    directory.listFiles()?.filter { it.name.startsWith("audio-") && it.name.endsWith(".part") }
+        ?.forEach { it.delete() }
 }
 
 // One writer per application, including across activity recreation.
@@ -45,13 +53,14 @@ internal suspend fun copyAudio(
     directory: File,
     inspect: (File) -> FfiAudioTags?,
     maxBytes: Long = 512L * 1024 * 1024,
+    cleanStaleParts: Boolean = true,
+    oversizeResult: AudioImportResult = AudioImportResult.FAILED,
     register: (String, FfiAudioTags) -> Unit,
 ): AudioImportResult {
     check(directory.mkdirs() || directory.isDirectory)
     check(directory.canonicalFile == directory)
     // A process kill can bypass finally. This directory has a single serialized writer.
-    directory.listFiles()?.filter { it.name.startsWith("audio-") && it.name.endsWith(".part") }
-        ?.forEach { it.delete() }
+    if (cleanStaleParts) cleanupStaleAudioParts(directory)
     val temp = File.createTempFile("audio-", ".part", directory)
     try {
         val hash = MessageDigest.getInstance("SHA-256")
@@ -63,7 +72,7 @@ internal suspend fun copyAudio(
                 val count = input.read(buffer)
                 if (count < 0) break
                 size += count
-                if (size > maxBytes) return AudioImportResult.FAILED
+                if (size > maxBytes) return oversizeResult
                 hash.update(buffer, 0, count)
                 output.write(buffer, 0, count)
             }
@@ -90,14 +99,14 @@ internal suspend fun copyAudio(
 
 internal suspend fun FlutterPlaybackApplication.importDocument(uri: Uri): AudioImportResult {
     if (uri.scheme != "content") return AudioImportResult.INVALID_AUDIO
-    val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+    val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
         ?.use { cursor ->
             val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
             if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
         }
-        ?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
+    val name = fallbackAudioTitle(displayName)
     return checkNotNull(contentResolver.openInputStream(uri)).use { input ->
-        copyAudio(input, File(host.audioImportDirectory()), { tags(it, name) }) { digest, tag ->
+        copyAudio(input, File(host.audioImportDirectory()), { audioTags(it, name) }) { digest, tag ->
             host.importAudio(digest, tag)
         }
     }

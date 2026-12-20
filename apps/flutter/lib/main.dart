@@ -182,7 +182,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final origins =
         (item.listening != null ? 1 : 0) +
         (item.parentId != null ? 1 : 0) +
-        (item.playlistId != null ? 1 : 0);
+        (item.playlistId != null ? 1 : 0) +
+        (item.localOrigin != null ? 1 : 0);
     return origins > 1;
   }
 
@@ -263,15 +264,24 @@ class _PlaybackShellState extends State<PlaybackShell> {
           liked: item.liked,
           positionMs: seek?.positionMs,
           fromLikedTracks:
-              library && item.listening == null && item.parentId == null && item.playlistId == null
+              library &&
+                  item.listening == null &&
+                  item.parentId == null &&
+                  item.playlistId == null &&
+                  item.localOrigin == null
               ? true
               : null,
           fromListening:
-              library && item.listening != null && item.parentId == null && item.playlistId == null
+              library &&
+                  item.listening != null &&
+                  item.parentId == null &&
+                  item.playlistId == null &&
+                  item.localOrigin == null
               ? true
               : null,
           parentId: library ? item.parentId : null,
           playlistId: library ? item.playlistId : null,
+          localOrigin: library ? item.localOrigin : null,
         ),
       );
     } on PlatformException {

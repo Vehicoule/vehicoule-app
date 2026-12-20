@@ -37,6 +37,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.vehicoule.ffi.FfiAccentSeed
 import org.vehicoule.ffi.FfiException
+import org.vehicoule.ffi.FfiLocalFolder
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
 import org.vehicoule.ffi.FfiListeningEntry
@@ -2708,6 +2709,362 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun localFoldersAndLocalTracksGuardRevisionsBoundsOriginsErrorsAndDetach() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher, io = Dispatchers.IO)
+                val folderOne = FfiLocalFolder(
+                    id = "fld-1",
+                    title = "Vinyl Rips",
+                    uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic",
+                    count = 2uL,
+                    revoked = false,
+                    failed = false,
+                )
+                val revokedFolder = FfiLocalFolder(
+                    id = "fld-revoked",
+                    title = "SD Card",
+                    uri = "content://com.android.externalstorage.documents/tree/sd%3AMusic",
+                    count = 1uL,
+                    revoked = true,
+                    failed = false,
+                )
+                val failedFolder = FfiLocalFolder(
+                    id = "fld-failed",
+                    title = "Broken",
+                    uri = "content://com.android.externalstorage.documents/tree/broken%3AMusic",
+                    count = 0uL,
+                    revoked = false,
+                    failed = true,
+                )
+                val indTrack = mediaItem("trk-ind", liked = false).copy(title = "Individual")
+                val fldTrack = mediaItem("trk-fld", liked = true).copy(title = "Watched")
+                runtime.localFoldersById[folderOne.id] = folderOne
+                runtime.localFoldersById[revokedFolder.id] = revokedFolder
+                runtime.localFoldersById[failedFolder.id] = failedFolder
+
+                val folderCalls = Collections.synchronizedList(mutableListOf<Pair<UInt, UInt>>())
+                val lookupCalls = Collections.synchronizedList(mutableListOf<String>())
+                val trackCalls = Collections.synchronizedList(mutableListOf<Triple<String?, UInt, UInt>>())
+                runtime.readLocalFolders = { offset, limit ->
+                    folderCalls += offset to limit
+                    listOf(folderOne, revokedFolder, failedFolder)
+                }
+                runtime.readLocalFolder = { id ->
+                    lookupCalls += id
+                    runtime.localFoldersById[id]
+                }
+                runtime.readLocalTracks = { folderId, offset, limit ->
+                    trackCalls += Triple(folderId, offset, limit)
+                    if (folderId == null) listOf(indTrack) else listOf(fldTrack)
+                }
+
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                val folderGate = BlockingGate()
+                val trackGate = BlockingGate()
+                val lookupGate = BlockingGate()
+                val detachFolderGate = BlockingGate()
+                val detachTrackGate = BlockingGate()
+                bridge.attach(messenger)
+                try {
+                    // Before listen, reads return null without hitting host.
+                    assertNull(messenger.localFolders(0))
+                    assertNull(messenger.localTracks(0, null))
+                    assertNull(messenger.localTracks(0, folderOne.id))
+                    assertTrue(folderCalls.isEmpty())
+                    assertTrue(lookupCalls.isEmpty())
+                    assertTrue(trackCalls.isEmpty())
+
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // Happy path: localFolders drops URIs and maps revoked/failed/count.
+                    val foldersPage = requireNotNull(messenger.localFolders(0, offset = 0, limit = 20))
+                    assertNull(foldersPage.problem)
+                    assertEquals(
+                        listOf(
+                            LocalFolder("fld-1", "Vinyl Rips", 2L, false, false),
+                            LocalFolder("fld-revoked", "SD Card", 1L, true, false),
+                            LocalFolder("fld-failed", "Broken", 0L, false, true),
+                        ),
+                        foldersPage.items,
+                    )
+                    assertEquals(listOf(0u to 20u), folderCalls)
+
+                    // Individual localTracks (folderId = null) stamps localOrigin = "" and skips localFolder lookup.
+                    val indPage = requireNotNull(messenger.localTracks(0, folderId = null, offset = 0, limit = 40))
+                    assertNull(indPage.problem)
+                    assertEquals(listOf("trk-ind"), indPage.tracks.map { it.id })
+                    assertEquals(listOf(""), indPage.tracks.map { it.localOrigin })
+                    assertTrue(lookupCalls.isEmpty())
+
+                    // Watched folder localTracks verifies folder existence and stamps localOrigin = folder.id.
+                    val fldPage = requireNotNull(messenger.localTracks(0, folderId = "fld-1", offset = 5, limit = 25))
+                    assertNull(fldPage.problem)
+                    assertEquals(listOf("trk-fld"), fldPage.tracks.map { it.id })
+                    assertEquals(listOf("fld-1"), fldPage.tracks.map { it.localOrigin })
+                    assertEquals(listOf("fld-1"), lookupCalls)
+
+                    // Revoked folder still serves previously imported tracks.
+                    val revPage = requireNotNull(messenger.localTracks(0, folderId = "fld-revoked", offset = 0, limit = 40))
+                    assertNull(revPage.problem)
+                    assertEquals(listOf("fld-revoked"), revPage.tracks.map { it.localOrigin })
+
+                    // Missing/stopped folder returns UNAVAILABLE without calling host.localTracks.
+                    val trackCallsBeforeMissing = trackCalls.size
+                    val missingPage = requireNotNull(messenger.localTracks(0, folderId = "stopped-fld", offset = 0, limit = 40))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, missingPage.problem)
+                    assertTrue(missingPage.tracks.isEmpty())
+                    assertEquals(trackCallsBeforeMissing, trackCalls.size)
+
+                    // Bounds validation and blank folderId rejected without calling host.
+                    val folderCallsBeforeInvalid = folderCalls.size
+                    val lookupCallsBeforeInvalid = lookupCalls.size
+                    val trackCallsBeforeInvalid = trackCalls.size
+                    for ((offset, limit) in listOf(-1L to 10L, 0L to 0L, 0L to 101L, (UInt.MAX_VALUE.toLong() + 1L) to 10L)) {
+                        assertEquals(PlaybackProblem.FAILED, messenger.localFolders(0, offset, limit)?.problem)
+                        assertEquals(PlaybackProblem.FAILED, messenger.localTracks(0, null, offset, limit)?.problem)
+                        assertEquals(PlaybackProblem.FAILED, messenger.localTracks(0, "fld-1", offset, limit)?.problem)
+                    }
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.localTracks(0, "", 0, 10)?.problem)
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.localTracks(0, "   ", 0, 10)?.problem)
+                    assertEquals(folderCallsBeforeInvalid, folderCalls.size)
+                    assertEquals(lookupCallsBeforeInvalid, lookupCalls.size)
+                    assertEquals(trackCallsBeforeInvalid, trackCalls.size)
+
+                    // Stale revision before call returns null without hitting host.
+                    assertNull(messenger.localFolders(99))
+                    assertNull(messenger.localTracks(99, null))
+                    assertNull(messenger.localTracks(99, "fld-1"))
+                    assertEquals(folderCallsBeforeInvalid, folderCalls.size)
+                    assertEquals(lookupCallsBeforeInvalid, lookupCalls.size)
+                    assertEquals(trackCallsBeforeInvalid, trackCalls.size)
+
+                    // FfiException mapping preserves typed errors.
+                    runtime.readLocalFolders = { _, _ -> throw FfiException.Storage("disk") }
+                    assertEquals(PlaybackProblem.STORAGE, messenger.localFolders(0)?.problem)
+                    runtime.readLocalTracks = { _, _, _ -> throw FfiException.Offline("net") }
+                    assertEquals(PlaybackProblem.OFFLINE, messenger.localTracks(0, null)?.problem)
+                    runtime.readLocalFolder = { throw FfiException.NotFound("gone") }
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.localTracks(0, "fld-1")?.problem)
+
+                    // Revision bump between localFolder and localTracks aborts before calling host.localTracks.
+                    val trackCallsBeforePreBump = trackCalls.size
+                    runtime.readLocalFolder = { id ->
+                        lookupGate.block()
+                        runtime.localFoldersById[id]
+                    }
+                    runtime.readLocalTracks = { folderId, offset, limit ->
+                        trackCalls += Triple(folderId, offset, limit)
+                        listOf(fldTrack)
+                    }
+                    val staleBetween = async { messenger.localTracks(0, "fld-1") }
+                    lookupGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                    assertEquals(1L, (messenger.events.receive() as Player).libraryRevision)
+                    lookupGate.release()
+                    assertNull(staleBetween.await())
+                    assertEquals(trackCallsBeforePreBump, trackCalls.size)
+
+                    // Revision bump while in-flight discards stale results for both reads.
+                    runtime.readLocalFolder = { id -> runtime.localFoldersById[id] }
+                    runtime.readLocalFolders = { _, _ ->
+                        folderGate.block()
+                        listOf(folderOne)
+                    }
+                    runtime.readLocalTracks = { _, _, _ ->
+                        trackGate.block()
+                        listOf(indTrack)
+                    }
+                    val staleFolders = async { messenger.localFolders(1) }
+                    val staleTracks = async { messenger.localTracks(1, null) }
+                    folderGate.entered.await()
+                    trackGate.entered.await()
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    folderGate.release()
+                    trackGate.release()
+                    assertNull(staleFolders.await())
+                    assertNull(staleTracks.await())
+
+                    // Detach during in-flight localFolders and localTracks discards results; relisten restores reads.
+                    runtime.readLocalFolders = { _, _ ->
+                        detachFolderGate.block()
+                        listOf(folderOne)
+                    }
+                    runtime.readLocalTracks = { _, _, _ ->
+                        detachTrackGate.block()
+                        listOf(fldTrack)
+                    }
+                    val detachedFolders = async { messenger.localFolders(2) }
+                    val detachedTracks = async { messenger.localTracks(2, "fld-1") }
+                    detachFolderGate.entered.await()
+                    detachTrackGate.entered.await()
+                    messenger.invokeEventChannel("cancel")
+                    detachFolderGate.release()
+                    detachTrackGate.release()
+                    assertNull(detachedFolders.await())
+                    assertNull(detachedTracks.await())
+
+                    runtime.readLocalFolders = { _, _ -> listOf(folderOne) }
+                    runtime.readLocalTracks = { _, _, _ -> listOf(fldTrack) }
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(2L, (messenger.events.receive() as Player).libraryRevision)
+                    assertEquals(listOf("fld-1"), requireNotNull(messenger.localFolders(2)).items.map { it.id })
+                    assertEquals(listOf("fld-1"), requireNotNull(messenger.localTracks(2, "fld-1")).tracks.map { it.localOrigin })
+                } finally {
+                    folderGate.release()
+                    trackGate.release()
+                    lookupGate.release()
+                    detachFolderGate.release()
+                    detachTrackGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun localOriginPlaybackAndFavoriteValidateMembershipAndExclusiveOrigins() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            val runtime = FakePlaybackRuntime(dispatcher)
+            runtime.items["ind-track"] = mediaItem("ind-track", liked = false)
+            runtime.items["fld-track"] = mediaItem("fld-track", liked = false)
+            runtime.localTrackMemberships += (null to "ind-track")
+            runtime.localTrackMemberships += ("fld-1" to "fld-track")
+            runtime.playlistMemberships += ("pl-1" to "ind-track")
+            runtime.memberships += ("alb-1" to "fld-track")
+            runtime.heardIds = setOf("ind-track", "fld-track")
+
+            val events = Channel<PlaybackEvent>(Channel.UNLIMITED)
+            val session = PlaybackSession(runtime, this, events::trySend, tick = { awaitCancellation() })
+            val observer = launch { session.observe() }
+            try {
+                assertEquals(Connection(false), events.receive())
+                assertTrue(events.receive() is Player)
+
+                val memberChecks = mutableListOf<Pair<String?, String>>()
+                runtime.localTrackMemberCheck = { folderId, trackId ->
+                    memberChecks += folderId to trackId
+                    (folderId to trackId) in runtime.localTrackMemberships
+                }
+
+                // Mutually exclusive origins rejected before calling host membership/mutation methods.
+                val conflicting = listOf(
+                    PlaybackCommand(PlaybackAction.FAVORITE, "fld-track", null, null, false, false, parentId = "alb-1", localOrigin = "fld-1"),
+                    PlaybackCommand(PlaybackAction.FAVORITE, "ind-track", null, null, false, false, playlistId = "pl-1", localOrigin = ""),
+                    PlaybackCommand(PlaybackAction.FAVORITE, "ind-track", null, null, false, false, fromLikedTracks = true, localOrigin = ""),
+                    PlaybackCommand(PlaybackAction.FAVORITE, "fld-track", null, null, false, false, fromListening = true, localOrigin = "fld-1"),
+                )
+                for (bad in conflicting) {
+                    assertEquals(PlaybackProblem.UNAVAILABLE, session.send(bad))
+                }
+                assertTrue(memberChecks.isEmpty())
+                assertTrue(runtime.likeCalls.isEmpty())
+
+                // Whitespace-only non-empty localOrigin rejected without hitting host.
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "fld-track", null, null, false, false, localOrigin = "   ")),
+                )
+                assertTrue(memberChecks.isEmpty())
+
+                // Non-member rejected for FAVORITE (even if in preview list) for both individual and folder origins.
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "a", null, null, false, false, localOrigin = "")),
+                )
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "a", null, null, false, false, localOrigin = "fld-1")),
+                )
+                assertEquals(listOf(null to "a", "fld-1" to "a"), memberChecks)
+                assertTrue(runtime.likeCalls.isEmpty())
+
+                // Member with stale liked state rejected for FAVORITE.
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "ind-track", null, null, false, liked = true, localOrigin = "")),
+                )
+                assertEquals(
+                    PlaybackProblem.UNAVAILABLE,
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "fld-track", null, null, false, liked = true, localOrigin = "fld-1")),
+                )
+                assertTrue(runtime.likeCalls.isEmpty())
+
+                // Valid individual and folder member FAVORITE succeed without Media3 connection when unselected.
+                assertNull(
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "ind-track", null, null, false, liked = false, localOrigin = "")),
+                )
+                assertNull(
+                    session.send(PlaybackCommand(PlaybackAction.FAVORITE, "fld-track", null, null, false, liked = false, localOrigin = "fld-1")),
+                )
+                assertEquals(listOf("ind-track" to true, "fld-track" to true), runtime.likeCalls.map { it.mediaId to it.liked })
+
+                // Non-member rejected for START even when track is in preview.
+                val badStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "a", null, null, false, false, localOrigin = "fld-1"))
+                }
+                val badConn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                badConn.connect()
+                assertEquals(Connection(true), events.receive())
+                assertEquals(PlaybackProblem.UNAVAILABLE, badStart.await())
+                assertTrue(runtime.setQueueCalls.isEmpty())
+                assertEquals(Connection(false), events.receive())
+                badConn.cancelled.await()
+
+                // Valid individual member START succeeds even though track is not in preview or imports.
+                val indStart = async {
+                    session.send(PlaybackCommand(PlaybackAction.START, "ind-track", null, null, false, true, localOrigin = ""))
+                }
+                val indConn = runtime.connections.receive()
+                runtime.playbackGeneration = Any()
+                indConn.connect()
+                assertEquals(Connection(true), events.receive())
+                assertNull(indStart.await())
+                assertEquals(listOf("ind-track"), runtime.setQueueCalls.last().mediaIds)
+
+                // Valid folder member START succeeds when selected with active lease.
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("ind-track"),
+                    loadId = 5uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                assertTrue(events.receive() is Player)
+
+                assertNull(
+                    session.send(PlaybackCommand(PlaybackAction.START, "fld-track", "ind-track", 5L, true, true, localOrigin = "fld-1")),
+                )
+                assertEquals(listOf("fld-track"), runtime.setQueueCalls.last().mediaIds)
+
+                // Lease loss during localTrackMember returns DISCONNECTED without enqueueing.
+                runtime.localTrackMemberCheck = { _, _ ->
+                    runtime.playbackGeneration = Any()
+                    true
+                }
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    session.send(PlaybackCommand(PlaybackAction.START, "fld-track", "ind-track", 5L, true, true, localOrigin = "fld-1")),
+                )
+                assertEquals(2, runtime.setQueueCalls.size)
+            } finally {
+                observer.cancelAndJoin()
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
 
@@ -2867,6 +3224,25 @@ class PlaybackSessionTest {
             "dev.flutter.pigeon.vehicoule.PlaybackApi.editPlaylist",
             listOf(revision, edit),
         ) as PlaylistResult?
+
+        suspend fun localFolders(
+            revision: Long,
+            offset: Long = 0,
+            limit: Long = 20,
+        ): FolderPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.localFolders",
+            listOf(revision, offset, limit),
+        ) as FolderPage?
+
+        suspend fun localTracks(
+            revision: Long,
+            folderId: String? = null,
+            offset: Long = 0,
+            limit: Long = 40,
+        ): MusicPage? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.localTracks",
+            listOf(revision, folderId, offset, limit),
+        ) as MusicPage?
 
         private suspend fun call(channel: String, args: List<Any?>): Any? {
             val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
@@ -3059,6 +3435,12 @@ class PlaybackSessionTest {
         @Volatile var playlistMemberCheck: (String, String) -> Boolean = { id, trackId -> (id to trackId) in playlistMemberships }
         @Volatile var readShufflePlaylist: (String, String?) -> FfiMediaItem? = { _, _ -> null }
         @Volatile var editPlaylistHandler: (FfiPlaylistEdit) -> FfiPlaylistResult = { FfiPlaylistResult(false, it.id) }
+        @Volatile var readLocalFolders: (UInt, UInt) -> List<FfiLocalFolder> = { _, _ -> emptyList() }
+        val localFoldersById: MutableMap<String, FfiLocalFolder> = ConcurrentHashMap()
+        @Volatile var readLocalFolder: (String) -> FfiLocalFolder? = { id -> localFoldersById[id] }
+        @Volatile var readLocalTracks: (String?, UInt, UInt) -> List<FfiMediaItem> = { _, _, _ -> emptyList() }
+        val localTrackMemberships = mutableSetOf<Pair<String?, String>>()
+        @Volatile var localTrackMemberCheck: (String?, String) -> Boolean = { folderId, trackId -> (folderId to trackId) in localTrackMemberships }
         @Volatile var playerSnapshotHook: (() -> FfiPlayerSnapshot)? = null
         var setQueueHandler: (List<String>, ULong, String?, ULong?) -> Boolean = { _, _, _, _ -> true }
         var toggleHandler: (String, ULong?, Boolean) -> Boolean = { _, _, _ -> true }
@@ -3103,6 +3485,12 @@ class PlaybackSessionTest {
             override fun shufflePlaylist(id: String, excluded: String?) =
                 readShufflePlaylist(id, excluded)
             override fun editMusicPlaylist(edit: FfiPlaylistEdit) = editPlaylistHandler(edit)
+            override fun localFolders(offset: UInt, limit: UInt) = readLocalFolders(offset, limit)
+            override fun localFolder(id: String) = readLocalFolder(id)
+            override fun localTracks(folderId: String?, offset: UInt, limit: UInt) =
+                readLocalTracks(folderId, offset, limit)
+            override fun localTrackMember(folderId: String?, mediaId: String) =
+                localTrackMemberCheck(folderId, mediaId)
 
             override fun playerSnapshot(): FfiPlayerSnapshot =
                 playerSnapshotHook?.invoke() ?: snapshot

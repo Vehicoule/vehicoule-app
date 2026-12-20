@@ -205,6 +205,25 @@ class MusicLibrary extends ValueNotifier<MusicReader?> {
     return value != null && epoch == _epoch ? result : null;
   }
 
+  Future<FolderPage?> localFolders(MusicReader reader, int offset, int limit) async {
+    final revision = _revisionFor(reader);
+    if (revision == null) return null;
+    final epoch = _epoch;
+    FolderPage? page;
+    try {
+      page = await _api.localFolders(revision, offset, limit);
+    } on PlatformException catch (error) {
+      page = FolderPage(
+        items: [],
+        problem: error.code == 'channel-error' ? .disconnected : .failed,
+      );
+    }
+    return _isCurrent(reader, revision, epoch) ? page : null;
+  }
+
+  Future<MusicPage?> localTracks(MusicReader reader, String? folderId, int offset, int limit) =>
+      _readMusic(reader, (revision) => _api.localTracks(revision, folderId, offset, limit));
+
   @override
   void dispose() {
     value = null;

@@ -825,6 +825,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_audio_import_directory(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_begin_folder_scan(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_downloads_for_media(
@@ -865,6 +867,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_lyrics(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_finish_folder_scan(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_heard_track(
@@ -875,6 +879,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_folder_audio(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_library_snapshot(
@@ -882,6 +888,14 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_downloads(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_folder(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_folders(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_track_member(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_tracks(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index(
     ): Int
@@ -1015,7 +1029,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_playlist(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_stop_folder(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_touch_folder_document(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_track_folder(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection(
     ): Int
@@ -1094,6 +1114,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_audio_import_directory(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_begin_folder_scan(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_download(`ptr`: Long,`downloadId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_cancel_downloads_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1134,6 +1156,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_fetch_lyrics(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_finish_folder_scan(`ptr`: Long,`id`: RustBuffer.ByValue,`scan`: RustBuffer.ByValue,`revoked`: Byte,`failed`: Byte,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_get_media_item(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_heard_track(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1144,6 +1168,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_backup_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_folder_audio(`ptr`: Long,`id`: RustBuffer.ByValue,`scan`: RustBuffer.ByValue,`document`: RustBuffer.ByValue,`stamp`: RustBuffer.ByValue,`digest`: RustBuffer.ByValue,`tags`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_signed_plugin(`ptr`: Long,`rootKeysChain`: RustBuffer.ByValue,`indexJson`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`wasmBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_library_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1151,6 +1177,14 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_downloads(`ptr`: Long,`universe`: RustBuffer.ByValue,`status`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_list_liked_page(`ptr`: Long,`universe`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_folder(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_folders(`ptr`: Long,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_track_member(`ptr`: Long,`folderId`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_tracks(`ptr`: Long,`folderId`: RustBuffer.ByValue,`offset`: Int,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_music_artist_index(`ptr`: Long,`favoritesOnly`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1284,7 +1318,13 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_playlist(`ptr`: Long,`id`: RustBuffer.ByValue,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_stop_folder(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_top_played(`ptr`: Long,`universe`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_touch_folder_document(`ptr`: Long,`id`: RustBuffer.ByValue,`scan`: RustBuffer.ByValue,`document`: RustBuffer.ByValue,`stamp`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_track_folder(`ptr`: Long,`uri`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_collection(`ptr`: Long,`collection`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1442,6 +1482,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_audio_import_directory() and 0xFFFF) != 59864) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_begin_folder_scan() and 0xFFFF) != 46899) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_cancel_download() and 0xFFFF) != 43416) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1502,6 +1545,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_fetch_lyrics() and 0xFFFF) != 39644) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_finish_folder_scan() and 0xFFFF) != 4757) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_get_media_item() and 0xFFFF) != 15846) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1517,6 +1563,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json() and 0xFFFF) != 25641) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_folder_audio() and 0xFFFF) != 8303) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin() and 0xFFFF) != 53903) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1527,6 +1576,18 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_list_liked_page() and 0xFFFF) != 44971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_folder() and 0xFFFF) != 50840) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_folders() and 0xFFFF) != 12839) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_track_member() and 0xFFFF) != 61363) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_local_tracks() and 0xFFFF) != 24161) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_music_artist_index() and 0xFFFF) != 42628) {
@@ -1727,7 +1788,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_playlist() and 0xFFFF) != 23205) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_stop_folder() and 0xFFFF) != 19523) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_top_played() and 0xFFFF) != 62353) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_touch_folder_document() and 0xFFFF) != 21039) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_track_folder() and 0xFFFF) != 43280) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection() and 0xFFFF) != 28405) {
@@ -2662,6 +2732,11 @@ public interface VehicouleHostInterface {
      */
     fun `audioImportDirectory`(): kotlin.String
     
+    /**
+     * Starts a new opaque scan generation for tracked folder `id`, fencing earlier scans.
+     */
+    fun `beginFolderScan`(`id`: kotlin.String): kotlin.String
+    
     fun `cancelDownload`(`downloadId`: kotlin.String): kotlin.Boolean
     
     /**
@@ -2726,6 +2801,12 @@ public interface VehicouleHostInterface {
     
     fun `fetchLyrics`(`mediaId`: kotlin.String, `pluginId`: kotlin.String?): FfiLyrics
     
+    /**
+     * Commits a folder scan, pruning unseen associations only when `!revoked && !failed`.
+     * Stale or stopped scans are fenced into a no-op; committed scans emit one Library refresh.
+     */
+    fun `finishFolderScan`(`id`: kotlin.String, `scan`: kotlin.String, `revoked`: kotlin.Boolean, `failed`: kotlin.Boolean)
+    
     fun `getMediaItem`(`mediaId`: kotlin.String): FfiMediaItem?
     
     fun `heardTrack`(`id`: kotlin.String): kotlin.Boolean
@@ -2738,6 +2819,12 @@ public interface VehicouleHostInterface {
     fun `importAudio`(`digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String
     
     fun `importBackupJson`(`json`: kotlin.String): FfiBackupImportStats
+    
+    /**
+     * Atomically validates `scan`, registers a complete app-private copy with L5 tags, and
+     * records folder-document provenance without emitting per-file UI notifications.
+     */
+    fun `importFolderAudio`(`id`: kotlin.String, `scan`: kotlin.String, `document`: kotlin.String, `stamp`: kotlin.String, `digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String
     
     /**
      * Activates a plugin using the build-pinned catalog root and the current clock.
@@ -2753,6 +2840,27 @@ public interface VehicouleHostInterface {
      * Fetch up to 100 liked items. Restart at offset zero when Library changes.
      */
     fun `listLikedPage`(`universe`: FfiUniverse, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
+    
+    /**
+     * Fetches one tracked local folder by opaque ID.
+     */
+    fun `localFolder`(`id`: kotlin.String): FfiLocalFolder?
+    
+    /**
+     * Lists up to 100 tracked local folders in deterministic title order.
+     */
+    fun `localFolders`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiLocalFolder>
+    
+    /**
+     * Checks whether `media_id` belongs to `folder_id` (or individual/retained copies when `None`).
+     */
+    fun `localTrackMember`(`folderId`: kotlin.String?, `mediaId`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Lists up to 100 local Music tracks for `folder_id`, or individual imports plus retained
+     * copies no longer tracked by any folder when `folder_id` is `None`.
+     */
+    fun `localTracks`(`folderId`: kotlin.String?, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem>
     
     /**
      * Read distinct available normalized artist index buckets (`A`–`Z`, then `#`).
@@ -2954,7 +3062,23 @@ public interface VehicouleHostInterface {
      */
     fun `shufflePlaylist`(`id`: kotlin.String, `excluded`: kotlin.String?): FfiMediaItem?
     
+    /**
+     * Stops tracking a local folder without deleting originals or imported private copies.
+     */
+    fun `stopFolder`(`id`: kotlin.String): kotlin.Boolean
+    
     fun `topPlayed`(`universe`: FfiUniverse, `limit`: kotlin.UInt): List<FfiTopPlayedEntry>
+    
+    /**
+     * Marks `(id, document)` seen in `scan` and returns `true` iff `stamp` is non-empty,
+     * unchanged, and the existing app-private copy is complete on disk.
+     */
+    fun `touchFolderDocument`(`id`: kotlin.String, `scan`: kotlin.String, `document`: kotlin.String, `stamp`: kotlin.String): kotlin.Boolean
+    
+    /**
+     * Persists a tracked local folder URI idempotently and clears revoked/failed state on recovery.
+     */
+    fun `trackFolder`(`uri`: kotlin.String, `title`: kotlin.String): FfiLocalFolder
     
     fun `upsertCollection`(`collection`: FfiCollection)
     
@@ -3163,6 +3287,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_audio_import_directory(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Starts a new opaque scan generation for tracked folder `id`, fencing earlier scans.
+     */
+    @Throws(FfiException::class)override fun `beginFolderScan`(`id`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_begin_folder_scan(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
 }
     }
     )
@@ -3491,6 +3633,27 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Commits a folder scan, pruning unseen associations only when `!revoked && !failed`.
+     * Stale or stopped scans are fenced into a no-op; committed scans emit one Library refresh.
+     */
+    @Throws(FfiException::class)override fun `finishFolderScan`(`id`: kotlin.String, `scan`: kotlin.String, `revoked`: kotlin.Boolean, `failed`: kotlin.Boolean)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_finish_folder_scan(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`scan`),
+        FfiConverterBoolean.lower(`revoked`),
+        FfiConverterBoolean.lower(`failed`),_status)
+}
+    }
+    
+    
+
+    
     @Throws(FfiException::class)override fun `getMediaItem`(`mediaId`: kotlin.String): FfiMediaItem? {
             return FfiConverterOptionalTypeFfiMediaItem.lift(
     callWithHandle {
@@ -3569,6 +3732,30 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 
     
     /**
+     * Atomically validates `scan`, registers a complete app-private copy with L5 tags, and
+     * records folder-document provenance without emitting per-file UI notifications.
+     */
+    @Throws(FfiException::class)override fun `importFolderAudio`(`id`: kotlin.String, `scan`: kotlin.String, `document`: kotlin.String, `stamp`: kotlin.String, `digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String {
+            return FfiConverterString.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_folder_audio(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`scan`),
+        FfiConverterString.lower(`document`),
+        FfiConverterString.lower(`stamp`),
+        FfiConverterString.lower(`digest`),
+        FfiConverterTypeFfiAudioTags.lower(`tags`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Activates a plugin using the build-pinned catalog root and the current clock.
      * The caller supplies signed artifacts from the approved installation source.
      */
@@ -3630,6 +3817,83 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Fetches one tracked local folder by opaque ID.
+     */
+    @Throws(FfiException::class)override fun `localFolder`(`id`: kotlin.String): FfiLocalFolder? {
+            return FfiConverterOptionalTypeFfiLocalFolder.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_folder(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists up to 100 tracked local folders in deterministic title order.
+     */
+    @Throws(FfiException::class)override fun `localFolders`(`offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiLocalFolder> {
+            return FfiConverterSequenceTypeFfiLocalFolder.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_folders(
+        it,
+        
+        FfiConverterUInt.lower(`offset`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Checks whether `media_id` belongs to `folder_id` (or individual/retained copies when `None`).
+     */
+    @Throws(FfiException::class)override fun `localTrackMember`(`folderId`: kotlin.String?, `mediaId`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_track_member(
+        it,
+        
+        FfiConverterOptionalString.lower(`folderId`),
+        FfiConverterString.lower(`mediaId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Lists up to 100 local Music tracks for `folder_id`, or individual imports plus retained
+     * copies no longer tracked by any folder when `folder_id` is `None`.
+     */
+    @Throws(FfiException::class)override fun `localTracks`(`folderId`: kotlin.String?, `offset`: kotlin.UInt, `limit`: kotlin.UInt): List<FfiMediaItem> {
+            return FfiConverterSequenceTypeFfiMediaItem.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_local_tracks(
+        it,
+        
+        FfiConverterOptionalString.lower(`folderId`),
         FfiConverterUInt.lower(`offset`),
         FfiConverterUInt.lower(`limit`),_status)
 }
@@ -4705,6 +4969,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Stops tracking a local folder without deleting originals or imported private copies.
+     */
+    @Throws(FfiException::class)override fun `stopFolder`(`id`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_stop_folder(
+        it,
+        
+        FfiConverterString.lower(`id`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `topPlayed`(`universe`: FfiUniverse, `limit`: kotlin.UInt): List<FfiTopPlayedEntry> {
             return FfiConverterSequenceTypeFfiTopPlayedEntry.lift(
     callWithHandle {
@@ -4714,6 +4996,47 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterTypeFfiUniverse.lower(`universe`),
         FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Marks `(id, document)` seen in `scan` and returns `true` iff `stamp` is non-empty,
+     * unchanged, and the existing app-private copy is complete on disk.
+     */
+    @Throws(FfiException::class)override fun `touchFolderDocument`(`id`: kotlin.String, `scan`: kotlin.String, `document`: kotlin.String, `stamp`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_touch_folder_document(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`scan`),
+        FfiConverterString.lower(`document`),
+        FfiConverterString.lower(`stamp`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Persists a tracked local folder URI idempotently and clears revoked/failed state on recovery.
+     */
+    @Throws(FfiException::class)override fun `trackFolder`(`uri`: kotlin.String, `title`: kotlin.String): FfiLocalFolder {
+            return FfiConverterTypeFfiLocalFolder.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_track_folder(
+        it,
+        
+        FfiConverterString.lower(`uri`),
+        FfiConverterString.lower(`title`),_status)
 }
     }
     )
@@ -5767,6 +6090,64 @@ public object FfiConverterTypeFfiListeningEntry: FfiConverterRustBuffer<FfiListe
             FfiConverterOptionalLong.write(value.`startedAtMs`, buf)
             FfiConverterLong.write(value.`plays`, buf)
             FfiConverterOptionalLong.write(value.`delta`, buf)
+    }
+}
+
+
+
+data class FfiLocalFolder (
+    var `id`: kotlin.String
+    , 
+    var `title`: kotlin.String
+    , 
+    var `uri`: kotlin.String
+    , 
+    var `count`: kotlin.ULong
+    , 
+    var `revoked`: kotlin.Boolean
+    , 
+    var `failed`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLocalFolder: FfiConverterRustBuffer<FfiLocalFolder> {
+    override fun read(buf: ByteBuffer): FfiLocalFolder {
+        return FfiLocalFolder(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLocalFolder) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterString.allocationSize(value.`uri`) +
+            FfiConverterULong.allocationSize(value.`count`) +
+            FfiConverterBoolean.allocationSize(value.`revoked`) +
+            FfiConverterBoolean.allocationSize(value.`failed`)
+    )
+
+    override fun write(value: FfiLocalFolder, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterString.write(value.`uri`, buf)
+            FfiConverterULong.write(value.`count`, buf)
+            FfiConverterBoolean.write(value.`revoked`, buf)
+            FfiConverterBoolean.write(value.`failed`, buf)
     }
 }
 
@@ -8514,6 +8895,38 @@ public object FfiConverterOptionalTypeFfiListeningEntry: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiLocalFolder: FfiConverterRustBuffer<FfiLocalFolder?> {
+    override fun read(buf: ByteBuffer): FfiLocalFolder? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiLocalFolder.read(buf)
+    }
+
+    override fun allocationSize(value: FfiLocalFolder?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiLocalFolder.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiLocalFolder?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiLocalFolder.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiMediaItem: FfiConverterRustBuffer<FfiMediaItem?> {
     override fun read(buf: ByteBuffer): FfiMediaItem? {
         if (buf.get().toInt() == 0) {
@@ -9008,6 +9421,34 @@ public object FfiConverterSequenceTypeFfiListeningEntry: FfiConverterRustBuffer<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiListeningEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiLocalFolder: FfiConverterRustBuffer<List<FfiLocalFolder>> {
+    override fun read(buf: ByteBuffer): List<FfiLocalFolder> {
+        val len = buf.getInt()
+        return List<FfiLocalFolder>(len) {
+            FfiConverterTypeFfiLocalFolder.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiLocalFolder>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiLocalFolder.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiLocalFolder>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiLocalFolder.write(it, buf)
         }
     }
 }

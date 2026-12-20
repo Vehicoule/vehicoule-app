@@ -41,6 +41,7 @@ class Track {
     this.trackNumber,
     this.parentId,
     this.playlistId,
+    this.localOrigin,
   );
   String id;
   String title;
@@ -53,6 +54,7 @@ class Track {
   int? trackNumber;
   String? parentId;
   String? playlistId;
+  String? localOrigin;
 }
 
 class Player extends PlaybackEvent {
@@ -97,6 +99,7 @@ class PlaybackCommand {
     this.fromListening,
     this.parentId,
     this.playlistId,
+    this.localOrigin,
   );
   PlaybackAction action;
   String mediaId;
@@ -109,6 +112,7 @@ class PlaybackCommand {
   bool? fromListening;
   String? parentId;
   String? playlistId;
+  String? localOrigin;
 }
 
 class MusicOverview {
@@ -201,6 +205,21 @@ class PlaylistResult {
   PlaybackProblem? problem;
 }
 
+class LocalFolder {
+  LocalFolder(this.id, this.title, this.count, this.revoked, this.failed);
+  String id;
+  String title;
+  int count;
+  bool revoked;
+  bool failed;
+}
+
+class FolderPage {
+  FolderPage(this.items, this.problem);
+  List<LocalFolder> items;
+  PlaybackProblem? problem;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
@@ -259,6 +278,12 @@ abstract class PlaybackApi {
 
   @async
   PlaylistResult? editPlaylist(int revision, PlaylistEdit edit);
+
+  @async
+  FolderPage? localFolders(int revision, int offset, int limit);
+
+  @async
+  MusicPage? localTracks(int revision, String? folderId, int offset, int limit);
 }
 
 @EventChannelApi()
@@ -268,8 +293,19 @@ abstract class PlaybackEvents {
 
 enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
+enum FolderResult { completed, cancelled, revoked, failed }
+
 @HostApi()
 abstract class AudioImportApi {
   @async
   AudioImportResult pickAudio();
+
+  @async
+  FolderResult pickFolder();
+
+  @async
+  FolderResult rescanFolder(String id);
+
+  @async
+  FolderResult stopFolder(String id);
 }
