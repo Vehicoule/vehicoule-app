@@ -295,9 +295,8 @@ impl VehicouleHost {
         let snapshots = coordinator.snapshots().clone();
         let playhead_rx = coordinator.playhead_watch();
         let library_snapshots = snapshots.clone();
-        let library_store = store.clone();
         let downloads = downloads.with_on_change(Arc::new(move || {
-            library_snapshots.refresh_active_library(&library_store);
+            library_snapshots.invalidate_library_downloads();
         }));
 
         Ok(Arc::new(Self {
@@ -360,46 +359,55 @@ impl VehicouleHost {
         plugin_id: &str,
         wasm_bytes: &[u8],
     ) -> Result<PluginSummary, FfiError> {
-        let _operation = self
-            .plugin_changes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut evicted = Vec::new();
-        let verify_res = self.plugins.verify_catalog_collecting(
-            CATALOG_TRUST_ANCHOR.as_bytes(),
-            keys_chain,
-            index_json,
-            now,
-            &mut evicted,
-        );
-        // Immediately invalidate backend tokens, cached stream URLs, and active playback for
-        // any active plugin evicted by revocations, delistings, or cross-host disk syncs
-        // even if activating `plugin_id` itself subsequently fails.
-        for evicted_id in evicted.drain(..) {
-            self.invalidate_plugin_state(&evicted_id);
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut evicted = Vec::new();
+            let verify_res = self.plugins.verify_catalog_collecting(
+                CATALOG_TRUST_ANCHOR.as_bytes(),
+                keys_chain,
+                index_json,
+                now,
+                &mut evicted,
+            );
+            // Immediately invalidate backend tokens, cached stream URLs, and active playback for
+            // any active plugin evicted by revocations, delistings, or cross-host disk syncs
+            // even if activating `plugin_id` itself subsequently fails.
+            for evicted_id in evicted.drain(..) {
+                eligibility_changed = true;
+                self.invalidate_plugin_state(&evicted_id);
+            }
+            let verified_index = verify_res?;
+            let prepared =
+                self.plugins
+                    .prepare_from_verified(&verified_index, plugin_id, wasm_bytes)?;
+            let prepared_id = prepared.plugin_id().to_string();
+            let commit_res = self
+                .plugins
+                .commit_prepared_plugin_collecting(prepared, &mut evicted);
+            for evicted_id in evicted.drain(..) {
+                eligibility_changed = true;
+                self.invalidate_plugin_state(&evicted_id);
+            }
+            let manifest = commit_res?;
+            eligibility_changed = true;
+            // Invalidate only revoked stream URLs, tokens, and playback AFTER committing the
+            // replacement slot so concurrent streams created under the fresh grant survive.
+            self.invalidate_revoked_plugin_state(&prepared_id);
+            Ok(PluginSummary {
+                id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
+                contract_version: manifest.contract_version,
+            })
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
         }
-        let verified_index = verify_res?;
-        let prepared =
-            self.plugins
-                .prepare_from_verified(&verified_index, plugin_id, wasm_bytes)?;
-        let prepared_id = prepared.plugin_id().to_string();
-        let commit_res = self
-            .plugins
-            .commit_prepared_plugin_collecting(prepared, &mut evicted);
-        for evicted_id in evicted.drain(..) {
-            self.invalidate_plugin_state(&evicted_id);
-        }
-        let manifest = commit_res?;
-        // Invalidate only revoked stream URLs, tokens, and playback AFTER committing the
-        // replacement slot so concurrent streams created under the fresh grant survive.
-        self.invalidate_revoked_plugin_state(&prepared_id);
-        self.snapshots.refresh_active_library(&self.store);
-        Ok(PluginSummary {
-            id: manifest.id,
-            name: manifest.name,
-            version: manifest.version,
-            contract_version: manifest.contract_version,
-        })
+        result
     }
 
     fn invalidate_plugin_state(&self, plugin_id: &str) {
@@ -615,13 +623,15 @@ impl VehicouleHost {
     /// Deactivates a plugin, immediately retires its grant (aborting all active streams),
     /// invalidates its registered playback tokens, and evicts its cached stream URLs.
     pub fn deactivate_plugin(&self, plugin_id: String) {
-        let _operation = self
-            .plugin_changes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.plugins.deactivate(&plugin_id);
-        self.invalidate_plugin_state(&plugin_id);
-        self.snapshots.refresh_active_library(&self.store);
+        {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.plugins.deactivate(&plugin_id);
+            self.invalidate_plugin_state(&plugin_id);
+        }
+        self.snapshots.invalidate_library_revision();
     }
 
     /// Opens a revocable Range stream through an active plugin's allowlisted `EgressClient`.
@@ -1487,7 +1497,9 @@ impl VehicouleHost {
     }
 
     pub fn library_snapshot(&self) -> FfiLibrarySnapshot {
-        self.snapshots.library_snapshot().into()
+        self.snapshots
+            .library_snapshot_with_store(&self.store)
+            .into()
     }
 
     pub fn player_snapshot(&self) -> FfiPlayerSnapshot {
@@ -6128,5 +6140,179 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn l8_download_on_change_and_plugin_eligibility_avoid_eager_rereads_and_stay_fresh() {
+        let dir = TempDirGuard::new("ffi-l8-lazy-invalidation");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let downloads_dir = data.join("downloads");
+
+        let track = sample_ffi_item("l8-lazy-track", "Original Title");
+        host.upsert_media_item(track.clone()).unwrap();
+        host.set_liked("l8-lazy-track".into(), true, 100).unwrap();
+
+        let mut book = sample_ffi_item("l8-lazy-book", "Original Book");
+        book.universe = FfiUniverse::Books;
+        book.kind = FfiMediaKind::Book;
+        host.upsert_media_item(book).unwrap();
+
+        let music_file = downloads_dir.join("l8-lazy-music.audio");
+        let book_file = downloads_dir.join("l8-lazy-book.cbz");
+        std::fs::write(&music_file, [1u8; 64]).unwrap();
+        std::fs::write(&book_file, [2u8; 64]).unwrap();
+
+        let seed_dl = |id: &str, media_id: &str, path: &Path, updated_at_ms: i64| {
+            host.store
+                .upsert_download(&vehicoule_core::DownloadRecord {
+                    id: id.into(),
+                    media_id: MediaId(media_id.into()),
+                    plugin_id: "org.vehicoule.ytm".into(),
+                    provider_item_id: format!("prov-{id}"),
+                    source_url: "https://example.invalid/media".into(),
+                    local_path: path.to_string_lossy().to_string(),
+                    total_bytes: Some(64),
+                    downloaded_bytes: 64,
+                    etag: None,
+                    last_modified: None,
+                    sha256: None,
+                    status: vehicoule_core::DownloadStatus::Completed,
+                    error_code: None,
+                    updated_at_ms,
+                })
+                .unwrap();
+        };
+        seed_dl("dl-lazy-music", "l8-lazy-track", &music_file, 200);
+        seed_dl("dl-lazy-book", "l8-lazy-book", &book_file, 210);
+
+        let initial = host.refresh_library(FfiUniverse::Music).unwrap();
+        assert_eq!(initial.universe, FfiUniverse::Music);
+        assert_eq!(initial.liked_items.len(), 1);
+        assert_eq!(initial.liked_items[0].title, "Original Title");
+        assert_eq!(initial.downloads.len(), 1);
+        assert_eq!(initial.downloads[0].id, "dl-lazy-music");
+
+        let (obs_tx, obs_rx) = mpsc::channel();
+        host.attach_snapshot_observer(Box::new(LibraryObserver(obs_tx)));
+        let wait_for_version = |target: u64| -> u64 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                let v = obs_rx
+                    .recv_timeout(rem)
+                    .expect("expected Library observer revision");
+                if v >= target {
+                    return v;
+                }
+            }
+        };
+
+        // Bypass host snapshot refresh to write a marker title directly into SQLite:
+        // if `on_change` or plugin eligibility eagerly ran `refresh_active_library`,
+        // `liked_items[0].title` would change from "Original Title" to "Direct DB Edit".
+        let mut direct_edit = track;
+        direct_edit.title = "Direct DB Edit".into();
+        direct_edit.liked = true;
+        direct_edit.liked_at_ms = Some(100);
+        direct_edit.updated_at_ms = 300;
+        host.store.upsert_media_item(&direct_edit.into()).unwrap();
+
+        let copies = host.offline_page(false, 0, 10).unwrap();
+        let music_copy = copies.iter().find(|e| e.id == "dl-lazy-music").unwrap();
+        assert!(
+            host.manage_download(
+                "dl-lazy-music".into(),
+                music_copy.version.clone(),
+                FfiOfflineAction::Remove,
+            )
+            .unwrap()
+        );
+
+        // At transition time, revision bumped and observer notified, but raw watch snapshot
+        // still holds the pre-transition downloads (zero SQLite read at transition).
+        let raw_after_transition = host.snapshots.library_snapshot();
+        assert!(raw_after_transition.version > initial.version);
+        assert_eq!(raw_after_transition.downloads.len(), 1);
+        let observed_after_remove = wait_for_version(raw_after_transition.version);
+        assert_eq!(observed_after_remove, raw_after_transition.version);
+
+        // Explicit `host.library_snapshot()` lazily refreshes ONLY downloads for Music,
+        // keeps cached likes untouched, and emits no extra revision bump.
+        let lazy = host.library_snapshot();
+        assert_eq!(lazy.universe, FfiUniverse::Music);
+        assert_eq!(lazy.version, observed_after_remove);
+        assert_eq!(lazy.liked_items[0].title, "Original Title");
+        assert!(lazy.downloads.is_empty());
+        assert!(
+            obs_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "lazy library_snapshot must not emit spurious observer notifications"
+        );
+
+        // Write a bypassed download row directly to SQLite without invalidation to verify
+        // repeat `library_snapshot()` calls and plugin eligibility changes do not reread downloads.
+        let ghost_file = downloads_dir.join("l8-ghost.audio");
+        std::fs::write(&ghost_file, [3u8; 64]).unwrap();
+        seed_dl("dl-ghost", "l8-lazy-track", &ghost_file, 400);
+        let repeat = host.library_snapshot();
+        assert_eq!(repeat.version, observed_after_remove);
+        assert!(repeat.downloads.is_empty());
+
+        let catalog = catalog_dir();
+        let wasm_path = catalog.join("dist/org.vehicoule.ytm-0.4.0.wasm");
+        if wasm_path.exists() {
+            host.activate_signed_plugin(
+                &[&std::fs::read(catalog.join("keys.json")).unwrap()],
+                &std::fs::read(catalog.join("index.json")).unwrap(),
+                OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap(),
+                "org.vehicoule.ytm",
+                &std::fs::read(&wasm_path).unwrap(),
+            )
+            .unwrap();
+            let after_act = host.library_snapshot();
+            assert!(after_act.version > observed_after_remove);
+            assert_eq!(wait_for_version(after_act.version), after_act.version);
+            assert_eq!(after_act.liked_items[0].title, "Original Title");
+            assert!(after_act.downloads.is_empty());
+
+            host.deactivate_plugin("org.vehicoule.ytm".into());
+            let after_deact = host.library_snapshot();
+            assert!(after_deact.version > after_act.version);
+            assert_eq!(wait_for_version(after_deact.version), after_deact.version);
+            assert_eq!(after_deact.liked_items[0].title, "Original Title");
+            assert!(after_deact.downloads.is_empty());
+        }
+
+        // Switching to Books refreshes full Books snapshot, and Books download removal lazily
+        // updates Books downloads without leaking Music downloads.
+        let books_snap = host.refresh_library(FfiUniverse::Books).unwrap();
+        assert_eq!(books_snap.universe, FfiUniverse::Books);
+        assert_eq!(books_snap.downloads.len(), 1);
+        assert_eq!(books_snap.downloads[0].id, "dl-lazy-book");
+
+        let book_copy = host
+            .offline_page(false, 0, 10)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.id == "dl-lazy-book")
+            .unwrap();
+        assert!(
+            host.manage_download(
+                "dl-lazy-book".into(),
+                book_copy.version,
+                FfiOfflineAction::Remove,
+            )
+            .unwrap()
+        );
+        let books_after = host.library_snapshot();
+        assert_eq!(books_after.universe, FfiUniverse::Books);
+        assert!(books_after.version > books_snap.version);
+        assert!(books_after.downloads.is_empty());
+        assert_eq!(wait_for_version(books_after.version), books_after.version);
     }
 }
