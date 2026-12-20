@@ -178,6 +178,14 @@ class _PlaybackShellState extends State<PlaybackShell> {
     super.dispose();
   }
 
+  bool _hasConflictingOrigins(Track item) {
+    final origins =
+        (item.listening != null ? 1 : 0) +
+        (item.parentId != null ? 1 : 0) +
+        (item.playlistId != null ? 1 : 0);
+    return origins > 1;
+  }
+
   bool _allows(
     int session,
     PlaybackAction action,
@@ -196,6 +204,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
       return false;
     }
     if (targeted && !library && !_choices.contains(item)) return false;
+    if (library && _hasConflictingOrigins(item)) return false;
     if (player.track?.id != displayed.track?.id ||
         player.loadId != displayed.loadId ||
         player.selected != displayed.selected) {
@@ -253,9 +262,16 @@ class _PlaybackShellState extends State<PlaybackShell> {
           playing: displayed.playing,
           liked: item.liked,
           positionMs: seek?.positionMs,
-          fromLikedTracks: library && item.listening == null && item.parentId == null ? true : null,
-          fromListening: library && item.listening != null && item.parentId == null ? true : null,
+          fromLikedTracks:
+              library && item.listening == null && item.parentId == null && item.playlistId == null
+              ? true
+              : null,
+          fromListening:
+              library && item.listening != null && item.parentId == null && item.playlistId == null
+              ? true
+              : null,
           parentId: library ? item.parentId : null,
+          playlistId: library ? item.playlistId : null,
         ),
       );
     } on PlatformException {
@@ -323,7 +339,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
     return MusicLibraryScope(
       notifier: _library,
       command: (reader, action, item) async {
-        if (player == null || inputEpoch != _inputEpoch || !identical(reader, _library.value)) {
+        if (player == null ||
+            inputEpoch != _inputEpoch ||
+            !identical(reader, _library.value) ||
+            _hasConflictingOrigins(item)) {
           return false;
         }
         if (action == .start && selected && item.id == track?.id) {

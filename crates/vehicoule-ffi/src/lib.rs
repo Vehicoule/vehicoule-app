@@ -30,8 +30,9 @@ pub use types::{
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
     FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
     FfiListeningEntry, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview,
-    FfiMusicPage, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
-    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiQueueEntry, FfiQueueSnapshot,
+    FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiPlayHistoryEntry, FfiPlaybackProgress,
+    FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot,
+    FfiPlaylistAction, FfiPlaylistEdit, FfiPlaylistResult, FfiQueueEntry, FfiQueueSnapshot,
     FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults,
     FfiUniverse, PluginSummary, StreamIdentity,
 };
@@ -873,6 +874,77 @@ impl VehicouleHost {
             .store
             .shuffle_disc(&MediaId(parent_id), disc, excluded.as_deref())?
             .map(Into::into))
+    }
+
+    /// Read up to 100 Music playlists in deterministic directory order.
+    pub fn music_playlists(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMusicPlaylist>, FfiError> {
+        Ok(self
+            .store
+            .music_playlists(offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Read one consistent Music playlist header and up to 100 tracks ordered by occurrence.
+    pub fn music_playlist_page(
+        &self,
+        id: String,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Option<FfiMusicPlaylistPage>, FfiError> {
+        Ok(self
+            .store
+            .music_playlist_page(&id, offset, limit)?
+            .map(Into::into))
+    }
+
+    /// Read up to 100 saved Music tracks eligible to add to a Music playlist.
+    pub fn music_playlist_candidates(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .music_playlist_candidates(offset, limit)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Check whether `track_id` is a Music track present in Music playlist `id`.
+    pub fn music_playlist_member(&self, id: String, track_id: String) -> Result<bool, FfiError> {
+        Ok(self.store.music_playlist_member(&id, &MediaId(track_id))?)
+    }
+
+    /// Sample one Music track from Music playlist `id`, excluding every occurrence of `excluded`.
+    pub fn shuffle_playlist(
+        &self,
+        id: String,
+        excluded: Option<String>,
+    ) -> Result<Option<FfiMediaItem>, FfiError> {
+        Ok(self
+            .store
+            .shuffle_playlist(&id, excluded.as_deref())?
+            .map(Into::into))
+    }
+
+    /// Apply one atomic CAS-guarded Music playlist edit and publish a Library update on writes.
+    pub fn edit_music_playlist(
+        &self,
+        edit: FfiPlaylistEdit,
+    ) -> Result<FfiPlaylistResult, FfiError> {
+        let now_ms = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
+        let result = self.store.edit_music_playlist(edit.into(), now_ms)?;
+        if result.mutated {
+            self.snapshots.refresh_active_library(&self.store);
+        }
+        Ok(result.into())
     }
 
     /// Fetch up to 100 liked items. Restart at offset zero when Library changes.
@@ -4642,5 +4714,339 @@ mod tests {
         host.detach_player_bridge();
         host.playback_suspend().unwrap();
         assert_eq!(host.playhead_snapshot().position_ms, 90_000);
+    }
+
+    fn ffi_playlist_edit(action: FfiPlaylistAction) -> FfiPlaylistEdit {
+        FfiPlaylistEdit {
+            action,
+            id: None,
+            version: None,
+            title: None,
+            track_id: None,
+            position: None,
+            target: None,
+        }
+    }
+
+    #[test]
+    fn ffi_music_playlists_publish_library_notifications_and_enforce_cas() {
+        let host = VehicouleHost::new().expect("host init");
+        let (tx, rx) = mpsc::channel::<(FfiSnapshotKind, u64)>();
+
+        struct LibraryObserver(Mutex<mpsc::Sender<(FfiSnapshotKind, u64)>>);
+        impl SnapshotObserver for LibraryObserver {
+            fn on_snapshot_changed(&self, kind: FfiSnapshotKind, version: u64) {
+                if kind == FfiSnapshotKind::Library {
+                    let _ = self.0.lock().unwrap().send((kind, version));
+                }
+            }
+        }
+
+        host.attach_snapshot_observer(Box::new(LibraryObserver(Mutex::new(tx))));
+
+        let timeout = Duration::from_secs(3);
+        let recv_library = |min_ver: u64| -> u64 {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let (kind, ver) = rx
+                    .recv_timeout(remaining)
+                    .expect("expected Library snapshot notification");
+                assert_eq!(kind, FfiSnapshotKind::Library);
+                if ver > min_ver {
+                    return ver;
+                }
+            }
+        };
+
+        let t1 = sample_ffi_item("pl-t1", "Alpha");
+        let t2 = sample_ffi_item("pl-t2", "Beta");
+        let mut movie = sample_ffi_item("pl-mov", "Movie");
+        movie.universe = FfiUniverse::Video;
+        movie.kind = FfiMediaKind::Movie;
+        host.upsert_media_item(t1.clone()).unwrap();
+        host.upsert_media_item(t2.clone()).unwrap();
+        host.upsert_media_item(movie.clone()).unwrap();
+        let mut last_ver = host.library_snapshot().version;
+        while rx.try_recv().is_ok() {}
+
+        // Candidates list only saved Music tracks.
+        let candidates = host.music_playlist_candidates(0, 10).unwrap();
+        assert_eq!(
+            candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            vec!["pl-t1", "pl-t2"]
+        );
+
+        // 1. Create publishes Library notification and returns created ID.
+        let created = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                title: Some("  Night Drive  ".into()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Create)
+            })
+            .unwrap();
+        assert!(!created.stale);
+        let pl_id = created.id.expect("created playlist id");
+        last_ver = recv_library(last_ver);
+        assert!(
+            host.library_snapshot()
+                .collections
+                .iter()
+                .any(|c| c.id == pl_id && c.title == "Night Drive")
+        );
+
+        // 2. Append t1, t2, t1 (duplicate) and verify notifications + cover_id + count.
+        for track_id in [&t1.id, &t2.id, &t1.id] {
+            let v = host
+                .music_playlist_page(pl_id.clone(), 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version;
+            let res = host
+                .edit_music_playlist(FfiPlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    track_id: Some(track_id.clone()),
+                    ..ffi_playlist_edit(FfiPlaylistAction::Append)
+                })
+                .unwrap();
+            assert!(!res.stale);
+            assert_eq!(res.id.as_deref(), Some(pl_id.as_str()));
+            last_ver = recv_library(last_ver);
+        }
+
+        let dir = host.music_playlists(0, 10).unwrap();
+        assert_eq!(dir.len(), 1);
+        assert_eq!(dir[0].id, pl_id);
+        assert_eq!(dir[0].count, 3);
+        assert_eq!(dir[0].cover_id.as_deref(), Some("pl-t1"));
+        assert!(
+            host.music_playlist_member(pl_id.clone(), t1.id.clone())
+                .unwrap()
+        );
+        assert_eq!(
+            host.shuffle_playlist(pl_id.clone(), Some(t1.id.clone()))
+                .unwrap()
+                .unwrap()
+                .id,
+            t2.id
+        );
+
+        // 3. Move 1 -> 0 changes cover_id to pl-t2 and publishes Library notification.
+        let stale_ver = dir[0].version.clone();
+        let moved = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(stale_ver.clone()),
+                position: Some(1),
+                target: Some(0),
+                ..ffi_playlist_edit(FfiPlaylistAction::Move)
+            })
+            .unwrap();
+        assert!(!moved.stale);
+        last_ver = recv_library(last_ver);
+        let after_move = host
+            .music_playlist_page(pl_id.clone(), 0, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_move.playlist.cover_id.as_deref(), Some("pl-t2"));
+        assert_eq!(
+            after_move
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pl-t2", "pl-t1", "pl-t1"]
+        );
+
+        // Stale edit and invalid edit must NOT publish a Library notification.
+        let stale_res = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(stale_ver),
+                title: Some("Should Fail".into()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Rename)
+            })
+            .unwrap();
+        assert!(stale_res.stale);
+        assert!(stale_res.id.is_none());
+        assert!(
+            host.edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(after_move.playlist.version.clone()),
+                title: Some("   ".into()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Rename)
+            })
+            .is_err()
+        );
+        assert_eq!(host.library_snapshot().version, last_ver);
+
+        // 4. Rename, Remove, and Delete each publish Library notifications.
+        let renamed = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(after_move.playlist.version),
+                title: Some("Late Drive".into()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Rename)
+            })
+            .unwrap();
+        assert!(!renamed.stale);
+        last_ver = recv_library(last_ver);
+
+        let v = host
+            .music_playlist_page(pl_id.clone(), 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let removed = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(v),
+                position: Some(1),
+                ..ffi_playlist_edit(FfiPlaylistAction::Remove)
+            })
+            .unwrap();
+        assert!(!removed.stale);
+        last_ver = recv_library(last_ver);
+        assert!(
+            host.music_playlist_member(pl_id.clone(), t1.id.clone())
+                .unwrap()
+        );
+
+        let v = host
+            .music_playlist_page(pl_id.clone(), 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let deleted = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(v),
+                ..ffi_playlist_edit(FfiPlaylistAction::Delete)
+            })
+            .unwrap();
+        assert!(!deleted.stale);
+        assert_eq!(deleted.id.as_deref(), Some(pl_id.as_str()));
+        let _ = recv_library(last_ver);
+        assert!(host.music_playlist_page(pl_id, 0, 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn ffi_music_playlists_reopen_and_concurrent_stale_race() {
+        let root = std::env::temp_dir().join(format!("vehicoule-ffi-pl-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirGuard(root);
+
+        let host = VehicouleHost::open(
+            data_dir.to_string_lossy().into_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+        )
+        .expect("open host");
+        let t1 = sample_ffi_item("reopen-t1", "Song One");
+        let t2 = sample_ffi_item("reopen-t2", "Song Two");
+        host.upsert_media_item(t1.clone()).unwrap();
+        host.upsert_media_item(t2.clone()).unwrap();
+
+        let pl_id = host
+            .edit_music_playlist(FfiPlaylistEdit {
+                title: Some("Persisted".into()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Create)
+            })
+            .unwrap()
+            .id
+            .unwrap();
+        for tid in [&t1.id, &t2.id] {
+            let v = host
+                .music_playlist_page(pl_id.clone(), 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version;
+            host.edit_music_playlist(FfiPlaylistEdit {
+                id: Some(pl_id.clone()),
+                version: Some(v),
+                track_id: Some(tid.clone()),
+                ..ffi_playlist_edit(FfiPlaylistAction::Append)
+            })
+            .unwrap();
+        }
+        let saved_version = host
+            .music_playlist_page(pl_id.clone(), 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        drop(host);
+
+        // Re-open persistent host and run a synchronized concurrent stale race with saved_version.
+        let reopened = VehicouleHost::open(
+            data_dir.to_string_lossy().into_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+        )
+        .expect("reopen host");
+        let page = reopened
+            .music_playlist_page(pl_id.clone(), 0, 10)
+            .unwrap()
+            .expect("playlist persists across reopen");
+        assert_eq!(page.playlist.title, "Persisted");
+        assert_eq!(page.playlist.version, saved_version);
+        assert_eq!(page.playlist.count, 2);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let h1 = {
+            let host = Arc::clone(&reopened);
+            let barrier = Arc::clone(&barrier);
+            let id = pl_id.clone();
+            let ver = saved_version.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                host.edit_music_playlist(FfiPlaylistEdit {
+                    id: Some(id),
+                    version: Some(ver),
+                    title: Some("Thread One".into()),
+                    ..ffi_playlist_edit(FfiPlaylistAction::Rename)
+                })
+                .unwrap()
+            })
+        };
+        let h2 = {
+            let host = Arc::clone(&reopened);
+            let barrier = Arc::clone(&barrier);
+            let id = pl_id.clone();
+            let ver = saved_version;
+            std::thread::spawn(move || {
+                barrier.wait();
+                host.edit_music_playlist(FfiPlaylistEdit {
+                    id: Some(id),
+                    version: Some(ver),
+                    position: Some(0),
+                    ..ffi_playlist_edit(FfiPlaylistAction::Remove)
+                })
+                .unwrap()
+            })
+        };
+
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        assert_ne!(r1.stale, r2.stale);
+
+        let after = reopened.music_playlist_page(pl_id, 0, 10).unwrap().unwrap();
+        if !r1.stale {
+            assert_eq!(after.playlist.title, "Thread One");
+            assert_eq!(after.playlist.count, 2);
+        } else {
+            assert_eq!(after.playlist.title, "Persisted");
+            assert_eq!(after.playlist.count, 1);
+            assert_eq!(after.tracks[0].id, t2.id);
+        }
     }
 }

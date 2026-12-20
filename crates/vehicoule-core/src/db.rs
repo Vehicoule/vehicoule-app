@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::error::CoreError;
 use crate::model::{
@@ -13,7 +14,7 @@ use crate::model::{
     MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 const TITLE_BUCKET_BACKFILL_BATCH_SIZE: usize = 512;
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
@@ -315,6 +316,49 @@ pub struct MusicOverview {
     pub has_artists: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicPlaylist {
+    pub id: String,
+    pub title: String,
+    pub version: String,
+    pub count: u32,
+    pub cover_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MusicPlaylistPage {
+    pub playlist: MusicPlaylist,
+    pub tracks: Vec<MediaItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistAction {
+    Create,
+    Rename,
+    Append,
+    Remove,
+    Move,
+    Delete,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistEdit {
+    pub action: PlaylistAction,
+    pub id: Option<String>,
+    pub version: Option<String>,
+    pub title: Option<String>,
+    pub track_id: Option<String>,
+    pub position: Option<u32>,
+    pub target: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistEditResult {
+    pub stale: bool,
+    pub id: Option<String>,
+    pub mutated: bool,
+}
+
 pub(crate) struct StoredPlaybackSession {
     pub queue: SessionQueue,
     pub position_ms: u64,
@@ -440,9 +484,44 @@ impl LibraryStore {
                 }
                 backfill_music_artist_title_buckets(&tx, TITLE_BUCKET_BACKFILL_BATCH_SIZE)?;
             }
+            if current_version < 7 {
+                let has_cas_rev: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('collections') WHERE name = 'cas_rev')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_cas_rev {
+                    tx.execute_batch(
+                        "ALTER TABLE collections ADD COLUMN cas_rev INTEGER NOT NULL DEFAULT 1;",
+                    )?;
+                }
+                let has_cas_version: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('collections') WHERE name = 'cas_version')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                if !has_cas_version {
+                    tx.execute_batch(
+                        "ALTER TABLE collections ADD COLUMN cas_version TEXT NOT NULL DEFAULT '';",
+                    )?;
+                }
+                tx.execute_batch(
+                    "UPDATE collections
+                     SET cas_rev = CASE WHEN cas_rev < 1 THEN 1 ELSE cas_rev END,
+                         cas_version = printf(
+                             '%d:%s',
+                             CASE WHEN cas_rev < 1 THEN 1 ELSE cas_rev END,
+                             lower(hex(randomblob(16)))
+                         )
+                     WHERE cas_version = '';",
+                )?;
+            }
             tx.execute_batch(
                 "CREATE INDEX IF NOT EXISTS idx_music_tracks
                  ON media_items(liked, liked_at_ms DESC, updated_at_ms DESC, id)
+                 WHERE universe = 'music' AND kind = 'track';
+                 CREATE INDEX IF NOT EXISTS idx_music_tracks_title
+                 ON media_items(title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
                  WHERE universe = 'music' AND kind = 'track';
                  CREATE INDEX IF NOT EXISTS idx_music_directory
                  ON media_items(kind, title COLLATE NOCASE, title, artist_text COLLATE NOCASE, artist_text, id)
@@ -460,7 +539,55 @@ impl LibraryStore {
                  ON media_items(album_id, disc_number IS NULL, disc_number, track_number IS NULL, track_number, title COLLATE NOCASE, title, id)
                  WHERE universe = 'music' AND kind = 'track' AND album_id IS NOT NULL;
                  CREATE INDEX IF NOT EXISTS idx_provider_refs_media_plugin_role
-                 ON provider_refs(media_id, plugin_id, role);",
+                 ON provider_refs(media_id, plugin_id, role);
+                 CREATE INDEX IF NOT EXISTS idx_music_playlists
+                 ON collections(updated_at_ms DESC, created_at_ms DESC, id ASC)
+                 WHERE universe = 'music' AND kind = 'playlist';
+                 CREATE INDEX IF NOT EXISTS idx_collection_items_collection_media
+                 ON collection_items(collection_id, media_id);
+                 CREATE TRIGGER IF NOT EXISTS collections_ai_cas
+                 AFTER INSERT ON collections BEGIN
+                     UPDATE collections
+                     SET cas_rev = 1,
+                         cas_version = printf('1:%s', lower(hex(randomblob(16))))
+                     WHERE id = NEW.id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS collections_au_cas
+                 AFTER UPDATE OF id, universe, kind, title, description, artwork_url, created_at_ms, updated_at_ms ON collections BEGIN
+                     UPDATE collections
+                     SET cas_rev = cas_rev + 1,
+                         cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
+                     WHERE id = NEW.id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS collection_items_ai_cas
+                 AFTER INSERT ON collection_items BEGIN
+                     UPDATE collections
+                     SET cas_rev = cas_rev + 1,
+                         cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
+                     WHERE id = NEW.collection_id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS collection_items_au_cas
+                 AFTER UPDATE ON collection_items BEGIN
+                     UPDATE collections
+                     SET cas_rev = cas_rev + 1,
+                         cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
+                     WHERE id IN (OLD.collection_id, NEW.collection_id);
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS collection_items_ad_cas
+                 AFTER DELETE ON collection_items BEGIN
+                     UPDATE collections
+                     SET cas_rev = cas_rev + 1,
+                         cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
+                     WHERE id = OLD.collection_id;
+                 END;
+                 CREATE TRIGGER IF NOT EXISTS media_items_au_collection_cas
+                 AFTER UPDATE OF universe, kind ON media_items
+                 WHEN OLD.universe != NEW.universe OR OLD.kind != NEW.kind BEGIN
+                     UPDATE collections
+                     SET cas_rev = cas_rev + 1,
+                         cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
+                     WHERE id IN (SELECT collection_id FROM collection_items WHERE media_id = NEW.id);
+                 END;",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -1588,6 +1715,470 @@ impl LibraryStore {
         };
         tx.commit()?;
         Ok(track)
+    }
+
+    /// Lists up to 100 Music playlists in deterministic recently-updated order with track counts
+    /// and first-track cover IDs.
+    pub fn music_playlists(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MusicPlaylist>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music playlist page size must be between 1 and 100".into(),
+            ));
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT c.id,
+                    c.title,
+                    c.cas_version,
+                    (SELECT COUNT(*)
+                     FROM collection_items ci
+                     INNER JOIN media_items m ON m.id = ci.media_id
+                     WHERE ci.collection_id = c.id
+                       AND m.universe = 'music'
+                       AND m.kind = 'track'),
+                    (SELECT ci.media_id
+                     FROM collection_items ci
+                     INNER JOIN media_items m ON m.id = ci.media_id
+                     WHERE ci.collection_id = c.id
+                       AND m.universe = 'music'
+                       AND m.kind = 'track'
+                     ORDER BY ci.position ASC
+                     LIMIT 1)
+             FROM collections c INDEXED BY idx_music_playlists
+             WHERE c.universe = 'music' AND c.kind = 'playlist'
+             ORDER BY c.updated_at_ms DESC, c.created_at_ms DESC, c.id ASC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        stmt.query_map(params![limit, offset], row_to_music_playlist)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Reads one consistent Music playlist header and a page of up to 100 Music tracks ordered by
+    /// occurrence. Returns `Ok(None)` when `id` does not identify a Music playlist.
+    pub fn music_playlist_page(
+        &self,
+        id: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Option<MusicPlaylistPage>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music playlist track page size must be between 1 and 100".into(),
+            ));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let playlist = tx
+            .prepare_cached(
+                "SELECT c.id,
+                        c.title,
+                        c.cas_version,
+                        (SELECT COUNT(*)
+                         FROM collection_items ci
+                         INNER JOIN media_items m ON m.id = ci.media_id
+                         WHERE ci.collection_id = c.id
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'),
+                        (SELECT ci.media_id
+                         FROM collection_items ci
+                         INNER JOIN media_items m ON m.id = ci.media_id
+                         WHERE ci.collection_id = c.id
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                         ORDER BY ci.position ASC
+                         LIMIT 1)
+                 FROM collections c
+                 WHERE c.id = ?1 AND c.universe = 'music' AND c.kind = 'playlist'",
+            )?
+            .query_row(params![id], row_to_music_playlist)
+            .optional()?;
+        let Some(playlist) = playlist else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let tracks = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                        m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                        m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                        m.created_at_ms, m.updated_at_ms
+                 FROM collection_items ci
+                 INNER JOIN media_items m ON m.id = ci.media_id
+                 WHERE ci.collection_id = ?1
+                   AND m.universe = 'music'
+                   AND m.kind = 'track'
+                 ORDER BY ci.position ASC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            stmt.query_map(params![id, limit, offset], row_to_media_item)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        tx.commit()?;
+        Ok(Some(MusicPlaylistPage { playlist, tracks }))
+    }
+
+    /// Lists up to 100 saved Music tracks (all saved tracks, regardless of liked state) in
+    /// deterministic title order for playlist track selection.
+    pub fn music_playlist_candidates(
+        &self,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<MediaItem>, CoreError> {
+        if !(1..=100).contains(&limit) {
+            return Err(CoreError::InvalidInput(
+                "music playlist candidates page size must be between 1 and 100".into(),
+            ));
+        }
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, universe, kind, title, subtitle, artists_json, album, album_id,
+                    track_number, disc_number, duration_ms, isrc, artwork_url, artwork_plugin_id,
+                    explicit, liked, liked_at_ms, created_at_ms, updated_at_ms
+             FROM media_items INDEXED BY idx_music_tracks_title
+             WHERE universe = 'music' AND kind = 'track'
+             ORDER BY title COLLATE NOCASE ASC, title ASC,
+                      artist_text COLLATE NOCASE ASC, artist_text ASC, id ASC
+             LIMIT ?1 OFFSET ?2",
+        )?;
+        stmt.query_map(params![limit, offset], row_to_media_item)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(CoreError::from)
+    }
+
+    /// Checks whether `track_id` is a Music track present in Music playlist `id`.
+    pub fn music_playlist_member(&self, id: &str, track_id: &MediaId) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        conn.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1
+                 FROM collections c
+                 INNER JOIN collection_items ci ON ci.collection_id = c.id
+                 INNER JOIN media_items m ON m.id = ci.media_id
+                 WHERE c.id = ?1
+                   AND c.universe = 'music'
+                   AND c.kind = 'playlist'
+                   AND ci.media_id = ?2
+                   AND m.universe = 'music'
+                   AND m.kind = 'track'
+             )",
+        )?
+        .query_row(params![id, track_id.as_str()], |row| row.get(0))
+        .map_err(CoreError::from)
+    }
+
+    /// Samples one Music track from Music playlist `id` across all pages, excluding every
+    /// occurrence of `excluded`.
+    pub fn shuffle_playlist(
+        &self,
+        id: &str,
+        excluded: Option<&str>,
+    ) -> Result<Option<MediaItem>, CoreError> {
+        let conn = self.lock();
+        conn.prepare_cached(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM collections c
+             INNER JOIN collection_items ci ON ci.collection_id = c.id
+             INNER JOIN media_items m ON m.id = ci.media_id
+             WHERE c.id = ?1
+               AND c.universe = 'music'
+               AND c.kind = 'playlist'
+               AND m.universe = 'music'
+               AND m.kind = 'track'
+               AND m.id IS NOT ?2
+             ORDER BY RANDOM()
+             LIMIT 1",
+        )?
+        .query_row(params![id, excluded], row_to_media_item)
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    /// Applies one atomic Music playlist mutation guarded by an opaque CAS `version` token
+    /// (required for every action except [`PlaylistAction::Create`]).
+    ///
+    /// Preserves `added_at_ms`, duplicate track occurrences, and sparse position gaps without
+    /// partial writes. Returns `stale: true` when the target Music playlist no longer exists or
+    /// its CAS version has changed.
+    pub fn edit_music_playlist(
+        &self,
+        edit: PlaylistEdit,
+        now_ms: i64,
+    ) -> Result<PlaylistEditResult, CoreError> {
+        match edit.action {
+            PlaylistAction::Create => {
+                let title = require_playlist_title(edit.title.as_deref())?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let new_id = Uuid::new_v4().to_string();
+                tx.execute(
+                    "INSERT INTO collections (
+                         id, universe, kind, title, description, artwork_url,
+                         created_at_ms, updated_at_ms
+                     ) VALUES (?1, 'music', 'playlist', ?2, NULL, NULL, ?3, ?3)",
+                    params![&new_id, title, now_ms],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(new_id),
+                    mutated: true,
+                })
+            }
+            PlaylistAction::Rename => {
+                let id = require_non_empty(edit.id, "playlist id")?;
+                let version = require_version(edit.version)?;
+                let title = require_playlist_title(edit.title.as_deref())?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !music_playlist_cas_matches(&tx, &id, &version)? {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: true,
+                        id: None,
+                        mutated: false,
+                    });
+                }
+                tx.execute(
+                    "UPDATE collections
+                     SET title = ?1, updated_at_ms = ?2
+                     WHERE id = ?3 AND universe = 'music' AND kind = 'playlist'",
+                    params![title, now_ms, &id],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(id),
+                    mutated: true,
+                })
+            }
+            PlaylistAction::Append => {
+                let id = require_non_empty(edit.id, "playlist id")?;
+                let version = require_version(edit.version)?;
+                let track_id = require_non_empty(edit.track_id, "track id")?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !music_playlist_cas_matches(&tx, &id, &version)? {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: true,
+                        id: None,
+                        mutated: false,
+                    });
+                }
+                let media_kind: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT universe, kind FROM media_items WHERE id = ?1",
+                        params![&track_id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((universe, kind)) = media_kind else {
+                    return Err(CoreError::NotFound(track_id));
+                };
+                if universe != Universe::Music.as_str() || kind != MediaKind::Track.as_str() {
+                    return Err(CoreError::InvalidInput(
+                        "only music tracks can be added to a music playlist".into(),
+                    ));
+                }
+                let last_pos: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(position), -1)
+                     FROM collection_items
+                     WHERE collection_id = ?1",
+                    params![&id],
+                    |row| row.get(0),
+                )?;
+                let next_pos = if last_pos >= i64::MAX - 1 {
+                    Self::compact_collection_positions(&tx, &id)?
+                } else {
+                    last_pos + 1
+                };
+                tx.execute(
+                    "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&id, &track_id, next_pos, now_ms],
+                )?;
+                tx.execute(
+                    "UPDATE collections
+                     SET updated_at_ms = ?1
+                     WHERE id = ?2 AND universe = 'music' AND kind = 'playlist'",
+                    params![now_ms, &id],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(id),
+                    mutated: true,
+                })
+            }
+            PlaylistAction::Remove => {
+                let id = require_non_empty(edit.id, "playlist id")?;
+                let version = require_version(edit.version)?;
+                let position = edit.position.ok_or_else(|| {
+                    CoreError::InvalidInput("playlist remove position is required".into())
+                })?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !music_playlist_cas_matches(&tx, &id, &version)? {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: true,
+                        id: None,
+                        mutated: false,
+                    });
+                }
+                let db_pos: Option<i64> = tx
+                    .query_row(
+                        "SELECT ci.position
+                         FROM collection_items ci
+                         INNER JOIN media_items m ON m.id = ci.media_id
+                         WHERE ci.collection_id = ?1
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                         ORDER BY ci.position ASC
+                         LIMIT 1 OFFSET ?2",
+                        params![&id, i64::from(position)],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(db_pos) = db_pos else {
+                    return Err(CoreError::InvalidInput(
+                        "playlist position out of range".into(),
+                    ));
+                };
+                tx.execute(
+                    "DELETE FROM collection_items WHERE collection_id = ?1 AND position = ?2",
+                    params![&id, db_pos],
+                )?;
+                tx.execute(
+                    "UPDATE collections
+                     SET updated_at_ms = ?1
+                     WHERE id = ?2 AND universe = 'music' AND kind = 'playlist'",
+                    params![now_ms, &id],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(id),
+                    mutated: true,
+                })
+            }
+            PlaylistAction::Move => {
+                let id = require_non_empty(edit.id, "playlist id")?;
+                let version = require_version(edit.version)?;
+                let from = edit.position.ok_or_else(|| {
+                    CoreError::InvalidInput("playlist move position is required".into())
+                })?;
+                let to = edit.target.ok_or_else(|| {
+                    CoreError::InvalidInput("playlist move target is required".into())
+                })?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !music_playlist_cas_matches(&tx, &id, &version)? {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: true,
+                        id: None,
+                        mutated: false,
+                    });
+                }
+                let lo = from.min(to);
+                let hi = from.max(to);
+                let span = i64::from(hi) - i64::from(lo) + 1;
+                let rows: Vec<(i64, String, i64)> = {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT ci.position, ci.media_id, ci.added_at_ms
+                         FROM collection_items ci
+                         INNER JOIN media_items m ON m.id = ci.media_id
+                         WHERE ci.collection_id = ?1
+                           AND m.universe = 'music'
+                           AND m.kind = 'track'
+                         ORDER BY ci.position ASC
+                         LIMIT ?2 OFFSET ?3",
+                    )?;
+                    stmt.query_map(params![&id, span, i64::from(lo)], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?
+                };
+                if i64::try_from(rows.len()).ok() != Some(span) {
+                    return Err(CoreError::InvalidInput(
+                        "playlist move index out of range".into(),
+                    ));
+                }
+                if from == to {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: false,
+                        id: Some(id),
+                        mutated: false,
+                    });
+                }
+                let len = rows.len();
+                {
+                    let mut update = tx.prepare_cached(
+                        "UPDATE collection_items
+                         SET media_id = ?1, added_at_ms = ?2
+                         WHERE collection_id = ?3 AND position = ?4",
+                    )?;
+                    for (i, (db_pos, _, _)) in rows.iter().enumerate() {
+                        let src = if from < to {
+                            if i + 1 == len { 0 } else { i + 1 }
+                        } else if i == 0 {
+                            len - 1
+                        } else {
+                            i - 1
+                        };
+                        let (_, media_id, added_at_ms) = &rows[src];
+                        update.execute(params![media_id.as_str(), *added_at_ms, &id, *db_pos])?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE collections
+                     SET updated_at_ms = ?1
+                     WHERE id = ?2 AND universe = 'music' AND kind = 'playlist'",
+                    params![now_ms, &id],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(id),
+                    mutated: true,
+                })
+            }
+            PlaylistAction::Delete => {
+                let id = require_non_empty(edit.id, "playlist id")?;
+                let version = require_version(edit.version)?;
+                let mut conn = self.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !music_playlist_cas_matches(&tx, &id, &version)? {
+                    tx.commit()?;
+                    return Ok(PlaylistEditResult {
+                        stale: true,
+                        id: None,
+                        mutated: false,
+                    });
+                }
+                tx.execute(
+                    "DELETE FROM collections
+                     WHERE id = ?1 AND universe = 'music' AND kind = 'playlist'",
+                    params![&id],
+                )?;
+                tx.commit()?;
+                Ok(PlaylistEditResult {
+                    stale: false,
+                    id: Some(id),
+                    mutated: true,
+                })
+            }
+        }
     }
 
     /// Deletes a collection by ID, cascading to `collection_items`.
@@ -2986,6 +3577,61 @@ fn row_to_collection(r: &rusqlite::Row<'_>) -> rusqlite::Result<Collection> {
         artwork_url: r.get(5)?,
         created_at_ms: r.get(6)?,
         updated_at_ms: r.get(7)?,
+    })
+}
+
+fn require_playlist_title(title: Option<&str>) -> Result<String, CoreError> {
+    let trimmed = title.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "playlist title must not be empty".into(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn require_non_empty(value: Option<String>, field: &str) -> Result<String, CoreError> {
+    match value {
+        Some(v) if !v.is_empty() => Ok(v),
+        _ => Err(CoreError::InvalidInput(format!("{field} is required"))),
+    }
+}
+
+fn require_version(version: Option<String>) -> Result<String, CoreError> {
+    match version {
+        Some(v) if !v.trim().is_empty() => Ok(v),
+        _ => Err(CoreError::InvalidInput(
+            "playlist version is required".into(),
+        )),
+    }
+}
+
+fn music_playlist_cas_matches(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+    expected_version: &str,
+) -> Result<bool, CoreError> {
+    let current: Option<String> = tx
+        .prepare_cached(
+            "SELECT cas_version
+             FROM collections
+             WHERE id = ?1 AND universe = 'music' AND kind = 'playlist'",
+        )?
+        .query_row(params![id], |row| row.get(0))
+        .optional()?;
+    Ok(current.as_deref() == Some(expected_version))
+}
+
+fn row_to_music_playlist(r: &rusqlite::Row<'_>) -> rusqlite::Result<MusicPlaylist> {
+    let count_raw: i64 = r.get(3)?;
+    let count = u32::try_from(count_raw)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, count_raw))?;
+    Ok(MusicPlaylist {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        version: r.get(2)?,
+        count,
+        cover_id: r.get(4)?,
     })
 }
 
@@ -6459,5 +7105,1180 @@ mod tests {
                 .any(|p| p.contains("idx_music_tracks_album")),
             "unexpected shuffle_disc plan: {shuffle_disc_plan:?}"
         );
+    }
+
+    fn playlist_edit(action: PlaylistAction) -> PlaylistEdit {
+        PlaylistEdit {
+            action,
+            id: None,
+            version: None,
+            title: None,
+            track_id: None,
+            position: None,
+            target: None,
+        }
+    }
+
+    fn raw_collection_rows(store: &LibraryStore, collection_id: &str) -> Vec<(i64, String, i64)> {
+        let conn = store.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT position, media_id, added_at_ms
+                 FROM collection_items
+                 WHERE collection_id = ?1
+                 ORDER BY position ASC",
+            )
+            .unwrap();
+        stmt.query_map(params![collection_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn migrating_v6_backfills_collection_cas_versions_and_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1_SQL).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pending_download_removals (local_path TEXT PRIMARY KEY NOT NULL);
+             CREATE TABLE playback_session (
+                 id INTEGER PRIMARY KEY CHECK (id = 1),
+                 queue_json TEXT NOT NULL,
+                 position_ms INTEGER NOT NULL CHECK (position_ms >= 0)
+             );
+             ALTER TABLE media_items ADD COLUMN title_bucket TEXT NOT NULL DEFAULT '#';",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+
+        let track = sample_track("Migrated Song", "Artist", Universe::Music, MediaKind::Track);
+        insert_pre_v6_media_item(&conn, &track);
+        conn.execute(
+            "INSERT INTO collections (id, universe, kind, title, created_at_ms, updated_at_ms)
+             VALUES ('legacy-pl', 'music', 'playlist', 'Legacy Mix', 10, 20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+             VALUES ('legacy-pl', ?1, 7, 15)",
+            params![track.id.as_str()],
+        )
+        .unwrap();
+
+        let store = LibraryStore::init_connection(conn, false).unwrap();
+        let version: i32 = store
+            .lock()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        let page = store
+            .music_playlist_page("legacy-pl", 0, 10)
+            .unwrap()
+            .expect("migrated playlist should be readable");
+        assert_eq!(page.playlist.title, "Legacy Mix");
+        assert_eq!(page.playlist.count, 1);
+        assert_eq!(page.playlist.cover_id.as_deref(), Some(track.id.as_str()));
+        assert!(!page.playlist.version.is_empty());
+        assert_eq!(page.tracks.len(), 1);
+
+        let v1 = page.playlist.version;
+        let renamed = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some("legacy-pl".into()),
+                    version: Some(v1.clone()),
+                    title: Some("  Migrated Renamed  ".into()),
+                    ..playlist_edit(PlaylistAction::Rename)
+                },
+                20,
+            )
+            .unwrap();
+        assert!(!renamed.stale);
+        assert_eq!(renamed.id.as_deref(), Some("legacy-pl"));
+
+        // Reusing pre-rename version after same-timestamp rename is rejected atomically.
+        let stale = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some("legacy-pl".into()),
+                    version: Some(v1),
+                    title: Some("Stale".into()),
+                    ..playlist_edit(PlaylistAction::Rename)
+                },
+                20,
+            )
+            .unwrap();
+        assert!(stale.stale);
+        assert!(stale.id.is_none());
+        assert_eq!(
+            store
+                .music_playlist_page("legacy-pl", 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .title,
+            "Migrated Renamed"
+        );
+    }
+
+    #[test]
+    fn music_playlist_duplicate_move_remove_preserves_added_at_ms_and_gaps() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = sample_track("Alpha", "A", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Beta", "B", Universe::Music, MediaKind::Track);
+        let t3 = sample_track("Gamma", "C", Universe::Music, MediaKind::Track);
+        for item in [&t1, &t2, &t3] {
+            store.upsert_media_item(item).unwrap();
+        }
+
+        let created = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    title: Some("  Road Trip  ".into()),
+                    ..playlist_edit(PlaylistAction::Create)
+                },
+                100,
+            )
+            .unwrap();
+        assert!(!created.stale);
+        let pl_id = created.id.expect("create returns playlist id");
+
+        // Seed sparse positions (gaps) with duplicate t1 and distinct added_at_ms.
+        {
+            let conn = store.lock();
+            for (pos, id, added) in [
+                (10i64, t1.id.as_str(), 101i64),
+                (25, t2.id.as_str(), 202),
+                (40, t1.id.as_str(), 303),
+                (90, t3.id.as_str(), 404),
+            ] {
+                conn.execute(
+                    "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&pl_id, id, pos, added],
+                )
+                .unwrap();
+            }
+        }
+
+        // Forward move: 0 -> final index 2.
+        // [t1@101, t2@202, t1@303, t3@404] -> [t2@202, t1@303, t1@101, t3@404]
+        let v = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let res = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    position: Some(0),
+                    target: Some(2),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                150,
+            )
+            .unwrap();
+        assert!(!res.stale);
+        assert_eq!(res.id.as_deref(), Some(pl_id.as_str()));
+        assert_eq!(
+            raw_collection_rows(&store, &pl_id),
+            vec![
+                (10, t2.id.0.clone(), 202),
+                (25, t1.id.0.clone(), 303),
+                (40, t1.id.0.clone(), 101),
+                (90, t3.id.0.clone(), 404),
+            ]
+        );
+        let page = store.music_playlist_page(&pl_id, 0, 10).unwrap().unwrap();
+        assert_eq!(page.playlist.cover_id.as_deref(), Some(t2.id.as_str()));
+        assert_eq!(page.playlist.count, 4);
+
+        // Backward move: 3 -> final index 1.
+        // [t2@202, t1@303, t1@101, t3@404] -> [t2@202, t3@404, t1@303, t1@101]
+        let res = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(page.playlist.version),
+                    position: Some(3),
+                    target: Some(1),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                150,
+            )
+            .unwrap();
+        assert!(!res.stale);
+        assert_eq!(
+            raw_collection_rows(&store, &pl_id),
+            vec![
+                (10, t2.id.0.clone(), 202),
+                (25, t3.id.0.clone(), 404),
+                (40, t1.id.0.clone(), 303),
+                (90, t1.id.0.clone(), 101),
+            ]
+        );
+
+        // No-op move 1 -> 1 succeeds and leaves order, added_at_ms, and gaps intact.
+        let v = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let noop = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v.clone()),
+                    position: Some(1),
+                    target: Some(1),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                160,
+            )
+            .unwrap();
+        assert!(!noop.stale);
+        assert!(!noop.mutated);
+        assert_eq!(noop.id.as_deref(), Some(pl_id.as_str()));
+
+        // Remove only the first duplicate of t1 (ordered index 2 = t1@303 at db_pos 40).
+        let removed = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    position: Some(2),
+                    ..playlist_edit(PlaylistAction::Remove)
+                },
+                170,
+            )
+            .unwrap();
+        assert!(!removed.stale);
+        assert_eq!(
+            raw_collection_rows(&store, &pl_id),
+            vec![
+                (10, t2.id.0.clone(), 202),
+                (25, t3.id.0.clone(), 404),
+                (90, t1.id.0.clone(), 101),
+            ]
+        );
+        assert!(store.music_playlist_member(&pl_id, &t1.id).unwrap());
+
+        // Append duplicate t2 -> placed at MAX(position)+1 = 91, preserving gaps.
+        let v = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let appended = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    track_id: Some(t2.id.0.clone()),
+                    ..playlist_edit(PlaylistAction::Append)
+                },
+                505,
+            )
+            .unwrap();
+        assert!(!appended.stale);
+        assert_eq!(
+            raw_collection_rows(&store, &pl_id),
+            vec![
+                (10, t2.id.0.clone(), 202),
+                (25, t3.id.0.clone(), 404),
+                (90, t1.id.0.clone(), 101),
+                (91, t2.id.0.clone(), 505),
+            ]
+        );
+
+        // Removing the remaining t1 occurrence (ordered index 2) clears membership for t1.
+        let v = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    position: Some(2),
+                    ..playlist_edit(PlaylistAction::Remove)
+                },
+                510,
+            )
+            .unwrap();
+        assert!(!store.music_playlist_member(&pl_id, &t1.id).unwrap());
+        assert!(store.music_playlist_member(&pl_id, &t2.id).unwrap());
+
+        // Delete returns the deleted ID and removes the playlist.
+        let v = store
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        let deleted = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v),
+                    ..playlist_edit(PlaylistAction::Delete)
+                },
+                520,
+            )
+            .unwrap();
+        assert!(!deleted.stale);
+        assert_eq!(deleted.id.as_deref(), Some(pl_id.as_str()));
+        assert!(store.music_playlist_page(&pl_id, 0, 10).unwrap().is_none());
+    }
+
+    #[test]
+    fn music_playlist_cas_rejects_legacy_writes_cascades_backup_aba_and_same_timestamp() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = sample_track("One", "A", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Two", "B", Universe::Music, MediaKind::Track);
+        let unrelated = sample_track("Other", "C", Universe::Music, MediaKind::Track);
+        for item in [&t1, &t2, &unrelated] {
+            store.upsert_media_item(item).unwrap();
+        }
+
+        let pl_id = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    title: Some("CAS Mix".into()),
+                    ..playlist_edit(PlaylistAction::Create)
+                },
+                1_000,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+
+        let version_of = |s: &LibraryStore| {
+            s.music_playlist_page(&pl_id, 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version
+        };
+
+        // 1. Same-timestamp edit_music_playlist invalidates previous version.
+        let v0 = version_of(&store);
+        let r = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(v0.clone()),
+                    track_id: Some(t1.id.0.clone()),
+                    ..playlist_edit(PlaylistAction::Append)
+                },
+                1_000,
+            )
+            .unwrap();
+        assert!(!r.stale);
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v0),
+                        title: Some("Old".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_000,
+                )
+                .unwrap()
+                .stale
+        );
+
+        // 2. Legacy rename_collection with identical title & timestamp invalidates CAS.
+        let v1 = version_of(&store);
+        assert!(store.rename_collection(&pl_id, "CAS Mix", 1_000).unwrap());
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v1),
+                        title: Some("Blocked".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_000,
+                )
+                .unwrap()
+                .stale
+        );
+
+        // 3. Legacy upsert_collection with identical fields & timestamp invalidates CAS.
+        let v2 = version_of(&store);
+        store
+            .upsert_collection(&Collection {
+                id: pl_id.clone(),
+                universe: Universe::Music,
+                kind: CollectionKind::Playlist,
+                title: "CAS Mix".into(),
+                description: None,
+                artwork_url: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v2),
+                        title: Some("Blocked".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_000,
+                )
+                .unwrap()
+                .stale
+        );
+
+        // 4. Legacy add_to_collection with same timestamp invalidates CAS.
+        let v3 = version_of(&store);
+        store.add_to_collection(&pl_id, &t2.id, 1_000).unwrap();
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v3),
+                        position: Some(0),
+                        ..playlist_edit(PlaylistAction::Remove)
+                    },
+                    1_000,
+                )
+                .unwrap()
+                .stale
+        );
+
+        // 5. Legacy remove_from_collection with same timestamp invalidates CAS.
+        let v4 = version_of(&store);
+        assert!(store.remove_from_collection(&pl_id, 1, 1_000).unwrap());
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v4),
+                        title: Some("Blocked".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_000,
+                )
+                .unwrap()
+                .stale
+        );
+
+        // 6. Deleting an unrelated track or liking a member track does NOT stale the playlist.
+        let v5 = version_of(&store);
+        assert!(store.delete_media_item(&unrelated.id).unwrap());
+        assert!(store.set_liked(&t1.id, true, 1_050).unwrap());
+        assert_eq!(version_of(&store), v5);
+
+        // 7. Deleting a track inside the playlist (ON DELETE CASCADE) invalidates CAS.
+        assert!(store.delete_media_item(&t1.id).unwrap());
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v5),
+                        title: Some("Blocked after cascade".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_100,
+                )
+                .unwrap()
+                .stale
+        );
+        let after_cascade = store.music_playlist_page(&pl_id, 0, 10).unwrap().unwrap();
+        assert_eq!(after_cascade.playlist.count, 0);
+        assert!(after_cascade.playlist.cover_id.is_none());
+
+        // 8. Backup import touching an existing playlist (even same updated_at_ms) invalidates CAS.
+        let v6 = after_cascade.playlist.version;
+        let mut backup: BackupDocument =
+            serde_json::from_str(&store.export_backup_json(1_200).unwrap()).unwrap();
+        let backup_col = backup
+            .collections
+            .iter_mut()
+            .find(|c| c.id == pl_id)
+            .unwrap();
+        backup_col.title = "From Backup".into();
+        let backup_json = serde_json::to_string(&backup).unwrap();
+        store.import_backup_json(&backup_json).unwrap();
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v6),
+                        title: Some("Blocked after backup".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_200,
+                )
+                .unwrap()
+                .stale
+        );
+        assert_eq!(
+            store
+                .music_playlist_page(&pl_id, 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .title,
+            "From Backup"
+        );
+
+        // 9. Delete + recreate with the SAME ID (ABA) generates a fresh version and rejects old CAS.
+        let v7 = version_of(&store);
+        assert!(store.delete_collection(&pl_id).unwrap());
+        store
+            .upsert_collection(&Collection {
+                id: pl_id.clone(),
+                universe: Universe::Music,
+                kind: CollectionKind::Playlist,
+                title: "Recreated".into(),
+                description: None,
+                artwork_url: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        assert_ne!(version_of(&store), v7);
+        assert!(
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v7),
+                        title: Some("Blocked ABA".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    1_300,
+                )
+                .unwrap()
+                .stale
+        );
+    }
+
+    #[test]
+    fn music_playlist_isolation_validation_paging_and_shuffle() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let movie = sample_track("Film", "Dir", Universe::Video, MediaKind::Movie);
+        let book = sample_track("Novel", "Auth", Universe::Books, MediaKind::Book);
+        let album = sample_track("LP", "Band", Universe::Music, MediaKind::Album);
+        let artist = sample_track("Band", "", Universe::Music, MediaKind::Artist);
+        for item in [&movie, &book, &album, &artist] {
+            store.upsert_media_item(item).unwrap();
+        }
+
+        // Non-music and non-playlist collections must stay invisible and immutable.
+        for (id, universe, kind) in [
+            ("vid-pl", Universe::Video, CollectionKind::Playlist),
+            ("book-rl", Universe::Books, CollectionKind::ReadingList),
+            ("mus-alb", Universe::Music, CollectionKind::Album),
+            ("mus-wf", Universe::Music, CollectionKind::WatchedFolder),
+        ] {
+            store
+                .upsert_collection(&Collection {
+                    id: id.into(),
+                    universe,
+                    kind,
+                    title: id.into(),
+                    description: None,
+                    artwork_url: None,
+                    created_at_ms: 10,
+                    updated_at_ms: 10,
+                })
+                .unwrap();
+        }
+
+        // Create 105 Music tracks (unliked and liked, no local ref needed) and 105 Music playlists.
+        let mut tracks = Vec::new();
+        for i in 0..105 {
+            let mut t = sample_track(
+                &format!("Track {i:03}"),
+                "Artist",
+                Universe::Music,
+                MediaKind::Track,
+            );
+            t.liked = i % 2 == 0;
+            t.liked_at_ms = t.liked.then_some(i as i64);
+            store.upsert_media_item(&t).unwrap();
+            tracks.push(t);
+        }
+
+        let mut playlist_ids = Vec::new();
+        for i in 0..105 {
+            let id = store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        title: Some(format!("Playlist {i:03}")),
+                        ..playlist_edit(PlaylistAction::Create)
+                    },
+                    1_000 + i as i64,
+                )
+                .unwrap()
+                .id
+                .unwrap();
+            playlist_ids.push(id);
+        }
+
+        // Directory paging covers >100 playlists and excludes non-music/non-playlist collections.
+        let p0 = store.music_playlists(0, 100).unwrap();
+        let p1 = store.music_playlists(100, 100).unwrap();
+        assert_eq!(p0.len(), 100);
+        assert_eq!(p1.len(), 5);
+        assert!(
+            p0.iter()
+                .chain(&p1)
+                .all(|p| !matches!(p.id.as_str(), "vid-pl" | "book-rl" | "mus-alb" | "mus-wf"))
+        );
+
+        // Candidates paging covers all 105 saved music tracks (liked + unliked) and excludes non-tracks.
+        let c0 = store.music_playlist_candidates(0, 100).unwrap();
+        let c1 = store.music_playlist_candidates(100, 100).unwrap();
+        assert_eq!(c0.len(), 100);
+        assert_eq!(c1.len(), 5);
+        assert!(
+            c0.iter()
+                .chain(&c1)
+                .all(|m| m.universe == Universe::Music && m.kind == MediaKind::Track)
+        );
+        assert_eq!(c0[0].title, "Track 000");
+        assert_eq!(c1[4].title, "Track 104");
+
+        // Overview remains untouched by playlists.
+        let overview = store.music_page(0, 1).unwrap().overview.unwrap();
+        assert_eq!(overview.saved_tracks, 105);
+        assert_eq!(overview.liked_tracks, 53);
+
+        // Isolated collections cannot be read, checked, shuffled, or edited.
+        for foreign in ["vid-pl", "book-rl", "mus-alb", "mus-wf"] {
+            assert!(store.music_playlist_page(foreign, 0, 10).unwrap().is_none());
+            assert!(!store.music_playlist_member(foreign, &tracks[0].id).unwrap());
+            assert!(store.shuffle_playlist(foreign, None).unwrap().is_none());
+            let foreign_ver: String = store
+                .lock()
+                .query_row(
+                    "SELECT cas_version FROM collections WHERE id = ?1",
+                    [foreign],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let res = store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(foreign.into()),
+                        version: Some(foreign_ver),
+                        title: Some("Hijack".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    9_999,
+                )
+                .unwrap();
+            assert!(res.stale);
+        }
+
+        // Validation: blank title, missing version, wrong track kind, out-of-range page limits.
+        for blank in [None, Some(""), Some("   \t\n ")] {
+            assert!(matches!(
+                store.edit_music_playlist(
+                    PlaylistEdit {
+                        title: blank.map(str::to_owned),
+                        ..playlist_edit(PlaylistAction::Create)
+                    },
+                    2_000,
+                ),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+        let target_pl = &playlist_ids[0];
+        for action in [
+            PlaylistAction::Rename,
+            PlaylistAction::Append,
+            PlaylistAction::Remove,
+            PlaylistAction::Move,
+            PlaylistAction::Delete,
+        ] {
+            for missing_ver in [None, Some("".into()), Some("   ".into())] {
+                assert!(matches!(
+                    store.edit_music_playlist(
+                        PlaylistEdit {
+                            action,
+                            id: Some(target_pl.clone()),
+                            version: missing_ver,
+                            title: Some("Valid".into()),
+                            track_id: Some(tracks[0].id.0.clone()),
+                            position: Some(0),
+                            target: Some(0),
+                        },
+                        2_000,
+                    ),
+                    Err(CoreError::InvalidInput(_))
+                ));
+            }
+        }
+        for bad_limit in [0, 101] {
+            assert!(matches!(
+                store.music_playlists(0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.music_playlist_page(target_pl, 0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                store.music_playlist_candidates(0, bad_limit),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+
+        // Reject appending non-Music/non-Track and missing media IDs.
+        let v = store
+            .music_playlist_page(target_pl, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        for non_track in [&movie.id, &book.id, &album.id, &artist.id] {
+            assert!(matches!(
+                store.edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(target_pl.clone()),
+                        version: Some(v.clone()),
+                        track_id: Some(non_track.0.clone()),
+                        ..playlist_edit(PlaylistAction::Append)
+                    },
+                    2_000,
+                ),
+                Err(CoreError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            store.edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(target_pl.clone()),
+                    version: Some(v.clone()),
+                    track_id: Some("missing-track".into()),
+                    ..playlist_edit(PlaylistAction::Append)
+                },
+                2_000,
+            ),
+            Err(CoreError::NotFound(_))
+        ));
+
+        // Legacy non-track rows inside a Music playlist are filtered from count, cover, tracks,
+        // membership, and shuffle; shuffle reaches across >100-track pages and excludes duplicates.
+        store
+            .add_to_collection(target_pl, &movie.id, 2_000)
+            .unwrap();
+        for _ in 0..101 {
+            let ver = store
+                .music_playlist_page(target_pl, 0, 1)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version;
+            store
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(target_pl.clone()),
+                        version: Some(ver),
+                        track_id: Some(tracks[0].id.0.clone()),
+                        ..playlist_edit(PlaylistAction::Append)
+                    },
+                    2_010,
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .shuffle_playlist(target_pl, Some(tracks[0].id.as_str()))
+                .unwrap()
+                .is_none()
+        );
+        let ver = store
+            .music_playlist_page(target_pl, 0, 1)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(target_pl.clone()),
+                    version: Some(ver),
+                    track_id: Some(tracks[104].id.0.clone()),
+                    ..playlist_edit(PlaylistAction::Append)
+                },
+                2_020,
+            )
+            .unwrap();
+
+        let page0 = store
+            .music_playlist_page(target_pl, 0, 100)
+            .unwrap()
+            .unwrap();
+        let page1 = store
+            .music_playlist_page(target_pl, 100, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page0.playlist.count, 102);
+        assert_eq!(page1.playlist.count, 102);
+        assert_eq!(
+            page0.playlist.cover_id.as_deref(),
+            Some(tracks[0].id.as_str())
+        );
+        assert_eq!(
+            page1.playlist.cover_id.as_deref(),
+            Some(tracks[0].id.as_str())
+        );
+        assert_eq!(page0.tracks.len(), 100);
+        assert_eq!(page1.tracks.len(), 2);
+        assert_eq!(page1.tracks[1].id, tracks[104].id);
+        assert!(!store.music_playlist_member(target_pl, &movie.id).unwrap());
+        assert_eq!(
+            store
+                .shuffle_playlist(target_pl, Some(tracks[0].id.as_str()))
+                .unwrap()
+                .unwrap()
+                .id,
+            tracks[104].id
+        );
+    }
+
+    #[test]
+    fn music_playlist_concurrent_stale_race_and_reopen_on_disk() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-pl-race-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite");
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = DirGuard(dir);
+
+        let store_a = LibraryStore::open(&db_path).unwrap();
+        let t1 = sample_track("Track A", "Art", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Track B", "Art", Universe::Music, MediaKind::Track);
+        store_a.upsert_media_item(&t1).unwrap();
+        store_a.upsert_media_item(&t2).unwrap();
+
+        let pl_id = store_a
+            .edit_music_playlist(
+                PlaylistEdit {
+                    title: Some("Initial".into()),
+                    ..playlist_edit(PlaylistAction::Create)
+                },
+                100,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+        for track in [&t1, &t2] {
+            let v = store_a
+                .music_playlist_page(&pl_id, 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version;
+            store_a
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(v),
+                        track_id: Some(track.id.0.clone()),
+                        ..playlist_edit(PlaylistAction::Append)
+                    },
+                    110,
+                )
+                .unwrap();
+        }
+        let persisted_version = store_a
+            .music_playlist_page(&pl_id, 0, 10)
+            .unwrap()
+            .unwrap()
+            .playlist
+            .version;
+        drop(store_a);
+
+        // Reopen on two separate persistent connections and race two CAS edits with the same version.
+        let conn_a = LibraryStore::open(&db_path).unwrap();
+        let conn_b = LibraryStore::open(&db_path).unwrap();
+        assert_eq!(
+            conn_a
+                .music_playlist_page(&pl_id, 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version,
+            persisted_version
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let id1 = pl_id.clone();
+        let v1 = persisted_version.clone();
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            conn_a
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(id1),
+                        version: Some(v1),
+                        title: Some("Winner A".into()),
+                        ..playlist_edit(PlaylistAction::Rename)
+                    },
+                    200,
+                )
+                .unwrap()
+        });
+        let b2 = Arc::clone(&barrier);
+        let id2 = pl_id.clone();
+        let v2 = persisted_version;
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            conn_b
+                .edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(id2),
+                        version: Some(v2),
+                        position: Some(0),
+                        target: Some(1),
+                        ..playlist_edit(PlaylistAction::Move)
+                    },
+                    200,
+                )
+                .unwrap()
+        });
+
+        let r1 = h1.join().unwrap();
+        let r2 = h2.join().unwrap();
+        assert_ne!(
+            r1.stale, r2.stale,
+            "exactly one concurrent CAS edit must win: r1={r1:?}, r2={r2:?}"
+        );
+
+        let verify = LibraryStore::open(&db_path).unwrap();
+        let final_page = verify.music_playlist_page(&pl_id, 0, 10).unwrap().unwrap();
+        if !r1.stale {
+            assert_eq!(r1.id.as_deref(), Some(pl_id.as_str()));
+            assert!(r2.id.is_none());
+            assert_eq!(final_page.playlist.title, "Winner A");
+            assert_eq!(
+                final_page
+                    .tracks
+                    .iter()
+                    .map(|t| t.id.0.as_str())
+                    .collect::<Vec<_>>(),
+                vec![t1.id.as_str(), t2.id.as_str()]
+            );
+        } else {
+            assert_eq!(r2.id.as_deref(), Some(pl_id.as_str()));
+            assert!(r1.id.is_none());
+            assert_eq!(final_page.playlist.title, "Initial");
+            assert_eq!(
+                final_page
+                    .tracks
+                    .iter()
+                    .map(|t| t.id.0.as_str())
+                    .collect::<Vec<_>>(),
+                vec![t2.id.as_str(), t1.id.as_str()]
+            );
+        }
+    }
+
+    #[test]
+    fn music_playlist_move_validates_bounds_noop_and_legacy_rows() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let t1 = sample_track("Alpha", "A", Universe::Music, MediaKind::Track);
+        let t2 = sample_track("Beta", "B", Universe::Music, MediaKind::Track);
+        let movie = sample_track("Film", "Dir", Universe::Video, MediaKind::Movie);
+        for item in [&t1, &t2, &movie] {
+            store.upsert_media_item(item).unwrap();
+        }
+
+        let pl_id = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    title: Some("Bounds".into()),
+                    ..playlist_edit(PlaylistAction::Create)
+                },
+                100,
+            )
+            .unwrap()
+            .id
+            .unwrap();
+
+        let state_of = |s: &LibraryStore| -> (String, i64) {
+            let ver = s
+                .music_playlist_page(&pl_id, 0, 10)
+                .unwrap()
+                .unwrap()
+                .playlist
+                .version;
+            let updated_at_ms: i64 = s
+                .lock()
+                .query_row(
+                    "SELECT updated_at_ms FROM collections WHERE id = ?1",
+                    [&pl_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (ver, updated_at_ms)
+        };
+
+        // Empty playlist rejects invalid equal and huge indices without mutating version.
+        let empty_state = state_of(&store);
+        for (from, to) in [(0, 0), (u32::MAX, u32::MAX), (0, u32::MAX)] {
+            assert!(matches!(
+                store.edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(empty_state.0.clone()),
+                        position: Some(from),
+                        target: Some(to),
+                        ..playlist_edit(PlaylistAction::Move)
+                    },
+                    150,
+                ),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert_eq!(state_of(&store), empty_state);
+        }
+
+        // Seed 3 music tracks (duplicate t1 with distinct added_at_ms) + 1 interleaved legacy movie.
+        let initial_rows = vec![
+            (10i64, t1.id.0.clone(), 101i64),
+            (15, movie.id.0.clone(), 150),
+            (25, t2.id.0.clone(), 202),
+            (40, t1.id.0.clone(), 303),
+        ];
+        {
+            let conn = store.lock();
+            for (pos, media_id, added) in &initial_rows {
+                conn.execute(
+                    "INSERT INTO collection_items (collection_id, media_id, position, added_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![&pl_id, media_id, pos, added],
+                )
+                .unwrap();
+            }
+        }
+
+        // Valid no-op (1 -> 1) succeeds with mutated: false and keeps version/updated_at_ms/rows intact.
+        let before_noop = state_of(&store);
+        let noop = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(before_noop.0.clone()),
+                    position: Some(1),
+                    target: Some(1),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                200,
+            )
+            .unwrap();
+        assert_eq!(
+            noop,
+            PlaylistEditResult {
+                stale: false,
+                id: Some(pl_id.clone()),
+                mutated: false,
+            }
+        );
+        assert_eq!(state_of(&store), before_noop);
+        assert_eq!(raw_collection_rows(&store, &pl_id), initial_rows);
+
+        // Invalid equal (including boundary count=3 despite 4 raw rows) and huge unequal indices fail cleanly.
+        for (from, to) in [
+            (3, 3),
+            (u32::MAX, u32::MAX),
+            (0, 3),
+            (3, 0),
+            (0, u32::MAX),
+            (u32::MAX, 0),
+        ] {
+            assert!(matches!(
+                store.edit_music_playlist(
+                    PlaylistEdit {
+                        id: Some(pl_id.clone()),
+                        version: Some(before_noop.0.clone()),
+                        position: Some(from),
+                        target: Some(to),
+                        ..playlist_edit(PlaylistAction::Move)
+                    },
+                    250,
+                ),
+                Err(CoreError::InvalidInput(_))
+            ));
+            assert_eq!(state_of(&store), before_noop);
+            assert_eq!(raw_collection_rows(&store, &pl_id), initial_rows);
+        }
+
+        // Forward move (0 -> 2) rotates only music tracks, leaving the interleaved legacy movie untouched.
+        let moved = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(before_noop.0.clone()),
+                    position: Some(0),
+                    target: Some(2),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                300,
+            )
+            .unwrap();
+        assert!(moved.mutated && !moved.stale);
+        assert_ne!(state_of(&store).0, before_noop.0);
+        assert_eq!(
+            raw_collection_rows(&store, &pl_id),
+            vec![
+                (10, t2.id.0.clone(), 202),
+                (15, movie.id.0.clone(), 150),
+                (25, t1.id.0.clone(), 303),
+                (40, t1.id.0.clone(), 101),
+            ]
+        );
+
+        // Backward move (2 -> 0) restores exact initial order and added_at_ms.
+        let after_forward = state_of(&store);
+        let moved_back = store
+            .edit_music_playlist(
+                PlaylistEdit {
+                    id: Some(pl_id.clone()),
+                    version: Some(after_forward.0),
+                    position: Some(2),
+                    target: Some(0),
+                    ..playlist_edit(PlaylistAction::Move)
+                },
+                350,
+            )
+            .unwrap();
+        assert!(moved_back.mutated && !moved_back.stale);
+        assert_eq!(raw_collection_rows(&store, &pl_id), initial_rows);
     }
 }

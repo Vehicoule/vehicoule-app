@@ -5,7 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
 import '../strings.dart';
-import '../ui/feed.dart';
+import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/tokens.dart';
 import '../ui/top_bar.dart';
@@ -18,9 +18,11 @@ import 'listening_feed.dart';
 import 'media_card.dart';
 import 'media_collection.dart';
 import 'media_row.dart';
+import 'playlist_directory_strings.dart';
+import 'playlist_flow.dart';
 import 'track_actions.dart';
 
-enum _LibrarySection { likes, listening, albums, artists }
+enum _LibrarySection { likes, listening, albums, artists, playlists }
 
 typedef _BoundedRefreshResult<P, T> = ({bool failed, List<T> items, bool more, P? firstPage});
 
@@ -54,11 +56,15 @@ class LibraryFlowState extends State<LibraryFlow> {
   final _artistsScroll = ScrollController();
   final _detailScroll = ScrollController();
   final _detailTopBarSolid = ValueNotifier<double>(1.0);
+  final _playlistFlow = GlobalKey<PlaylistFlowState>();
   final _pointers = PagePointers();
   bool _visited = false;
   bool _active = false;
 
-  void cancelPointers() => _pointers.cancel();
+  void cancelPointers() {
+    _pointers.cancel();
+    _playlistFlow.currentState?.cancelPointers();
+  }
 
   void popToRootOrScrollTop() {
     cancelPointers();
@@ -205,6 +211,56 @@ class LibraryFlowState extends State<LibraryFlow> {
       _clearDetail();
       _resetActivity();
       _resetDirectory(load: true);
+    });
+  }
+
+  void _openPlaylists() {
+    if (!widget.isActive() || _reader == null || _section == _LibrarySection.playlists) return;
+    cancelPointers();
+    setState(() {
+      _visit++;
+      _favoriteError = false;
+      _removed = null;
+      _section = _LibrarySection.playlists;
+      _view = null;
+      _clearDetail();
+      _clearDirectory();
+      _resetActivity();
+    });
+  }
+
+  void _createPlaylistFromHub() {
+    if (!widget.isActive() || _reader == null || _library == null) return;
+    _playlistFlow.currentState?.startCreate(
+      onEnterSection: () {
+        if (!mounted || !widget.isActive()) return;
+        cancelPointers();
+        setState(() {
+          _visit++;
+          _favoriteError = false;
+          _removed = null;
+          _section = _LibrarySection.playlists;
+          _view = null;
+          _clearDetail();
+          _clearDirectory();
+          _resetActivity();
+        });
+      },
+    );
+  }
+
+  void _exitPlaylists() {
+    if (!mounted || !widget.isActive() || _section != _LibrarySection.playlists) return;
+    cancelPointers();
+    setState(() {
+      _visit++;
+      _favoriteError = false;
+      _removed = null;
+      _section = null;
+      _view = null;
+      _clearDetail();
+      _clearDirectory();
+      _resetActivity();
     });
   }
 
@@ -756,6 +812,20 @@ class LibraryFlowState extends State<LibraryFlow> {
   bool pop() {
     if (!_hasSubpage || !widget.isActive()) return false;
     cancelPointers();
+    if (_section == _LibrarySection.playlists) {
+      if (_playlistFlow.currentState?.pop() == true) return true;
+      setState(() {
+        _section = null;
+        _view = null;
+        _resetActivity();
+        _clearDirectory();
+        _clearDetail();
+        _visit++;
+        _favoriteError = false;
+        _removed = null;
+      });
+      return true;
+    }
     if (_hasDetail) {
       final needsRefresh = _directoryDirty || !identical(_directoryReader, _reader);
       setState(() {
@@ -1058,8 +1128,158 @@ class LibraryFlowState extends State<LibraryFlow> {
       ),
     );
 
+    bool validVisit() =>
+        mounted && widget.isActive() && visit == _visit && identical(reader, _reader);
+
+    final firstUseEmpty =
+        total == 0 &&
+        !_hasHistory &&
+        !_hasAlbums &&
+        !_hasArtists &&
+        widget.tracks.every((t) => t.imported != true);
+
+    Widget buildCollectionsSection() {
+      final items =
+          <({Key key, String title, IconData icon, _LibrarySection section, VoidCallback onTap})>[
+            (
+              key: const ValueKey('library-open-playlists'),
+              title: s.libraryPlaylists,
+              icon: Icons.queue_music_rounded,
+              section: _LibrarySection.playlists,
+              onTap: () {
+                if (validVisit()) _openPlaylists();
+              },
+            ),
+            if (_hasAlbums)
+              (
+                key: const ValueKey('library-open-albums'),
+                title: s.libraryAlbums,
+                icon: Icons.album_rounded,
+                section: _LibrarySection.albums,
+                onTap: () => _openDirectory(_LibrarySection.albums),
+              ),
+            if (_hasArtists)
+              (
+                key: const ValueKey('library-open-artists'),
+                title: s.artists,
+                icon: Icons.person_rounded,
+                section: _LibrarySection.artists,
+                onTap: () => _openDirectory(_LibrarySection.artists),
+              ),
+          ];
+
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 0, 0, 8),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(child: FeedHeadingBox(title: s.libraryCollections, maxLines: 2)),
+                const SizedBox(width: 8),
+                EdgeActions(
+                  kind: EdgeKind.card,
+                  radius: AppRadius.pillCompact,
+                  child: ExpressiveIconButton(
+                    key: const ValueKey('library-create-playlist'),
+                    tooltip: s.libraryCreatePlaylist,
+                    actionIdentity: ('library-create-playlist', reader, visit),
+                    size: const Size.square(48),
+                    background: colors.surface,
+                    foreground: colors.onSurface,
+                    icon: const Icon(Icons.playlist_add_rounded),
+                    onPressed: reader == null || _library == null
+                        ? null
+                        : () {
+                            if (validVisit()) _createPlaylistFromHub();
+                          },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Builder(
+            builder: (context) {
+              final feedWidth = FeedScope.maybeOf(context)?.width ?? 360.0;
+              final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+              final paired = items.length >= 2 && feedWidth >= 320 && scale <= 1.6;
+              if (!paired) {
+                return Column(
+                  children: [
+                    for (var i = 0; i < items.length; i++) ...[
+                      if (i > 0) const SizedBox(height: AppSpace.groupGap),
+                      hubLink(
+                        items[i].title,
+                        items[i].icon,
+                        items[i].onTap,
+                        key: items[i].key,
+                        first: i == 0,
+                        last: i == items.length - 1,
+                        identity: ('library', items[i].section, reader),
+                      ),
+                    ],
+                  ],
+                );
+              }
+              final rowCount = (items.length + 1) ~/ 2;
+              return Column(
+                children: [
+                  for (var r = 0; r < rowCount; r++) ...[
+                    if (r > 0) const SizedBox(height: AppSpace.groupGap),
+                    if (r * 2 + 1 < items.length)
+                      Row(
+                        spacing: AppSpace.groupGap,
+                        children: [
+                          Expanded(
+                            child: hubLink(
+                              items[r * 2].title,
+                              items[r * 2].icon,
+                              items[r * 2].onTap,
+                              key: items[r * 2].key,
+                              first: r == 0,
+                              last: r == rowCount - 1,
+                              column: 0,
+                              identity: ('library', items[r * 2].section, reader),
+                            ),
+                          ),
+                          Expanded(
+                            child: hubLink(
+                              items[r * 2 + 1].title,
+                              items[r * 2 + 1].icon,
+                              items[r * 2 + 1].onTap,
+                              key: items[r * 2 + 1].key,
+                              first: r == 0,
+                              last: r == rowCount - 1,
+                              column: 1,
+                              identity: ('library', items[r * 2 + 1].section, reader),
+                            ),
+                          ),
+                        ],
+                      )
+                    else
+                      hubLink(
+                        items[r * 2].title,
+                        items[r * 2].icon,
+                        items[r * 2].onTap,
+                        key: items[r * 2].key,
+                        first: r == 0,
+                        last: r == rowCount - 1,
+                        identity: ('library', items[r * 2].section, reader),
+                      ),
+                  ],
+                ],
+              );
+            },
+          ),
+        ],
+      );
+    }
+
     final entry = total == null
         ? status
+        : firstUseEmpty
+        ? buildCollectionsSection()
         : Column(
             children: [
               hubLink(
@@ -1091,77 +1311,10 @@ class LibraryFlowState extends State<LibraryFlow> {
                   identity: ('library', ListeningView.days30, reader),
                 ),
               ],
-              if (_hasAlbums || _hasArtists) ...[
-                const SizedBox(height: 12),
-                Builder(
-                  builder: (context) {
-                    final feedWidth = FeedScope.maybeOf(context)?.width ?? 360.0;
-                    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-                    final paired = _hasAlbums && _hasArtists && feedWidth >= 320 && scale <= 1.6;
-                    if (paired) {
-                      return Row(
-                        spacing: AppSpace.groupGap,
-                        children: [
-                          Expanded(
-                            child: hubLink(
-                              s.libraryAlbums,
-                              Icons.album_rounded,
-                              () => _openDirectory(_LibrarySection.albums),
-                              key: const ValueKey('library-open-albums'),
-                              first: true,
-                              last: true,
-                              column: 0,
-                              identity: ('library', _LibrarySection.albums, reader),
-                            ),
-                          ),
-                          Expanded(
-                            child: hubLink(
-                              s.artists,
-                              Icons.person_rounded,
-                              () => _openDirectory(_LibrarySection.artists),
-                              key: const ValueKey('library-open-artists'),
-                              first: true,
-                              last: true,
-                              column: 1,
-                              identity: ('library', _LibrarySection.artists, reader),
-                            ),
-                          ),
-                        ],
-                      );
-                    }
-                    return Column(
-                      children: [
-                        if (_hasAlbums)
-                          hubLink(
-                            s.libraryAlbums,
-                            Icons.album_rounded,
-                            () => _openDirectory(_LibrarySection.albums),
-                            key: const ValueKey('library-open-albums'),
-                            first: true,
-                            last: !_hasArtists,
-                            identity: ('library', _LibrarySection.albums, reader),
-                          ),
-                        if (_hasAlbums && _hasArtists) const SizedBox(height: AppSpace.groupGap),
-                        if (_hasArtists)
-                          hubLink(
-                            s.artists,
-                            Icons.person_rounded,
-                            () => _openDirectory(_LibrarySection.artists),
-                            key: const ValueKey('library-open-artists'),
-                            first: !_hasAlbums,
-                            last: true,
-                            identity: ('library', _LibrarySection.artists, reader),
-                          ),
-                      ],
-                    );
-                  },
-                ),
-              ],
+              const SizedBox(height: 16),
+              buildCollectionsSection(),
             ],
           );
-
-    bool validVisit() =>
-        mounted && widget.isActive() && visit == _visit && identical(reader, _reader);
 
     final actions = TrackActions(
       current: widget.actions.current,
@@ -1270,193 +1423,205 @@ class LibraryFlowState extends State<LibraryFlow> {
       );
     }
 
-    final page = Stack(
-      fit: StackFit.expand,
-      children: [
-        Offstage(
-          offstage: _hasSubpage,
-          child: ExcludeFocus(
-            excluding: _hasSubpage,
-            child: TickerMode(
-              enabled: !_hasSubpage,
-              child: AudioImport(
-                scroll: _hub,
-                header: widget.header,
-                tracks: widget.tracks,
-                actions: widget.actions,
-                likedEntry:
-                    total == 0 &&
-                        !_hasHistory &&
-                        !_hasAlbums &&
-                        !_hasArtists &&
-                        widget.tracks.every((t) => t.imported != true)
-                    ? null
-                    : entry,
-              ),
-            ),
-          ),
-        ),
-        if (_section == _LibrarySection.listening && view != null)
-          ListeningFeed(
-            key: PageStorageKey(('music', 'library', view)),
-            scroll: _scroll,
-            header: widget.header,
-            view: view,
-            onChange: (next) {
-              if (validVisit() && reader != null) _open(next);
-            },
-            tracks: _activity,
-            actions: actions,
-            scope: reader,
-            busy: _reading || reader == null,
-            failed: _readFailed,
-            more: _more,
-            load: () {
-              if (validVisit() && reader != null) _readActivity();
-            },
-          )
-        else if (_section == _LibrarySection.likes)
-          Column(
-            children: [
-              Expanded(
-                child: Feed(
-                  scroll: _scroll,
-                  header: widget.header,
-                  top: widget.header + 4,
-                  key: const PageStorageKey(('music', 'library', 'likes')),
-                  slivers: [
-                    SliverToBoxAdapter(
-                      child: SubpageHeaderBar(
-                        title: s.likedTracks,
-                        subtitle: total == null ? null : s.trackCount(total),
-                      ),
-                    ),
-                    if (total == 0) MediaCollection.empty(message: s.noLikes),
-                    if (reader != null && scope != null && _tracks.isNotEmpty)
-                      MediaCollection.rows(tracks: _tracks, scope: reader, actions: actions),
-                    if (_failed || _loading || total == null)
-                      FeedInset(top: 16, sliver: SliverToBoxAdapter(child: status))
-                    else if (_tracks.length < total)
-                      FeedInset(
-                        top: 16,
-                        sliver: SliverToBoxAdapter(
-                          child: TextButton(onPressed: _load, child: Text(s.moreLikes)),
-                        ),
-                      ),
-                  ],
+    return PlaylistFlow(
+      key: _playlistFlow,
+      open: _section == _LibrarySection.playlists,
+      header: widget.header,
+      actions: widget.actions,
+      isTabActive: widget.isActive,
+      onExit: _exitPlaylists,
+      onCancelPointers: cancelPointers,
+      builder: (playlistLayer, playlistBar) {
+        final page = Stack(
+          fit: StackFit.expand,
+          children: [
+            Offstage(
+              offstage: _hasSubpage,
+              child: ExcludeFocus(
+                excluding: _hasSubpage,
+                child: TickerMode(
+                  enabled: !_hasSubpage,
+                  child: AudioImport(
+                    scroll: _hub,
+                    header: widget.header,
+                    tracks: widget.tracks,
+                    actions: widget.actions,
+                    likedEntry: entry,
+                  ),
                 ),
               ),
-              if (removed != null && reader != null)
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Semantics(
-                          liveRegion: true,
-                          child: Text(
-                            s.removedLike(removed.title),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
+            ),
+            if (_section == _LibrarySection.listening && view != null)
+              ListeningFeed(
+                key: PageStorageKey(('music', 'library', view)),
+                scroll: _scroll,
+                header: widget.header,
+                view: view,
+                onChange: (next) {
+                  if (validVisit() && reader != null) _open(next);
+                },
+                tracks: _activity,
+                actions: actions,
+                scope: reader,
+                busy: _reading || reader == null,
+                failed: _readFailed,
+                more: _more,
+                load: () {
+                  if (validVisit() && reader != null) _readActivity();
+                },
+              )
+            else if (_section == _LibrarySection.likes)
+              Column(
+                children: [
+                  Expanded(
+                    child: Feed(
+                      scroll: _scroll,
+                      header: widget.header,
+                      top: widget.header + 4,
+                      key: const PageStorageKey(('music', 'library', 'likes')),
+                      slivers: [
+                        SliverToBoxAdapter(
+                          child: SubpageHeaderBar(
+                            title: s.likedTracks,
+                            subtitle: total == null ? null : s.trackCount(total),
                           ),
                         ),
-                      ),
-                      TextButton(
-                        onPressed: _saving
-                            ? null
-                            : () => _favorite(
-                                reader,
-                                Track(
-                                  id: removed.id,
-                                  title: removed.title,
-                                  artist: removed.artist,
-                                  liked: false,
-                                ),
+                        if (total == 0) MediaCollection.empty(message: s.noLikes),
+                        if (reader != null && scope != null && _tracks.isNotEmpty)
+                          MediaCollection.rows(tracks: _tracks, scope: reader, actions: actions),
+                        if (_failed || _loading || total == null)
+                          FeedInset(top: 16, sliver: SliverToBoxAdapter(child: status))
+                        else if (_tracks.length < total)
+                          FeedInset(
+                            top: 16,
+                            sliver: SliverToBoxAdapter(
+                              child: TextButton(onPressed: _load, child: Text(s.moreLikes)),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  if (removed != null && reader != null)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Text(
+                                s.removedLike(removed.title),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
                               ),
-                        child: Text(s.undo),
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: _saving
+                                ? null
+                                : () => _favorite(
+                                    reader,
+                                    Track(
+                                      id: removed.id,
+                                      title: removed.title,
+                                      artist: removed.artist,
+                                      liked: false,
+                                    ),
+                                  ),
+                            child: Text(s.undo),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                ],
+              )
+            else if (directoryLayer != null)
+              Offstage(
+                offstage: _hasDetail,
+                child: ExcludeFocus(
+                  excluding: _hasDetail,
+                  child: TickerMode(enabled: !_hasDetail, child: directoryLayer),
                 ),
-            ],
-          )
-        else if (directoryLayer != null)
-          Offstage(
-            offstage: _hasDetail,
-            child: ExcludeFocus(
-              excluding: _hasDetail,
-              child: TickerMode(enabled: !_hasDetail, child: directoryLayer),
-            ),
-          ),
-        if (detailDestination != null)
-          Column(
-            children: [
-              Expanded(
-                child: NotificationListener<ScrollNotification>(
-                  onNotification: (notification) {
-                    if (notification.depth == 0 &&
-                        notification.metrics.axis == Axis.vertical &&
-                        _detailMore &&
-                        !_detailLoading &&
-                        !_detailFailed &&
-                        reader != null &&
-                        notification.metrics.extentAfter < 300) {
-                      _readDetail();
-                    }
-                    return false;
-                  },
-                  child: DestinationDetail(
-                    key: ValueKey(('library-detail', detailDestination.id)),
-                    destination: detailDestination,
-                    tracks: _detailTracks,
-                    actions: actions,
-                    header: widget.header,
-                    scroll: _detailScroll,
-                    topBarSolid: _detailTopBarSolid,
-                    discs: !detailDestination.artist ? _detailDiscs : null,
-                    selectedDisc: !detailDestination.artist ? _selectedDetailDisc : null,
-                    onDiscChanged: !detailDestination.artist && _detailDiscs != null
-                        ? (next) {
-                            if (validVisit() && reader != null) _setDetailDisc(next);
-                          }
-                        : null,
-                    onFavorite: _saving || reader == null || _library == null
-                        ? null
-                        : () {
-                            if (validVisit()) {
-                              _toggleDestinationFavorite(
-                                reader,
-                                detailDestination,
-                                fromDetail: true,
-                              );
-                            }
-                          },
-                    onLoadMore:
-                        _detailMore &&
-                            (!_detailLoading || _detailRefreshing) &&
+              )
+            else
+              ?playlistLayer,
+            if (detailDestination != null)
+              Column(
+                children: [
+                  Expanded(
+                    child: NotificationListener<ScrollNotification>(
+                      onNotification: (notification) {
+                        if (notification.depth == 0 &&
+                            notification.metrics.axis == Axis.vertical &&
+                            _detailMore &&
+                            !_detailLoading &&
                             !_detailFailed &&
-                            reader != null
-                        ? () {
-                            if (validVisit()) _readDetail();
+                            reader != null &&
+                            notification.metrics.extentAfter < 300) {
+                          _readDetail();
+                        }
+                        return false;
+                      },
+                      child: DestinationDetail(
+                        key: ValueKey(('library-detail', detailDestination.id)),
+                        destination: detailDestination,
+                        tracks: _detailTracks,
+                        actions: actions,
+                        header: widget.header,
+                        scroll: _detailScroll,
+                        topBarSolid: _detailTopBarSolid,
+                        discs: !detailDestination.artist ? _detailDiscs : null,
+                        selectedDisc: !detailDestination.artist ? _selectedDetailDisc : null,
+                        onDiscChanged: !detailDestination.artist && _detailDiscs != null
+                            ? (next) {
+                                if (validVisit() && reader != null) _setDetailDisc(next);
+                              }
+                            : null,
+                        onFavorite: _saving || reader == null || _library == null
+                            ? null
+                            : () {
+                                if (validVisit()) {
+                                  _toggleDestinationFavorite(
+                                    reader,
+                                    detailDestination,
+                                    fromDetail: true,
+                                  );
+                                }
+                              },
+                        onLoadMore:
+                            _detailMore &&
+                                (!_detailLoading || _detailRefreshing) &&
+                                !_detailFailed &&
+                                reader != null
+                            ? () {
+                                if (validVisit()) _readDetail();
+                              }
+                            : null,
+                        loading: detailBusy,
+                        failed: _detailFailed,
+                        onRetry: () {
+                          if (validVisit() && reader != null) {
+                            _readDetail(replace: _detailFailed && _detailRetryReplace, retry: true);
                           }
-                        : null,
-                    loading: detailBusy,
-                    failed: _detailFailed,
-                    onRetry: () {
-                      if (validVisit() && reader != null) {
-                        _readDetail(replace: _detailFailed && _detailRetryReplace, retry: true);
-                      }
-                    },
+                        },
+                      ),
+                    ),
                   ),
-                ),
+                  ?favoriteErrorBanner,
+                ],
               ),
-              ?favoriteErrorBanner,
-            ],
-          ),
-      ],
-    );
+          ],
+        );
 
-    return _pointers.listen(widget.builder(page, _active && _hasSubpage ? _bar(s, scope) : null));
+        final bar = !_active || !_hasSubpage
+            ? null
+            : _section == _LibrarySection.playlists
+            ? playlistBar
+            : _bar(s, scope);
+
+        return _pointers.listen(widget.builder(page, bar));
+      },
+    );
   }
 
   TopBarSpec _bar(Strings s, MusicLibraryScope? scope) {
