@@ -1,7 +1,9 @@
 import 'dart:math' as math;
+import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
-import 'package:flutter/gestures.dart' show PointerCancelEvent, computeHitSlop;
+import 'package:flutter/gestures.dart'
+    show DeviceGestureSettings, PointerCancelEvent, computeHitSlop;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -46,44 +48,136 @@ class PlaybackTimeline extends StatefulWidget {
   State<PlaybackTimeline> createState() => _PlaybackTimelineState();
 }
 
-class _PlaybackTimelineState extends State<PlaybackTimeline> {
+class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProviderStateMixin {
+  static const _restThumbSize = Size(5.0, 29.0);
+  static const _dragThumbSize = Size(6.5, 35.0);
+
   final _preview = ValueNotifier<double?>(null);
+  final _sliderTick = ValueNotifier<int>(0);
   final _pointers = <int>{};
   final _focus = FocusNode();
-  late final _elapsed = ValueNotifier<int>(widget.clock.positionMs ~/ 1000);
-  // Keep the label subtree stable across the host's 4 Hz sample rebuilds.
+  late final _elapsed = ValueNotifier<int>(_displayedSeconds());
+  // Keep the label subtree stable across the host's 4 Hz sample rebuilds and
+  // intra-second scrub movements.
   late final _elapsedLabel = ValueListenableBuilder<int>(
     valueListenable: _elapsed,
     builder: (_, seconds, _) => Text(stamp(seconds * 1000)),
   );
-  late Listenable _sliderChanges = Listenable.merge([_preview, widget.progress]);
+  late final _waveAnim = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 220),
+  )..addListener(_markTrackNeedsPaint);
+  late final _swellAnim = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 140),
+  )..addListener(_markTrackNeedsPaint);
+  late final _trackShape = _PlaybackTrackShape(this);
+
   final _wavePath = Path();
   final _fill = Paint();
   final _stroke = Paint()
     ..style = PaintingStyle.stroke
     ..strokeCap = StrokeCap.round;
+
   RenderBox? _track;
   bool _cancelled = false;
+  bool _initialized = false;
+  bool _reduced = false;
+  double _waveFrom = 0;
+  double _waveTo = 0;
+  double _swellFrom = 0;
+  double _swellTo = 0;
+  Curve _swellCurve = Curves.easeOutCubic;
+  DeviceGestureSettings? _gestureSettings;
   late Offset _origin;
   Axis? _axis;
   double _wavePhase = 0;
   int? _lastWaveFrameUs;
 
+  Object? _sliderCacheKey;
+  Widget? _cachedSlider;
+  Object? _labelsCacheKey;
+  Widget? _cachedLabels;
+
   int get duration => widget.sample?.durationMs ?? 0;
   bool get dragging => _preview.value != null;
   bool get _available => duration > 0 && widget.onSeek != null;
+  bool get _wave => !_reduced && _available && widget.sample!.advancing && !dragging;
+
+  double get _level => _waveAnim.isAnimating
+      ? lerpDouble(_waveFrom, _waveTo, Curves.easeInOut.transform(_waveAnim.value))!
+      : _waveTo;
+
+  double get _amount => _swellAnim.isAnimating
+      ? lerpDouble(_swellFrom, _swellTo, _swellCurve.transform(_swellAnim.value))!
+      : _swellTo;
+
+  int _displayedSeconds() {
+    final preview = _preview.value;
+    if (preview != null) return (preview * duration).round() ~/ 1000;
+    return widget.clock.positionMs ~/ 1000;
+  }
+
+  void _markTrackNeedsPaint() {
+    if (_track case final box? when box.attached) box.markNeedsPaint();
+  }
+
+  void _syncAnimations() {
+    if (!_initialized) return;
+    final targetWave = _wave ? 1.0 : 0.0;
+    if (targetWave != _waveTo || (_reduced && _waveAnim.isAnimating)) {
+      if (_reduced) {
+        _waveAnim.stop();
+        _waveFrom = _waveTo = targetWave;
+        _markTrackNeedsPaint();
+      } else {
+        _waveFrom = _level;
+        _waveTo = targetWave;
+        _waveAnim.forward(from: 0);
+      }
+    }
+    final targetSwell = dragging ? 1.0 : 0.0;
+    if (targetSwell != _swellTo || (_reduced && _swellAnim.isAnimating)) {
+      if (_reduced) {
+        _swellAnim.stop();
+        _swellFrom = _swellTo = targetSwell;
+        _markTrackNeedsPaint();
+      } else {
+        _swellFrom = _amount;
+        _swellTo = targetSwell;
+        _swellCurve = dragging ? Curves.easeOutCubic : Curves.easeOutBack;
+        _swellAnim.duration = Duration(milliseconds: dragging ? 140 : 300);
+        _swellAnim.forward(from: 0);
+      }
+    }
+  }
 
   @override
   void initState() {
     super.initState();
     widget.clock.addListener(_onClock);
+    widget.progress?.addListener(_onProgress);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reduced = MediaQuery.disableAnimationsOf(context);
+    if (!_initialized) {
+      _initialized = true;
+      _waveFrom = _waveTo = _wave ? 1.0 : 0.0;
+      _swellFrom = _swellTo = dragging ? 1.0 : 0.0;
+    } else {
+      _syncAnimations();
+    }
   }
 
   @override
   void didUpdateWidget(PlaybackTimeline oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.progress != widget.progress) {
-      _sliderChanges = Listenable.merge([_preview, widget.progress]);
+      oldWidget.progress?.removeListener(_onProgress);
+      widget.progress?.addListener(_onProgress);
     }
     if (oldWidget.clock != widget.clock) {
       oldWidget.clock.removeListener(_onClock);
@@ -101,28 +195,71 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
         });
       }
     }
-    _elapsed.value = widget.clock.positionMs ~/ 1000;
+    _elapsed.value = _displayedSeconds();
+    _syncAnimations();
+    if (oldWidget.transfer != widget.transfer ||
+        oldWidget.sample?.advancing != widget.sample?.advancing) {
+      _markTrackNeedsPaint();
+    }
   }
 
   @override
   void dispose() {
     widget.clock.removeListener(_onClock);
+    widget.progress?.removeListener(_onProgress);
+    _waveAnim
+      ..removeListener(_markTrackNeedsPaint)
+      ..dispose();
+    _swellAnim
+      ..removeListener(_markTrackNeedsPaint)
+      ..dispose();
     _track = null;
     _focus.dispose();
     _elapsed.dispose();
+    _sliderTick.dispose();
     _preview.dispose();
     super.dispose();
+  }
+
+  void _onProgress() {
+    if (!dragging) _sliderTick.value++;
   }
 
   void _onClock() {
     if (dragging) return;
     // A paused seek can roll back without a new host sample. Resync the
     // keyboard and accessibility value when there is no interpolation.
-    if (widget.sample?.advancing != true) setState(() {});
+    if (widget.sample?.advancing != true) _sliderTick.value++;
     _elapsed.value = widget.clock.positionMs ~/ 1000;
     // Material supplies the owning render box to the track shape at paint time.
     // Invalidate only its repaint boundary on interpolated frames.
-    if (_track case final box? when box.attached) box.markNeedsPaint();
+    _markTrackNeedsPaint();
+  }
+
+  void _onPointerDown(PointerDownEvent event) {
+    if (!_available) return;
+    _pointers.add(event.pointer);
+    if (_pointers.length > 1) return _cancel();
+    _cancelled = false;
+    _axis = null;
+    _origin = event.position;
+  }
+
+  void _onPointerMove(PointerMoveEvent event) {
+    if (_cancelled || !_pointers.contains(event.pointer) || _axis != null) return;
+    // Both recognizers can cross slop in one event. The child
+    // Slider wins that tie even when the movement is vertical.
+    final delta = event.position - _origin;
+    final dx = delta.dx.abs();
+    final dy = delta.dy.abs();
+    if (math.max(dx, dy) <= computeHitSlop(event.kind, _gestureSettings)) return;
+    _axis = dy > dx ? Axis.vertical : Axis.horizontal;
+    if (_axis == Axis.vertical) _cancel();
+  }
+
+  void _onPointerRelease(PointerEvent event) {
+    if (!_pointers.remove(event.pointer)) return;
+    if (event is PointerCancelEvent) _cancel();
   }
 
   void _begin(double fraction) {
@@ -134,9 +271,12 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
   void _setPreview(double? fraction) {
     if (!mounted || (fraction != null && (!_available || _cancelled))) return;
     final wasDragging = dragging;
+    final changed = _preview.value != fraction;
     _preview.value = fraction;
+    if (changed) _sliderTick.value++;
+    _elapsed.value = _displayedSeconds();
     if (wasDragging != dragging) {
-      _elapsed.value = widget.clock.positionMs ~/ 1000;
+      _syncAnimations();
       setState(() {});
     }
   }
@@ -173,155 +313,170 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
     return _wavePhase;
   }
 
+  String _formatSemantic(double v) => stamp((duration * v).round());
+
   String stamp(int ms) => '${ms ~/ 60000}:${((ms ~/ 1000) % 60).toString().padLeft(2, "0")}';
+
+  Widget _buildSlider({
+    required ColorScheme c,
+    required Color inactive,
+    required SliderThemeData baseSliderTheme,
+    required String progressLabel,
+  }) {
+    final key = (
+      widget._interaction,
+      dragging,
+      _available,
+      widget.progress == null ? widget.sample : null,
+      c.primary,
+      inactive,
+      baseSliderTheme,
+      progressLabel,
+    );
+    if (_sliderCacheKey == key && _cachedSlider != null) return _cachedSlider!;
+    _sliderCacheKey = key;
+    final trackHeight = dragging ? 10.0 : 5.8;
+    final thumbSize = dragging ? _dragThumbSize : _restThumbSize;
+    return _cachedSlider = PressGuard(
+      identity: widget._interaction,
+      onDown: _onPointerDown,
+      onMove: _onPointerMove,
+      onRelease: _onPointerRelease,
+      child: SizedBox(
+        height: 48,
+        child: RepaintBoundary(
+          child: SliderTheme(
+            data: baseSliderTheme.copyWith(
+              year2023: false,
+              trackShape: _trackShape,
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              trackHeight: trackHeight,
+              trackGap: 6,
+              thumbShape: SliderComponentShape.noThumb,
+              thumbSize: WidgetStatePropertyAll(thumbSize),
+              activeTrackColor: c.primary,
+              inactiveTrackColor: inactive,
+              disabledActiveTrackColor: c.primary,
+              disabledInactiveTrackColor: inactive,
+              disabledThumbColor: c.primary,
+              thumbColor: c.primary,
+              showValueIndicator: ShowValueIndicator.never,
+            ),
+            child: ValueListenableBuilder<int>(
+              valueListenable: _sliderTick,
+              builder: (context, _, _) => Slider(
+                key: ValueKey(widget._interaction),
+                focusNode: _focus,
+                label: progressLabel,
+                value: (_preview.value ?? widget.clock.value).clamp(0.0, 1.0),
+                semanticFormatterCallback: _formatSemantic,
+                onChangeStart: _available ? _begin : null,
+                onChanged: _available ? _setPreview : null,
+                onChangeEnd: _available ? _finish : null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLabels({
+    required ColorScheme c,
+    required TextStyle style,
+    required TextDirection direction,
+    required TextScaler textScaler,
+    required bool reduced,
+    required double labelAlpha,
+  }) {
+    final key = (
+      duration,
+      dragging,
+      labelAlpha,
+      reduced,
+      direction,
+      textScaler,
+      style,
+      c.primary,
+      c.onSurface,
+      c.onSurfaceVariant,
+    );
+    if (_labelsCacheKey == key && _cachedLabels != null) return _cachedLabels!;
+    _labelsCacheKey = key;
+    final elapsedStyle = dragging
+        ? style.copyWith(
+            fontWeight: FontWeight.w700,
+            color: c.primary.withValues(alpha: labelAlpha),
+          )
+        : style.copyWith(color: (style.color ?? c.onSurface).withValues(alpha: labelAlpha));
+    return _cachedLabels = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: RepaintBoundary(
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            // Positioned.fill supplies tight constraints to Align, forming a hard
+            // relayout boundary so elapsed second updates never relayout ancestors.
+            Positioned.fill(
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: AnimatedScale(
+                  alignment: AlignmentDirectional.centerStart.resolve(direction),
+                  duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
+                  scale: dragging && textScaler.scale(13) < 19 ? 1.28 : 1,
+                  child: DefaultTextStyle.merge(style: elapsedStyle, child: _elapsedLabel),
+                ),
+              ),
+            ),
+            SizedBox(
+              width: double.infinity,
+              child: Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Text(
+                  stamp(duration),
+                  style: style.copyWith(color: c.onSurfaceVariant.withValues(alpha: labelAlpha)),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final c = theme.colorScheme;
     final inactive = c.outline;
-    final reduced = MediaQuery.disableAnimationsOf(context);
+    final reduced = _reduced;
     final style = theme.textTheme.bodyMedium!.copyWith(
       fontFeatures: const [FontFeature.tabularFigures()],
     );
-    final gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
-    final wave = !reduced && _available && widget.sample!.advancing && !dragging;
-    final activeColor = c.primary.withValues(alpha: widget.transfer);
-    final inactiveColor = inactive.withValues(alpha: widget.transfer);
+    _gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
     final labelAlpha = widget.labels.clamp(0.0, 1.0);
-    final elapsedStyle = style.copyWith(
-      color: (style.color ?? c.onSurface).withValues(alpha: labelAlpha),
-    );
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Transform.translate(
           offset: Offset(widget.origin * (1 - widget.transfer), 0),
           child: Transform.scale(
             scaleX: widget.transfer.clamp(.001, 1.0),
-            child: PressGuard(
-              identity: widget._interaction,
-              onDown: (event) {
-                if (!_available) return;
-                _pointers.add(event.pointer);
-                if (_pointers.length > 1) return _cancel();
-                _cancelled = false;
-                _axis = null;
-                _origin = event.position;
-              },
-              onMove: (event) {
-                if (_cancelled || !_pointers.contains(event.pointer) || _axis != null) return;
-                // Both recognizers can cross slop in one event. The child
-                // Slider wins that tie even when the movement is vertical.
-                final delta = event.position - _origin;
-                final dx = delta.dx.abs();
-                final dy = delta.dy.abs();
-                if (math.max(dx, dy) <= computeHitSlop(event.kind, gestureSettings)) return;
-                _axis = dy > dx ? Axis.vertical : Axis.horizontal;
-                if (_axis == Axis.vertical) _cancel();
-              },
-              onRelease: (event) {
-                if (!_pointers.remove(event.pointer)) return;
-                if (event is PointerCancelEvent) _cancel();
-              },
-              child: TweenAnimationBuilder<double>(
-                duration: reduced ? Duration.zero : const Duration(milliseconds: 220),
-                tween: Tween(end: wave ? 1 : 0),
-                curve: Curves.easeInOut,
-                builder: (context, level, _) => TweenAnimationBuilder<double>(
-                  duration: reduced ? Duration.zero : Duration(milliseconds: dragging ? 140 : 300),
-                  curve: dragging ? Curves.easeOutCubic : Curves.easeOutBack,
-                  tween: Tween(end: dragging ? 1 : 0),
-                  builder: (context, amount, _) {
-                    // Active bar stays 5.8 dp whether playing (wavy) or paused (flat) against
-                    // a slimmer 4.0 dp inactive bar; both swell tactually while scrubbing
-                    // (10.0 dp active, 8.2 dp inactive) and spring back on release.
-                    final activeHeight = math.max(2.0, 4.0 + 1.8 * widget.transfer + 4.2 * amount);
-                    final inactiveHeight = math.min(
-                      activeHeight,
-                      math.max(2.0, 4.0 + 4.2 * amount),
-                    );
-                    final thumbSize = Size(
-                      math.max(2.0, 4.0 + widget.transfer + 1.5 * amount),
-                      math.max(8.0, 10.0 + 19.0 * widget.transfer + 6.0 * amount),
-                    );
-                    return SizedBox(
-                      height: 48,
-                      child: RepaintBoundary(
-                        child: SliderTheme(
-                          data: SliderTheme.of(context).copyWith(
-                            year2023: false,
-                            trackShape: _PlaybackTrackShape(
-                              level: level * widget.transfer,
-                              timeline: this,
-                              wave: wave,
-                              thumbSize: thumbSize,
-                              inactiveHeight: inactiveHeight,
-                            ),
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            trackHeight: activeHeight,
-                            trackGap: 6,
-                            thumbShape: SliderComponentShape.noThumb,
-                            thumbSize: WidgetStatePropertyAll(thumbSize),
-                            activeTrackColor: activeColor,
-                            inactiveTrackColor: inactiveColor,
-                            disabledActiveTrackColor: activeColor,
-                            disabledInactiveTrackColor: inactiveColor,
-                            disabledThumbColor: activeColor,
-                            thumbColor: activeColor,
-                            showValueIndicator: ShowValueIndicator.never,
-                          ),
-                          child: ListenableBuilder(
-                            listenable: _sliderChanges,
-                            builder: (context, _) => Slider(
-                              key: ValueKey(widget._interaction),
-                              focusNode: _focus,
-                              label: Strings.of(context).progress,
-                              value: (_preview.value ?? widget.clock.value).clamp(0.0, 1.0),
-                              semanticFormatterCallback: (v) => stamp((duration * v).round()),
-                              onChangeStart: _available ? _begin : null,
-                              onChanged: _available ? _setPreview : null,
-                              onChangeEnd: _available ? _finish : null,
-                            ),
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
+            child: _buildSlider(
+              c: c,
+              inactive: inactive,
+              baseSliderTheme: SliderTheme.of(context),
+              progressLabel: Strings.of(context).progress,
             ),
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8),
-          child: RepaintBoundary(
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                AnimatedScale(
-                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
-                  duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
-                  scale: dragging && MediaQuery.textScalerOf(context).scale(13) < 19 ? 1.28 : 1,
-                  child: dragging
-                      ? ValueListenableBuilder<double?>(
-                          valueListenable: _preview,
-                          builder: (_, preview, _) => Text(
-                            stamp(((preview ?? widget.clock.value) * duration).round()),
-                            style: style.copyWith(
-                              fontWeight: FontWeight.w700,
-                              color: c.primary.withValues(alpha: labelAlpha),
-                            ),
-                          ),
-                        )
-                      : DefaultTextStyle.merge(style: elapsedStyle, child: _elapsedLabel),
-                ),
-                Text(
-                  stamp(duration),
-                  style: style.copyWith(color: c.onSurfaceVariant.withValues(alpha: labelAlpha)),
-                ),
-              ],
-            ),
-          ),
+        _buildLabels(
+          c: c,
+          style: style,
+          direction: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+          reduced: reduced,
+          labelAlpha: labelAlpha,
         ),
       ],
     );
@@ -330,40 +485,26 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> {
 
 // Material retains the inactive track, stop marker, gestures, focus and semantics.
 class _PlaybackTrackShape extends GappedSliderTrackShape {
-  _PlaybackTrackShape({
-    required this.level,
-    required this.timeline,
-    required this.wave,
-    required this.thumbSize,
-    required this.inactiveHeight,
-  });
+  _PlaybackTrackShape(this.timeline);
 
-  final double level;
   final _PlaybackTimelineState timeline;
-  final bool wave;
-  final Size thumbSize;
-  late final _thumb = RRect.fromRectAndRadius(
-    Rect.fromCenter(center: Offset.zero, width: thumbSize.width, height: thumbSize.height),
-    Radius.circular(thumbSize.shortestSide / 2),
-  );
-  final double inactiveHeight;
+  Size? _cachedThumbSize;
+  RRect? _cachedThumb;
 
   static const _wavelength = 32.0;
   static const _amplitude = 3.0;
   static const _step = 8.0;
   static const _k = 2 * math.pi / _wavelength;
 
-  @override
-  bool operator ==(Object other) =>
-      other is _PlaybackTrackShape &&
-      other.level == level &&
-      other.timeline == timeline &&
-      other.wave == wave &&
-      other.thumbSize == thumbSize &&
-      other.inactiveHeight == inactiveHeight;
-
-  @override
-  int get hashCode => Object.hash(level, timeline, wave, thumbSize, inactiveHeight);
+  RRect _thumbRRect(double width, double height) {
+    final size = Size(width, height);
+    if (_cachedThumbSize == size && _cachedThumb != null) return _cachedThumb!;
+    _cachedThumbSize = size;
+    return _cachedThumb = RRect.fromRectAndRadius(
+      Rect.fromCenter(center: Offset.zero, width: width, height: height),
+      Radius.circular(math.min(width, height) / 2),
+    );
+  }
 
   @override
   void paint(
@@ -379,10 +520,29 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     bool isEnabled = false,
     double additionalActiveTrackHeight = 2,
   }) {
+    // Active bar stays 5.8 dp whether playing (wavy) or paused (flat) against
+    // a slimmer 4.0 dp inactive bar; both swell tactually while scrubbing
+    // (10.0 dp active, 8.2 dp inactive) and spring back on release.
+    final transfer = timeline.widget.transfer;
+    final amount = timeline._amount;
+    final level = timeline._level * transfer;
+    final wave = timeline._wave;
+    final activeHeight = math.max(2.0, 4.0 + 1.8 * transfer + 4.2 * amount);
+    final inactiveHeight = math.min(activeHeight, math.max(2.0, 4.0 + 4.2 * amount));
+    final thumbWidth = math.max(2.0, 4.0 + transfer + 1.5 * amount);
+    final thumbHeight = math.max(8.0, 10.0 + 19.0 * transfer + 6.0 * amount);
+    final baseActive = sliderTheme.activeTrackColor!;
+    final baseInactive = sliderTheme.inactiveTrackColor!;
+    final activeColor = transfer < 1 ? baseActive.withValues(alpha: transfer) : baseActive;
+    final inactiveColor = transfer < 1 ? baseInactive.withValues(alpha: transfer) : baseInactive;
+
+    final activeTheme = activeHeight == sliderTheme.trackHeight
+        ? sliderTheme
+        : sliderTheme.copyWith(trackHeight: activeHeight);
     final rect = getPreferredRect(
       parentBox: parentBox,
       offset: offset,
-      sliderTheme: sliderTheme,
+      sliderTheme: activeTheme,
       isEnabled: isEnabled,
       isDiscrete: isDiscrete,
     );
@@ -396,6 +556,18 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     final inset = math.min(width, rect.width) / 2;
     final distance = (fraction * rect.width).clamp(inset, rect.width - inset);
     thumbCenter = Offset(start + dir * distance, rect.center.dy);
+
+    final inactiveTheme = transfer < 1
+        ? sliderTheme.copyWith(
+            trackHeight: inactiveHeight,
+            activeTrackColor: activeColor,
+            inactiveTrackColor: inactiveColor,
+            disabledActiveTrackColor: activeColor,
+            disabledInactiveTrackColor: inactiveColor,
+            thumbColor: activeColor,
+            disabledThumbColor: activeColor,
+          )
+        : sliderTheme.copyWith(trackHeight: inactiveHeight);
 
     context.canvas
       ..save()
@@ -411,7 +583,7 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
       context,
       offset,
       parentBox: parentBox,
-      sliderTheme: sliderTheme.copyWith(trackHeight: inactiveHeight),
+      sliderTheme: inactiveTheme,
       enableAnimation: enableAnimation,
       textDirection: textDirection,
       thumbCenter: thumbCenter,
@@ -421,12 +593,11 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     );
     context.canvas.restore();
 
-    final activeColor = sliderTheme.activeTrackColor!;
     final fill = timeline._fill..color = activeColor;
     context.canvas
       ..save()
       ..translate(thumbCenter.dx, thumbCenter.dy)
-      ..drawRRect(_thumb, fill)
+      ..drawRRect(_thumbRRect(thumbWidth, thumbHeight), fill)
       ..restore();
     final available = distance - sliderTheme.trackGap!;
     if (available <= 0) return;

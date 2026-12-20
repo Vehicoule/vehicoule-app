@@ -1,7 +1,8 @@
 import 'dart:math' as math;
-import 'dart:ui' show PathMetric;
+import 'dart:ui' show PathMetric, lerpDouble;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/rendering.dart' show RenderProxyBox;
 import 'package:material_ui/material_ui.dart';
 
 import 'playback.g.dart';
@@ -9,7 +10,7 @@ import 'playback_clock.dart';
 import 'strings.dart';
 import 'ui/press.dart';
 
-class PlayButton extends StatelessWidget {
+class PlayButton extends StatefulWidget {
   const PlayButton({
     super.key,
     required this.playing,
@@ -17,6 +18,7 @@ class PlayButton extends StatelessWidget {
     this.identity,
     this.transfer = 0,
     this.diameter = 68,
+    this.moving = false,
     required this.progress,
     required this.onPressed,
   });
@@ -26,80 +28,277 @@ class PlayButton extends StatelessWidget {
   final Object? identity;
   final double diameter;
   final double transfer;
+  final bool moving;
   final ValueListenable<Position?> progress;
   final VoidCallback? onPressed;
 
   @override
+  State<PlayButton> createState() => _PlayButtonState();
+}
+
+class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateMixin {
+  AnimationController? _morphController;
+  late double _radiusFrom = _targetRadius(widget.playing);
+  late double _radiusTo = _radiusFrom;
+  late double _morphFrom = _targetMorph(widget.playing);
+  late double _morphTo = _morphFrom;
+  bool _reduced = false;
+  double? _motionBaseSize;
+  _RenderPlayIconScale? _iconScaleBox;
+  double _iconScale = 1.0;
+
+  Object? _buttonCacheKey;
+  Widget? _cachedButton;
+
+  static double _targetRadius(bool playing) => playing ? 16.0 : 28.0;
+  static double _targetMorph(bool playing) => playing ? 1.0 : 0.0;
+  static double _iconSizeFor(double size) => 30 + (size - 56) * .29;
+
+  double get _currentRadius {
+    final c = _morphController;
+    if (c == null || !c.isAnimating) return _radiusTo;
+    return lerpDouble(_radiusFrom, _radiusTo, Curves.easeInOutCubicEmphasized.transform(c.value))!;
+  }
+
+  double get _currentMorph {
+    final c = _morphController;
+    if (c == null || !c.isAnimating) return _morphTo;
+    return lerpDouble(_morphFrom, _morphTo, Easing.standard.transform(c.value))!;
+  }
+
+  void _onMorphTick() {
+    if (mounted) setState(() {});
+  }
+
+  void _handlePressed() => widget.onPressed?.call();
+
+  double _buttonSizeFor(PlayButton w) => w.diameter - 2 * (6 - w.transfer);
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.moving) _motionBaseSize = _buttonSizeFor(widget);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    if (reduced == _reduced) return;
+    _reduced = reduced;
+    if (reduced) {
+      _morphController?.stop();
+      _radiusFrom = _radiusTo = _targetRadius(widget.playing);
+      _morphFrom = _morphTo = _targetMorph(widget.playing);
+    }
+  }
+
+  @override
+  void didUpdateWidget(PlayButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.moving && !oldWidget.moving) {
+      _motionBaseSize = _buttonSizeFor(oldWidget);
+    } else if (!widget.moving) {
+      _motionBaseSize = null;
+    }
+
+    if (widget.playing != oldWidget.playing) {
+      final nextRadius = _targetRadius(widget.playing);
+      final nextMorph = _targetMorph(widget.playing);
+      if (_reduced) {
+        _morphController?.stop();
+        _radiusFrom = _radiusTo = nextRadius;
+        _morphFrom = _morphTo = nextMorph;
+      } else {
+        _radiusFrom = _currentRadius;
+        _radiusTo = nextRadius;
+        _morphFrom = _currentMorph;
+        _morphTo = nextMorph;
+        final controller = _morphController ??= AnimationController(
+          vsync: this,
+          duration: Durations.medium2,
+        )..addListener(_onMorphTick);
+        controller.forward(from: 0);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _morphController
+      ?..removeListener(_onMorphTick)
+      ..dispose();
+    _iconScaleBox = null;
+    super.dispose();
+  }
+
+  Widget _buildButton(
+    PressSpringState scope, {
+    required ThemeData theme,
+    required Strings strings,
+    required double layoutSize,
+    required double radius,
+    required double morph,
+    required double iconScale,
+  }) {
+    final enabled = widget.onPressed != null;
+    final key = (
+      scope,
+      theme,
+      enabled,
+      widget.playing ? strings.pause : strings.play,
+      widget.identity,
+      widget.playing,
+      layoutSize,
+      radius,
+      morph,
+    );
+    _iconScale = iconScale;
+    final box = _iconScaleBox;
+    if (box != null && box.attached) box.scale = iconScale;
+    if (_buttonCacheKey == key && _cachedButton != null) return _cachedButton!;
+    _buttonCacheKey = key;
+    final colors = theme.colorScheme;
+    final buttonRadius = radius * layoutSize / 56;
+    return _cachedButton = scope.button(
+      0,
+      tooltip: widget.playing ? strings.pause : strings.play,
+      onPressed: enabled ? _handlePressed : null,
+      size: Size.square(layoutSize),
+      radius: BorderRadius.circular(buttonRadius),
+      icon: _PlayIconScale(
+        scale: iconScale,
+        onRenderObject: (ro) {
+          _iconScaleBox = ro;
+          if (ro != null && ro.attached) ro.scale = _iconScale;
+        },
+        child: AnimatedIcon(
+          icon: AnimatedIcons.play_pause,
+          color: enabled ? colors.onPrimary : null,
+          progress: AlwaysStoppedAnimation(morph),
+          size: _iconSizeFor(layoutSize),
+        ),
+      ),
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final colors = theme.colorScheme;
     final strings = Strings.of(context);
-    final gutter = 6 - transfer;
-    final size = diameter - 2 * gutter;
-    final morphDuration = MediaQuery.disableAnimationsOf(context)
-        ? Duration.zero
-        : Durations.medium2;
+    final gutter = 6 - widget.transfer;
+    final size = widget.diameter - 2 * gutter;
+    final radius = _currentRadius;
+    final morph = _currentMorph;
+    final buttonRadius = radius * size / 56;
+    final outerRadius = buttonRadius + gutter;
+    final layoutSize = widget.moving ? (_motionBaseSize ?? size) : size;
+    final motionScale = layoutSize > 0 ? size / layoutSize : 1.0;
+    final baseIconSize = _iconSizeFor(layoutSize);
+    final iconScale = (motionScale - 1.0).abs() < 1e-4 || baseIconSize <= 0
+        ? 1.0
+        : _iconSizeFor(size) / (baseIconSize * motionScale);
 
     return PressSpring(
-      weights: [onPressed != null ? 1 : 0],
-      identities: [(identity, playing)],
+      weights: [widget.onPressed != null ? 1 : 0],
+      identities: [(widget.identity, widget.playing)],
       builder: (_, press, _, child) => Transform.scale(
         scale: (1 - 0.07 * press).clamp(0.86, 1.07),
         transformHitTests: false,
         child: child,
       ),
-      childBuilder: (_, scope) => TweenAnimationBuilder<double>(
-        tween: Tween(end: playing ? 16.0 : 28.0),
-        duration: morphDuration,
-        curve: Curves.easeInOutCubicEmphasized,
-        builder: (_, radius, _) {
-          final buttonRadius = radius * size / 56;
-          final outerRadius = buttonRadius + gutter;
-          return SizedBox.square(
-            dimension: diameter,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                DecoratedBox(
-                  decoration: ShapeDecoration(
-                    color: theme.scaffoldBackgroundColor,
-                    shape: g2Border(BorderRadius.circular(outerRadius)),
-                  ),
+      childBuilder: (_, scope) {
+        final button = _buildButton(
+          scope,
+          theme: theme,
+          strings: strings,
+          layoutSize: layoutSize,
+          radius: radius,
+          morph: morph,
+          iconScale: iconScale,
+        );
+        return SizedBox.square(
+          dimension: widget.diameter,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              DecoratedBox(
+                decoration: ShapeDecoration(
+                  color: theme.scaffoldBackgroundColor,
+                  shape: g2Border(BorderRadius.circular(outerRadius)),
                 ),
-                if (transfer < 1)
-                  _ProgressRing(
-                    radius: outerRadius,
-                    opacity: (1 - transfer).clamp(0.0, 1.0),
-                    playing: playing,
-                    progress: progress,
-                    clock: clock,
-                  ),
-                Center(
-                  child: TweenAnimationBuilder<double>(
-                    tween: Tween(end: playing ? 1 : 0),
-                    duration: morphDuration,
-                    curve: Easing.standard,
-                    builder: (_, morph, _) => scope.button(
-                      0,
-                      tooltip: playing ? strings.pause : strings.play,
-                      onPressed: onPressed,
-                      size: Size.square(size),
-                      radius: BorderRadius.circular(buttonRadius),
-                      icon: AnimatedIcon(
-                        icon: AnimatedIcons.play_pause,
-                        color: onPressed == null ? null : colors.onPrimary,
-                        progress: AlwaysStoppedAnimation(morph),
-                        size: 30 + (size - 56) * .29,
-                      ),
-                    ),
-                  ),
+              ),
+              if (widget.transfer < 1)
+                _ProgressRing(
+                  radius: outerRadius,
+                  opacity: (1 - widget.transfer).clamp(0.0, 1.0),
+                  playing: widget.playing,
+                  progress: widget.progress,
+                  clock: widget.clock,
                 ),
-              ],
-            ),
-          );
-        },
-      ),
+              Center(
+                child: Transform.scale(scale: motionScale, child: button),
+              ),
+            ],
+          ),
+        );
+      },
     );
+  }
+}
+
+class _PlayIconScale extends SingleChildRenderObjectWidget {
+  const _PlayIconScale({required this.scale, required this.onRenderObject, super.child});
+
+  final double scale;
+  final void Function(_RenderPlayIconScale?) onRenderObject;
+
+  @override
+  _RenderPlayIconScale createRenderObject(BuildContext context) {
+    final ro = _RenderPlayIconScale(scale);
+    onRenderObject(ro);
+    return ro;
+  }
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderPlayIconScale renderObject) {
+    renderObject.scale = scale;
+    onRenderObject(renderObject);
+  }
+
+  @override
+  void didUnmountRenderObject(_RenderPlayIconScale renderObject) {
+    onRenderObject(null);
+  }
+}
+
+class _RenderPlayIconScale extends RenderProxyBox {
+  _RenderPlayIconScale(this._scale);
+
+  double _scale;
+  set scale(double value) {
+    if (_scale == value) return;
+    _scale = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = child;
+    if (c == null) return;
+    if ((_scale - 1.0).abs() < 1e-4) {
+      context.paintChild(c, offset);
+      return;
+    }
+    final cx = offset.dx + size.width / 2;
+    final cy = offset.dy + size.height / 2;
+    context.canvas
+      ..save()
+      ..translate(cx, cy)
+      ..scale(_scale)
+      ..translate(-cx, -cy);
+    context.paintChild(c, offset);
+    context.canvas.restore();
   }
 }
 
