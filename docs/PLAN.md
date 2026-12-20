@@ -30,6 +30,14 @@ The [compact Library design](DESIGN.md#music-library) is a target. M2 remains op
 | L8 · Downloads | Share transfer management across universes. Distinguish partial files from playable copies. Removing an offline copy preserves the saved item. |
 | L9 · Integration | Recheck playback, lifecycle, large collections, localized layouts and performance against L0. Audit the consolidated diff. |
 
+L1–L8 are integrated. The L9 audit covered the consolidated changes through L8.
+Keep M2 open until a physical phone confirms clean-install import, playback and
+restoration, folder permission recovery and offline-copy persistence. Repeat the
+[three L0 runs](../apps/flutter/test/bench/README.md#comparing-l0-and-l9-runs)
+on the same Xiaomi 25113PN0EG at 120 Hz. Report the existing UI and raster
+gate failures alongside any changes. Measure Library interactions separately
+because the reference workload covers Home, Explore and the player.
+
 ## 2. Sources and identity
 
 Local files require no provider. Every remote provider is a Wasm plugin. Keep the network idle until the user chooses to install a plugin. The planned first-run setup offers Install all or Not now, so users can continue offline. Catalog browsing, metadata, lyrics and stream resolution use capabilities defined in the sibling plugin contract (v1.1).

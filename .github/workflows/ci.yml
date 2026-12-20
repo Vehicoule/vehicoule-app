@@ -388,7 +388,7 @@ jobs:
           flutter analyze --no-pub
           flutter test --no-pub
           python3 test/android_session_test.py
-          python3 test/bench/scroll_bench_test.py
+          python3 -m unittest discover -s test/bench -p '*_test.py'
 
       - name: Verify Flutter Pigeon bindings
         working-directory: vehicoule-app/apps/flutter
@@ -411,7 +411,9 @@ jobs:
 
       - name: Analyze the assembled profile benchmark and driver
         working-directory: vehicoule-app/apps/flutter
-        run: python3 test/bench/scroll.py --stage-check
+        run: |
+          python3 test/bench/scroll.py --stage-check
+          python3 test/bench/library_profile.py --stage-check
 
       - name: Test Flutter Android playback adapter
         working-directory: vehicoule-app/apps/flutter/android

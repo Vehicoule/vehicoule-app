@@ -689,8 +689,7 @@ internal class FolderImportManager(
 
         val directory = try {
             store.audioImportDirectory().also {
-                check(it.mkdirs() || it.isDirectory)
-                check(it.canonicalFile == it)
+                if (!ensureAudioDirectory(it)) return finish(revoked = false, failed = true)
                 cleanupStaleAudioParts(it)
             }
         } catch (cancelled: CancellationException) {

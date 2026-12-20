@@ -33,7 +33,7 @@ dart format --output=none --set-exit-if-changed lib test pigeons
 flutter analyze --no-pub
 flutter test --no-pub
 python3 test/android_session_test.py
-python3 test/bench/scroll_bench_test.py
+python3 -m unittest discover -s test/bench -p '*_test.py'
 flutter pub run pigeon --input pigeons/playback.dart
 dart format lib/playback.g.dart
 sed -i 's/[[:blank:]]*$//; ${/^[[:space:]]*$/d;}' android/app/src/main/kotlin/org/vehicoule/flutter/Playback.g.kt
@@ -41,6 +41,8 @@ git diff --exit-code -- lib/playback.g.dart android/app/src/main/kotlin/org/vehi
 test -z "$(git ls-files --others --exclude-standard -- lib android/app/src)"
 flutter build apk --debug --target-platform android-arm64 --no-pub
 flutter build apk --release --target-platform android-arm64 --no-pub
+python3 test/bench/scroll.py --stage-check
+python3 test/bench/library_profile.py --stage-check
 (cd android && ./gradlew --project-cache-dir="$PWD/.gradle" -Pkotlin.project.persistent.dir="$PWD/.gradle/kotlin" -Ptarget-platform=android-arm64 :app:testDebugUnitTest --no-daemon)
 ```
 
