@@ -323,6 +323,10 @@ void main() {
       expect(artistIndexBucket('Àlex'), 'A');
       expect(artistIndexBucket('Çağıl'), 'C');
       expect(artistIndexBucket('Œdipus'), 'O');
+      expect(artistIndexBucket('ßeta'), '#');
+      expect(artistIndexBucket('ﬁlm'), '#');
+      expect(artistIndexBucket('ẞeta'), 'S');
+      expect(artistIndexBucket('\uFEFFZélie'), 'Z');
       expect(artistIndexBucket('21 Savage'), '#');
       expect(artistIndexBucket('   '), '#');
 
