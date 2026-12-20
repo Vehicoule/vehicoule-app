@@ -231,6 +231,7 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
 
   @override
   Widget build(BuildContext context) {
+    assert(widget.names.length == _icons.length);
     final maxIndex = widget.names.length - 1;
     return Listener(
       onPointerDown: (event) {
@@ -648,7 +649,17 @@ class _RenderSlotGlyph extends RenderProxyBox {
     markNeedsPaint();
   }
 
-  set cover(double Function() value) => _cover = value;
+  set cover(double Function() value) {
+    _cover = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    final previous = hasSize ? size : null;
+    super.performLayout();
+    if (previous != size) _clearPainters();
+  }
 
   set textDirection(TextDirection value) {
     if (value == _textDirection) return;
@@ -675,7 +686,7 @@ class _RenderSlotGlyph extends RenderProxyBox {
       style: TextStyle(
         inherit: false,
         color: color,
-        fontSize: 22,
+        fontSize: size.shortestSide,
         fontFamily: _icon.fontFamily,
         package: _icon.fontPackage,
         fontFamilyFallback: _icon.fontFamilyFallback,

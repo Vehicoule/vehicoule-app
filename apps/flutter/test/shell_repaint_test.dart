@@ -23,6 +23,7 @@ void main() {
     Widget? miniPlayer,
     bool dark = false,
     bool disableAnimations = false,
+    bool settle = true,
   }) async {
     await tester.binding.setSurfaceSize(const Size(412, 800));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -46,7 +47,7 @@ void main() {
         ),
       ),
     );
-    await tester.pumpAndSettle();
+    if (settle) await tester.pumpAndSettle();
   }
 
   testWidgets(
@@ -463,6 +464,24 @@ void main() {
       }
     },
   );
+
+  testWidgets('enabling reduced motion settles an in-flight universe change', (tester) async {
+    await mountShell(tester);
+    final books = find.widgetWithIcon(TextButton, Icons.auto_stories_rounded);
+    final indicator = find.byKey(const ValueKey('universe-indicator'));
+    final start = tester.getRect(indicator).left;
+    await tester.tap(books);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 32));
+    final end = tester.getRect(books).left;
+    expect(tester.getRect(indicator).left, allOf(greaterThan(start), lessThan(end)));
+    final selector = tester.state(find.byType(UniverseSelector));
+    await mountShell(tester, disableAnimations: true, settle: false);
+    expect(tester.state(find.byType(UniverseSelector)), same(selector));
+    expect(tester.getRect(indicator).left, closeTo(end, .01));
+    await tester.pumpAndSettle();
+    expect(tester.binding.transientCallbackCount, 0);
+  });
 
   testWidgets('reduced motion and theme switches keep selector and shell chrome consistent', (
     tester,
