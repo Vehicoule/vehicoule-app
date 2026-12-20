@@ -25,7 +25,7 @@ use vehicoule_plugins_host::{Limits, PluginRuntime};
 
 pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
 pub use types::{
-    FfiAccentSeed, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
+    FfiAccentSeed, FfiAudioTags, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
     FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
     FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
     FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
@@ -648,19 +648,13 @@ impl VehicouleHost {
     }
 
     /// Register a complete, app-private copy. The document name is never a path component.
-    pub fn import_audio(
-        &self,
-        digest: String,
-        title: String,
-        artist: Option<String>,
-        duration_ms: u64,
-    ) -> Result<String, FfiError> {
+    pub fn import_audio(&self, digest: String, tags: FfiAudioTags) -> Result<String, FfiError> {
         if digest.len() != 64
             || !digest
                 .bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-            || title.trim().is_empty()
-            || duration_ms == 0
+            || tags.title.trim().is_empty()
+            || tags.duration_ms == 0
         {
             return Err(CoreError::InvalidInput("invalid audio import".into()).into());
         }
@@ -672,20 +666,21 @@ impl VehicouleHost {
             .to_str()
             .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()))?;
         let now = (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
-        let item = self.store.ingest_local_file_item(
+        let item = self.store.ingest_audio_import(
             path,
+            tags.album_artist.as_deref(),
             MediaItem {
                 id: MediaId::new(),
                 universe: vehicoule_core::Universe::Music,
                 kind: vehicoule_core::MediaKind::Track,
-                title: title.trim().to_owned(),
-                artists: artist.into_iter().collect(),
-                duration_ms: Some(duration_ms),
+                title: tags.title.trim().to_owned(),
+                artists: tags.artist.into_iter().collect(),
+                duration_ms: Some(tags.duration_ms),
                 subtitle: None,
-                album: None,
+                album: tags.album,
                 album_id: None,
-                track_number: None,
-                disc_number: None,
+                track_number: tags.track_number.filter(|n| *n > 0),
+                disc_number: tags.disc_number.filter(|n| *n > 0),
                 isrc: None,
                 artwork_url: None,
                 artwork_plugin_id: None,
@@ -2060,20 +2055,23 @@ mod tests {
         .unwrap();
         let digest = "a".repeat(64);
         assert!(host.recent_audio_imports().unwrap().is_empty());
+        let tags = FfiAudioTags {
+            title: "Platform track".into(),
+            artist: Some("Guest".into()),
+            duration_ms: 60_000,
+            album: Some("Live".into()),
+            album_artist: Some("Ensemble".into()),
+            disc_number: Some(2),
+            track_number: Some(3),
+        };
         for invalid in ["../track".to_owned(), digest.clone()] {
-            assert!(
-                host.import_audio(invalid, "Track".into(), None, 60_000)
-                    .is_err()
-            );
+            assert!(host.import_audio(invalid, tags.clone()).is_err());
         }
         let directory = PathBuf::from(host.audio_import_directory().unwrap());
         std::fs::create_dir_all(&directory).unwrap();
         let local = directory.join(&digest);
         std::fs::write(&local, b"platform playback fixture").unwrap();
-        let import = || {
-            host.import_audio(digest.clone(), "Platform track".into(), None, 60_000)
-                .unwrap()
-        };
+        let import = || host.import_audio(digest.clone(), tags.clone()).unwrap();
         let id = import();
         host.set_liked(id.clone(), true, 42).unwrap();
         assert_eq!(import(), id);
@@ -2195,7 +2193,16 @@ mod tests {
             reopened.recent_audio_imports().unwrap(),
             vec![track.id.clone()]
         );
-        assert_eq!(reopened.music_page(0, 4).unwrap().tracks[0].id, track.id);
+        let restored = &reopened.music_page(0, 4).unwrap().tracks[0];
+        assert_eq!(restored.id, track.id);
+        assert_eq!(restored.album, tags.album);
+        assert_eq!(restored.disc_number, Some(2));
+        assert_eq!(restored.track_number, Some(3));
+        let album = reopened
+            .get_media_item(restored.album_id.clone().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(album.artists, ["Ensemble"]);
         assert_eq!(reopened.player_snapshot().state, FfiPlaybackState::Paused);
         assert_eq!(
             reopened.player_snapshot().current_item.unwrap().id,

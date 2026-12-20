@@ -557,7 +557,51 @@ impl LibraryStore {
     pub fn ingest_local_file_item(
         &self,
         canonical_path: &str,
+        item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        self.ingest_file(canonical_path, item, None)
+    }
+
+    /// Register the track and its local catalog identities in the same transaction.
+    /// The immutable private copy may be inspected again with fewer available tags.
+    pub fn ingest_audio_import(
+        &self,
+        canonical_path: &str,
+        album_artist: Option<&str>,
         mut item: MediaItem,
+    ) -> Result<MediaItem, CoreError> {
+        if item.kind != MediaKind::Track || item.album_id.is_some() {
+            return Err(CoreError::InvalidInput(
+                "expected an unlinked audio track".into(),
+            ));
+        }
+        item.artists = item
+            .artists
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
+        item.album = item
+            .album
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        self.ingest_file(
+            canonical_path,
+            item,
+            Some(ImportCredit {
+                album_artist: album_artist.map(str::trim).filter(|name| !name.is_empty()),
+            }),
+        )
+    }
+
+    fn ingest_file(
+        &self,
+        canonical_path: &str,
+        mut item: MediaItem,
+        credit: Option<ImportCredit<'_>>,
     ) -> Result<MediaItem, CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -569,6 +613,39 @@ impl LibraryStore {
             item.created_at_ms = prev.created_at_ms;
             item.liked = item.liked || prev.liked;
             item.liked_at_ms = item.liked_at_ms.or(prev.liked_at_ms);
+            if credit.is_some() {
+                if item.artists.is_empty() {
+                    item.artists = prev.artists;
+                }
+                // A digest identifies immutable bytes. Never downgrade an existing
+                // album credit to a guest performer on a sparse second inspection.
+                if prev.album_id.is_some() {
+                    item.album = prev.album;
+                    item.album_id = prev.album_id;
+                } else {
+                    item.album = item.album.or(prev.album);
+                }
+            }
+        }
+
+        if let Some(credit) = credit {
+            let artist = credit
+                .album_artist
+                .or_else(|| item.artists.first().map(String::as_str));
+            for name in item.artists.iter().map(String::as_str).chain(
+                credit
+                    .album_artist
+                    .filter(|name| !item.artists.iter().any(|a| a == name)),
+            ) {
+                local_credit(&tx, MediaKind::Artist, name, None, item.updated_at_ms)?;
+            }
+            if item.album_id.is_none()
+                && let (Some(album), Some(name)) = (&item.album, artist)
+            {
+                item.album_id = Some(
+                    local_credit(&tx, MediaKind::Album, album, Some(name), item.updated_at_ms)?.0,
+                );
+            }
         }
 
         upsert_media_item_conn(&tx, &item)?;
@@ -1896,6 +1973,67 @@ fn get_media_item_conn(conn: &Connection, id: &MediaId) -> Result<Option<MediaIt
     .map_err(CoreError::from)
 }
 
+struct ImportCredit<'a> {
+    album_artist: Option<&'a str>,
+}
+
+// Structured keys keep delimiters in tags unambiguous. Local catalog references
+// are distinct from both playback paths and unscoped remote album identifiers.
+fn local_credit(
+    conn: &Connection,
+    kind: MediaKind,
+    title: &str,
+    artist: Option<&str>,
+    now: i64,
+) -> Result<MediaId, CoreError> {
+    let key = serde_json::to_string(&(kind.as_str(), title, artist))
+        .map_err(|error| CoreError::Storage(error.to_string()))?;
+    if let Some(existing) = find_by_provider_ref_conn(conn, "local", RefRole::Catalog, &key)? {
+        if existing.kind != kind || existing.universe != Universe::Music {
+            return Err(CoreError::InvalidInput(
+                "conflicting local music identity".into(),
+            ));
+        }
+        return Ok(existing.id);
+    }
+    let item = MediaItem {
+        id: MediaId::new(),
+        universe: Universe::Music,
+        kind,
+        title: title.to_owned(),
+        subtitle: None,
+        artists: artist.into_iter().map(str::to_owned).collect(),
+        album: None,
+        album_id: None,
+        track_number: None,
+        disc_number: None,
+        duration_ms: None,
+        isrc: None,
+        artwork_url: None,
+        artwork_plugin_id: None,
+        explicit: false,
+        liked: false,
+        liked_at_ms: None,
+        created_at_ms: now,
+        updated_at_ms: now,
+    };
+    upsert_media_item_conn(conn, &item)?;
+    attach_provider_ref_conn(
+        conn,
+        &ProviderRef {
+            media_id: item.id.clone(),
+            plugin_id: "local".into(),
+            role: RefRole::Catalog,
+            provider_item_id: key,
+            pinned_by_user: false,
+            extra_json: None,
+            updated_at_ms: now,
+        },
+        false,
+    )?;
+    Ok(item.id)
+}
+
 fn find_by_provider_ref_conn(
     conn: &Connection,
     plugin_id: &str,
@@ -2891,6 +3029,99 @@ mod tests {
         let videos = store.list_media_items(Universe::Video, None, 10).unwrap();
         assert_eq!(videos.len(), 1);
         assert_eq!(videos[0].id, video.id);
+    }
+
+    #[test]
+    fn imports_share_local_album_across_discs_and_keep_favorites_independent() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+        let mut song = sample_track("One", "Guest", music, MediaKind::Track);
+        song.disc_number = Some(2);
+        song.track_number = Some(3);
+        let one = store
+            .ingest_audio_import("/one", Some(" Band "), song)
+            .unwrap();
+        let album = MediaId(one.album_id.clone().unwrap());
+        store.set_liked(&one.id, true, 10).unwrap();
+        store.set_liked(&album, true, 11).unwrap();
+        let artist = store
+            .list_media_items(music, Some(MediaKind::Artist), 10)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.title == "Band")
+            .unwrap();
+        store.set_liked(&artist.id, true, 12).unwrap();
+
+        let two = store
+            .ingest_audio_import(
+                "/two",
+                None,
+                sample_track("Two", "Band", music, MediaKind::Track),
+            )
+            .unwrap();
+        assert_eq!(two.album_id, one.album_id);
+        assert!(!two.liked);
+        let other = store
+            .ingest_audio_import(
+                "/other",
+                None,
+                sample_track("Other", "Someone", music, MediaKind::Track),
+            )
+            .unwrap();
+        assert_ne!(other.album_id, one.album_id);
+        let mut sparse = sample_track("One", " ", music, MediaKind::Track);
+        sparse.album = None;
+        sparse.disc_number = None;
+        sparse.track_number = None;
+        let again = store.ingest_audio_import("/one", None, sparse).unwrap();
+        assert_eq!(again.id, one.id);
+        assert_eq!(again.artists, one.artists);
+        assert_eq!(again.album_id, one.album_id);
+        assert_eq!(again.album, one.album);
+        assert_eq!(again.disc_number, Some(2));
+        assert_eq!(again.track_number, Some(3));
+        assert!(again.liked);
+        assert!(store.get_media_item(&album).unwrap().unwrap().liked);
+        assert!(store.get_media_item(&artist.id).unwrap().unwrap().liked);
+        let page = store.music_page(0, 10).unwrap();
+        assert_eq!(page.tracks, [again]);
+        assert_eq!(page.overview.unwrap().saved_tracks, 3);
+    }
+
+    #[test]
+    fn local_credits_are_source_scoped_and_conflicts_roll_back_the_whole_import() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let key = r#"["album","Discovery","Band"]"#;
+        let music = Universe::Music;
+        let remote = store
+            .ingest_provider_item(
+                "remote",
+                key,
+                false,
+                sample_track("Discovery", "Band", music, MediaKind::Album),
+            )
+            .unwrap();
+        let song = || sample_track("One", "Guest", music, MediaKind::Track);
+        let track = store
+            .ingest_audio_import("/one", Some("Band"), song())
+            .unwrap();
+        assert_ne!(track.album_id.unwrap(), remote.id.0);
+        let conflict = r#"["album","Discovery","Other"]"#;
+        store
+            .ingest_provider_item("local", conflict, false, song())
+            .unwrap();
+        let before = store.list_media_items(music, None, 100).unwrap();
+        assert!(matches!(
+            store.ingest_audio_import("/two", Some("Other"), song()),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert_eq!(store.list_media_items(music, None, 100).unwrap(), before);
+        assert!(
+            store
+                .find_by_provider_ref("local", RefRole::LocalFile, "/two")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

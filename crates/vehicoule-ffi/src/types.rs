@@ -408,6 +408,17 @@ impl From<FfiAccentSeed> for AccentSeed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAudioTags {
+    pub title: String,
+    pub artist: Option<String>,
+    pub duration_ms: u64,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub disc_number: Option<u32>,
+    pub track_number: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMediaItem {
     pub id: String,
     pub universe: FfiUniverse,

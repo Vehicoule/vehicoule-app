@@ -1106,7 +1106,7 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_home_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_audio(`ptr`: Long,`digest`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`durationMs`: Long,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_audio(`ptr`: Long,`digest`: RustBuffer.ByValue,`tags`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_backup_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1444,7 +1444,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_home_snapshot() and 0xFFFF) != 60597) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_audio() and 0xFFFF) != 46575) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_audio() and 0xFFFF) != 13059) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json() and 0xFFFF) != 25641) {
@@ -2618,7 +2618,7 @@ public interface VehicouleHostInterface {
     /**
      * Register a complete, app-private copy. The document name is never a path component.
      */
-    fun `importAudio`(`digest`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String?, `durationMs`: kotlin.ULong): kotlin.String
+    fun `importAudio`(`digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String
     
     fun `importBackupJson`(`json`: kotlin.String): FfiBackupImportStats
     
@@ -3327,7 +3327,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     /**
      * Register a complete, app-private copy. The document name is never a path component.
      */
-    @Throws(FfiException::class)override fun `importAudio`(`digest`: kotlin.String, `title`: kotlin.String, `artist`: kotlin.String?, `durationMs`: kotlin.ULong): kotlin.String {
+    @Throws(FfiException::class)override fun `importAudio`(`digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String {
             return FfiConverterString.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
@@ -3335,9 +3335,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`digest`),
-        FfiConverterString.lower(`title`),
-        FfiConverterOptionalString.lower(`artist`),
-        FfiConverterULong.lower(`durationMs`),_status)
+        FfiConverterTypeFfiAudioTags.lower(`tags`),_status)
 }
     }
     )
@@ -4367,6 +4365,69 @@ public object FfiConverterTypeFfiAccentSeed: FfiConverterRustBuffer<FfiAccentSee
             FfiConverterUByte.write(value.`g`, buf)
             FfiConverterUByte.write(value.`b`, buf)
             FfiConverterBoolean.write(value.`isFallback`, buf)
+    }
+}
+
+
+
+data class FfiAudioTags (
+    var `title`: kotlin.String
+    , 
+    var `artist`: kotlin.String?
+    , 
+    var `durationMs`: kotlin.ULong
+    , 
+    var `album`: kotlin.String?
+    , 
+    var `albumArtist`: kotlin.String?
+    , 
+    var `discNumber`: kotlin.UInt?
+    , 
+    var `trackNumber`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAudioTags: FfiConverterRustBuffer<FfiAudioTags> {
+    override fun read(buf: ByteBuffer): FfiAudioTags {
+        return FfiAudioTags(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAudioTags) = (
+            FfiConverterString.allocationSize(value.`title`) +
+            FfiConverterOptionalString.allocationSize(value.`artist`) +
+            FfiConverterULong.allocationSize(value.`durationMs`) +
+            FfiConverterOptionalString.allocationSize(value.`album`) +
+            FfiConverterOptionalString.allocationSize(value.`albumArtist`) +
+            FfiConverterOptionalUInt.allocationSize(value.`discNumber`) +
+            FfiConverterOptionalUInt.allocationSize(value.`trackNumber`)
+    )
+
+    override fun write(value: FfiAudioTags, buf: ByteBuffer) {
+            FfiConverterString.write(value.`title`, buf)
+            FfiConverterOptionalString.write(value.`artist`, buf)
+            FfiConverterULong.write(value.`durationMs`, buf)
+            FfiConverterOptionalString.write(value.`album`, buf)
+            FfiConverterOptionalString.write(value.`albumArtist`, buf)
+            FfiConverterOptionalUInt.write(value.`discNumber`, buf)
+            FfiConverterOptionalUInt.write(value.`trackNumber`, buf)
     }
 }
 
