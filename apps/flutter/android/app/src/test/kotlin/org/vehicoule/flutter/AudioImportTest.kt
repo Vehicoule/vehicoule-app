@@ -8,14 +8,24 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.vehicoule.ffi.FfiAudioTags
 
 class AudioImportTest {
+    @Test
+    fun ordinalsAcceptNumberAndTotalWithoutInventingMissingPositions() {
+        assertEquals(2u, audioOrdinal(" 02 / 4"))
+        assertEquals(12u, audioOrdinal("12"))
+        for (invalid in listOf(null, "", "0/2", "-1", "CD 1", "4294967296")) {
+            assertEquals(null, audioOrdinal(invalid))
+        }
+    }
+
     @Test
     fun onlyCompleteValidatedCopiesSurviveAndDuplicatesShareOneFile() = runBlocking {
         withTimeout(5_000) {
             val root = Files.createTempDirectory("audio").toFile().canonicalFile
             try {
-                val tags = AudioTags("Title", "Artist", 123uL)
+                val tags = FfiAudioTags("Title", "Artist", 123uL, "Live", "Band", 2u, 3u)
                 val bytes = byteArrayOf(1, 2, 3)
                 val ids = mutableListOf<String>()
                 suspend fun copy(limit: Long = 3, valid: Boolean = true, fail: Boolean = false) =

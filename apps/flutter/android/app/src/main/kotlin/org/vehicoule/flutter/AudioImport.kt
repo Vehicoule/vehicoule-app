@@ -8,10 +8,13 @@ import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import org.vehicoule.ffi.FfiAudioTags
 
-internal data class AudioTags(val title: String, val artist: String?, val duration: ULong)
+// ID3 and Vorbis may store either the ordinal or an ordinal/total pair.
+internal fun audioOrdinal(raw: String?): UInt? =
+    raw?.substringBefore('/')?.trim()?.toUIntOrNull()?.takeIf { it > 0u }
 
-private fun tags(file: File, fallback: String): AudioTags? {
+private fun tags(file: File, fallback: String): FfiAudioTags? {
     val reader = MediaMetadataRetriever()
     try {
         file.inputStream().use { reader.setDataSource(it.fd) }
@@ -20,10 +23,14 @@ private fun tags(file: File, fallback: String): AudioTags? {
             field(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") return null
         val duration = field(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toULongOrNull() ?: return null
         if (duration == 0uL) return null
-        return AudioTags(
+        return FfiAudioTags(
             field(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: fallback,
             field(MediaMetadataRetriever.METADATA_KEY_ARTIST),
             duration,
+            field(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+            field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
+            audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)),
+            audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)),
         )
     } catch (_: IllegalArgumentException) {
         return null
@@ -36,9 +43,9 @@ private fun tags(file: File, fallback: String): AudioTags? {
 internal suspend fun copyAudio(
     input: InputStream,
     directory: File,
-    inspect: (File) -> AudioTags?,
+    inspect: (File) -> FfiAudioTags?,
     maxBytes: Long = 512L * 1024 * 1024,
-    register: (String, AudioTags) -> Unit,
+    register: (String, FfiAudioTags) -> Unit,
 ): AudioImportResult {
     check(directory.mkdirs() || directory.isDirectory)
     check(directory.canonicalFile == directory)
@@ -91,7 +98,7 @@ internal suspend fun FlutterPlaybackApplication.importDocument(uri: Uri): AudioI
         ?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
     return checkNotNull(contentResolver.openInputStream(uri)).use { input ->
         copyAudio(input, File(host.audioImportDirectory()), { tags(it, name) }) { digest, tag ->
-            host.importAudio(digest, tag.title, tag.artist, tag.duration)
+            host.importAudio(digest, tag)
         }
     }
 }
