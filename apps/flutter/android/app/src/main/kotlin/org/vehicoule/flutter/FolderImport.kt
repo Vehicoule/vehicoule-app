@@ -706,7 +706,6 @@ internal class FolderImportManager(
         visitedDirs.add(root.documentId)
         var directoriesVisited = 0
         var entriesVisited = 0
-        var incomplete = false
 
         return try {
             while (queue.isNotEmpty()) {
@@ -743,11 +742,8 @@ internal class FolderImportManager(
                     }
                     if (!seenDocuments.add(entry.id)) continue
 
-                    // An oversized document must not starve later files or permit pruning.
-                    if (entry.size != null && entry.size > bounds.maxFileBytes) {
-                        incomplete = true
-                        continue
-                    }
+                    // Out-of-policy files do not make a complete provider listing partial.
+                    if (entry.size != null && entry.size > bounds.maxFileBytes) continue
                     val stamp = folderDocumentStamp(entry.size, entry.lastModified)
                     if (store.touchFolderDocument(folder.id, scan, entry.id, stamp)) {
                         continue
@@ -761,6 +757,7 @@ internal class FolderImportManager(
                             inspect = { file -> inspectAudio(file, fallbackTitle) },
                             maxBytes = bounds.maxFileBytes,
                             cleanStaleParts = false,
+                            oversizeResult = AudioImportResult.INVALID_AUDIO,
                         ) { digest, tags ->
                             store.importFolderAudio(folder.id, scan, entry.id, stamp, digest, tags)
                         }
@@ -768,15 +765,14 @@ internal class FolderImportManager(
                     when (imported) {
                         AudioImportResult.IMPORTED, AudioImportResult.INVALID_AUDIO -> Unit
                         // Streams with missing or inaccurate sizes still hit the copy limit.
-                        AudioImportResult.FAILED -> incomplete = true
-                        AudioImportResult.CANCELLED -> {
+                        AudioImportResult.FAILED, AudioImportResult.CANCELLED -> {
                             return finish(revoked = false, failed = true)
                         }
                     }
                 }
             }
             currentCoroutineContext().ensureActive()
-            finish(revoked = false, failed = incomplete)
+            finish(revoked = false, failed = false)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: SecurityException) {

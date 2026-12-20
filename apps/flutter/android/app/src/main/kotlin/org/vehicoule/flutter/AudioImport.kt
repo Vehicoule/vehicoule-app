@@ -54,6 +54,7 @@ internal suspend fun copyAudio(
     inspect: (File) -> FfiAudioTags?,
     maxBytes: Long = 512L * 1024 * 1024,
     cleanStaleParts: Boolean = true,
+    oversizeResult: AudioImportResult = AudioImportResult.FAILED,
     register: (String, FfiAudioTags) -> Unit,
 ): AudioImportResult {
     check(directory.mkdirs() || directory.isDirectory)
@@ -71,7 +72,7 @@ internal suspend fun copyAudio(
                 val count = input.read(buffer)
                 if (count < 0) break
                 size += count
-                if (size > maxBytes) return AudioImportResult.FAILED
+                if (size > maxBytes) return oversizeResult
                 hash.update(buffer, 0, count)
                 output.write(buffer, 0, count)
             }

@@ -684,7 +684,7 @@ class FolderImportTest {
         val folderId = store.folders.keys.single()
 
         // A known oversize is skipped before opening. Unknown sizes hit the stream limit.
-        // Neither one prevents importing the later track, and the partial scan keeps t1.
+        // Neither one prevents importing the later track, and the absent t1 leaves the folder but stays on disk.
         docs.openedDocuments.clear()
         docs.children[uri to "root"] = listOf(
             TreeDocument("t2", "huge.mp3", "audio/mpeg", 10L, 200L, isDirectory = false),
@@ -693,18 +693,20 @@ class FolderImportTest {
         )
         docs.payloads[uri to "unknown"] = byteArrayOf(1, 2, 3, 4, 5)
         docs.payloads[uri to "later"] = byteArrayOf(6, 7)
-        assertEquals(FolderResult.FAILED, manager.rescanFolder(folderId))
+        assertEquals(FolderResult.COMPLETED, manager.rescanFolder(folderId))
         assertEquals(listOf("unknown", "later"), docs.openedDocuments)
-        assertEquals(setOf("t1", "later"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(setOf("later"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(2, dir.list()!!.size)
         assertTrue(dir.list()!!.none { it.endsWith(".part") })
 
-        // Provider runtime error mid-read fails without pruning t1 and leaves no .part files.
+        // Provider runtime error mid-read fails without pruning the later track and leaves no .part files.
         docs.children[uri to "root"] = listOf(
             TreeDocument("t3", "boom.mp3", "audio/mpeg", 2L, 300L, isDirectory = false),
         )
         docs.openDocumentHook = { _, _ -> throw RuntimeException("provider died") }
         assertEquals(FolderResult.FAILED, manager.rescanFolder(folderId))
-        assertEquals(setOf("t1", "later"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(setOf("later"), store.entriesByFolder.getValue(folderId).keys)
+        assertEquals(2, dir.list()!!.size)
         assertTrue(dir.list()!!.none { it.endsWith(".part") })
     }
 
