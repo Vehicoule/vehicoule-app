@@ -136,6 +136,87 @@ Library performance. Add Library scenarios when their interactions exist,
 including empty, sparse and large collections, density changes and a
 concurrent update. Track first content latency and retained memory separately.
 
+## Library scenarios
+
+Run the isolated Library workload from `apps/flutter` after the ARM64 debug
+build. It uses the same staging process as the reference workload and writes
+separate reports in `build/bench/library_runs/`.
+
+```sh
+python3 test/bench/library_profile.py --stage-check
+python3 test/bench/library_profile.py -d "${ANDROID_SERIAL:?}" --expected-refresh-hz 120
+```
+
+The scenarios cover the empty hub, a sparse library, a large album grid,
+density changes and a revision during scrolling. They use Flutter widgets
+with in-memory data. First-content timings exclude native storage and playback.
+Process RSS includes native memory and does not measure retained Dart objects.
+Use these measurements for comparisons between Library runs only.
+
+## Comparing L0 and L9 runs
+
+Use `test/bench/compare.py` (Python stdlib, calling sibling `test/bench/scroll.py`
+directly) to compare three comparable baseline runs against three comparable
+candidate runs from `apps/flutter` in the Flutter shell. Each side accepts
+either three complete attempt directories / `scroll_frames.json` reports under
+`build/bench/runs/` or a three-run `measurements.csv` series:
+
+```sh
+python3 test/bench/compare.py \
+  --baseline build/bench/<baseline-dir>/measurements.csv \
+  --candidate \
+    build/bench/runs/<candidate-1> \
+    build/bench/runs/<candidate-2> \
+    build/bench/runs/<candidate-3> \
+  --expected-refresh-hz 120
+```
+
+When raw runs exist on both sides (preferred, because full JSON metadata is
+checked), pass three attempt directories for each side. You can also self-check
+a `measurements.csv` export against its own three raw runs (expecting zero
+deltas across all 14 phases and unchanged prior gate failures):
+
+```sh
+python3 test/bench/compare.py \
+  --baseline \
+    build/bench/runs/<baseline-1> \
+    build/bench/runs/<baseline-2> \
+    build/bench/runs/<baseline-3> \
+  --candidate \
+    build/bench/runs/<candidate-1> \
+    build/bench/runs/<candidate-2> \
+    build/bench/runs/<candidate-3> \
+  --expected-refresh-hz 120
+```
+
+For JSON inputs, `compare.py` delegates schema-2 frame, CPU, gate, and per-phase
+refresh-rate validation to `scroll.validate_run` (including
+`--expected-refresh-hz`), rejects incomplete `attempt.json` records, dirty
+working trees, and emulators by default (`--allow-dirty`, `--allow-emulator`),
+and checks matching commit per side plus matching `device.model`,
+`manufacturer`, `abi`, `sdk_int`, `emulator`, `mode`, fixture track/count, and
+refresh rate within 0.5 Hz across runs.
+
+CSV and comparability limitations:
+
+- **Model equality does not prove the same physical device.** `compare.py`
+  compares `device.model` and omits device serials from all output; two
+  different phones of the same model will pass, so keep both series on the same
+  physical unit yourself.
+- **Metadata absent in CSV cannot be validated.** A `measurements.csv` side
+  records only per-run `commit`, `model`, `hz`, aggregated metrics, and failure
+  tags. Schema version, `mode`, `attempt.json` status, `dirty`/`diff_sha256`,
+  `emulator`, `manufacturer`, `abi`, `sdk_int`, fixture track/count,
+  `recorded_at`, raw frame/CPU integrity, and per-phase `refresh_hz` samples are
+  not present in CSV and cannot be verified for a CSV side.
+
+Output reports per-run summaries, per-phase medians, and `candidate - baseline`
+deltas across all 14 phases (11 interactive phases, combined `warm`,
+`idle_paused`, and CPU-only `idle_playing`) for frame timings, stage misses,
+process CPU, `idle_paused` stray frames, and existing/new/resolved gate
+failures, while omitting device serials. Pass `--json` for structured output and
+`--fail-on-gate` to exit 1 when any candidate run fails a phase gate.
+
 ## Process CPU (schema 2)
 
 An Android ARM64 test-only isolate reads Bionic

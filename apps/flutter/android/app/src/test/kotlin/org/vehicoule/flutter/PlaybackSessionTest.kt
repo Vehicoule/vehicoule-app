@@ -3633,6 +3633,815 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun crossFlowInvalidationExpiresConcurrentReadsIncludingLocalAndDownloadsWhilePlaybackContinues() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(
+                    dispatcher,
+                    executor = Dispatchers.IO.limitedParallelism(1),
+                    io = Dispatchers.IO,
+                )
+                val folderTrack = mediaItem("trk-fld", liked = false, durationMs = 180_000uL).copy(title = "Folder Song")
+                val downloadTrack = mediaItem("trk-dl", liked = true, durationMs = 120_000uL).copy(title = "Offline Song")
+                val album = destinationItem("alb-1", artist = false, title = "Album One")
+                val playlist = FfiMusicPlaylist("pl-1", "Mix", "v1", 1u, null)
+                val folder = FfiLocalFolder(
+                    id = "fld-1",
+                    title = "Music Folder",
+                    uri = "content://com.android.externalstorage.documents/tree/primary%3AMusic",
+                    count = 1uL,
+                    revoked = false,
+                    failed = false,
+                )
+                val playableCopy = FfiOfflineEntry(
+                    id = "dl-1",
+                    version = "v1:ok",
+                    item = downloadTrack,
+                    status = FfiDownloadStatus.COMPLETED,
+                    downloadedBytes = 4096uL,
+                    totalBytes = 4096uL,
+                    reclaimableBytes = 4096uL,
+                    playable = true,
+                    canCancel = false,
+                    canRetry = false,
+                    canRemove = true,
+                )
+                val failedTransfer = FfiOfflineEntry(
+                    id = "dl-2",
+                    version = "v1:fail",
+                    item = folderTrack,
+                    status = FfiDownloadStatus.FAILED,
+                    downloadedBytes = 512uL,
+                    totalBytes = 2048uL,
+                    reclaimableBytes = 512uL,
+                    playable = false,
+                    canCancel = false,
+                    canRetry = true,
+                    canRemove = true,
+                )
+                val overview = FfiMusicOverview(
+                    savedTracks = 2,
+                    likedTracks = 1,
+                    hasHistory = true,
+                    hasAlbums = true,
+                    hasArtists = false,
+                )
+                runtime.preview = emptyList()
+                runtime.imported = listOf(folderTrack.id)
+                runtime.items[folderTrack.id] = folderTrack
+                runtime.items[downloadTrack.id] = downloadTrack
+                runtime.destinations[album.id] = album
+                runtime.localFoldersById[folder.id] = folder
+                runtime.snapshot = snapshotOf(
+                    currentItem = folderTrack,
+                    loadId = 11uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.playhead = FfiPlayheadSnapshot(11uL, 10_000uL, 180_000uL, 0uL, true, 0)
+                val serviceGen = Any()
+                runtime.playbackGeneration = serviceGen
+
+                val tickWaiting = Channel<Unit>(Channel.UNLIMITED)
+                val tickGate = Channel<Unit>(Channel.RENDEZVOUS)
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(
+                    runtime,
+                    this,
+                    owner.lifecycle,
+                    tick = {
+                        tickWaiting.trySend(Unit)
+                        tickGate.receive()
+                    },
+                )
+
+                val musicGate = BlockingGate()
+                val detailGate = BlockingGate()
+                val playlistGate = BlockingGate()
+                val localFolderGate = BlockingGate()
+                val localTrackGate = BlockingGate()
+                val offlineCopyGate = BlockingGate()
+                val offlineTransferGate = BlockingGate()
+                val retryGate = BlockingGate()
+                val hostCalls = AtomicInteger(0)
+
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    val initial = messenger.events.receive() as Player
+                    assertEquals(0L, initial.libraryRevision)
+                    assertEquals(11L, initial.loadId)
+                    assertEquals(folderTrack.id, initial.track?.id)
+                    assertTrue(initial.playing)
+                    assertTrue(initial.selected)
+                    assertEquals(Position(11L, 10_000L, 180_000L, true), messenger.events.receive())
+                    val conn = runtime.connections.receive()
+                    conn.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    tickWaiting.receive()
+
+                    // Block concurrent L1, L5, L6, L7 and L8 reads across a LIBRARY invalidation.
+                    runtime.readMusic = { _, _ ->
+                        hostCalls.incrementAndGet()
+                        musicGate.block()
+                        FfiMusicPage(listOf(downloadTrack), overview)
+                    }
+                    runtime.readDetail = { _, _, _ ->
+                        hostCalls.incrementAndGet()
+                        detailGate.block()
+                        listOf(folderTrack)
+                    }
+                    runtime.readPlaylistPage = { _, _, _ ->
+                        hostCalls.incrementAndGet()
+                        playlistGate.block()
+                        FfiMusicPlaylistPage(playlist, listOf(folderTrack))
+                    }
+                    runtime.readLocalFolders = { _, _ ->
+                        hostCalls.incrementAndGet()
+                        localFolderGate.block()
+                        listOf(folder)
+                    }
+                    runtime.readLocalTracks = { _, _, _ ->
+                        hostCalls.incrementAndGet()
+                        localTrackGate.block()
+                        listOf(folderTrack)
+                    }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        hostCalls.incrementAndGet()
+                        if (transfers) {
+                            offlineTransferGate.block()
+                            listOf(failedTransfer)
+                        } else {
+                            offlineCopyGate.block()
+                            listOf(playableCopy)
+                        }
+                    }
+
+                    val staleMusic = async { messenger.musicPage(0) }
+                    val staleDetail = async { messenger.detailPage(0, album.id) }
+                    val stalePlaylist = async { messenger.playlistPage(0, playlist.id) }
+                    val staleFolders = async { messenger.localFolders(0) }
+                    val staleLocalTracks = async { messenger.localTracks(0, folder.id) }
+                    val staleCopies = async { messenger.offlinePage(0, transfers = false) }
+                    val staleTransfers = async { messenger.offlinePage(0, transfers = true) }
+
+                    musicGate.entered.await()
+                    detailGate.entered.await()
+                    playlistGate.entered.await()
+                    localFolderGate.entered.await()
+                    localTrackGate.entered.await()
+                    offlineCopyGate.entered.await()
+                    offlineTransferGate.entered.await()
+
+                    // An L6 playlist mutation emits a LIBRARY revision bump without disrupting playback.
+                    runtime.editPlaylistHandler = {
+                        runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+                        FfiPlaylistResult(stale = false, id = playlist.id)
+                    }
+                    val editReply = requireNotNull(
+                        messenger.editPlaylist(
+                            0,
+                            PlaylistEdit(PlaylistAction.APPEND, id = playlist.id, version = "v1", trackId = folderTrack.id),
+                        ),
+                    )
+                    assertFalse(editReply.stale)
+                    assertNull(editReply.problem)
+                    assertEquals(playlist.id, editReply.id)
+
+                    val rev1 = messenger.events.receive() as Player
+                    assertEquals(1L, rev1.libraryRevision)
+                    assertEquals(11L, rev1.loadId)
+                    assertTrue(rev1.playing)
+                    assertTrue(rev1.selected)
+                    assertFalse(conn.cancelled.isCompleted)
+
+                    // Playhead sampling and playback commands continue uninterrupted while IO reads remain blocked.
+                    runtime.playhead = runtime.playhead.copy(positionMs = 14_000uL)
+                    tickGate.send(Unit)
+                    assertEquals(Position(11L, 14_000L, 180_000L, true), messenger.events.receive())
+                    tickWaiting.receive()
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.SEEK, folderTrack.id, folderTrack.id, 11L, true, false, 20_000L),
+                        ),
+                    )
+                    assertEquals(listOf(SeekCall(folderTrack.id, 11uL, 20_000uL)), runtime.seekCalls)
+
+                    // Release all pre-invalidation reads; every cross-flow reply must expire as null.
+                    musicGate.release()
+                    detailGate.release()
+                    playlistGate.release()
+                    localFolderGate.release()
+                    localTrackGate.release()
+                    offlineCopyGate.release()
+                    offlineTransferGate.release()
+                    assertNull(staleMusic.await())
+                    assertNull(staleDetail.await())
+                    assertNull(stalePlaylist.await())
+                    assertNull(staleFolders.await())
+                    assertNull(staleLocalTracks.await())
+                    assertNull(staleCopies.await())
+                    assertNull(staleTransfers.await())
+
+                    // Follow-up stale revision 0 calls are rejected before touching the host.
+                    val callsBeforeStale = hostCalls.get()
+                    assertNull(messenger.localFolders(0))
+                    assertNull(messenger.localTracks(0, folder.id))
+                    assertNull(messenger.offlinePage(0, transfers = false))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.manageDownload(0, "dl-1", "v1:ok", OfflineAction.REMOVE))
+                    assertEquals(PlaybackProblem.UNAVAILABLE, messenger.favoriteDestination(0, album.id, true))
+                    assertNull(messenger.editPlaylist(0, PlaylistEdit(PlaylistAction.CREATE, title = "Stale")))
+                    assertEquals(callsBeforeStale, hostCalls.get())
+
+                    // Blocking L8 RETRY on IO leaves concurrent CANCEL, LIBRARY invalidation, ticks and SEEK responsive.
+                    val cancelSeen = CompletableDeferred<Unit>()
+                    runtime.manageDownloadHandler = { _, _, action ->
+                        when (action) {
+                            FfiOfflineAction.RETRY -> {
+                                retryGate.block()
+                                true
+                            }
+                            FfiOfflineAction.CANCEL -> {
+                                runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+                                cancelSeen.complete(Unit)
+                                true
+                            }
+                            FfiOfflineAction.REMOVE -> true
+                        }
+                    }
+                    val retryJob = async { messenger.manageDownload(1, "dl-2", "v1:fail", OfflineAction.RETRY) }
+                    retryGate.entered.await()
+                    assertNull(messenger.manageDownload(1, "dl-2", "v1:fail", OfflineAction.CANCEL))
+                    cancelSeen.await()
+                    val rev2 = messenger.events.receive() as Player
+                    assertEquals(2L, rev2.libraryRevision)
+                    assertEquals(11L, rev2.loadId)
+                    assertTrue(rev2.playing)
+                    assertFalse(conn.cancelled.isCompleted)
+
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.SEEK, folderTrack.id, folderTrack.id, 11L, true, false, 25_000L),
+                        ),
+                    )
+                    runtime.playhead = runtime.playhead.copy(positionMs = 25_000uL)
+                    tickGate.send(Unit)
+                    assertEquals(Position(11L, 25_000L, 180_000L, true), messenger.events.receive())
+                    tickWaiting.receive()
+                    retryGate.release()
+                    assertNull(retryJob.await())
+
+                    // Fresh cross-flow reads at revision 2 succeed with expected origin stamps.
+                    runtime.readMusic = { _, _ -> FfiMusicPage(listOf(downloadTrack), overview) }
+                    runtime.readDetail = { _, _, _ -> listOf(folderTrack) }
+                    runtime.readPlaylistPage = { _, _, _ -> FfiMusicPlaylistPage(playlist, listOf(folderTrack)) }
+                    runtime.readLocalFolders = { _, _ -> listOf(folder) }
+                    runtime.readLocalTracks = { _, _, _ -> listOf(folderTrack) }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        if (transfers) listOf(failedTransfer) else listOf(playableCopy)
+                    }
+                    assertEquals(listOf(downloadTrack.id), requireNotNull(messenger.musicPage(2)).tracks.map { it.id })
+                    assertEquals(listOf(album.id), requireNotNull(messenger.detailPage(2, album.id)).tracks.map { it.parentId })
+                    assertEquals(listOf(playlist.id), requireNotNull(messenger.playlistPage(2, playlist.id)).tracks.map { it.playlistId })
+                    assertEquals(listOf(folder.id), requireNotNull(messenger.localFolders(2)).items.map { it.id })
+                    assertEquals(listOf(folder.id), requireNotNull(messenger.localTracks(2, folder.id)).tracks.map { it.localOrigin })
+                    val freshCopies = requireNotNull(messenger.offlinePage(2, transfers = false))
+                    assertEquals(listOf("dl-1"), freshCopies.items.map { it.item.downloadId })
+                    val freshTransfers = requireNotNull(messenger.offlinePage(2, transfers = true))
+                    assertEquals(listOf<String?>(null), freshTransfers.items.map { it.item.downloadId })
+
+                    assertTrue(runtime.setQueueCalls.isEmpty())
+                    assertTrue(runtime.toggleCalls.isEmpty())
+                    assertEquals(2, runtime.seekCalls.size)
+                    assertFalse(conn.cancelled.isCompleted)
+                } finally {
+                    musicGate.release()
+                    detailGate.release()
+                    playlistGate.release()
+                    localFolderGate.release()
+                    localTrackGate.release()
+                    offlineCopyGate.release()
+                    offlineTransferGate.release()
+                    retryGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun detachStopAndRelistenDuringLocalAndOfflineReadsPreserveUninterruptedPlayback() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(
+                    dispatcher,
+                    executor = Dispatchers.IO.limitedParallelism(1),
+                    io = Dispatchers.IO,
+                )
+                val folderTrack = mediaItem("trk-fld", liked = false, durationMs = 120_000uL).copy(title = "Watched")
+                val indTrack = mediaItem("trk-ind", liked = false, durationMs = 90_000uL).copy(title = "Individual")
+                val downloadTrack = mediaItem("trk-dl", liked = true, durationMs = 100_000uL).copy(title = "Offline")
+                val folder = FfiLocalFolder(
+                    id = "fld-1",
+                    title = "Vinyl",
+                    uri = "content://com.android.externalstorage.documents/tree/primary%3AVinyl",
+                    count = 1uL,
+                    revoked = false,
+                    failed = false,
+                )
+                val playableCopy = FfiOfflineEntry(
+                    id = "dl-1",
+                    version = "v1:ok",
+                    item = downloadTrack,
+                    status = FfiDownloadStatus.COMPLETED,
+                    downloadedBytes = 2048uL,
+                    totalBytes = 2048uL,
+                    reclaimableBytes = 2048uL,
+                    playable = true,
+                    canCancel = false,
+                    canRetry = false,
+                    canRemove = true,
+                )
+                val queuedTransfer = FfiOfflineEntry(
+                    id = "dl-q",
+                    version = "v1:q",
+                    item = indTrack,
+                    status = FfiDownloadStatus.QUEUED,
+                    downloadedBytes = 0uL,
+                    totalBytes = 1024uL,
+                    reclaimableBytes = 0uL,
+                    playable = false,
+                    canCancel = true,
+                    canRetry = false,
+                    canRemove = false,
+                )
+                runtime.preview = emptyList()
+                runtime.imported = listOf(folderTrack.id)
+                runtime.items[folderTrack.id] = folderTrack
+                runtime.items[indTrack.id] = indTrack
+                runtime.items[downloadTrack.id] = downloadTrack
+                runtime.localFoldersById[folder.id] = folder
+                runtime.snapshot = snapshotOf(
+                    currentItem = folderTrack,
+                    loadId = 15uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.playhead = FfiPlayheadSnapshot(15uL, 5_000uL, 120_000uL, 0uL, true, 0)
+                val serviceGen = Any()
+                runtime.playbackGeneration = serviceGen
+
+                val tickWaiting = Channel<Unit>(Channel.UNLIMITED)
+                val tickGate = Channel<Unit>(Channel.RENDEZVOUS)
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(
+                    runtime,
+                    this,
+                    owner.lifecycle,
+                    tick = {
+                        tickWaiting.trySend(Unit)
+                        tickGate.receive()
+                    },
+                )
+
+                suspend fun awaitConnectedSession(expectedPos: Long, expectedRev: Long): ConnectionAttempt {
+                    assertEquals(Connection(false), messenger.events.receive())
+                    val player = messenger.events.receive() as Player
+                    assertEquals(expectedRev, player.libraryRevision)
+                    assertEquals(15L, player.loadId)
+                    assertEquals(folderTrack.id, player.track?.id)
+                    assertTrue(player.playing)
+                    assertTrue(player.selected)
+                    assertEquals(Position(15L, expectedPos, 120_000L, true), messenger.events.receive())
+                    val attempt = runtime.connections.receive()
+                    attempt.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    tickWaiting.receive()
+                    return attempt
+                }
+
+                val stopFolderGate = BlockingGate()
+                val stopTrackGate = BlockingGate()
+                val stopCopyGate = BlockingGate()
+                val stopTransferGate = BlockingGate()
+                val stopManageGate = BlockingGate()
+                val relistenTrackGate = BlockingGate()
+                val relistenOfflineGate = BlockingGate()
+                val detachLookupGate = BlockingGate()
+                val detachOfflineGate = BlockingGate()
+                var conn2: ConnectionAttempt? = null
+
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    val conn1 = awaitConnectedSession(expectedPos = 5_000L, expectedRev = 0L)
+
+                    // Phase 1: Activity STOP + RESTART at the same revision during in-flight L7/L8 reads and mutations.
+                    runtime.readLocalFolders = { _, _ ->
+                        stopFolderGate.block()
+                        listOf(folder)
+                    }
+                    runtime.readLocalTracks = { _, _, _ ->
+                        stopTrackGate.block()
+                        listOf(folderTrack)
+                    }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        if (transfers) {
+                            stopTransferGate.block()
+                            listOf(queuedTransfer)
+                        } else {
+                            stopCopyGate.block()
+                            listOf(playableCopy)
+                        }
+                    }
+                    runtime.manageDownloadHandler = { _, _, _ ->
+                        stopManageGate.block()
+                        true
+                    }
+
+                    val stoppedFolders = async { messenger.localFolders(0) }
+                    val stoppedTracks = async { messenger.localTracks(0, folder.id) }
+                    val stoppedCopies = async { messenger.offlinePage(0, transfers = false) }
+                    val stoppedTransfers = async { messenger.offlinePage(0, transfers = true) }
+                    val stoppedManage = async { messenger.manageDownload(0, "dl-1", "v1:ok", OfflineAction.REMOVE) }
+
+                    stopFolderGate.entered.await()
+                    stopTrackGate.entered.await()
+                    stopCopyGate.entered.await()
+                    stopTransferGate.entered.await()
+                    stopManageGate.entered.await()
+
+                    owner.registry.currentState = Lifecycle.State.CREATED
+                    conn1.cancelled.await()
+                    conn1.finished.await()
+
+                    // Service keeps playing while activity is stopped; restart attaches to the same load and revision.
+                    runtime.playhead = runtime.playhead.copy(positionMs = 19_000uL)
+                    runtime.readLocalFolders = { _, _ -> listOf(folder) }
+                    runtime.readLocalTracks = { folderId, _, _ -> if (folderId == null) listOf(indTrack) else listOf(folderTrack) }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        if (transfers) listOf(queuedTransfer) else listOf(playableCopy)
+                    }
+                    runtime.manageDownloadHandler = { _, _, _ -> true }
+
+                    owner.registry.currentState = Lifecycle.State.STARTED
+                    conn2 = awaitConnectedSession(expectedPos = 19_000L, expectedRev = 0L)
+                    conn2.delayDisconnect = true
+
+                    // Blocked reads and mutations from the stopped session must expire without clobbering the restarted session.
+                    stopFolderGate.release()
+                    stopTrackGate.release()
+                    stopCopyGate.release()
+                    stopTransferGate.release()
+                    stopManageGate.release()
+                    assertNull(stoppedFolders.await())
+                    assertNull(stoppedTracks.await())
+                    assertNull(stoppedCopies.await())
+                    assertNull(stoppedTransfers.await())
+                    assertEquals(PlaybackProblem.DISCONNECTED, stoppedManage.await())
+                    assertTrue(messenger.events.tryReceive().isFailure)
+
+                    assertEquals(listOf(folder.id), requireNotNull(messenger.localFolders(0)).items.map { it.id })
+                    assertEquals(listOf(folder.id), requireNotNull(messenger.localTracks(0, folder.id)).tracks.map { it.localOrigin })
+                    assertEquals(listOf("dl-1"), requireNotNull(messenger.offlinePage(0, transfers = false)).items.map { it.item.downloadId })
+                    runtime.playhead = runtime.playhead.copy(positionMs = 23_000uL)
+                    tickGate.send(Unit)
+                    assertEquals(Position(15L, 23_000L, 120_000L, true), messenger.events.receive())
+                    tickWaiting.receive()
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.SEEK, folderTrack.id, folderTrack.id, 15L, true, false, 25_000L),
+                        ),
+                    )
+
+                    // Phase 2: EventChannel cancel + relisten during in-flight L7/L8 reads and delayed conn2 disconnect.
+                    runtime.readLocalTracks = { _, _, _ ->
+                        relistenTrackGate.block()
+                        listOf(indTrack)
+                    }
+                    runtime.readOfflinePage = { _, _, _ ->
+                        relistenOfflineGate.block()
+                        listOf(playableCopy)
+                    }
+                    val oldRelistenTracks = async { messenger.localTracks(0, null) }
+                    val oldRelistenOffline = async { messenger.offlinePage(0, transfers = false) }
+                    relistenTrackGate.entered.await()
+                    relistenOfflineGate.entered.await()
+
+                    messenger.invokeEventChannel("cancel")
+                    conn2.cancelled.await()
+                    runtime.playhead = runtime.playhead.copy(positionMs = 31_000uL)
+                    runtime.readLocalTracks = { folderId, _, _ -> if (folderId == null) listOf(indTrack) else listOf(folderTrack) }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        if (transfers) listOf(queuedTransfer) else listOf(playableCopy)
+                    }
+
+                    messenger.invokeEventChannel("listen")
+                    val conn3 = awaitConnectedSession(expectedPos = 31_000L, expectedRev = 0L)
+                    conn2.releaseDisconnect()
+                    conn2.finished.await()
+                    assertTrue(messenger.events.tryReceive().isFailure)
+                    relistenTrackGate.release()
+                    relistenOfflineGate.release()
+                    assertNull(oldRelistenTracks.await())
+                    assertNull(oldRelistenOffline.await())
+                    assertEquals(listOf(""), requireNotNull(messenger.localTracks(0, null)).tracks.map { it.localOrigin })
+                    assertEquals(listOf("dl-1"), requireNotNull(messenger.offlinePage(0, transfers = false)).items.map { it.item.downloadId })
+
+                    // Phase 3: Full bridge detach + reattach during in-flight L7 folder lookup and L8 transfer read.
+                    val staleLocalTrackReads = AtomicInteger(0)
+                    runtime.readLocalFolder = { id ->
+                        detachLookupGate.block()
+                        runtime.localFoldersById[id]
+                    }
+                    runtime.readLocalTracks = { _, _, _ ->
+                        staleLocalTrackReads.incrementAndGet()
+                        listOf(folderTrack)
+                    }
+                    runtime.readOfflinePage = { _, _, _ ->
+                        detachOfflineGate.block()
+                        listOf(queuedTransfer)
+                    }
+                    val detachedFolderTracks = async { messenger.localTracks(0, folder.id) }
+                    val detachedTransfers = async { messenger.offlinePage(0, transfers = true) }
+                    detachLookupGate.entered.await()
+                    detachOfflineGate.entered.await()
+
+                    bridge.detach(messenger)
+                    conn3.cancelled.await()
+                    assertTrue(messenger.handlers.isEmpty())
+
+                    // Reattach while old IO reads are still blocked; releasing them must expire without invoking localTracks.
+                    runtime.playhead = runtime.playhead.copy(positionMs = 44_000uL)
+                    runtime.readLocalFolder = { id -> runtime.localFoldersById[id] }
+                    runtime.readOfflinePage = { transfers, _, _ ->
+                        if (transfers) listOf(queuedTransfer) else listOf(playableCopy)
+                    }
+                    bridge.attach(messenger)
+                    messenger.invokeEventChannel("listen")
+                    val conn4 = awaitConnectedSession(expectedPos = 44_000L, expectedRev = 0L)
+
+                    detachLookupGate.release()
+                    detachOfflineGate.release()
+                    assertNull(detachedFolderTracks.await())
+                    assertEquals(0, staleLocalTrackReads.get())
+                    assertNull(detachedTransfers.await())
+
+                    runtime.readLocalTracks = { folderId, _, _ -> if (folderId == null) listOf(indTrack) else listOf(folderTrack) }
+                    assertEquals(listOf(folder.id), requireNotNull(messenger.localTracks(0, folder.id)).tracks.map { it.localOrigin })
+                    assertEquals(listOf("dl-q"), requireNotNull(messenger.offlinePage(0, transfers = true)).items.map { it.id })
+                    runtime.playhead = runtime.playhead.copy(positionMs = 48_000uL)
+                    tickGate.send(Unit)
+                    assertEquals(Position(15L, 48_000L, 120_000L, true), messenger.events.receive())
+                    tickWaiting.receive()
+
+                    assertFalse(conn4.cancelled.isCompleted)
+                    assertTrue(runtime.setQueueCalls.isEmpty())
+                    assertTrue(runtime.toggleCalls.isEmpty())
+                    assertEquals(listOf(SeekCall(folderTrack.id, 15uL, 25_000uL)), runtime.seekCalls)
+                } finally {
+                    conn2?.releaseDisconnect()
+                    stopFolderGate.release()
+                    stopTrackGate.release()
+                    stopCopyGate.release()
+                    stopTransferGate.release()
+                    stopManageGate.release()
+                    relistenTrackGate.release()
+                    relistenOfflineGate.release()
+                    detachLookupGate.release()
+                    detachOfflineGate.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun staleCommandsAcrossOriginsLifecycleAndTrackSwitchNeverDisruptActivePlayback() = runBlocking {
+        withTimeout(8_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val gatedExecutor = GatedDispatcher(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, executor = gatedExecutor, io = Dispatchers.IO)
+                val folderTrack = mediaItem("trk-fld", liked = false, durationMs = 150_000uL)
+                val downloadTrack = mediaItem("trk-dl", liked = false, durationMs = 90_000uL)
+                val playlistTrack = mediaItem("trk-pl", liked = false, durationMs = 100_000uL)
+                val albumTrack = mediaItem("trk-alb", liked = false, durationMs = 110_000uL)
+                runtime.preview = emptyList()
+                runtime.items[folderTrack.id] = folderTrack
+                runtime.items[downloadTrack.id] = downloadTrack
+                runtime.items[playlistTrack.id] = playlistTrack
+                runtime.items[albumTrack.id] = albumTrack
+                runtime.localTrackMemberships += ("fld-1" to folderTrack.id)
+                runtime.offlineMemberships += ("dl-1" to downloadTrack.id)
+                runtime.playlistMemberships += ("pl-1" to playlistTrack.id)
+                runtime.memberships += ("alb-1" to albumTrack.id)
+
+                val messenger = FakeBinaryMessenger()
+                val owner = FakeLifecycleOwner()
+                owner.registry.currentState = Lifecycle.State.STARTED
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
+
+                    // Start playback from an L7 watched folder, then switch to an L8 playable download.
+                    val startL7 = async {
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.START, folderTrack.id, null, null, false, false, localOrigin = "fld-1"),
+                        )
+                    }
+                    val conn1 = runtime.connections.receive()
+                    val serviceGen1 = Any()
+                    runtime.playbackGeneration = serviceGen1
+                    conn1.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    assertNull(startL7.await())
+                    assertEquals(listOf(SetQueueCall(listOf(folderTrack.id), 0uL, null, null)), runtime.setQueueCalls)
+
+                    runtime.snapshot = snapshotOf(
+                        currentItem = folderTrack,
+                        loadId = 20uL,
+                        state = FfiPlaybackState.PLAYING,
+                        toggleWillPause = true,
+                        seekable = true,
+                    )
+                    runtime.playhead = FfiPlayheadSnapshot(20uL, 10_000uL, 150_000uL, 0uL, true, 0)
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 1uL)
+                    assertEquals(20L, (messenger.events.receive() as Player).loadId)
+                    assertEquals(Position(20L, 10_000L, 150_000L, true), messenger.events.receive())
+
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                PlaybackAction.START,
+                                downloadTrack.id,
+                                folderTrack.id,
+                                20L,
+                                true,
+                                false,
+                                downloadId = "dl-1",
+                            ),
+                        ),
+                    )
+                    assertEquals(
+                        SetQueueCall(listOf(downloadTrack.id), 0uL, folderTrack.id, 20uL),
+                        runtime.setQueueCalls.last(),
+                    )
+
+                    runtime.snapshot = snapshotOf(
+                        currentItem = downloadTrack,
+                        loadId = 21uL,
+                        state = FfiPlaybackState.PLAYING,
+                        toggleWillPause = true,
+                        seekable = true,
+                    )
+                    runtime.playhead = FfiPlayheadSnapshot(21uL, 2_000uL, 90_000uL, 0uL, true, 0)
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.PLAYER, 2uL)
+                    assertEquals(21L, (messenger.events.receive() as Player).loadId)
+                    assertEquals(Position(21L, 2_000L, 90_000L, true), messenger.events.receive())
+
+                    // Stop folder tracking and remove the offline copy while downloadTrack keeps playing.
+                    runtime.localTrackMemberships.remove("fld-1" to folderTrack.id)
+                    runtime.offlineMemberships.remove("dl-1" to downloadTrack.id)
+
+                    // Stale load, revoked L7/L8 origin, and mismatched liked commands must all be rejected cleanly.
+                    val staleCommands = listOf(
+                        PlaybackCommand(PlaybackAction.TOGGLE, folderTrack.id, folderTrack.id, 20L, true, false),
+                        PlaybackCommand(PlaybackAction.SEEK, folderTrack.id, folderTrack.id, 20L, true, false, 15_000L),
+                        PlaybackCommand(PlaybackAction.START, playlistTrack.id, folderTrack.id, 20L, true, false, playlistId = "pl-1"),
+                        PlaybackCommand(PlaybackAction.START, folderTrack.id, downloadTrack.id, 21L, true, false, localOrigin = "fld-1"),
+                        PlaybackCommand(PlaybackAction.START, downloadTrack.id, downloadTrack.id, 21L, true, false, downloadId = "dl-1"),
+                        PlaybackCommand(PlaybackAction.FAVORITE, playlistTrack.id, null, null, false, liked = true, playlistId = "pl-1"),
+                        PlaybackCommand(PlaybackAction.FAVORITE, albumTrack.id, null, null, false, liked = true, parentId = "alb-1"),
+                    )
+                    for (stale in staleCommands) {
+                        assertEquals(PlaybackProblem.UNAVAILABLE, messenger.sendCommand(stale))
+                    }
+                    assertEquals(2, runtime.setQueueCalls.size)
+                    assertTrue(runtime.toggleCalls.isEmpty())
+                    assertTrue(runtime.seekCalls.isEmpty())
+                    assertTrue(runtime.likeCalls.isEmpty())
+
+                    // Live commands for the current load still succeed after offline copy removal.
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.SEEK, downloadTrack.id, downloadTrack.id, 21L, true, false, 12_000L),
+                        ),
+                    )
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.FAVORITE, downloadTrack.id, downloadTrack.id, 21L, true, false),
+                        ),
+                    )
+                    assertEquals(listOf(SeekCall(downloadTrack.id, 21uL, 12_000uL)), runtime.seekCalls)
+                    assertEquals(listOf(downloadTrack.id to true), runtime.likeCalls.map { it.mediaId to it.liked })
+
+                    // Commands queued on the executor before an activity stop/restart must never replay.
+                    val editCalls = AtomicInteger(0)
+                    runtime.editPlaylistHandler = {
+                        editCalls.incrementAndGet()
+                        FfiPlaylistResult(stale = false, id = "pl-new")
+                    }
+                    gatedExecutor.pauseNext()
+                    val queuedStart = async {
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                PlaybackAction.START,
+                                playlistTrack.id,
+                                downloadTrack.id,
+                                21L,
+                                true,
+                                false,
+                                playlistId = "pl-1",
+                            ),
+                        )
+                    }
+                    gatedExecutor.awaitPaused()
+                    gatedExecutor.pauseNext()
+                    val queuedToggle = async {
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.TOGGLE, downloadTrack.id, downloadTrack.id, 21L, true, true),
+                        )
+                    }
+                    gatedExecutor.awaitPaused()
+                    gatedExecutor.pauseNext()
+                    val queuedEdit = async {
+                        messenger.editPlaylist(0, PlaylistEdit(PlaylistAction.CREATE, title = "Late"))
+                    }
+                    gatedExecutor.awaitPaused()
+
+                    owner.registry.currentState = Lifecycle.State.CREATED
+                    conn1.cancelled.await()
+                    owner.registry.currentState = Lifecycle.State.STARTED
+                    assertEquals(Connection(false), messenger.events.receive())
+                    assertEquals(21L, (messenger.events.receive() as Player).loadId)
+                    assertEquals(Position(21L, 2_000L, 90_000L, true), messenger.events.receive())
+                    val conn2 = runtime.connections.receive()
+                    conn2.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    gatedExecutor.release()
+                    assertEquals(PlaybackProblem.DISCONNECTED, queuedStart.await())
+                    assertEquals(PlaybackProblem.DISCONNECTED, queuedToggle.await())
+                    assertNull(queuedEdit.await())
+                    assertEquals(2, runtime.setQueueCalls.size)
+                    assertTrue(runtime.toggleCalls.isEmpty())
+                    assertEquals(0, editCalls.get())
+
+                    // Rotating playbackGeneration while a cross-origin START is queued fences it without affecting playback.
+                    gatedExecutor.pauseNext()
+                    val staleGenStart = async {
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                PlaybackAction.START,
+                                albumTrack.id,
+                                downloadTrack.id,
+                                21L,
+                                true,
+                                false,
+                                parentId = "alb-1",
+                            ),
+                        )
+                    }
+                    gatedExecutor.awaitPaused()
+                    runtime.playbackGeneration = Any()
+                    gatedExecutor.release()
+                    assertEquals(PlaybackProblem.DISCONNECTED, staleGenStart.await())
+                    assertEquals(2, runtime.setQueueCalls.size)
+
+                    // Reconnecting on the new generation restores live commands for the uninterrupted load.
+                    conn2.disconnect()
+                    assertEquals(Connection(false), messenger.events.receive())
+                    conn2.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(PlaybackAction.TOGGLE, downloadTrack.id, downloadTrack.id, 21L, true, true),
+                        ),
+                    )
+                    assertEquals(listOf(ToggleCall(downloadTrack.id, 21uL, true)), runtime.toggleCalls)
+                } finally {
+                    gatedExecutor.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
 

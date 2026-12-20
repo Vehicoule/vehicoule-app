@@ -35,6 +35,14 @@ class AudioImportTest {
                         if (fail) throw IOException("registration")
                         ids.add(id)
                     }
+                val blocked = File(root, "blocked").apply { writeBytes(bytes) }
+                for (directory in listOf(blocked, File(root, "."))) {
+                    val result = copyAudio(bytes.inputStream(), directory, { tags }) { _, _ ->
+                        error("Invalid destination reached registration")
+                    }
+                    assertEquals(AudioImportResult.FAILED, result)
+                }
+                assertTrue(blocked.delete())
                 assertEquals(AudioImportResult.FAILED, copy(limit = 2))
                 assertEquals(AudioImportResult.INVALID_AUDIO, copy(valid = false))
                 assertTrue(runCatching { copy(fail = true) }.exceptionOrNull() is IOException)

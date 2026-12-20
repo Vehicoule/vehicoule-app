@@ -57,8 +57,8 @@ internal suspend fun copyAudio(
     oversizeResult: AudioImportResult = AudioImportResult.FAILED,
     register: (String, FfiAudioTags) -> Unit,
 ): AudioImportResult {
-    check(directory.mkdirs() || directory.isDirectory)
-    check(directory.canonicalFile == directory)
+    if (!directory.mkdirs() && !directory.isDirectory) return AudioImportResult.FAILED
+    if (directory.canonicalFile != directory) return AudioImportResult.FAILED
     // A process kill can bypass finally. This directory has a single serialized writer.
     if (cleanStaleParts) cleanupStaleAudioParts(directory)
     val temp = File.createTempFile("audio-", ".part", directory)
@@ -84,7 +84,7 @@ internal suspend fun copyAudio(
         val destination = File(directory, digest)
         currentCoroutineContext().ensureActive()
         val created = !destination.exists()
-        if (created) check(temp.renameTo(destination))
+        if (created && !temp.renameTo(destination)) return AudioImportResult.FAILED
         try {
             register(digest, metadata)
         } catch (error: Exception) {

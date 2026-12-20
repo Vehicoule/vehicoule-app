@@ -1,0 +1,49 @@
+// Staged integration_test entrypoint for optional Library profile runs.
+//
+// Staged by `test/bench/library_profile.py` alongside `scroll_window.dart` and
+// `library_profile_workload.dart`, driven with the existing `scroll_driver.dart`.
+import 'dart:ui' show FrameTiming;
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:integration_test/integration_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'library_profile_workload.dart';
+
+void main() {
+  final binding = IntegrationTestWidgetsFlutterBinding.ensureInitialized()
+    ..framePolicy = LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
+
+  testWidgets('Isolated Music Library profile workload', (tester) async {
+    final frames = <FrameTiming>[];
+    void onTimings(List<FrameTiming> batch) => frames.addAll(batch);
+
+    final prevOnError = FlutterError.onError;
+    FlutterError.onError = (details) {
+      debugPrint('Library profile failure: ${details.exception}\n${details.stack}');
+      prevOnError?.call(details);
+    };
+    addTearDown(() => FlutterError.onError = prevOnError);
+
+    double readRefreshHz() {
+      final hz = binding.platformDispatcher.views.first.display.refreshRate;
+      if (!hz.isFinite || hz <= 1) fail('No valid display refresh rate');
+      return hz;
+    }
+
+    final refreshHz = readRefreshHz();
+    binding.addTimingsCallback(onTimings);
+    try {
+      binding.reportData = await runLibraryProfileWorkload(
+        tester,
+        liveTimings: true,
+        refreshHz: refreshHz,
+        frames: frames,
+        nowUs: () => binding.currentSystemFrameTimeStamp.inMicroseconds,
+        readRefreshHz: readRefreshHz,
+      );
+    } finally {
+      binding.removeTimingsCallback(onTimings);
+    }
+  });
+}
