@@ -2,6 +2,10 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'artwork/artwork_scope.dart';
+import 'artwork/artwork_source.dart';
+import 'artwork/host_artwork_image.dart';
+
 /// Smooth 4-stop bottom-weighted scrim for media cards with overlaid white ink.
 const cardPhotoScrim = LinearGradient(
   begin: Alignment.topCenter,
@@ -54,9 +58,23 @@ class Cover extends StatelessWidget {
 
   static final _thumbnailCache = Expando<Map<(String, int), ImageProvider>>('cover_thumbnails');
 
+  /// Bundle-cached, 32 px bucket-quantized thumbnail for [asset].
+  ///
+  /// Bundled assets keep the exact [AssetImage] + [ResizeImage] + [Expando]
+  /// path. A `media:` reference resolves through the mounted [ArtworkScope] as
+  /// a [HostArtworkImage] decoded at the quantized width; without a scope it
+  /// falls back to the bundled path for legacy callers, while [Cover] and
+  /// [CoverBackdrop] use [resolveImage] and render their placeholder instead.
   static ImageProvider thumbnail(BuildContext context, String asset, double size) {
     final px = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
     final quantized = math.max(32, ((px + 31) ~/ 32) * 32);
+    final mediaId = parseMediaArtworkId(asset);
+    if (mediaId != null) {
+      final store = ArtworkScope.maybeOf(context);
+      if (store != null) {
+        return HostArtworkImage(store: store, mediaId: mediaId, targetWidth: quantized);
+      }
+    }
     final bundle = DefaultAssetBundle.of(context);
     final byAsset = _thumbnailCache[bundle] ??= <(String, int), ImageProvider>{};
     return byAsset.putIfAbsent((
@@ -65,21 +83,35 @@ class Cover extends StatelessWidget {
     ), () => ResizeImage.resizeIfNeeded(quantized, null, AssetImage(asset, bundle: bundle)));
   }
 
+  /// Nullable variant of [thumbnail] for [Cover] and [CoverBackdrop]: returns
+  /// null when [asset] is a `media:` reference but no [ArtworkScope] is
+  /// mounted, so isolated widget tests render the placeholder instead of
+  /// trying to load `media:...` as a bundled asset.
+  static ImageProvider? resolveImage(BuildContext context, String asset, double size) {
+    if (parseMediaArtworkId(asset) != null && ArtworkScope.maybeOf(context) == null) {
+      return null;
+    }
+    return thumbnail(context, asset, size);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final placeholder = ColoredBox(
+      color: Theme.of(context).colorScheme.surfaceContainerHigh,
+      child: const Icon(Icons.music_note_rounded),
+    );
+    final image = asset == null ? null : resolveImage(context, asset!, size);
     final content = SizedBox.square(
       dimension: size,
-      child: asset == null
-          ? ColoredBox(
-              color: Theme.of(context).colorScheme.surfaceContainerHigh,
-              child: const Icon(Icons.music_note_rounded),
-            )
+      child: image == null
+          ? placeholder
           : Image(
               key: ValueKey(asset),
-              image: thumbnail(context, asset!, size),
+              image: image,
               fit: BoxFit.cover,
               gaplessPlayback: true,
               excludeFromSemantics: true,
+              errorBuilder: (context, error, stackTrace) => placeholder,
             ),
     );
     final r = radius;
@@ -106,20 +138,27 @@ class CoverBackdrop extends StatelessWidget {
   static const _bannerGlow = BoxDecoration(gradient: bannerPhotoGlow);
 
   @override
-  Widget build(BuildContext context) => Stack(
-    fit: StackFit.expand,
-    children: [
-      artworkAsset == null
-          ? const ColoredBox(color: Colors.black87)
-          : Image(
-              key: ValueKey(artworkAsset),
-              image: Cover.thumbnail(context, artworkAsset!, decodeWidth),
-              fit: BoxFit.cover,
-              gaplessPlayback: true,
-              excludeFromSemantics: true,
-            ),
-      DecoratedBox(decoration: banner ? _bannerScrim : _cardScrim),
-      if (banner) const DecoratedBox(decoration: _bannerGlow),
-    ],
-  );
+  Widget build(BuildContext context) {
+    final image = artworkAsset == null
+        ? null
+        : Cover.resolveImage(context, artworkAsset!, decodeWidth);
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        image == null
+            ? const ColoredBox(color: Colors.black87)
+            : Image(
+                key: ValueKey(artworkAsset),
+                image: image,
+                fit: BoxFit.cover,
+                gaplessPlayback: true,
+                excludeFromSemantics: true,
+                errorBuilder: (context, error, stackTrace) =>
+                    const ColoredBox(color: Colors.black87),
+              ),
+        DecoratedBox(decoration: banner ? _bannerScrim : _cardScrim),
+        if (banner) const DecoratedBox(decoration: _bannerGlow),
+      ],
+    );
+  }
 }
