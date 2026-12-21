@@ -147,7 +147,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
         (_lyricsLoading ||
             (_lyrics != null &&
                 _lyrics!.status != LyricsStatus.failed &&
-                _lyrics!.status != LyricsStatus.offline))) {
+                _lyrics!.status != LyricsStatus.offline &&
+                _lyrics!.status != LyricsStatus.unavailable))) {
       return;
     }
     final seq = ++_lyricsFetchSeq;
@@ -186,9 +187,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
     }
     setState(() {
       _lyricsLoading = false;
-      if (threw) {
+      if (threw || result == null) {
         _lyrics = LyricsResult(status: LyricsStatus.failed);
-      } else if (result != null) {
+      } else {
         _lyrics = result;
       }
     });
@@ -257,10 +258,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
       _queueFetchSeq++;
       _queueInFlightRev = null;
       _queueStale = true;
-      if (_lyricsLoading) {
-        _lyricsFetchSeq++;
-        _lyricsLoading = false;
-      }
+      if (_lyricsLoading) _clearLyrics();
     }
     setState(() {
       if (next == .idle) {

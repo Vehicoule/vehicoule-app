@@ -92,7 +92,7 @@ final class Strings {
   String get lyrics => _fr ? 'Paroles' : 'Lyrics';
   String get closeLyrics => _fr ? 'Fermer les paroles' : 'Close lyrics';
   String get loadingLyrics => _fr ? 'Chargement des paroles…' : 'Loading lyrics…';
-  String get lyricsInstrumental => 'Instrumental';
+  String get lyricsInstrumental => _fr ? 'Instrumental' : 'Instrumental';
   String get lyricsOffline =>
       _fr ? 'Paroles indisponibles hors connexion' : 'Lyrics unavailable offline';
   String get lyricsUnavailable => _fr ? 'Aucune parole disponible' : 'No lyrics available';

@@ -353,6 +353,39 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('Could not load lyrics'), findsOneWidget);
       expect(find.text('Try again'), findsOneWidget);
+
+      // Retry returns null (e.g. session fenced) -> shows retryable failed state, no refetch storm.
+      await t.tap(find.text('Try again'));
+      await t.pump();
+      pending[tracks[2].id]!.complete(null);
+      await t.pumpAndSettle();
+      expect(find.text('Could not load lyrics'), findsOneWidget);
+      expect(find.text('Try again'), findsOneWidget);
+      final countAfterNull = requested.length;
+      events.add(Connection(ready: true));
+      await t.pump();
+      await t.pump();
+      expect(requested.length, countAfterNull);
+
+      // Retry returns unavailable -> no retry button while open, but closing & reopening re-checks.
+      await t.tap(find.text('Try again'));
+      await t.pump();
+      pending[tracks[2].id]!.complete(LyricsResult(status: LyricsStatus.unavailable));
+      await t.pumpAndSettle();
+      expect(find.text('No lyrics available'), findsOneWidget);
+      expect(find.text('Try again'), findsNothing);
+      final countAfterUnavailable = requested.length;
+      await t.tap(find.byTooltip('Close lyrics'));
+      await settleSheet(t);
+      await t.tap(find.text('Lyrics'));
+      await t.pump();
+      await t.pump(const Duration(seconds: 1));
+      expect(requested.length, countAfterUnavailable + 1);
+      pending[tracks[2].id]!.complete(
+        LyricsResult(status: LyricsStatus.text, synced: '[00:00.00]Now available'),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('Now available'), findsOneWidget);
     });
   });
 }

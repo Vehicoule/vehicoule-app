@@ -60,6 +60,16 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   static const _fadeTopStop = 0.14;
   static const _fadeBottomStop = 0.84;
   static const _followAlignment = 0.32;
+  static const _fadeGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+    stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
+  );
+  static final _lineBorder = g2Border(BorderRadius.circular(14));
+  static final _retryBorder = g2Border(BorderRadius.circular(24));
+  static final _splashColor = Colors.white.withValues(alpha: .12);
+  static final _highlightColor = Colors.white.withValues(alpha: .08);
 
   final _scroll = ScrollController();
   final _held = <int>{};
@@ -108,6 +118,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       _manualScroll = false;
       _resumeFollowTimer?.cancel();
       _resumeFollowTimer = null;
+      if (_scroll.hasClients && _scroll.offset != 0) {
+        _scroll.jumpTo(0);
+      }
     }
 
     if (oldWidget.clock != widget.clock || oldWidget.progress != widget.progress || lyricsChanged) {
@@ -153,9 +166,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       _timed = parsed;
       _visibleTimed = visible;
       _timedToVisible = indexMap;
-      if (_lineKeys.length != visible.length) {
-        _lineKeys = List.generate(visible.length, (_) => GlobalKey());
-      }
+      _lineKeys = List.generate(visible.length, (_) => GlobalKey());
       _plainLines = const [];
       return;
     }
@@ -321,9 +332,43 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     return _buildStatusPane(context, loading: false);
   }
 
+  Widget _buildScrollPane({
+    required Widget Function(double viewportHeight) builder,
+    bool withFade = true,
+  }) {
+    final content = LayoutBuilder(
+      builder: (_, constraints) {
+        final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
+        final padding = withFade
+            ? EdgeInsets.only(
+                top: math.max(28.0, viewportHeight * _fadeTopStop),
+                bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
+              )
+            : EdgeInsets.zero;
+        return SingleChildScrollView(
+          key: const ValueKey('lyrics-scroll'),
+          controller: _scroll,
+          primary: false,
+          physics: !widget.settled || widget.dragging
+              ? const NeverScrollableScrollPhysics()
+              : detailScrollPhysics,
+          padding: padding,
+          child: builder(viewportHeight),
+        );
+      },
+    );
+    if (!withFade) return content;
+    return ShaderMask(
+      shaderCallback: _fadeGradient.createShader,
+      blendMode: BlendMode.dstIn,
+      child: content,
+    );
+  }
+
   Widget _buildSyncedPane(BuildContext context) {
     final styleDuration = widget.reduced ? Duration.zero : Durations.short4;
     final count = _visibleTimed.length;
+    final lineAlignment = AlignmentDirectional.centerStart.resolve(Directionality.of(context));
     return Listener(
       onPointerDown: (event) {
         if (!mounted) return;
@@ -334,36 +379,13 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       onPointerCancel: _lift,
       child: NotificationListener<UserScrollNotification>(
         onNotification: _onUserScroll,
-        child: ShaderMask(
-          shaderCallback: (bounds) => const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-            stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
-          ).createShader(bounds),
-          blendMode: BlendMode.dstIn,
-          child: LayoutBuilder(
-            builder: (_, constraints) {
-              final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-              final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
-              final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
-              return SingleChildScrollView(
-                key: const ValueKey('lyrics-scroll'),
-                controller: _scroll,
-                primary: false,
-                physics: !widget.settled || widget.dragging
-                    ? const NeverScrollableScrollPhysics()
-                    : detailScrollPhysics,
-                padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (var i = 0; i < count; i++)
-                      _buildSyncedLine(i, _visibleTimed[i], count, styleDuration),
-                  ],
-                ),
-              );
-            },
+        child: _buildScrollPane(
+          builder: (_) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < count; i++)
+                _buildSyncedLine(i, _visibleTimed[i], count, styleDuration, lineAlignment),
+            ],
           ),
         ),
       ),
@@ -375,11 +397,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     ({int timedIndex, TimedLyric lyric}) entry,
     int count,
     Duration styleDuration,
+    Alignment lineAlignment,
   ) {
     final canSeek = widget.settled && !widget.dragging && _hasDuration && widget.onSeek != null;
     final isActive = _activeIndex >= 0 && entry.timedIndex == _activeIndex;
     final isPast = _activeIndex >= 0 && entry.timedIndex < _activeIndex;
-    final denom = math.max(1, count - 1);
+    final denom = count > 1 ? count - 1 : 1;
     final reveal = Curves.easeInOut.transform(
       ((widget.words - .22 - .28 * visibleIndex / denom) / .34).clamp(0.0, 1.0),
     );
@@ -398,13 +421,13 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
             identity: (widget.seekEpoch, canSeek),
             child: InkWell(
               onTap: canSeek ? () => _seekToTimedIndex(entry.timedIndex) : null,
-              customBorder: g2Border(BorderRadius.circular(14)),
-              splashColor: Colors.white.withValues(alpha: .12),
-              highlightColor: Colors.white.withValues(alpha: .08),
+              customBorder: _lineBorder,
+              splashColor: _splashColor,
+              highlightColor: _highlightColor,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
                 child: AnimatedScale(
-                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
+                  alignment: lineAlignment,
                   duration: styleDuration,
                   curve: Curves.easeOutCubic,
                   scale: scale,
@@ -436,42 +459,19 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       fontWeight: FontWeight.w500,
       color: Colors.white.withValues(alpha: 0.92 * reveal),
     );
-    return ShaderMask(
-      shaderCallback: (bounds) => const LinearGradient(
-        begin: Alignment.topCenter,
-        end: Alignment.bottomCenter,
-        colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-        stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
-      ).createShader(bounds),
-      blendMode: BlendMode.dstIn,
-      child: LayoutBuilder(
-        builder: (_, constraints) {
-          final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-          final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
-          final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
-          return SingleChildScrollView(
-            key: const ValueKey('lyrics-scroll'),
-            controller: _scroll,
-            primary: false,
-            physics: !widget.settled || widget.dragging
-                ? const NeverScrollableScrollPhysics()
-                : detailScrollPhysics,
-            padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                for (final line in _plainLines)
-                  if (line.isEmpty)
-                    SizedBox(height: widget.short ? 14 : 18)
-                  else
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
-                      child: Text(line, style: style),
-                    ),
-              ],
-            ),
-          );
-        },
+    return _buildScrollPane(
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final line in _plainLines)
+            if (line.isEmpty)
+              SizedBox(height: widget.short ? 14 : 18)
+            else
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                child: Text(line, style: style),
+              ),
+        ],
       ),
     );
   }
@@ -510,64 +510,54 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       }
     }
 
-    return LayoutBuilder(
-      builder: (_, constraints) {
-        final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-        return SingleChildScrollView(
-          key: const ValueKey('lyrics-scroll'),
-          controller: _scroll,
-          primary: false,
-          physics: !widget.settled || widget.dragging
-              ? const NeverScrollableScrollPhysics()
-              : detailScrollPhysics,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: viewportHeight),
-            child: Center(
-              child: Opacity(
-                opacity: reveal,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (loading)
-                        const SizedBox.square(
-                          dimension: 28,
-                          child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
-                        )
-                      else
-                        Icon(icon, size: 32, color: Colors.white.withValues(alpha: 0.85)),
-                      const SizedBox(height: 12),
-                      Text(
-                        message,
-                        textAlign: TextAlign.center,
-                        style: widget.baseStyle.copyWith(
-                          fontSize: widget.short ? 16 : 18,
-                          fontWeight: FontWeight.w600,
-                          color: Colors.white.withValues(alpha: 0.94),
-                        ),
-                      ),
-                      if (canRetry) ...[
-                        const SizedBox(height: 16),
-                        FilledButton.tonal(
-                          onPressed: widget.settled && !widget.dragging ? widget.onRetry : null,
-                          style: FilledButton.styleFrom(
-                            backgroundColor: Colors.white.withValues(alpha: 0.18),
-                            foregroundColor: Colors.white,
-                            minimumSize: const Size(88, 48),
-                            shape: g2Border(BorderRadius.circular(24)),
-                          ),
-                          child: Text(s.retry),
-                        ),
-                      ],
-                    ],
+    return _buildScrollPane(
+      withFade: false,
+      builder: (viewportHeight) => ConstrainedBox(
+        constraints: BoxConstraints(minHeight: viewportHeight),
+        child: Center(
+          child: Opacity(
+            opacity: reveal,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (loading)
+                    const SizedBox.square(
+                      dimension: 28,
+                      child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                    )
+                  else
+                    Icon(icon, size: 32, color: Colors.white.withValues(alpha: 0.85)),
+                  const SizedBox(height: 12),
+                  Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: widget.baseStyle.copyWith(
+                      fontSize: widget.short ? 16 : 18,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white.withValues(alpha: 0.94),
+                    ),
                   ),
-                ),
+                  if (canRetry) ...[
+                    const SizedBox(height: 16),
+                    FilledButton.tonal(
+                      onPressed: widget.settled && !widget.dragging ? widget.onRetry : null,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.white.withValues(alpha: 0.18),
+                        foregroundColor: Colors.white,
+                        minimumSize: const Size(88, 48),
+                        shape: _retryBorder,
+                      ),
+                      child: Text(s.retry),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
-        );
-      },
+        ),
+      ),
     );
   }
 }

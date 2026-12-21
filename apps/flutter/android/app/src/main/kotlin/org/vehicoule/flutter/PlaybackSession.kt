@@ -957,20 +957,30 @@ internal class PlaybackSession(
     }
 
     suspend fun fetchLyrics(mediaId: String): LyricsResult? {
-        if (!scope.isActive) return null
+        if (!scope.isActive) return LyricsResult(status = LyricsStatus.FAILED)
         if (mediaId.isBlank()) return LyricsResult(status = LyricsStatus.UNAVAILABLE)
         val result = withContext(runtime.io) {
-            if (!scope.isActive) return@withContext null
+            if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
             try {
                 val host = runtime.host
                 val currentId = host.playerSnapshot().currentItem?.id
-                if (!scope.isActive || currentId != mediaId) return@withContext null
-                host.fetchLyrics(mediaId = mediaId, pluginId = null).toLyricsResult()
+                if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
+                if (currentId != mediaId) return@withContext null
+                val mapped = host.fetchLyrics(mediaId = mediaId, pluginId = null).toLyricsResult()
+                if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
+                if (host.playerSnapshot().currentItem?.id != mediaId) return@withContext null
+                mapped
             } catch (error: FfiException) {
                 error.toLyricsResult()
+            } catch (_: IllegalStateException) {
+                if (!scope.isActive) {
+                    LyricsResult(status = LyricsStatus.FAILED)
+                } else {
+                    LyricsResult(status = LyricsStatus.UNAVAILABLE)
+                }
             }
         }
-        return result?.takeIf { scope.isActive }
+        return if (!scope.isActive) LyricsResult(status = LyricsStatus.FAILED) else result
     }
 
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {

@@ -4932,9 +4932,43 @@ class PlaybackSessionTest {
                         messenger.fetchLyrics("a"),
                     )
 
-                    // Detached / cancelled event stream returns null.
-                    messenger.invokeEventChannel("cancel")
+                    // IllegalStateException from host shutdown race maps to UNAVAILABLE while active.
+                    runtime.fetchLyricsHandler = { _, _ -> throw IllegalStateException("closed") }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.UNAVAILABLE),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // Track switching during in-flight host.fetchLyrics fences the stale reply to null.
+                    runtime.fetchLyricsHandler = { _, _ ->
+                        runtime.snapshot = snapshotOf(
+                            currentItem = mediaItem("b"),
+                            loadId = 6uL,
+                            state = FfiPlaybackState.PLAYING,
+                            toggleWillPause = true,
+                            seekable = true,
+                        )
+                        FfiLyrics(
+                            pluginId = "p",
+                            providerId = "prov",
+                            trackName = "a",
+                            artistName = "Artist",
+                            albumName = null,
+                            durationMs = 60_000uL,
+                            instrumental = false,
+                            plainLyrics = "Stale",
+                            syncedLyrics = "[00:01.00]Stale",
+                            hasWordSync = false,
+                        )
+                    }
                     assertNull(messenger.fetchLyrics("a"))
+
+                    // Detached / cancelled event stream returns FAILED (not null).
+                    messenger.invokeEventChannel("cancel")
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.FAILED),
+                        messenger.fetchLyrics("a"),
+                    )
                 } finally {
                     bridge.detach(messenger)
                 }
