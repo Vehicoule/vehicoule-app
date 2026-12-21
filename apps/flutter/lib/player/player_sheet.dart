@@ -61,6 +61,10 @@ class PlayerSheet extends StatefulWidget {
     this.moveEntry,
     this.onClearQueue,
     this.favoriteQueueEntry,
+    this.lyrics,
+    this.lyricsLoading = false,
+    this.onRequestLyrics,
+    this.onRetryLyrics,
     this.showDetails = true,
   });
 
@@ -80,6 +84,9 @@ class PlayerSheet extends StatefulWidget {
   final VoidCallback? onNext, onPrevious, onToggleShuffle, onCycleRepeat, onClearQueue;
   final VoidCallback? Function(QueueEntry)? jumpToEntry, removeEntry, favoriteQueueEntry;
   final VoidCallback? Function(QueueEntry, int toIndex)? moveEntry;
+  final LyricsResult? lyrics;
+  final bool lyricsLoading;
+  final VoidCallback? onRequestLyrics, onRetryLyrics;
 
   @override
   State<PlayerSheet> createState() => _PlayerSheetState();
@@ -229,6 +236,19 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     _prepareNextCover();
     if (old.current == null && widget.current != null) _controller.playEntrance();
     if (old.current != null && widget.current == null) _controller.handleTrackCleared();
+    if (_controller.lyrics &&
+        widget.current != null &&
+        widget.onRequestLyrics != null &&
+        (old.current?.id != widget.current?.id ||
+            (old.inputEpoch != widget.inputEpoch &&
+                widget.lyrics == null &&
+                !widget.lyricsLoading))) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _controller.lyrics && widget.current != null) {
+          widget.onRequestLyrics?.call();
+        }
+      });
+    }
     _syncClock();
   }
 
@@ -303,7 +323,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             )
           : 72,
     );
-    final lyricsAvailable = !kReleaseMode && m.showDetails && m.canShowLyrics;
+    final lyricsAvailable = m.showDetails && m.canShowLyrics;
     _controller.updateMetrics(
       hasTrack: true,
       distance: m.distance,
@@ -319,9 +339,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final onOpenSheet = _controller.admit(() => _controller.settle(1));
     final onLyricsTap = !lyricsAvailable
         ? null
-        : _controller.admit(
-            () => _controller.lyricsDocked ? _controller.settle(1) : _controller.openDetail(true),
-          );
+        : _controller.admit(() {
+            if (_controller.lyricsDocked) {
+              _controller.settle(1);
+            } else {
+              widget.onRequestLyrics?.call();
+              _controller.openDetail(true);
+            }
+          });
 
     Widget trackChange(Widget child) => AnimatedSwitcher(
       duration: reduced ? Duration.zero : Durations.medium2,
@@ -613,8 +638,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
       ),
     );
-    final lyricsClosedChild = !kReleaseMode && m.showDetails ? lyricsLabelChild(false) : null;
-    final lyricsOpenChild = !kReleaseMode && m.showDetails ? lyricsLabelChild(true) : null;
+    final lyricsClosedChild = m.showDetails ? lyricsLabelChild(false) : null;
+    final lyricsOpenChild = m.showDetails ? lyricsLabelChild(true) : null;
 
     // Share one SheetFrame evaluation per animation frame across outer and inner builders.
     Object? cachedFrameKey;
@@ -1248,11 +1273,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         left: m.width / 2 - 18,
         child: sheetHandle(.80 * f.topActions * (1 - f.q)),
       ),
-    // Keep the fixture getter unreachable to the release compiler.
-    if (!kReleaseMode &&
-        m.showDetails &&
-        f.words > .05 &&
-        f.titleY >= f.panelTop + m.lyricsClearance)
+    if (m.showDetails && f.words > .05 && f.titleY >= f.panelTop + m.lyricsClearance)
       Positioned(
         key: const ValueKey('lyrics-layer'),
         top: f.panelTop + m.lyricsTopPadding,
@@ -1267,7 +1288,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               active: f.q == 1 && f.words == 1,
               child: SyncedLyricsView(
                 key: ValueKey(widget.current!.id),
-                lines: s.previewLyrics,
+                lyrics: widget.lyrics,
+                loading: widget.lyricsLoading,
+                onRetry: widget.onRetryLyrics,
                 seekEpoch: widget.seekEpoch,
                 progress: widget.progress,
                 clock: _clock,
@@ -1340,7 +1363,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     gatedLyricsToggle,
   }) {
     final lyricsOpen = f.words >= .5;
-    final lyrics = !kReleaseMode && m.canShowLyrics && _controller.lyrics;
+    final lyrics = m.canShowLyrics && _controller.lyrics;
     final lyricsFlight = f.lyricsFlight;
     final lyricsOpacity =
         f.controls *
@@ -1385,10 +1408,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         ),
       if (f.p > .9) overlayRegion,
-      if (!kReleaseMode &&
-          m.showDetails &&
-          f.controls > 0 &&
-          (lyrics || m.hideQueueHeading || f.q < .25))
+      if (m.showDetails && f.controls > 0 && (lyrics || m.hideQueueHeading || f.q < .25))
         Positioned(
           key: const ValueKey('lyrics-toggle'),
           left: f.lyricsLeft,

@@ -82,6 +82,7 @@ void main() {
               favorite: (_) => null,
               message: message,
               progress: progress,
+              lyrics: testSyncedLyrics(),
               onToggle: () {},
               onLike: () {},
               onSeek: onSeek == null ? null : acceptSeeks(onSeek),

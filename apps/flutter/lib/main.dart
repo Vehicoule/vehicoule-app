@@ -35,6 +35,7 @@ void main() {
               send: api.send,
               sendQueue: api.sendQueue,
               readQueue: api.queueSnapshot,
+              readLyrics: api.fetchLyrics,
             )
           : const Scaffold(body: Center(child: Text('Vehicoule'))),
     ),
@@ -48,12 +49,14 @@ class PlaybackShell extends StatefulWidget {
     required this.send,
     this.sendQueue,
     this.readQueue,
+    this.readLyrics,
   });
 
   final Stream<PlaybackEvent> events;
   final Future<PlaybackProblem?> Function(PlaybackCommand) send;
   final Future<PlaybackProblem?> Function(QueueCommand)? sendQueue;
   final Future<QueueSnapshot?> Function(int queueRevision, int libraryRevision)? readQueue;
+  final Future<LyricsResult?> Function(String mediaId)? readLyrics;
 
   @override
   State<PlaybackShell> createState() => _PlaybackShellState();
@@ -82,6 +85,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
   int _queueFetchSeq = 0;
   (int, int)? _queueInFlightRev;
   bool _queueStale = false;
+  String? _lyricsTrackId;
+  LyricsResult? _lyrics;
+  bool _lyricsLoading = false;
+  int _lyricsFetchSeq = 0;
   ({PlaybackAction? action, PlaybackProblem problem})? _failure;
 
   bool get _hasRealQueue => _queueRevision != null;
@@ -116,10 +123,76 @@ class _PlaybackShellState extends State<PlaybackShell> {
     _queueFetchSeq++;
     _queueInFlightRev = null;
     _queueStale = false;
+    _clearLyrics();
     _start = null;
     _failure = null;
     _progress.value = null;
     _subscribe();
+  }
+
+  void _clearLyrics() {
+    _lyricsFetchSeq++;
+    _lyricsTrackId = null;
+    _lyrics = null;
+    _lyricsLoading = false;
+  }
+
+  void _requestLyrics({bool force = false}) {
+    final player = _player;
+    final track = player?.track;
+    if (player == null || !player.selected || track == null || _link == .lost) return;
+    final mediaId = track.id;
+    if (!force &&
+        _lyricsTrackId == mediaId &&
+        (_lyricsLoading ||
+            (_lyrics != null &&
+                _lyrics!.status != LyricsStatus.failed &&
+                _lyrics!.status != LyricsStatus.offline &&
+                _lyrics!.status != LyricsStatus.unavailable))) {
+      return;
+    }
+    final seq = ++_lyricsFetchSeq;
+    final session = _session;
+    final reader = widget.readLyrics ?? _api.fetchLyrics;
+    setState(() {
+      _lyricsTrackId = mediaId;
+      _lyricsLoading = true;
+      _lyrics = null;
+    });
+    unawaited(_runLyricsFetch(seq, session, mediaId, reader));
+  }
+
+  Future<void> _runLyricsFetch(
+    int seq,
+    int session,
+    String mediaId,
+    Future<LyricsResult?> Function(String) reader,
+  ) async {
+    LyricsResult? result;
+    var threw = false;
+    try {
+      result = await reader(mediaId);
+    } on PlatformException {
+      threw = true;
+    } catch (_) {
+      threw = true;
+    }
+    if (!mounted ||
+        seq != _lyricsFetchSeq ||
+        session != _session ||
+        _link == .lost ||
+        _player?.selected != true ||
+        _player?.track?.id != mediaId) {
+      return;
+    }
+    setState(() {
+      _lyricsLoading = false;
+      if (threw || result == null) {
+        _lyrics = LyricsResult(status: LyricsStatus.failed);
+      } else {
+        _lyrics = result;
+      }
+    });
   }
 
   void _subscribe() {
@@ -180,10 +253,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
       _queueFetchSeq++;
       _queueInFlightRev = null;
       _queueStale = false;
+      _clearLyrics();
     } else if (next == .idle) {
       _queueFetchSeq++;
       _queueInFlightRev = null;
       _queueStale = true;
+      if (_lyricsLoading) _clearLyrics();
     }
     setState(() {
       if (next == .idle) {
@@ -266,8 +341,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _queueFetchSeq++;
           _queueInFlightRev = null;
         }
+        final clearLyrics = trackChanged || !event.selected;
+        if (clearLyrics) _clearLyrics();
         if (shouldFetchQueue) _fetchQueue();
-        if (!clearQueue && _failure == null && _start == null && prev == event) return;
+        if (!clearQueue && !clearLyrics && _failure == null && _start == null && prev == event) {
+          return;
+        }
         if (selectionChanged) _inputEpoch++;
         if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
         if (!event.selected || selectionChanged) _progress.value = null;
@@ -610,6 +689,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
                 if (inputEpoch != _inputEpoch) return;
                 _send(session, .favorite, player, target: entry.track, fromQueue: true);
               },
+        lyrics: selected && _lyricsTrackId == track?.id ? _lyrics : null,
+        lyricsLoading: selected && _lyricsTrackId == track?.id && _lyricsLoading,
+        onRequestLyrics: selected && _link != .lost ? _requestLyrics : null,
+        onRetryLyrics: selected && _link != .lost ? () => _requestLyrics(force: true) : null,
       ),
     );
   }

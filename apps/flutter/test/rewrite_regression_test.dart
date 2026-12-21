@@ -55,6 +55,7 @@ Future<({ValueNotifier<Position?> progress, List<PlaybackSeek> seeks})> _mountSh
                 () => current.value = next,
             favorite: (_) => null,
             progress: progress,
+            lyrics: testSyncedLyrics(),
             onToggle: () {},
             onLike: () {},
             onSeek: (seek) {

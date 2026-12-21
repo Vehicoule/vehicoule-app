@@ -43,6 +43,7 @@ void main() {
           play: (_) => command ?? () {},
           favorite: (_) => () {},
           progress: progress,
+          lyrics: testSyncedLyrics(),
           onToggle: command ?? () {},
           onLike: command ?? () {},
           onSeek: (_) => command?.call(),

@@ -1,4 +1,5 @@
 import 'dart:async' show Timer;
+import 'dart:convert' show LineSplitter;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -7,17 +8,24 @@ import 'package:material_ui/material_ui.dart';
 
 import '../playback.g.dart';
 import '../playback_clock.dart';
+import '../strings.dart';
 import '../ui/press.dart';
+import 'lyrics_timing.dart';
 import 'sheet_layout.dart';
 
-/// Synced lyrics overlay mounted only while lyrics are open or opening.
-/// Tracks playback progress, supports tap-to-seek, soft alpha edge fades,
-/// distinct past/active/upcoming hierarchy, and auto-follow suspended briefly
-/// during manual scrolling.
+/// Lyrics overlay mounted only while lyrics are open or opening.
+///
+/// Renders synced LRC lines with active tracking, tap-to-seek, soft alpha edge
+/// fades, distinct past/active/upcoming hierarchy, and auto-follow suspended
+/// briefly during manual scrolling. Falls back to plain text when no timed
+/// lines exist, and renders localized loading/instrumental/offline/unavailable/
+/// failed states with retry when applicable.
 class SyncedLyricsView extends StatefulWidget {
   const SyncedLyricsView({
     super.key,
-    required this.lines,
+    required this.lyrics,
+    this.loading = false,
+    this.onRetry,
     required this.seekEpoch,
     required this.progress,
     required this.clock,
@@ -30,7 +38,9 @@ class SyncedLyricsView extends StatefulWidget {
     required this.onSeek,
   });
 
-  final List<String> lines;
+  final LyricsResult? lyrics;
+  final bool loading;
+  final VoidCallback? onRetry;
   final int seekEpoch;
   final ValueListenable<Position?> progress;
   final PlaybackClock clock;
@@ -50,20 +60,42 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   static const _fadeTopStop = 0.14;
   static const _fadeBottomStop = 0.84;
   static const _followAlignment = 0.32;
+  static const _fadeGradient = LinearGradient(
+    begin: Alignment.topCenter,
+    end: Alignment.bottomCenter,
+    colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
+    stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
+  );
+  static final _lineBorder = g2Border(BorderRadius.circular(14));
+  static final _retryBorder = g2Border(BorderRadius.circular(24));
+  static final _splashColor = Colors.white.withValues(alpha: .12);
+  static final _highlightColor = Colors.white.withValues(alpha: .08);
 
   final _scroll = ScrollController();
-  late List<GlobalKey> _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
   final _held = <int>{};
   Timer? _resumeFollowTimer;
   bool _manualScroll = false, _followScheduled = false;
-  late int _activeIndex = _computeActiveIndex();
-  late bool _hasDuration = _durationMs > 0;
+
+  List<TimedLyric> _timed = const [];
+  List<({int timedIndex, TimedLyric lyric})> _visibleTimed = const [];
+  Map<int, int> _timedToVisible = const {};
+  List<GlobalKey> _lineKeys = const [];
+  List<String> _plainLines = const [];
+
+  int _activeIndex = -1;
+  bool _hasDuration = false;
+
   int get _durationMs => widget.progress.value?.durationMs ?? 0;
+  bool get _isSynced => _visibleTimed.isNotEmpty;
+  bool get _isPlain => !_isSynced && _plainLines.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    widget.clock.addListener(_syncActiveLine);
+    _parseLyrics(widget.lyrics);
+    _activeIndex = _computeActiveIndex();
+    _hasDuration = _durationMs > 0;
+    widget.clock.addCoarseListener(_syncActiveLine);
     widget.progress.addListener(_syncActiveLine);
     _scheduleFollow();
   }
@@ -73,19 +105,25 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.clock != widget.clock) {
       oldWidget.clock.removeListener(_syncActiveLine);
-      widget.clock.addListener(_syncActiveLine);
+      widget.clock.addCoarseListener(_syncActiveLine);
     }
     if (oldWidget.progress != widget.progress) {
       oldWidget.progress.removeListener(_syncActiveLine);
       widget.progress.addListener(_syncActiveLine);
     }
 
-    if (oldWidget.lines.length != widget.lines.length) {
-      _lineKeys = List.generate(widget.lines.length, (_) => GlobalKey());
+    final lyricsChanged = oldWidget.lyrics != widget.lyrics;
+    if (lyricsChanged) {
+      _parseLyrics(widget.lyrics);
+      _manualScroll = false;
+      _resumeFollowTimer?.cancel();
+      _resumeFollowTimer = null;
+      if (_scroll.hasClients && _scroll.offset != 0) {
+        _scroll.jumpTo(0);
+      }
     }
-    if (oldWidget.clock != widget.clock ||
-        oldWidget.progress != widget.progress ||
-        oldWidget.lines != widget.lines) {
+
+    if (oldWidget.clock != widget.clock || oldWidget.progress != widget.progress || lyricsChanged) {
       _activeIndex = _computeActiveIndex();
       _hasDuration = _durationMs > 0;
       _scheduleFollow();
@@ -102,10 +140,65 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     super.dispose();
   }
 
+  void _parseLyrics(LyricsResult? lyrics) {
+    if (lyrics == null || lyrics.status != LyricsStatus.text) {
+      _timed = const [];
+      _visibleTimed = const [];
+      _timedToVisible = const {};
+      _lineKeys = const [];
+      _plainLines = const [];
+      return;
+    }
+
+    final synced = lyrics.synced;
+    final parsed = synced != null && synced.trim().isNotEmpty
+        ? parseTimedLyrics(synced)
+        : const <TimedLyric>[];
+    final visible = <({int timedIndex, TimedLyric lyric})>[];
+    final indexMap = <int, int>{};
+    for (var i = 0; i < parsed.length; i++) {
+      if (parsed[i].text.isEmpty) continue;
+      indexMap[i] = visible.length;
+      visible.add((timedIndex: i, lyric: parsed[i]));
+    }
+
+    if (visible.isNotEmpty) {
+      _timed = parsed;
+      _visibleTimed = visible;
+      _timedToVisible = indexMap;
+      _lineKeys = List.generate(visible.length, (_) => GlobalKey());
+      _plainLines = const [];
+      return;
+    }
+
+    _timed = const [];
+    _visibleTimed = const [];
+    _timedToVisible = const {};
+    _lineKeys = const [];
+
+    final plain = lyrics.plain;
+    if (plain != null && plain.trim().isNotEmpty) {
+      final raw = const LineSplitter().convert(plain).map((l) => l.trim()).toList();
+      var start = 0;
+      while (start < raw.length && raw[start].isEmpty) {
+        start++;
+      }
+      var end = raw.length;
+      while (end > start && raw[end - 1].isEmpty) {
+        end--;
+      }
+      _plainLines = raw.sublist(start, end);
+    } else {
+      _plainLines = const [];
+    }
+  }
+
   int _computeActiveIndex() {
-    if (_durationMs <= 0 || widget.lines.isEmpty) return 0;
-    final fraction = widget.clock.value.clamp(0.0, 1.0);
-    return ((fraction * widget.lines.length) + 1e-6).floor().clamp(0, widget.lines.length - 1);
+    if (!_isSynced) return -1;
+    final posMs = _durationMs > 0
+        ? widget.clock.positionMs.round()
+        : (widget.progress.value?.positionMs ?? 0);
+    return activeLyricIndexAt(_timed, posMs);
   }
 
   void _syncActiveLine() {
@@ -121,12 +214,15 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   }
 
   void _scheduleFollow() {
-    if (_held.isNotEmpty || _followScheduled || _manualScroll || !widget.settled) return;
+    if (!_isSynced || _held.isNotEmpty || _followScheduled || _manualScroll || !widget.settled) {
+      return;
+    }
     _followScheduled = true;
     final binding = WidgetsBinding.instance;
     binding.addPostFrameCallback((_) {
       _followScheduled = false;
       if (!mounted ||
+          !_isSynced ||
           _held.isNotEmpty ||
           _manualScroll ||
           !widget.settled ||
@@ -134,8 +230,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
           !_scroll.hasClients) {
         return;
       }
-      if (_activeIndex < 0 || _activeIndex >= _lineKeys.length) return;
-      final lineContext = _lineKeys[_activeIndex].currentContext;
+      final visibleIndex = _timedToVisible[_activeIndex];
+      if (visibleIndex == null || visibleIndex < 0 || visibleIndex >= _lineKeys.length) return;
+      final lineContext = _lineKeys[visibleIndex].currentContext;
       final render = lineContext?.findRenderObject();
       final viewport = render == null ? null : RenderAbstractViewport.maybeOf(render);
       if (lineContext == null || viewport == null || render == null) return;
@@ -174,12 +271,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     binding.ensureVisualUpdate();
   }
 
-  void _seekToLine(int index) {
+  void _seekToTimedIndex(int timedIndex) {
     final durationMs = _durationMs;
-    if (durationMs <= 0 || widget.lines.isEmpty) return;
-    final targetMs = ((index * durationMs) / widget.lines.length).ceil().clamp(0, durationMs);
-    // The lines have demo timestamps. Only admission through the shell may
-    // change the shared clock, which in turn determines the active line.
+    if (durationMs <= 0 || timedIndex < 0 || timedIndex >= _timed.length) return;
+    final targetMs = _timed[timedIndex].positionMs.clamp(0, durationMs);
+    // Only admission through the shell may change the shared clock, which in
+    // turn determines the active line.
     final seek = PlaybackSeek(widget.clock, targetMs);
     widget.onSeek?.call(seek);
     if (!mounted || !seek.admitted) return;
@@ -223,8 +320,55 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
 
   @override
   Widget build(BuildContext context) {
+    if (widget.loading) {
+      return _buildStatusPane(context, loading: true);
+    }
+    if (_isSynced) {
+      return _buildSyncedPane(context);
+    }
+    if (_isPlain) {
+      return _buildPlainPane(context);
+    }
+    return _buildStatusPane(context, loading: false);
+  }
+
+  Widget _buildScrollPane({
+    required Widget Function(double viewportHeight) builder,
+    bool withFade = true,
+  }) {
+    final content = LayoutBuilder(
+      builder: (_, constraints) {
+        final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
+        final padding = withFade
+            ? EdgeInsets.only(
+                top: math.max(28.0, viewportHeight * _fadeTopStop),
+                bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
+              )
+            : EdgeInsets.zero;
+        return SingleChildScrollView(
+          key: const ValueKey('lyrics-scroll'),
+          controller: _scroll,
+          primary: false,
+          physics: !widget.settled || widget.dragging
+              ? const NeverScrollableScrollPhysics()
+              : detailScrollPhysics,
+          padding: padding,
+          child: builder(viewportHeight),
+        );
+      },
+    );
+    if (!withFade) return content;
+    return ShaderMask(
+      shaderCallback: _fadeGradient.createShader,
+      blendMode: BlendMode.dstIn,
+      child: content,
+    );
+  }
+
+  Widget _buildSyncedPane(BuildContext context) {
     final styleDuration = widget.reduced ? Duration.zero : Durations.short4;
-    final count = widget.lines.length;
+    final count = _visibleTimed.length;
+    final lineAlignment = AlignmentDirectional.centerStart.resolve(Directionality.of(context));
     return Listener(
       onPointerDown: (event) {
         if (!mounted) return;
@@ -235,58 +379,39 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       onPointerCancel: _lift,
       child: NotificationListener<UserScrollNotification>(
         onNotification: _onUserScroll,
-        child: ShaderMask(
-          shaderCallback: (bounds) => const LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [Colors.transparent, Colors.white, Colors.white, Colors.transparent],
-            stops: [0.0, _fadeTopStop, _fadeBottomStop, 1.0],
-          ).createShader(bounds),
-          blendMode: BlendMode.dstIn,
-          // The eight fixed demo lines can all be laid out so the active one
-          // is reachable even when it starts well outside a short viewport.
-          child: LayoutBuilder(
-            builder: (_, constraints) {
-              final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-              final topPad = math.max(28.0, viewportHeight * _fadeTopStop);
-              final bottomPad = math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop));
-              return SingleChildScrollView(
-                key: const ValueKey('lyrics-scroll'),
-                controller: _scroll,
-                primary: false,
-                physics: !widget.settled || widget.dragging
-                    ? const NeverScrollableScrollPhysics()
-                    : detailScrollPhysics,
-                padding: EdgeInsets.only(top: topPad, bottom: bottomPad),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    for (final (i, line) in widget.lines.indexed)
-                      _buildLine(i, line, count, styleDuration),
-                  ],
-                ),
-              );
-            },
+        child: _buildScrollPane(
+          builder: (_) => Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (var i = 0; i < count; i++)
+                _buildSyncedLine(i, _visibleTimed[i], count, styleDuration, lineAlignment),
+            ],
           ),
         ),
       ),
     );
   }
 
-  Widget _buildLine(int i, String line, int count, Duration styleDuration) {
+  Widget _buildSyncedLine(
+    int visibleIndex,
+    ({int timedIndex, TimedLyric lyric}) entry,
+    int count,
+    Duration styleDuration,
+    Alignment lineAlignment,
+  ) {
     final canSeek = widget.settled && !widget.dragging && _hasDuration && widget.onSeek != null;
-    final isActive = i == _activeIndex;
-    final isPast = i < _activeIndex;
-    final denom = math.max(1, count - 1);
+    final isActive = _activeIndex >= 0 && entry.timedIndex == _activeIndex;
+    final isPast = _activeIndex >= 0 && entry.timedIndex < _activeIndex;
+    final denom = count > 1 ? count - 1 : 1;
     final reveal = Curves.easeInOut.transform(
-      ((widget.words - .22 - .28 * i / denom) / .34).clamp(0.0, 1.0),
+      ((widget.words - .22 - .28 * visibleIndex / denom) / .34).clamp(0.0, 1.0),
     );
     final alpha = (isActive ? 1.0 : (isPast ? 0.62 : 0.89)) * reveal;
     final scale = isActive ? 1.0 : (isPast ? 0.92 : 0.96);
     final weight = isActive ? FontWeight.w800 : (isPast ? FontWeight.w500 : FontWeight.w600);
 
     return KeyedSubtree(
-      key: _lineKeys[i],
+      key: _lineKeys[visibleIndex],
       child: Semantics(
         button: canSeek,
         selected: isActive,
@@ -295,14 +420,14 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
           child: PressGuard(
             identity: (widget.seekEpoch, canSeek),
             child: InkWell(
-              onTap: canSeek ? () => _seekToLine(i) : null,
-              customBorder: g2Border(BorderRadius.circular(14)),
-              splashColor: Colors.white.withValues(alpha: .12),
-              highlightColor: Colors.white.withValues(alpha: .08),
+              onTap: canSeek ? () => _seekToTimedIndex(entry.timedIndex) : null,
+              customBorder: _lineBorder,
+              splashColor: _splashColor,
+              highlightColor: _highlightColor,
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
                 child: AnimatedScale(
-                  alignment: AlignmentDirectional.centerStart.resolve(Directionality.of(context)),
+                  alignment: lineAlignment,
                   duration: styleDuration,
                   curve: Curves.easeOutCubic,
                   scale: scale,
@@ -315,9 +440,119 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                       fontWeight: weight,
                       color: Colors.white.withValues(alpha: alpha),
                     ),
-                    child: Text(line),
+                    child: Text(entry.lyric.text),
                   ),
                 ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPlainPane(BuildContext context) {
+    final reveal = Curves.easeInOut.transform(((widget.words - .22) / .42).clamp(0.0, 1.0));
+    final style = widget.baseStyle.copyWith(
+      height: 1.32,
+      fontSize: widget.short ? 20 : 24,
+      fontWeight: FontWeight.w500,
+      color: Colors.white.withValues(alpha: 0.92 * reveal),
+    );
+    return _buildScrollPane(
+      builder: (_) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final line in _plainLines)
+            if (line.isEmpty)
+              SizedBox(height: widget.short ? 14 : 18)
+            else
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                child: Text(line, style: style),
+              ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStatusPane(BuildContext context, {required bool loading}) {
+    final s = Strings.of(context);
+    final reveal = Curves.easeInOut.transform(((widget.words - .22) / .42).clamp(0.0, 1.0));
+    final status = widget.lyrics?.status ?? LyricsStatus.unavailable;
+
+    final IconData icon;
+    final String message;
+    final bool canRetry;
+    if (loading) {
+      icon = Icons.lyrics_outlined;
+      message = s.loadingLyrics;
+      canRetry = false;
+    } else {
+      switch (status) {
+        case LyricsStatus.instrumental:
+          icon = Icons.music_note_rounded;
+          message = s.lyricsInstrumental;
+          canRetry = false;
+        case LyricsStatus.offline:
+          icon = Icons.cloud_off_rounded;
+          message = s.lyricsOffline;
+          canRetry = widget.onRetry != null;
+        case LyricsStatus.failed:
+          icon = Icons.error_outline_rounded;
+          message = s.lyricsFailed;
+          canRetry = widget.onRetry != null;
+        case LyricsStatus.text:
+        case LyricsStatus.unavailable:
+          icon = Icons.lyrics_outlined;
+          message = s.lyricsUnavailable;
+          canRetry = false;
+      }
+    }
+
+    return _buildScrollPane(
+      withFade: false,
+      builder: (viewportHeight) => ConstrainedBox(
+        constraints: BoxConstraints(minHeight: viewportHeight),
+        child: Center(
+          child: Opacity(
+            opacity: reveal,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (loading)
+                    const SizedBox.square(
+                      dimension: 28,
+                      child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                    )
+                  else
+                    Icon(icon, size: 32, color: Colors.white.withValues(alpha: 0.85)),
+                  const SizedBox(height: 12),
+                  Text(
+                    message,
+                    textAlign: TextAlign.center,
+                    style: widget.baseStyle.copyWith(
+                      fontSize: widget.short ? 16 : 18,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white.withValues(alpha: 0.94),
+                    ),
+                  ),
+                  if (canRetry) ...[
+                    const SizedBox(height: 16),
+                    FilledButton.tonal(
+                      onPressed: widget.settled && !widget.dragging ? widget.onRetry : null,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.white.withValues(alpha: 0.18),
+                        foregroundColor: Colors.white,
+                        minimumSize: const Size(88, 48),
+                        shape: _retryBorder,
+                      ),
+                      child: Text(s.retry),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),

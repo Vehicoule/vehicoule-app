@@ -26,6 +26,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLocalFolder
+import org.vehicoule.ffi.FfiLyrics
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
 import org.vehicoule.ffi.FfiMusicPlaylist
@@ -955,6 +956,33 @@ internal class PlaybackSession(
         return withContext(runtime.executor) { dispatchQueue(command, lease) }
     }
 
+    suspend fun fetchLyrics(mediaId: String): LyricsResult? {
+        if (!scope.isActive) return LyricsResult(status = LyricsStatus.FAILED)
+        if (mediaId.isBlank()) return LyricsResult(status = LyricsStatus.UNAVAILABLE)
+        val result = withContext(runtime.io) {
+            if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
+            try {
+                val host = runtime.host
+                val currentId = host.playerSnapshot().currentItem?.id
+                if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
+                if (currentId != mediaId) return@withContext null
+                val mapped = host.fetchLyrics(mediaId = mediaId, pluginId = null).toLyricsResult()
+                if (!scope.isActive) return@withContext LyricsResult(status = LyricsStatus.FAILED)
+                if (host.playerSnapshot().currentItem?.id != mediaId) return@withContext null
+                mapped
+            } catch (error: FfiException) {
+                error.toLyricsResult()
+            } catch (_: IllegalStateException) {
+                if (!scope.isActive) {
+                    LyricsResult(status = LyricsStatus.FAILED)
+                } else {
+                    LyricsResult(status = LyricsStatus.UNAVAILABLE)
+                }
+            }
+        }
+        return if (!scope.isActive) LyricsResult(status = LyricsStatus.FAILED) else result
+    }
+
     suspend fun send(command: PlaybackCommand): PlaybackProblem? {
         // Only a first selection can wait for Media3. Never replay a tap across reconnection.
         if (!scope.isActive || (command.selectedId != null && !selected)) return PlaybackProblem.DISCONNECTED
@@ -1247,6 +1275,46 @@ internal fun FfiPlayheadSnapshot.position(load: Long?, fallback: ULong?): Positi
     if (loadId.toLong().takeUnless { it == 0L } != load) return null
     val duration = durationMs?.takeIf { it > 0uL } ?: fallback ?: 0uL
     return Position(load, positionMs.toLong(), duration.toLong(), isPlaying)
+}
+
+private fun FfiLyrics.toLyricsResult(): LyricsResult {
+    if (instrumental) return LyricsResult(status = LyricsStatus.INSTRUMENTAL)
+    val plain = plainLyrics?.takeIf { it.isNotBlank() }
+    val synced = syncedLyrics?.takeIf { it.isNotBlank() }
+    return if (plain != null || synced != null) {
+        LyricsResult(status = LyricsStatus.TEXT, plain = plain, synced = synced)
+    } else {
+        LyricsResult(status = LyricsStatus.UNAVAILABLE)
+    }
+}
+
+private fun FfiException.toLyricsResult(): LyricsResult = when (this) {
+    is FfiException.Offline -> LyricsResult(status = LyricsStatus.OFFLINE)
+    is FfiException.NotFound,
+    is FfiException.NoActiveProvider,
+    is FfiException.NoMatch,
+    is FfiException.MatchNeedsReview,
+    is FfiException.NotInstalled,
+    is FfiException.Revoked,
+    is FfiException.PolicyDenied,
+    -> LyricsResult(status = LyricsStatus.UNAVAILABLE)
+    is FfiException.Init,
+    is FfiException.Trust,
+    is FfiException.BadSignature,
+    is FfiException.Preflight,
+    is FfiException.UpstreamTimeout,
+    is FfiException.DeadlineExceeded,
+    is FfiException.Cancelled,
+    is FfiException.IdentityMismatch,
+    is FfiException.HttpStatus,
+    is FfiException.ResponseTooLarge,
+    is FfiException.Plugin,
+    is FfiException.InvalidArgument,
+    is FfiException.Storage,
+    is FfiException.BackupFormat,
+    is FfiException.Playback,
+    is FfiException.Io,
+    -> LyricsResult(status = LyricsStatus.FAILED)
 }
 
 private fun FfiException.problem() = when (this) {

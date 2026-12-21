@@ -339,6 +339,22 @@ enum class OfflineAction(val raw: Int) {
   }
 }
 
+enum class LyricsStatus(val raw: Int) {
+  TEXT(0),
+  INSTRUMENTAL(1),
+  UNAVAILABLE(2),
+  OFFLINE(3),
+  FAILED(4);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): LyricsStatus? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 enum class AudioImportResult(val raw: Int) {
   IMPORTED(0),
   CANCELLED(1),
@@ -1616,6 +1632,51 @@ data class OfflinePage (
     return "OfflinePage(items=$items, problem=$problem)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class LyricsResult (
+  val status: LyricsStatus,
+  val plain: String? = null,
+  val synced: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): LyricsResult {
+      val status = pigeonVar_list[0] as LyricsStatus
+      val plain = pigeonVar_list[1] as String?
+      val synced = pigeonVar_list[2] as String?
+      return LyricsResult(status, plain, synced)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      status,
+      plain,
+      synced,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as LyricsResult
+    return PlaybackPigeonUtils.deepEquals(this.status, other.status) && PlaybackPigeonUtils.deepEquals(this.plain, other.plain) && PlaybackPigeonUtils.deepEquals(this.synced, other.synced)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.status)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.plain)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.synced)
+    return result
+  }
+  override fun toString(): String {
+    return "LyricsResult(status=$status, plain=$plain, synced=$synced)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -1666,127 +1727,137 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
       }
       138.toByte() -> {
         (readValue(buffer) as Long?)?.let {
-          AudioImportResult.ofRaw(it.toInt())
+          LyricsStatus.ofRaw(it.toInt())
         }
       }
       139.toByte() -> {
         (readValue(buffer) as Long?)?.let {
-          FolderResult.ofRaw(it.toInt())
+          AudioImportResult.ofRaw(it.toInt())
         }
       }
       140.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          Connection.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          FolderResult.ofRaw(it.toInt())
         }
       }
       141.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueChanged.fromList(it)
+          Connection.fromList(it)
         }
       }
       142.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          ListeningInfo.fromList(it)
+          QueueChanged.fromList(it)
         }
       }
       143.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Track.fromList(it)
+          ListeningInfo.fromList(it)
         }
       }
       144.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueEntry.fromList(it)
+          Track.fromList(it)
         }
       }
       145.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueSnapshot.fromList(it)
+          QueueEntry.fromList(it)
         }
       }
       146.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Player.fromList(it)
+          QueueSnapshot.fromList(it)
         }
       }
       147.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Position.fromList(it)
+          Player.fromList(it)
         }
       }
       148.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaybackCommand.fromList(it)
+          Position.fromList(it)
         }
       }
       149.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueCommand.fromList(it)
+          PlaybackCommand.fromList(it)
         }
       }
       150.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicOverview.fromList(it)
+          QueueCommand.fromList(it)
         }
       }
       151.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPage.fromList(it)
+          MusicOverview.fromList(it)
         }
       }
       152.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicDestination.fromList(it)
+          MusicPage.fromList(it)
         }
       }
       153.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DirectoryPage.fromList(it)
+          MusicDestination.fromList(it)
         }
       }
       154.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPlaylist.fromList(it)
+          DirectoryPage.fromList(it)
         }
       }
       155.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistDirectory.fromList(it)
+          MusicPlaylist.fromList(it)
         }
       }
       156.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistPage.fromList(it)
+          PlaylistDirectory.fromList(it)
         }
       }
       157.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistEdit.fromList(it)
+          PlaylistPage.fromList(it)
         }
       }
       158.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistResult.fromList(it)
+          PlaylistEdit.fromList(it)
         }
       }
       159.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          LocalFolder.fromList(it)
+          PlaylistResult.fromList(it)
         }
       }
       160.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          FolderPage.fromList(it)
+          LocalFolder.fromList(it)
         }
       }
       161.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          OfflineEntry.fromList(it)
+          FolderPage.fromList(it)
         }
       }
       162.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
+          OfflineEntry.fromList(it)
+        }
+      }
+      163.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
           OfflinePage.fromList(it)
+        }
+      }
+      164.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          LyricsResult.fromList(it)
         }
       }
       else -> super.readValueOfType(type, buffer)
@@ -1830,104 +1901,112 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(137)
         writeValue(stream, value.raw.toLong())
       }
-      is AudioImportResult -> {
+      is LyricsStatus -> {
         stream.write(138)
         writeValue(stream, value.raw.toLong())
       }
-      is FolderResult -> {
+      is AudioImportResult -> {
         stream.write(139)
         writeValue(stream, value.raw.toLong())
       }
-      is Connection -> {
+      is FolderResult -> {
         stream.write(140)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is QueueChanged -> {
+      is Connection -> {
         stream.write(141)
         writeValue(stream, value.toList())
       }
-      is ListeningInfo -> {
+      is QueueChanged -> {
         stream.write(142)
         writeValue(stream, value.toList())
       }
-      is Track -> {
+      is ListeningInfo -> {
         stream.write(143)
         writeValue(stream, value.toList())
       }
-      is QueueEntry -> {
+      is Track -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is QueueSnapshot -> {
+      is QueueEntry -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is Player -> {
+      is QueueSnapshot -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is Position -> {
+      is Player -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is PlaybackCommand -> {
+      is Position -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is QueueCommand -> {
+      is PlaybackCommand -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is MusicOverview -> {
+      is QueueCommand -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is MusicPage -> {
+      is MusicOverview -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is MusicDestination -> {
+      is MusicPage -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is DirectoryPage -> {
+      is MusicDestination -> {
         stream.write(153)
         writeValue(stream, value.toList())
       }
-      is MusicPlaylist -> {
+      is DirectoryPage -> {
         stream.write(154)
         writeValue(stream, value.toList())
       }
-      is PlaylistDirectory -> {
+      is MusicPlaylist -> {
         stream.write(155)
         writeValue(stream, value.toList())
       }
-      is PlaylistPage -> {
+      is PlaylistDirectory -> {
         stream.write(156)
         writeValue(stream, value.toList())
       }
-      is PlaylistEdit -> {
+      is PlaylistPage -> {
         stream.write(157)
         writeValue(stream, value.toList())
       }
-      is PlaylistResult -> {
+      is PlaylistEdit -> {
         stream.write(158)
         writeValue(stream, value.toList())
       }
-      is LocalFolder -> {
+      is PlaylistResult -> {
         stream.write(159)
         writeValue(stream, value.toList())
       }
-      is FolderPage -> {
+      is LocalFolder -> {
         stream.write(160)
         writeValue(stream, value.toList())
       }
-      is OfflineEntry -> {
+      is FolderPage -> {
         stream.write(161)
         writeValue(stream, value.toList())
       }
-      is OfflinePage -> {
+      is OfflineEntry -> {
         stream.write(162)
+        writeValue(stream, value.toList())
+      }
+      is OfflinePage -> {
+        stream.write(163)
+        writeValue(stream, value.toList())
+      }
+      is LyricsResult -> {
+        stream.write(164)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -1961,6 +2040,7 @@ interface PlaybackApi {
   suspend fun manageDownload(revision: Long, id: String, version: String, action: OfflineAction): PlaybackProblem?
   suspend fun queueSnapshot(queueRevision: Long, libraryRevision: Long): QueueSnapshot?
   suspend fun sendQueue(command: QueueCommand): PlaybackProblem?
+  suspend fun fetchLyrics(mediaId: String): LyricsResult?
 
   companion object {
     /** The codec used by PlaybackApi. */
@@ -2410,6 +2490,25 @@ interface PlaybackApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.sendQueue(commandArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PlaybackApi.fetchLyrics$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val mediaIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.fetchLyrics(mediaIdArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }
