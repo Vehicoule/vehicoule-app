@@ -1,0 +1,19 @@
+Vehicoule est un lecteur musical local qui place votre bibliothèque au premier plan.
+
+Votre musique reste sur votre appareil. Vehicoule n'a ni compte, ni serveur, ni publicité, ni télémétrie. Le réseau reste inactif jusqu'à ce que vous choisissiez d'installer un plugin de source.
+
+FONCTIONNALITÉS
+
+- Importez des fichiers audio et suivez des dossiers depuis le stockage de votre appareil
+- Créez des playlists, aimez des titres et consultez l'historique d'écoute
+- File de lecture complète avec aléatoire, répétition et paroles synchronisées
+- Téléchargez des copies hors ligne de vos titres enregistrés
+- Des plugins Wasm signés optionnels ajoutent des catalogues distants — uniquement avec votre accord
+- Design Material 3 avec thèmes Zinc (clair) et Graphite (sombre)
+- Disponible en français et en anglais
+
+CONFIDENTIALITÉ
+
+Vehicoule fonctionne hors ligne par défaut. Chaque requête distante passe par une politique de sortie stricte. Les plugins sont vérifiés avant activation et s'exécutent dans un bac à sable Wasm borné. Aucune donnée ne quitte votre appareil sans votre consentement.
+
+La musique est disponible en premier. Les univers Vidéo et Livres sont prévus.

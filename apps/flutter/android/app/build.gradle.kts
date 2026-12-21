@@ -3,6 +3,33 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+import java.util.Properties
+
+// Optional release signing. When all four inputs are present (environment
+// variables or keystore.properties), the release build is signed. Otherwise
+// (local dev, PR CI) the release APK stays unsigned so builds pass with zero
+// secrets. Never commit keystores or credentials.
+val keystoreProperties = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun signingInput(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: keystoreProperties.getProperty(propName)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = signingInput("VEHICOULE_KEYSTORE_PATH", "keystorePath")
+val releaseKeystorePassword = signingInput("VEHICOULE_KEYSTORE_PASSWORD", "keystorePassword")
+val releaseKeyAlias = signingInput("VEHICOULE_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword = signingInput("VEHICOULE_KEY_PASSWORD", "keyPassword")
+
+val hasReleaseSigning = listOf(
+    releaseKeystorePath,
+    releaseKeystorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { it != null }
+
 val rustJniLibs = layout.buildDirectory.dir("rust/jniLibs")
 val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
     commandLine("bash", rootProject.file("../../android/build-rust-ffi.sh"), "build", rustJniLibs.get().asFile)
@@ -38,6 +65,27 @@ android {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // Unsigned when no signing inputs are present: local dev and PR CI
+            // release APK builds keep passing with zero secrets.
+        }
     }
 }
 
