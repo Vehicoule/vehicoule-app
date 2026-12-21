@@ -194,18 +194,18 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         if (i < 0 || widget.tracks.length <= offset) return null;
         asset = widget.tracks[(i + offset) % widget.tracks.length].artworkAsset;
       }
-      return asset == null ? null : Cover.thumbnail(context, asset, size);
+      return asset == null ? null : Cover.resolveImage(context, asset, size);
     }
 
     final first = resolve(1, 56);
     if (_upNext != first) {
       _upNext = first;
-      if (first != null) precacheImage(first, context);
+      if (first != null) precacheImage(first, context, onError: (_, _) {});
     }
     final second = resolve(2, 50);
     if (_upNextPeek != second) {
       _upNextPeek = second;
-      if (second != null) precacheImage(second, context);
+      if (second != null) precacheImage(second, context, onError: (_, _) {});
     }
   }
 
@@ -383,15 +383,20 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
     // Keep artwork uncached by a resizing RepaintBoundary so sheet motion avoids
     // per-frame offscreen texture reallocations and composited RSuperellipse switches.
+    final coverFallback = ColoredBox(color: colors.outline);
+    final coverImage = track.artworkAsset == null
+        ? null
+        : Cover.resolveImage(context, track.artworkAsset!, math.max(m.width, m.height));
     final coverChild = trackChange(
       SizedBox.expand(
-        child: track.artworkAsset == null
-            ? ColoredBox(color: colors.outline)
+        child: coverImage == null
+            ? coverFallback
             : Image(
-                image: Cover.thumbnail(context, track.artworkAsset!, math.max(m.width, m.height)),
+                image: coverImage,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
                 excludeFromSemantics: true,
+                errorBuilder: (context, error, stackTrace) => coverFallback,
               ),
       ),
     );

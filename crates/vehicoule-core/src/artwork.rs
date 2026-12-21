@@ -20,6 +20,10 @@ use crate::palette::decode_and_extract_accent;
 
 /// Default maximum artwork response size (5 MiB).
 pub const DEFAULT_MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
+/// URL prefix marking artwork bytes embedded in a local audio file (`M3.3`).
+pub const EMBEDDED_ART_URL_PREFIX: &str = "embedded:";
+/// Maximum accepted embedded artwork payload (4 MiB).
+pub const MAX_EMBEDDED_ART_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Result returned from [`ArtworkCache::get_or_fetch`].
@@ -62,24 +66,29 @@ struct FlightWaiterGuard {
 
 impl Drop for FlightWaiterGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cancel_to_trigger = {
-            let mut st = self
-                .flight
+            let mut map = self
+                .in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.waiters = st.waiters.saturating_sub(1);
-            if st.waiters == 0 && st.done_tx.borrow().is_none() {
-                Some(st.cancel.clone())
-            } else {
-                None
+            let cancel_to_trigger = {
+                let mut st = self
+                    .flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.waiters = st.waiters.saturating_sub(1);
+                if st.waiters == 0 && st.done_tx.borrow().is_none() {
+                    Some(st.cancel.clone())
+                } else {
+                    None
+                }
+            };
+            if cancel_to_trigger.is_some() {
+                remove_flight_locked(&mut map, &self.key, &self.flight);
             }
+            cancel_to_trigger
         };
         if let Some(cancel) = cancel_to_trigger {
-            remove_flight_locked(&mut map, &self.key, &self.flight);
             cancel.cancel();
         }
     }
@@ -228,7 +237,7 @@ impl ArtworkCache {
             return Ok(hit);
         }
 
-        let (flight, mut rx, spawn_fetch) = {
+        let (flight, mut rx) = {
             let mut map = self
                 .in_flight
                 .lock()
@@ -265,7 +274,7 @@ impl ArtworkCache {
                     st.waiters += 1;
                     st.done_tx.subscribe()
                 };
-                (flight, rx, None)
+                (flight, rx)
             } else {
                 let flight_cancel = CallCancel::new();
                 let (done_tx, rx) = watch::channel(None);
@@ -276,7 +285,45 @@ impl ArtworkCache {
                     done_tx,
                 }));
                 list.push(Arc::clone(&flight));
-                (flight, rx, Some(flight_cancel))
+
+                // Spawn while holding the coordination lock so a joiner can never observe a
+                // published flight whose creator was cancelled before spawning the fetch task.
+                let task_in_flight = Arc::clone(&self.in_flight);
+                let task_flight = Arc::clone(&flight);
+                let task_key = key.clone();
+                let task_url = url.to_string();
+                let task_egress = egress.clone();
+                let task_grant = grant.clone();
+                let task_state = Arc::clone(&self.state);
+                let task_cache_dir = self.cache_dir.clone();
+                let max_bytes = self.max_bytes;
+                let max_response_bytes = self.max_response_bytes;
+
+                tokio::spawn(async move {
+                    let _cleanup = FlightTaskGuard {
+                        in_flight: task_in_flight,
+                        key: task_key.clone(),
+                        flight: Arc::clone(&task_flight),
+                    };
+                    let outcome = execute_artwork_fetch(FetchTaskParams {
+                        state: task_state,
+                        cache_dir: task_cache_dir,
+                        max_bytes,
+                        max_response_bytes,
+                        key: task_key,
+                        url: task_url,
+                        egress: task_egress,
+                        grant: task_grant,
+                        cancel: flight_cancel,
+                    })
+                    .await;
+                    let st = task_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.done_tx.send_replace(Some(outcome));
+                });
+
+                (flight, rx)
             }
         };
 
@@ -285,43 +332,6 @@ impl ArtworkCache {
             key: key.clone(),
             flight: Arc::clone(&flight),
         };
-
-        if let Some(flight_cancel) = spawn_fetch {
-            let task_in_flight = Arc::clone(&self.in_flight);
-            let task_flight = Arc::clone(&flight);
-            let task_key = key.clone();
-            let task_url = url.to_string();
-            let task_egress = egress.clone();
-            let task_grant = grant.clone();
-            let task_state = Arc::clone(&self.state);
-            let task_cache_dir = self.cache_dir.clone();
-            let max_bytes = self.max_bytes;
-            let max_response_bytes = self.max_response_bytes;
-
-            tokio::spawn(async move {
-                let _cleanup = FlightTaskGuard {
-                    in_flight: task_in_flight,
-                    key: task_key.clone(),
-                    flight: Arc::clone(&task_flight),
-                };
-                let outcome = execute_artwork_fetch(FetchTaskParams {
-                    state: task_state,
-                    cache_dir: task_cache_dir,
-                    max_bytes,
-                    max_response_bytes,
-                    key: task_key,
-                    url: task_url,
-                    egress: task_egress,
-                    grant: task_grant,
-                    cancel: flight_cancel,
-                })
-                .await;
-                let st = task_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.done_tx.send_replace(Some(outcome));
-            });
-        }
 
         let result = loop {
             if let Some(res) = rx.borrow().clone() {
@@ -373,6 +383,39 @@ impl ArtworkCache {
         self.commit_staged_artwork(key, bytes_len, staged, None)
     }
 
+    /// Stores embedded audio artwork bytes under a content-addressed `embedded:` URL.
+    /// Returns `None` for empty, oversize, or undecodable payloads (fail-soft: the audio
+    /// import must never be rejected because of bad embedded art).
+    pub fn store_embedded(&self, body: &[u8]) -> Option<String> {
+        if body.is_empty() || body.len() > MAX_EMBEDDED_ART_BYTES {
+            return None;
+        }
+        let url = format!(
+            "{EMBEDDED_ART_URL_PREFIX}{}",
+            hex::encode(Sha256::digest(body))
+        );
+        self.store_bytes(&url, body).ok().map(|_| url)
+    }
+
+    /// Reads cached artwork bytes plus their OkLab accent for an already-resolved
+    /// [`CachedArtwork`], enforcing `max_response_bytes` as defense-in-depth against
+    /// externally modified cache files.
+    pub fn read_cached_bytes(&self, cached: &CachedArtwork) -> Option<(Vec<u8>, AccentSeed)> {
+        let bytes = std::fs::read(&cached.path).ok()?;
+        if bytes.is_empty() || bytes.len() > self.max_response_bytes {
+            return None;
+        }
+        Some((bytes, cached.accent))
+    }
+
+    /// Reads cached artwork bytes plus their OkLab accent for any cached `url_or_key`
+    /// (embedded, local, or remote). Returns `None` on cache miss, unreadable file, or a
+    /// payload exceeding the response cap.
+    pub fn read_bytes(&self, url_or_key: &str) -> Option<(Vec<u8>, AccentSeed)> {
+        let hit = self.get_cached(url_or_key)?;
+        self.read_cached_bytes(&hit)
+    }
+
     /// Publishes an image atomically. Clear any old derived accent before replacing its image.
     fn commit_staged_artwork(
         &self,
@@ -401,37 +444,40 @@ impl ArtworkCache {
     }
 
     fn touch_hit(&self, key: &str, grant: Option<&GrantToken>) -> Option<CachedArtwork> {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        st.seq += 1;
-        let seq = st.seq;
-        let entry = st.entries.get_mut(key)?;
-        if let Some(grant) = grant
-            && (grant.is_revoked()
-                || !entry
-                    .grant
-                    .as_ref()
-                    .is_some_and(|cached| cached.same_activation(grant)))
-        {
-            return None;
-        }
-        if !entry.path.exists() {
-            let len = entry.bytes_len;
-            st.entries.remove(key);
-            st.total_bytes = st.total_bytes.saturating_sub(len);
-            return None;
-        }
-        entry.last_used_seq = seq;
-        if let Ok(file) = OpenOptions::new().write(true).open(&entry.path) {
+        let hit = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.seq += 1;
+            let seq = st.seq;
+            let entry = st.entries.get_mut(key)?;
+            if let Some(grant) = grant
+                && (grant.is_revoked()
+                    || !entry
+                        .grant
+                        .as_ref()
+                        .is_some_and(|cached| cached.same_activation(grant)))
+            {
+                return None;
+            }
+            if !entry.path.exists() {
+                let len = entry.bytes_len;
+                st.entries.remove(key);
+                st.total_bytes = st.total_bytes.saturating_sub(len);
+                return None;
+            }
+            entry.last_used_seq = seq;
+            CachedArtwork {
+                path: entry.path.clone(),
+                accent: entry.accent,
+                bytes_len: entry.bytes_len,
+            }
+        };
+        if let Ok(file) = OpenOptions::new().write(true).open(&hit.path) {
             let _ = file.set_modified(SystemTime::now());
         }
-        Some(CachedArtwork {
-            path: entry.path.clone(),
-            accent: entry.accent,
-            bytes_len: entry.bytes_len,
-        })
+        Some(hit)
     }
 
     fn evict_if_needed(&self, keep_key: Option<&str>) {
@@ -680,6 +726,13 @@ mod tests {
         buf.into_inner()
     }
 
+    fn jpeg_bytes(rgb: [u8; 3]) -> Vec<u8> {
+        let img = RgbImage::from_pixel(32, 32, Rgb(rgb));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Jpeg).unwrap();
+        buf.into_inner()
+    }
+
     async fn serve_bytes_once(body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -857,6 +910,64 @@ mod tests {
         assert_eq!(cache.total_bytes(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_embedded_accepts_valid_images_rejects_empty_oversize_and_corrupt() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("vehicoule-art-embedded-{}", unique_tmp_nonce())),
+        );
+        let cache = ArtworkCache::new(&dir.0, 16 * 1024 * 1024).unwrap();
+
+        // Valid PNG is stored under a content-addressed `embedded:` URL.
+        let png = png_bytes([200, 40, 60]);
+        let url = cache.store_embedded(&png).expect("valid PNG must store");
+        assert!(url.starts_with(EMBEDDED_ART_URL_PREFIX));
+        assert_eq!(
+            url,
+            format!(
+                "{EMBEDDED_ART_URL_PREFIX}{}",
+                hex::encode(Sha256::digest(&png))
+            )
+        );
+
+        // Valid JPEG is also accepted.
+        let jpeg = jpeg_bytes([40, 180, 90]);
+        let jpeg_url = cache.store_embedded(&jpeg).expect("valid JPEG must store");
+        assert!(jpeg_url.starts_with(EMBEDDED_ART_URL_PREFIX));
+        let (jpeg_read, jpeg_accent) = cache.read_bytes(&jpeg_url).expect("JPEG read_bytes");
+        assert_eq!(jpeg_read, jpeg);
+        assert!(!jpeg_accent.is_fallback);
+
+        // Same bytes produce the same URL (content-addressed, idempotent).
+        let url2 = cache.store_embedded(&png).expect("re-store must succeed");
+        assert_eq!(url, url2);
+
+        // read_bytes returns the stored payload + accent.
+        let (bytes, accent) = cache.read_bytes(&url).expect("read_bytes must hit");
+        assert_eq!(bytes, png);
+        assert!(!accent.is_fallback);
+
+        // Empty payload is rejected.
+        assert!(cache.store_embedded(&[]).is_none());
+
+        // Oversize payload (> 4 MiB) is rejected.
+        let oversize = vec![0xABu8; MAX_EMBEDDED_ART_BYTES + 1];
+        assert!(cache.store_embedded(&oversize).is_none());
+
+        // Corrupt (non-image) bytes are rejected by decode validation.
+        assert!(cache.store_embedded(b"not-an-image").is_none());
+
+        // read_bytes on an unknown key returns None.
+        assert!(cache.read_bytes("embedded:deadbeef").is_none());
+        assert!(cache.read_bytes("https://unknown.example/x.png").is_none());
     }
 
     #[test]

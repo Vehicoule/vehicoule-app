@@ -65,7 +65,7 @@ private fun FfiMediaItem.track(
     title = title,
     artist = artists.joinToString(", "),
     liked = liked,
-    artworkAsset = artworkAsset(id),
+    artworkAsset = artworkAsset(id, artworkUrl),
     discNumber = discNumber?.toLong(),
     trackNumber = trackNumber?.toLong(),
     parentId = parentId,
@@ -80,7 +80,7 @@ private fun FfiMediaItem.destination() = MusicDestination(
     artist = kind == FfiMediaKind.ARTIST,
     liked = liked,
     subtitle = subtitle?.ifBlank { null } ?: artists.filter { it.isNotBlank() }.joinToString(", ").ifBlank { null },
-    artworkAsset = artworkAsset(id),
+    artworkAsset = artworkAsset(id, artworkUrl),
 )
 
 private fun FfiMusicPlaylist.playlist() = MusicPlaylist(
@@ -88,7 +88,7 @@ private fun FfiMusicPlaylist.playlist() = MusicPlaylist(
     title = title,
     version = version,
     count = count.toLong(),
-    artworkAsset = coverId?.let(::artworkAsset),
+    artworkAsset = coverId?.let(::mediaArtworkRef),
 )
 
 private fun FfiLocalFolder.folder() = LocalFolder(
@@ -936,7 +936,7 @@ internal class PlaybackSession(
                                 title = entry.title,
                                 artist = entry.artists.joinToString(", "),
                                 liked = likedById[entry.mediaId] == true,
-                                artworkAsset = artworkAsset(entry.mediaId),
+                                artworkAsset = artworkAsset(entry.mediaId, entry.artworkUrl),
                             ),
                         )
                     },

@@ -20,7 +20,10 @@ pub mod snapshots;
 pub use vehicoule_contract as contract;
 pub use vehicoule_egress::CallCancel;
 
-pub use artwork::{ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES};
+pub use artwork::{
+    ArtworkCache, CachedArtwork, DEFAULT_MAX_ARTWORK_BYTES, EMBEDDED_ART_URL_PREFIX,
+    MAX_EMBEDDED_ART_BYTES,
+};
 pub use catalog::{CatalogService, RemoteSearchHit, UnifiedSearchResults};
 pub use db::{
     BackupDocument, BackupImportStats, LibraryStore, LocalFolder, MAX_BACKUP_JSON_BYTES,

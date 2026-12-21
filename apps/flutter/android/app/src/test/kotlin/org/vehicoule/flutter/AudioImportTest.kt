@@ -25,7 +25,7 @@ class AudioImportTest {
         withTimeout(5_000) {
             val root = Files.createTempDirectory("audio").toFile().canonicalFile
             try {
-                val tags = FfiAudioTags("Title", "Artist", 123uL, "Live", "Band", 2u, 3u)
+                val tags = FfiAudioTags("Title", "Artist", 123uL, "Live", "Band", 2u, 3u, null)
                 val bytes = byteArrayOf(1, 2, 3)
                 val ids = mutableListOf<String>()
                 suspend fun copy(limit: Long = 3, valid: Boolean = true, fail: Boolean = false) =
@@ -55,5 +55,17 @@ class AudioImportTest {
                 root.deleteRecursively()
             }
         }
+    }
+
+    @Test
+    fun readEmbeddedPictureRejectsEmptyOversizeAndFailsSoftOnErrors() {
+        val valid = byteArrayOf(1, 2, 3)
+        assertTrue(readEmbeddedPicture { valid }.contentEquals(valid))
+        assertEquals(null, readEmbeddedPicture { null })
+        assertEquals(null, readEmbeddedPicture { ByteArray(0) })
+        assertEquals(null, readEmbeddedPicture { ByteArray(MAX_EMBEDDED_ART_BYTES + 1) })
+        assertEquals(null, readEmbeddedPicture { throw RuntimeException("corrupt tag") })
+        assertEquals(null, readEmbeddedPicture { throw OutOfMemoryError("huge picture") })
+        assertEquals(null, readEmbeddedPicture { throw StackOverflowError("deep atom") })
     }
 }

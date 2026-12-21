@@ -2124,6 +2124,59 @@ data class PluginActionResult (
     return "PluginActionResult(plugin=$plugin, state=$state, problem=$problem)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class ArtworkBytes (
+  val bytes: ByteArray,
+  val accentR: Long,
+  val accentG: Long,
+  val accentB: Long,
+  val accentIsFallback: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): ArtworkBytes {
+      val bytes = pigeonVar_list[0] as ByteArray
+      val accentR = pigeonVar_list[1] as Long
+      val accentG = pigeonVar_list[2] as Long
+      val accentB = pigeonVar_list[3] as Long
+      val accentIsFallback = pigeonVar_list[4] as Boolean
+      return ArtworkBytes(bytes, accentR, accentG, accentB, accentIsFallback)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      bytes,
+      accentR,
+      accentG,
+      accentB,
+      accentIsFallback,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as ArtworkBytes
+    return PlaybackPigeonUtils.deepEquals(this.bytes, other.bytes) && PlaybackPigeonUtils.deepEquals(this.accentR, other.accentR) && PlaybackPigeonUtils.deepEquals(this.accentG, other.accentG) && PlaybackPigeonUtils.deepEquals(this.accentB, other.accentB) && PlaybackPigeonUtils.deepEquals(this.accentIsFallback, other.accentIsFallback)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.bytes)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.accentR)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.accentG)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.accentB)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.accentIsFallback)
+    return result
+  }
+  override fun toString(): String {
+    return "ArtworkBytes(bytes=${bytes.contentToString()}, accentR=$accentR, accentG=$accentG, accentB=$accentB, accentIsFallback=$accentIsFallback)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -2362,6 +2415,11 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
           PluginActionResult.fromList(it)
         }
       }
+      176.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          ArtworkBytes.fromList(it)
+        }
+      }
       else -> super.readValueOfType(type, buffer)
     }
   }
@@ -2553,6 +2611,10 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
       }
       is PluginActionResult -> {
         stream.write(175)
+        writeValue(stream, value.toList())
+      }
+      is ArtworkBytes -> {
+        stream.write(176)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -3458,6 +3520,41 @@ interface PluginApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.uninstallPlugin(pluginIdArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+    }
+  }
+}
+/** Generated interface from Pigeon that represents a handler of messages from Flutter. */
+interface ArtworkApi {
+  suspend fun artworkBytes(mediaId: String): ArtworkBytes?
+
+  companion object {
+    /** The codec used by ArtworkApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      PlaybackPigeonCodec()
+    }
+    /** Sets up an instance of `ArtworkApi` to handle messages through the `binaryMessenger`. */
+    @JvmOverloads
+    fun setUp(binaryMessenger: BinaryMessenger, api: ArtworkApi?, messageChannelSuffix: String = "") {
+      val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.ArtworkApi.artworkBytes$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val mediaIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.artworkBytes(mediaIdArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

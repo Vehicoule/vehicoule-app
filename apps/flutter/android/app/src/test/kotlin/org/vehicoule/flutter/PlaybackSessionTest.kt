@@ -2552,12 +2552,12 @@ class PlaybackSessionTest {
                     assertEquals(Connection(false), messenger.events.receive())
                     assertEquals(0L, (messenger.events.receive() as Player).libraryRevision)
 
-                    // Directory maps coverId -> artworkAsset (null when coverId is null).
+                    // Directory maps coverId -> mediaArtworkRef (null when coverId is null).
                     val dir = requireNotNull(messenger.playlists(0, offset = 0, limit = 20))
                     assertNull(dir.problem)
                     assertEquals(
                         listOf(
-                            MusicPlaylist("pl-1", "Road Trip", "v1", 2L, artworkAsset("vehicoule-sillage")),
+                            MusicPlaylist("pl-1", "Road Trip", "v1", 2L, mediaArtworkRef("vehicoule-sillage")),
                             MusicPlaylist("pl-empty", "Empty", "v0", 0L, null),
                         ),
                         dir.items,
@@ -2566,7 +2566,7 @@ class PlaybackSessionTest {
                     // Detail preserves duplicate occurrences and stamps playlistId.
                     val page = requireNotNull(messenger.playlistPage(0, pl.id, offset = 0, limit = 40))
                     assertNull(page.problem)
-                    assertEquals(MusicPlaylist("pl-1", "Road Trip", "v1", 2L, artworkAsset("vehicoule-sillage")), page.playlist)
+                    assertEquals(MusicPlaylist("pl-1", "Road Trip", "v1", 2L, mediaArtworkRef("vehicoule-sillage")), page.playlist)
                     assertEquals(listOf("vehicoule-sillage", "vehicoule-sillage"), page.tracks.map { it.id })
                     assertEquals(listOf("pl-1", "pl-1"), page.tracks.map { it.playlistId })
                     assertEquals(listOf<String?>(null, null), page.tracks.map { it.parentId })
@@ -3544,7 +3544,8 @@ class PlaybackSessionTest {
                     assertEquals(4096L, first.reclaimableBytes)
                     assertTrue(first.playable)
                     assertEquals("dl-music-1", first.item.downloadId)
-                    assertNull(first.item.artworkAsset)
+                    // Artwork is an opaque media: reference; the raw URL never crosses into Dart.
+                    assertEquals(mediaArtworkRef("trk-dl-1"), first.item.artworkAsset)
                     assertFalse(first.canCancel)
                     assertFalse(first.canRetry)
                     assertTrue(first.canRemove)

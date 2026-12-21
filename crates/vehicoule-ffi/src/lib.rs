@@ -31,18 +31,19 @@ use vehicoule_plugins_host::{
 
 pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
 pub use types::{
-    FfiAccentSeed, FfiAppLanguage, FfiAppSettings, FfiAppTheme, FfiAudioTags, FfiBackupImportStats,
-    FfiCachedArtwork, FfiCatalogCheckResult, FfiCatalogCollectionPage, FfiCatalogEntry,
-    FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
-    FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
-    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
-    FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind,
-    FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiOfflineAction,
-    FfiOfflineEntry, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
-    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit,
-    FfiPlaylistResult, FfiPluginActionResult, FfiPluginCatalogState, FfiPluginInfo, FfiQueueEntry,
-    FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry,
-    FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
+    FfiAccentSeed, FfiAppLanguage, FfiAppSettings, FfiAppTheme, FfiArtworkBytes, FfiAudioTags,
+    FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCheckResult, FfiCatalogCollectionPage,
+    FfiCatalogEntry, FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection,
+    FfiCollectionKind, FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError,
+    FfiHistoryEntryWithItem, FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot,
+    FfiLibrarySnapshot, FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem,
+    FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage,
+    FfiOfflineAction, FfiOfflineEntry, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource,
+    FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiPlaylistAction,
+    FfiPlaylistEdit, FfiPlaylistResult, FfiPluginActionResult, FfiPluginCatalogState,
+    FfiPluginInfo, FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode,
+    FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
+    StreamIdentity,
 };
 
 use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
@@ -927,6 +928,12 @@ impl VehicouleHost {
             .to_str()
             .ok_or_else(|| CoreError::InvalidInput("invalid import root".into()))?
             .to_owned();
+        // Fail-soft: invalid or oversize embedded art becomes `None` and never
+        // rejects the audio import (`M3.3`).
+        let artwork_url = tags
+            .embedded_art
+            .as_deref()
+            .and_then(|body| self.artwork.store_embedded(body));
         let now = now_unix_ms();
         let item = MediaItem {
             id: MediaId::new(),
@@ -941,7 +948,7 @@ impl VehicouleHost {
             track_number: tags.track_number.filter(|n| *n > 0),
             disc_number: tags.disc_number.filter(|n| *n > 0),
             isrc: None,
-            artwork_url: None,
+            artwork_url,
             artwork_plugin_id: None,
             explicit: false,
             liked: false,
@@ -2752,6 +2759,54 @@ impl VehicouleHost {
         Ok(cached.into())
     }
 
+    /// Returns the raw artwork bytes + OkLab accent for a library item, without
+    /// leaking file paths or source URLs across the FFI boundary (`M3.3`).
+    ///
+    /// Embedded/local artwork is read directly from the disk LRU cache. Plugin-attributed
+    /// artwork is resolved through the plugin's egress grant. Missing items, uninstalled
+    /// plugins, and cache misses all resolve to `Ok(None)`.
+    pub fn artwork_bytes_for_media(
+        &self,
+        media_id: String,
+    ) -> Result<Option<FfiArtworkBytes>, FfiError> {
+        let id = MediaId(media_id.clone());
+        let Some(item) = self.store.get_media_item(&id)? else {
+            return Ok(None);
+        };
+        let Some(url) = item.artwork_url else {
+            return Ok(None);
+        };
+        let resolved: Option<(Vec<u8>, vehicoule_core::AccentSeed)> =
+            if let Some(plugin_id) = item.artwork_plugin_id {
+                let Some((egress, grant)) = self.plugins.egress_and_grant_for(&plugin_id) else {
+                    return Ok(None);
+                };
+                let cached = self.tokio.block_on(self.artwork.get_or_fetch(
+                    &plugin_id,
+                    &url,
+                    &egress,
+                    &grant,
+                    &CallCancel::new(),
+                ))?;
+                // Remote cache keys are plugin-scoped; read through the shared capped reader.
+                self.artwork.read_cached_bytes(&cached)
+            } else {
+                self.artwork.read_bytes(&url)
+            };
+        let Some((bytes, accent)) = resolved else {
+            return Ok(None);
+        };
+        // Best-effort accent notification: an artwork byte read must not fail solely
+        // because the playback coordinator declined or ignored an accent update.
+        let _ = self
+            .tokio
+            .block_on(self.coordinator.set_current_accent(id, accent));
+        Ok(Some(FfiArtworkBytes {
+            bytes,
+            accent: accent.into(),
+        }))
+    }
+
     /// Starts or resumes a verifiable, cancellable offline download strictly through
     /// the active plugin's allowlisted `EgressClient` + revocable `GrantToken`.
     pub fn download_media(&self, params: FfiDownloadParams) -> Result<FfiDownloadRecord, FfiError> {
@@ -3208,6 +3263,7 @@ mod tests {
                 album_artist: Some("Ensemble".into()),
                 disc_number: Some(2),
                 track_number: Some(1),
+                embedded_art: None,
             },
         );
         let d1t1 = stage_import(
@@ -3220,6 +3276,7 @@ mod tests {
                 album_artist: Some("Ensemble".into()),
                 disc_number: Some(1),
                 track_number: Some(1),
+                embedded_art: None,
             },
         );
         let solo = stage_import(
@@ -3232,6 +3289,7 @@ mod tests {
                 album_artist: None,
                 disc_number: None,
                 track_number: None,
+                embedded_art: None,
             },
         );
 
@@ -3490,6 +3548,7 @@ mod tests {
                 album_artist: Some("Orchestra".into()),
                 disc_number: Some(1),
                 track_number: Some(idx),
+                embedded_art: None,
             });
         }
         let d2t1 = stage_import(FfiAudioTags {
@@ -3500,6 +3559,7 @@ mod tests {
             album_artist: Some("Orchestra".into()),
             disc_number: Some(2),
             track_number: Some(1),
+            embedded_art: None,
         });
         let d2t2 = stage_import(FfiAudioTags {
             title: "Disc Two Closer".into(),
@@ -3509,6 +3569,7 @@ mod tests {
             album_artist: Some("Orchestra".into()),
             disc_number: Some(2),
             track_number: Some(2),
+            embedded_art: None,
         });
         let un1 = stage_import(FfiAudioTags {
             title: "Bonus A".into(),
@@ -3518,6 +3579,7 @@ mod tests {
             album_artist: Some("Orchestra".into()),
             disc_number: None,
             track_number: Some(1),
+            embedded_art: None,
         });
         let un2 = stage_import(FfiAudioTags {
             title: "Bonus B".into(),
@@ -3527,6 +3589,7 @@ mod tests {
             album_artist: Some("Orchestra".into()),
             disc_number: Some(0),
             track_number: Some(2),
+            embedded_art: None,
         });
 
         let album = host.music_directory(false, false, 0, 10).unwrap().remove(0);
@@ -3962,6 +4025,7 @@ mod tests {
             album_artist: Some("Ensemble".into()),
             disc_number: Some(2),
             track_number: Some(3),
+            embedded_art: None,
         };
         for invalid in ["../track".to_owned(), digest.clone()] {
             assert!(host.import_audio(invalid, tags.clone()).is_err());
@@ -5760,6 +5824,210 @@ mod tests {
         ));
     }
 
+    /// 4x4 RGB PNG (#2890d8) shared by the embedded-art FFI tests.
+    const EMBEDDED_SAMPLE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26,
+        0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xd0,
+        0x98, 0x70, 0x03, 0x8e, 0x18, 0x88, 0xe3, 0x00, 0x00, 0x7f, 0x52, 0x19, 0x01, 0x07, 0x34,
+        0xcb, 0x88, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn embedded_art_import_returns_track_and_album_bytes_via_artwork_bytes_for_media() {
+        let dir = TempDirGuard::new("ffi-embedded-art");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let import_dir = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&import_dir).unwrap();
+
+        let digest = "ab".repeat(32);
+        std::fs::write(import_dir.join(&digest), b"audio-with-embedded-art").unwrap();
+
+        let track_id = host
+            .import_audio(
+                digest,
+                FfiAudioTags {
+                    title: "Embedded Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: Some("Embedded Album".into()),
+                    album_artist: Some("Band".into()),
+                    disc_number: Some(1),
+                    track_number: Some(1),
+                    embedded_art: Some(EMBEDDED_SAMPLE_PNG.to_vec()),
+                },
+            )
+            .unwrap();
+
+        // Track artwork resolves to the embedded PNG bytes + accent.
+        let track_art = host
+            .artwork_bytes_for_media(track_id.clone())
+            .unwrap()
+            .expect("track must have embedded artwork");
+        assert_eq!(track_art.bytes, EMBEDDED_SAMPLE_PNG);
+        assert!(!track_art.accent.is_fallback);
+
+        // The linked album received the same cover via first-writer-wins backfill.
+        let track = host.get_media_item(track_id.clone()).unwrap().unwrap();
+        let album_id = track.album_id.expect("track must link to an album");
+        let album_art = host
+            .artwork_bytes_for_media(album_id)
+            .unwrap()
+            .expect("album must have backfilled cover");
+        assert_eq!(album_art.bytes, EMBEDDED_SAMPLE_PNG);
+        assert!(!album_art.accent.is_fallback);
+
+        // Unknown media ID resolves to None.
+        assert!(
+            host.artwork_bytes_for_media("missing-id".into())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn corrupt_and_oversize_embedded_art_still_imports_cleanly_with_no_artwork() {
+        let dir = TempDirGuard::new("ffi-embedded-bad-art");
+        let data = dir.path().join("data");
+        let cache = dir.path().join("cache");
+        let host = VehicouleHost::open(
+            data.to_str().unwrap().into(),
+            cache.to_str().unwrap().into(),
+        )
+        .unwrap();
+        let import_dir = PathBuf::from(host.audio_import_directory().unwrap());
+        std::fs::create_dir_all(&import_dir).unwrap();
+
+        // Corrupt (non-image) embedded art: import succeeds, artwork resolves to None.
+        let corrupt_digest = "cd".repeat(32);
+        std::fs::write(import_dir.join(&corrupt_digest), b"audio-with-corrupt-art").unwrap();
+        let corrupt_id = host
+            .import_audio(
+                corrupt_digest,
+                FfiAudioTags {
+                    title: "Corrupt Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: Some("Corrupt Album".into()),
+                    album_artist: Some("Band".into()),
+                    disc_number: None,
+                    track_number: None,
+                    embedded_art: Some(b"not-an-image".to_vec()),
+                },
+            )
+            .unwrap();
+        assert!(host.artwork_bytes_for_media(corrupt_id).unwrap().is_none());
+
+        // Oversize (> 4 MiB) embedded art: import succeeds, artwork resolves to None.
+        let oversize_digest = "ef".repeat(32);
+        std::fs::write(
+            import_dir.join(&oversize_digest),
+            b"audio-with-oversize-art",
+        )
+        .unwrap();
+        let oversize_id = host
+            .import_audio(
+                oversize_digest,
+                FfiAudioTags {
+                    title: "Oversize Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: None,
+                    album_artist: None,
+                    disc_number: None,
+                    track_number: None,
+                    embedded_art: Some(vec![0xABu8; 4 * 1024 * 1024 + 1]),
+                },
+            )
+            .unwrap();
+        assert!(host.artwork_bytes_for_media(oversize_id).unwrap().is_none());
+
+        // Empty embedded art: import succeeds, artwork resolves to None.
+        let empty_digest = "01".repeat(32);
+        std::fs::write(import_dir.join(&empty_digest), b"audio-with-empty-art").unwrap();
+        let empty_id = host
+            .import_audio(
+                empty_digest,
+                FfiAudioTags {
+                    title: "Empty Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: None,
+                    album_artist: None,
+                    disc_number: None,
+                    track_number: None,
+                    embedded_art: Some(Vec::new()),
+                },
+            )
+            .unwrap();
+        assert!(host.artwork_bytes_for_media(empty_id).unwrap().is_none());
+
+        // Deleted disk cache file evicts cleanly and resolves to Ok(None).
+        let del_digest = "23".repeat(32);
+        std::fs::write(import_dir.join(&del_digest), b"audio-with-deleted-art").unwrap();
+        let del_id = host
+            .import_audio(
+                del_digest,
+                FfiAudioTags {
+                    title: "Deleted Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: None,
+                    album_artist: None,
+                    disc_number: None,
+                    track_number: None,
+                    embedded_art: Some(EMBEDDED_SAMPLE_PNG.to_vec()),
+                },
+            )
+            .unwrap();
+        assert!(
+            host.artwork_bytes_for_media(del_id.clone())
+                .unwrap()
+                .is_some()
+        );
+        let art_cache_dir = cache.join("artwork");
+        for entry in std::fs::read_dir(&art_cache_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert!(host.artwork_bytes_for_media(del_id).unwrap().is_none());
+
+        // Plugin-attributed artwork whose plugin is not installed resolves to Ok(None).
+        let remote_id = MediaId("remote-uninstalled-plugin-track".into());
+        host.store
+            .upsert_media_item(&MediaItem {
+                id: remote_id.clone(),
+                universe: vehicoule_core::Universe::Music,
+                kind: vehicoule_core::MediaKind::Track,
+                title: "Remote Track".into(),
+                subtitle: None,
+                artists: vec!["Remote Band".into()],
+                album: None,
+                album_id: None,
+                disc_number: None,
+                track_number: None,
+                duration_ms: Some(120_000),
+                isrc: None,
+                artwork_url: Some("https://cdn.example.invalid/cover.jpg".into()),
+                artwork_plugin_id: Some("org.vehicoule.uninstalled".into()),
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        assert!(host.artwork_bytes_for_media(remote_id.0).unwrap().is_none());
+    }
+
     #[test]
     fn ffi_seek_causal_confirmation_survives_stale_ticks_repeated_seeks_and_zero_duration() {
         #[derive(Debug, PartialEq)]
@@ -6289,6 +6557,7 @@ mod tests {
                         album_artist: Some("Folder Band".into()),
                         disc_number: Some(1),
                         track_number: Some(i),
+                        embedded_art: None,
                     },
                 )
                 .unwrap();
@@ -6414,6 +6683,7 @@ mod tests {
             album_artist: None,
             disc_number: None,
             track_number: None,
+            embedded_art: None,
         };
         for bad_digest in [
             digests[1].clone(),
@@ -6471,6 +6741,7 @@ mod tests {
                 album_artist: Some("Folder Band".into()),
                 disc_number: Some(1),
                 track_number: Some(1),
+                embedded_art: None,
             },
         )
         .unwrap();
@@ -6546,6 +6817,7 @@ mod tests {
                         album_artist: None,
                         disc_number: None,
                         track_number: None,
+                        embedded_art: None,
                     },
                 );
                 host.finish_folder_scan(fid, scan, true, false).unwrap();
@@ -6575,6 +6847,7 @@ mod tests {
                             album_artist: None,
                             disc_number: None,
                             track_number: None,
+                            embedded_art: None,
                         },
                     )
                     .unwrap();
@@ -6661,6 +6934,7 @@ mod tests {
                     album_artist: None,
                     disc_number: None,
                     track_number: None,
+                    embedded_art: None,
                 },
             )
             .unwrap();

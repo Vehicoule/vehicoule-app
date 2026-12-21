@@ -68,5 +68,6 @@ internal fun PlaybackApplication.installPreview(): List<String> {
     return ids
 }
 
-internal fun artworkAsset(id: String): String? =
+internal fun artworkAsset(id: String, artworkUrl: String?): String? =
     samples.firstOrNull { "vehicoule-${it.first}" == id }?.let { "${it.first}.jpg" }
+        ?: artworkRefFor(id, artworkUrl)
