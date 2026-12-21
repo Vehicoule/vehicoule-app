@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/gestures.dart'
     show DeviceGestureSettings, DragStartBehavior, GestureBinding;
 import 'package:flutter/physics.dart' show SpringSimulation;
+import 'package:flutter/rendering.dart' show PipelineOwner, RenderProxyBox, TransformLayer;
 import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
@@ -49,6 +50,10 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
   late final _pos = AnimationController.unbounded(vsync: this, value: widget.selected.toDouble());
   late final _press = AnimationController.unbounded(vsync: this, value: 0.0);
   late final _merged = Listenable.merge([_pos, _press]);
+  final _indicatorRepaint = _RepaintSignal();
+  final _slotRepaints = List<_RepaintSignal>.generate(_icons.length, (_) => _RepaintSignal());
+  _IndicatorSnapshot? _lastIndicator;
+  final _lastSlots = List<_SlotSnapshot?>.filled(_icons.length, null);
 
   int? _pointer;
   bool _dragging = false;
@@ -60,18 +65,55 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
   @override
   void initState() {
     super.initState();
+    _captureSnapshots();
     _pos.addStatusListener(_onPosStatus);
+    _merged.addListener(_onMotionTick);
   }
 
   @override
   void dispose() {
     if (_pointer case final pointer?) GestureBinding.instance.cancelPointer(pointer);
     _pointer = null;
+    _merged.removeListener(_onMotionTick);
+    _indicatorRepaint.dispose();
+    for (final signal in _slotRepaints) {
+      signal.dispose();
+    }
     _pos
       ..removeStatusListener(_onPosStatus)
       ..dispose();
     _press.dispose();
     super.dispose();
+  }
+
+  void _captureSnapshots() {
+    final p = _position;
+    final overshoot = _overshoot;
+    final compression = _compression;
+    _lastIndicator = (p: p, overshoot: overshoot, compression: compression);
+    for (var i = 0; i < _slotRepaints.length; i++) {
+      final (:center, :share, :cover) = _geometry(i);
+      _lastSlots[i] = (center: center, share: share, cover: cover, scale: 1 - compression * cover);
+    }
+  }
+
+  void _onMotionTick() {
+    final p = _position;
+    final overshoot = _overshoot;
+    final compression = _compression;
+    final nextIndicator = (p: p, overshoot: overshoot, compression: compression);
+    if (nextIndicator != _lastIndicator) {
+      _lastIndicator = nextIndicator;
+      _indicatorRepaint.notify();
+    }
+    for (var i = 0; i < _slotRepaints.length; i++) {
+      final (:center, :share, :cover) = _geometry(i);
+      final nextSlot = (center: center, share: share, cover: cover, scale: 1 - compression * cover);
+      if (nextSlot != _lastSlots[i]) {
+        _lastSlots[i] = nextSlot;
+        _slotRepaints[i].notify();
+      }
+    }
   }
 
   void _onPosStatus(AnimationStatus status) {
@@ -101,6 +143,11 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
   @override
   void didUpdateWidget(UniverseSelector old) {
     super.didUpdateWidget(old);
+    if (old.extra != widget.extra ||
+        old.selected != widget.selected ||
+        old.chrome != widget.chrome) {
+      _captureSnapshots();
+    }
     if (old.selected != widget.selected && !_dragging) {
       final target = widget.selected.toDouble();
       if (_springTarget != target) {
@@ -184,6 +231,7 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
 
   @override
   Widget build(BuildContext context) {
+    assert(widget.names.length == _icons.length);
     final maxIndex = widget.names.length - 1;
     return Listener(
       onPointerDown: (event) {
@@ -254,54 +302,48 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
           _tapFrom = _tapTo = null;
           _animatePos(widget.selected.toDouble());
         },
-        child: RepaintBoundary(
-          child: Stack(
-            children: [
-              _indicator(),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [for (var i = 0; i <= maxIndex; i++) _slot(i)],
-              ),
-            ],
-          ),
+        child: Stack(
+          children: [
+            _indicator(),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [for (var i = 0; i <= maxIndex; i++) _slot(i)],
+            ),
+          ],
         ),
       ),
     );
   }
 
   double get _position => _pos.value.clamp(0.0, 2.0);
+  double get _overshoot => ((_pos.value - _position) * 14).clamp(-6.0, 6.0);
   double get _compression => .03 * _press.value.clamp(-.2, 1.25);
 
   // The G2 shape and its layout stay fixed. Only its paint transform moves.
   Widget _indicator() {
     final width = 48 + widget.extra;
-    return IgnorePointer(
-      child: AnimatedBuilder(
-        animation: _merged,
-        child: SizedBox(
+    return RepaintBoundary(
+      child: IgnorePointer(
+        child: _IndicatorTransform(
+          repaint: _indicatorRepaint,
           width: width,
-          height: 48,
-          child: DecoratedBox(
-            key: const ValueKey('universe-indicator'),
-            decoration: ShapeDecoration(
-              color: widget.chrome.activePill,
-              shape: g2Border(BorderRadius.circular(AppRadius.pillCompact)),
+          position: () => _position,
+          overshoot: () => _overshoot,
+          compression: () => _compression,
+          child: RepaintBoundary(
+            child: SizedBox(
+              width: width,
+              height: 48,
+              child: DecoratedBox(
+                key: const ValueKey('universe-indicator'),
+                decoration: ShapeDecoration(
+                  color: widget.chrome.activePill,
+                  shape: g2Border(BorderRadius.circular(AppRadius.pillCompact)),
+                ),
+              ),
             ),
           ),
         ),
-        builder: (_, child) {
-          final p = _position;
-          final overshoot = ((_pos.value - p) * 14).clamp(-6.0, 6.0);
-          final scale = 1 - _compression;
-          return Transform.translate(
-            offset: Offset(48 * p + overshoot / 2, 0),
-            child: Transform.scale(
-              scaleX: scale * (1 - overshoot.abs() / width),
-              scaleY: scale,
-              child: child,
-            ),
-          );
-        },
       ),
     );
   }
@@ -314,8 +356,7 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
     final center = 48 * i + width / 2 + (i > widget.selected ? widget.extra : 0);
     final label = widget.names[i];
     final style = Theme.of(context).textTheme.labelLarge!;
-    final active = Icon(_icons[i], size: 22, color: widget.chrome.activeInk, semanticLabel: label);
-    final idle = Icon(_icons[i], size: 22, color: widget.chrome.capsuleInk, semanticLabel: label);
+    final textDirection = Directionality.of(context);
     return SizedBox(
       width: width,
       height: 48,
@@ -329,34 +370,35 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
               child: OverflowBox(
                 minWidth: 48 + widget.extra,
                 maxWidth: 48 + widget.extra,
-                child: Flow.unwrapped(
-                  clipBehavior: Clip.none,
-                  delegate: _SlotInk(this, i, center, widget.extra),
-                  children: [
-                    AnimatedBuilder(
-                      animation: _pos,
-                      builder: (_, _) {
-                        final cover = _geometry(i).cover;
-                        if (cover == 0) return idle;
-                        if (cover == 1) return active;
-                        return Icon(
+                child: RepaintBoundary(
+                  child: Flow.unwrapped(
+                    clipBehavior: Clip.none,
+                    delegate: _SlotInk(this, i, center, widget.extra, _slotRepaints[i]),
+                    children: [
+                      _SlotGlyph(
+                        icon: _icons[i],
+                        idleColor: widget.chrome.capsuleInk,
+                        activeColor: widget.chrome.activeInk,
+                        cover: () => _geometry(i).cover,
+                        textDirection: textDirection,
+                        child: Icon(
                           _icons[i],
                           size: 22,
+                          color: widget.chrome.capsuleInk,
                           semanticLabel: label,
-                          color: Color.lerp(idle.color, active.color, cover),
-                        );
-                      },
-                    ),
-                    if (widget.extra > 0)
-                      ExcludeSemantics(
-                        child: Text(
-                          label,
-                          maxLines: 1,
-                          softWrap: false,
-                          style: style.copyWith(color: widget.chrome.activeInk),
                         ),
                       ),
-                  ],
+                      if (widget.extra > 0)
+                        ExcludeSemantics(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            softWrap: false,
+                            style: style.copyWith(color: widget.chrome.activeInk),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -391,11 +433,307 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
   }
 }
 
+typedef _IndicatorSnapshot = ({double p, double overshoot, double compression});
+typedef _SlotSnapshot = ({double center, double share, double cover, double scale});
+
+class _RepaintSignal extends ChangeNotifier {
+  void notify() => notifyListeners();
+}
+
+// Applies the active indicator's translation and scale directly at paint time so
+// dragging or springing updates only a TransformLayer without rebuilding widgets.
+class _IndicatorTransform extends SingleChildRenderObjectWidget {
+  const _IndicatorTransform({
+    required this.repaint,
+    required this.width,
+    required this.position,
+    required this.overshoot,
+    required this.compression,
+    required super.child,
+  });
+
+  final Listenable repaint;
+  final double width;
+  final double Function() position;
+  final double Function() overshoot;
+  final double Function() compression;
+
+  @override
+  _RenderIndicatorTransform createRenderObject(BuildContext context) => _RenderIndicatorTransform(
+    repaint: repaint,
+    width: width,
+    position: position,
+    overshoot: overshoot,
+    compression: compression,
+  );
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderIndicatorTransform renderObject) {
+    renderObject
+      ..repaint = repaint
+      ..width = width
+      ..position = position
+      ..overshoot = overshoot
+      ..compression = compression;
+  }
+}
+
+class _RenderIndicatorTransform extends RenderProxyBox {
+  _RenderIndicatorTransform({
+    required Listenable repaint,
+    required double width,
+    required double Function() position,
+    required double Function() overshoot,
+    required double Function() compression,
+  }) : this._(repaint, width, position, overshoot, compression);
+
+  _RenderIndicatorTransform._(
+    this._repaint,
+    this._width,
+    this._position,
+    this._overshoot,
+    this._compression,
+  );
+
+  Listenable _repaint;
+  double _width;
+  double Function() _position;
+  double Function() _overshoot;
+  double Function() _compression;
+
+  set repaint(Listenable value) {
+    if (value == _repaint) return;
+    if (attached) _repaint.removeListener(markNeedsPaint);
+    _repaint = value;
+    if (attached) _repaint.addListener(markNeedsPaint);
+    markNeedsPaint();
+  }
+
+  set width(double value) {
+    if (value == _width) return;
+    _width = value;
+    markNeedsPaint();
+  }
+
+  set position(double Function() value) => _position = value;
+  set overshoot(double Function() value) => _overshoot = value;
+  set compression(double Function() value) => _compression = value;
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _repaint.addListener(markNeedsPaint);
+  }
+
+  @override
+  void detach() {
+    _repaint.removeListener(markNeedsPaint);
+    super.detach();
+  }
+
+  Matrix4 _computeTransform() {
+    final p = _position();
+    final over = _overshoot();
+    final scale = 1 - _compression();
+    final sx = scale * (1 - over.abs() / _width);
+    final sy = scale;
+    final cx = size.width / 2;
+    final cy = size.height / 2;
+    final tx = 48 * p + over / 2;
+    return Matrix4.identity()
+      ..translateByDouble(tx + cx * (1 - sx), cy * (1 - sy), 0, 1)
+      ..scaleByDouble(sx, sy, 1, 1);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    layer = context.pushTransform(
+      needsCompositing,
+      offset,
+      _computeTransform(),
+      super.paint,
+      oldLayer: layer as TransformLayer?,
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    if (hasSize) transform.multiply(_computeTransform());
+  }
+}
+
+// Keeps a single static Icon widget for semantics, hit-testing and layout while
+// painting active or interpolated glyph color directly without widget rebuilds.
+class _SlotGlyph extends SingleChildRenderObjectWidget {
+  const _SlotGlyph({
+    required this.icon,
+    required this.idleColor,
+    required this.activeColor,
+    required this.cover,
+    required this.textDirection,
+    required super.child,
+  });
+
+  final IconData icon;
+  final Color idleColor;
+  final Color activeColor;
+  final double Function() cover;
+  final TextDirection textDirection;
+
+  @override
+  _RenderSlotGlyph createRenderObject(BuildContext context) => _RenderSlotGlyph(
+    icon: icon,
+    idleColor: idleColor,
+    activeColor: activeColor,
+    cover: cover,
+    textDirection: textDirection,
+  );
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderSlotGlyph renderObject) {
+    renderObject
+      ..icon = icon
+      ..idleColor = idleColor
+      ..activeColor = activeColor
+      ..cover = cover
+      ..textDirection = textDirection;
+  }
+}
+
+class _RenderSlotGlyph extends RenderProxyBox {
+  _RenderSlotGlyph({
+    required IconData icon,
+    required Color idleColor,
+    required Color activeColor,
+    required double Function() cover,
+    required TextDirection textDirection,
+  }) : this._(icon, idleColor, activeColor, cover, textDirection);
+
+  _RenderSlotGlyph._(
+    this._icon,
+    this._idleColor,
+    this._activeColor,
+    this._cover,
+    this._textDirection,
+  );
+
+  IconData _icon;
+  Color _idleColor;
+  Color _activeColor;
+  double Function() _cover;
+  TextDirection _textDirection;
+
+  TextPainter? _activePainter;
+  TextPainter? _blendPainter;
+  Color? _blendColor;
+
+  set icon(IconData value) {
+    if (value == _icon) return;
+    _icon = value;
+    _clearPainters();
+    markNeedsPaint();
+  }
+
+  set idleColor(Color value) {
+    if (value == _idleColor) return;
+    _idleColor = value;
+    _clearBlendPainter();
+    markNeedsPaint();
+  }
+
+  set activeColor(Color value) {
+    if (value == _activeColor) return;
+    _activeColor = value;
+    _clearPainters();
+    markNeedsPaint();
+  }
+
+  set cover(double Function() value) {
+    _cover = value;
+    markNeedsPaint();
+  }
+
+  @override
+  void performLayout() {
+    final previous = hasSize ? size : null;
+    super.performLayout();
+    if (previous != size) _clearPainters();
+  }
+
+  set textDirection(TextDirection value) {
+    if (value == _textDirection) return;
+    _textDirection = value;
+    _clearPainters();
+    markNeedsPaint();
+  }
+
+  void _clearBlendPainter() {
+    _blendPainter?.dispose();
+    _blendPainter = null;
+    _blendColor = null;
+  }
+
+  void _clearPainters() {
+    _activePainter?.dispose();
+    _activePainter = null;
+    _clearBlendPainter();
+  }
+
+  TextPainter _buildPainter(Color color) => TextPainter(
+    text: TextSpan(
+      text: String.fromCharCode(_icon.codePoint),
+      style: TextStyle(
+        inherit: false,
+        color: color,
+        fontSize: size.shortestSide,
+        fontFamily: _icon.fontFamily,
+        package: _icon.fontPackage,
+        fontFamilyFallback: _icon.fontFamilyFallback,
+        height: 1.0,
+        leadingDistribution: TextLeadingDistribution.even,
+      ),
+    ),
+    textDirection: _textDirection,
+  )..layout();
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final c = _cover();
+    if (c <= 0.0) {
+      super.paint(context, offset);
+      return;
+    }
+    final TextPainter painter;
+    if (c >= 1.0) {
+      painter = _activePainter ??= _buildPainter(_activeColor);
+    } else {
+      final blended = Color.lerp(_idleColor, _activeColor, c)!;
+      if (_blendPainter == null || _blendColor != blended) {
+        _blendPainter?.dispose();
+        _blendColor = blended;
+        _blendPainter = _buildPainter(blended);
+      }
+      painter = _blendPainter!;
+    }
+    painter.paint(
+      context.canvas,
+      offset + Offset((size.width - painter.width) / 2, (size.height - painter.height) / 2),
+    );
+  }
+
+  @override
+  void dispose() {
+    _clearPainters();
+    super.dispose();
+  }
+}
+
 // Repaint the already laid-out glyphs at their interpolated centers. Neither
 // the label nor its Material tap target changes constraints during a drag.
 class _SlotInk extends FlowDelegate {
-  _SlotInk(this.state, this.index, this.committedCenter, this.extra)
-    : super(repaint: state._merged);
+  _SlotInk(this.state, this.index, this.committedCenter, this.extra, Listenable repaint)
+    : super(repaint: repaint);
 
   final _UniverseSelectorState state;
   final int index;
@@ -421,7 +759,9 @@ class _SlotInk extends FlowDelegate {
     if (extra > 0 && share > .01) {
       final fullAt = (1 - 22 / extra).clamp(.68, .96);
       shift = (context.getChildSize(1)!.width + 4) * (share / fullAt).clamp(0.0, 1.0) / 2;
-      final alpha = Interval(fullAt - .04, .96, curve: Curves.easeOut).transform(share);
+      final start = fullAt - .04;
+      final t = ((share - start) / (.96 - start)).clamp(0.0, 1.0);
+      final alpha = t <= 0 ? 0.0 : (t >= 1 ? 1.0 : Curves.easeOut.transform(t));
       if (alpha > 0) context.paintChild(1, transform: position(1, 13), opacity: alpha);
     }
     context.paintChild(0, transform: position(0, -shift));

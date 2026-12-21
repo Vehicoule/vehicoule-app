@@ -111,9 +111,15 @@ class MediaRows extends _TrackCollection {
   @override
   Widget build(BuildContext context) {
     final gutter = FeedScope.of(context).gutter;
+    final text = Theme.of(context).textTheme;
+    final titleHeight = measureText(context, 'Ag', text.titleMedium!, maxLines: 1).height;
+    final subtitleHeight = measureText(context, 'Ag', text.bodyMedium!, maxLines: 1).height;
+    final rowHeight = math.max(68.0, (titleHeight + subtitleHeight + 24.0).ceilToDouble());
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, math.max(0.0, bottom - AppSpace.groupGap)),
-      sliver: SliverList.builder(
+      sliver: SliverFixedExtentList.builder(
+        itemExtent: rowHeight + AppSpace.groupGap,
+        addAutomaticKeepAlives: false,
         itemCount: tracks.length,
         itemBuilder: (_, i) {
           final track = tracks[i];
@@ -165,7 +171,7 @@ class MediaColumns extends _TrackCollection {
         spacing: AppSpace.groupGap,
         children: [
           for (var i = 0; i < count; i++)
-            KeyedSubtree(
+            RepaintBoundary(
               key: ValueKey(tracks[start + i].id),
               child: _row(track: tracks[start + i], index: i, count: count),
             ),
@@ -197,7 +203,13 @@ class MediaColumns extends _TrackCollection {
         scrollDirection: Axis.horizontal,
         physics: StepSnapPhysics(step: columnWidth + gap),
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
+        addRepaintBoundaries: false,
         itemCount: columnCount,
+        itemExtentBuilder: (index, _) {
+          if (index >= columnCount) return null;
+          return index + 1 == columnCount ? columnWidth : columnWidth + gap;
+        },
         itemBuilder: (_, index) => Padding(
           padding: EdgeInsetsDirectional.only(end: index + 1 == columnCount ? 0 : gap),
           child: SizedBox(
@@ -248,15 +260,22 @@ class MediaShelf extends MediaCollection {
 
     return SizedBox(
       height: shelfHeight,
-      child: ListView.separated(
+      child: ListView.builder(
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
         itemCount: items.length,
-        separatorBuilder: (_, _) => SizedBox(width: gap),
-        itemBuilder: (_, i) => artistCards
-            ? MediaCard.artist(item: items[i], size: itemSize)
-            : MediaCard.cover(item: items[i], size: itemSize),
+        itemExtentBuilder: (index, _) {
+          if (index >= items.length) return null;
+          return index + 1 == items.length ? itemSize : itemSize + gap;
+        },
+        itemBuilder: (_, i) => Padding(
+          padding: EdgeInsetsDirectional.only(end: i + 1 == items.length ? 0 : gap),
+          child: artistCards
+              ? MediaCard.artist(item: items[i], size: itemSize)
+              : MediaCard.cover(item: items[i], size: itemSize),
+        ),
       ),
     );
   }
@@ -288,6 +307,7 @@ class MediaGrid extends MediaCollection {
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
           mainAxisSpacing: 16,
@@ -373,17 +393,19 @@ class MediaPodium extends MediaCollection {
         mainAxisSize: MainAxisSize.min,
         spacing: AppSpace.bentoGap,
         children: [
-          card(0),
+          RepaintBoundary(child: card(0)),
           if (paired)
-            Row(
-              spacing: AppSpace.bentoGap,
-              children: [
-                Expanded(child: card(1)),
-                Expanded(child: card(2)),
-              ],
+            RepaintBoundary(
+              child: Row(
+                spacing: AppSpace.bentoGap,
+                children: [
+                  Expanded(child: card(1)),
+                  Expanded(child: card(2)),
+                ],
+              ),
             )
           else
-            for (var i = 1; i < visible.length; i++) card(i),
+            for (var i = 1; i < visible.length; i++) RepaintBoundary(child: card(i)),
         ],
       ),
     );
@@ -411,50 +433,55 @@ class MediaChipRail extends MediaCollection {
 
     return SizedBox(
       height: railHeight,
-      child: ListView.separated(
+      child: ListView.builder(
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
         itemCount: items.length,
-        separatorBuilder: (_, _) => const SizedBox(width: AppSpace.chipGap),
         itemBuilder: (_, index) {
           final item = items[index];
           final fg = item.selected ? colors.onPrimary : colors.onSurface;
           final bg = item.selected ? colors.primary : colors.surface;
           final iconColor = item.selected ? colors.onPrimary : colors.onSurfaceVariant;
-          return Center(
-            child: EdgeActions(
-              kind: EdgeKind.card,
-              radius: AppRadius.chip,
-              child: MergeSemantics(
-                child: Semantics(
-                  label: item.semanticLabel,
-                  child: ExpressivePillButton(
-                    key: item.key,
-                    selected: item.selected,
-                    onPressed: item.onTap,
-                    actionIdentity: item.pressIdentity,
-                    minimumSize: const Size(48, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    background: bg,
-                    foreground: fg,
-                    disabledBackground: bg.withValues(alpha: 0.5),
-                    disabledForeground: fg.withValues(alpha: 0.38),
-                    textStyle: labelStyle,
-                    restingRadius: AppRadius.chip,
-                    pressedRadius: AppRadius.pressedTight,
-                    child: ExcludeSemantics(
-                      excluding: item.semanticLabel != null,
-                      child: item.icon != null
-                          ? Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(item.icon, size: 18, color: iconColor),
-                                const SizedBox(width: 8),
-                                ellipsizedText(item.title, null),
-                              ],
-                            )
-                          : ellipsizedText(item.title, null),
+          return Padding(
+            padding: EdgeInsetsDirectional.only(
+              end: index + 1 == items.length ? 0 : AppSpace.chipGap,
+            ),
+            child: Center(
+              child: EdgeActions(
+                kind: EdgeKind.card,
+                radius: AppRadius.chip,
+                child: MergeSemantics(
+                  child: Semantics(
+                    label: item.semanticLabel,
+                    child: ExpressivePillButton(
+                      key: item.key,
+                      selected: item.selected,
+                      onPressed: item.onTap,
+                      actionIdentity: item.pressIdentity,
+                      minimumSize: const Size(48, 48),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      background: bg,
+                      foreground: fg,
+                      disabledBackground: bg.withValues(alpha: 0.5),
+                      disabledForeground: fg.withValues(alpha: 0.38),
+                      textStyle: labelStyle,
+                      restingRadius: AppRadius.chip,
+                      pressedRadius: AppRadius.pressedTight,
+                      child: ExcludeSemantics(
+                        excluding: item.semanticLabel != null,
+                        child: item.icon != null
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(item.icon, size: 18, color: iconColor),
+                                  const SizedBox(width: 8),
+                                  ellipsizedText(item.title, null),
+                                ],
+                              )
+                            : ellipsizedText(item.title, null),
+                      ),
                     ),
                   ),
                 ),
@@ -506,6 +533,7 @@ class MediaIconGrid extends MediaCollection {
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
           mainAxisSpacing: spacing,
@@ -547,8 +575,13 @@ class MediaTiles extends MediaCollection {
 
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
-      sliver: SliverList.builder(
+      sliver: SliverVariedExtentList.builder(
+        addAutomaticKeepAlives: false,
         itemCount: rowCount,
+        itemExtentBuilder: (index, _) {
+          if (index >= rowCount) return null;
+          return index == rowCount - 1 ? tileMinHeight : tileMinHeight + AppSpace.groupGap;
+        },
         itemBuilder: (_, rowIndex) {
           final start = rowIndex * columns;
           final isFirst = rowIndex == 0;

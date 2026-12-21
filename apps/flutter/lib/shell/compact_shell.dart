@@ -181,7 +181,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   }
 
   @override
-  Widget build(BuildContext context) => LayoutBuilder(builder: _layout);
+  Widget build(BuildContext context) =>
+      LayoutBuilder(builder: (context, bounds) => RepaintBoundary(child: _layout(context, bounds)));
 
   Widget _layout(BuildContext context, BoxConstraints bounds) {
     final s = Strings.of(context);
@@ -387,34 +388,18 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
             fit: StackFit.expand,
             children: [
               // Feed / empty destination with zero saveLayers and stable mount identity.
-              AnimatedBuilder(
-                animation: _homeCurve,
-                child: _cachedHome,
-                builder: (_, homeChild) {
-                  final amount = _homeCurve.value;
-                  return Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      _Destination(visible: amount > 0, interactive: _isHome, child: homeChild!),
-                      if (amount > 0 && amount < 1)
-                        IgnorePointer(
-                          child: ColoredBox(color: canvas.withValues(alpha: 1 - amount)),
-                        ),
-                      if (_world != 0 && _tab != 2 && amount < .5)
-                        Center(
-                          child: Text(
-                            s.noContent,
-                            style: TextStyle(
-                              color: colors.onSurface.withValues(
-                                alpha: (1 - 2 * amount).clamp(0.0, 1.0),
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  );
-                },
+              _HomeDestination(animation: _homeCurve, interactive: _isHome, child: _cachedHome!),
+              RepaintBoundary(
+                child: IgnorePointer(
+                  child: CustomPaint(painter: _HomeFadeScrimPainter(_homeCurve, canvas)),
+                ),
               ),
+              if (_world != 0 && _tab != 2)
+                _EmptyUniverseNotice(
+                  animation: _homeCurve,
+                  label: s.noContent,
+                  color: colors.onSurface,
+                ),
               if (_visitedExplore)
                 ExploreFlow(
                   key: _explore,
@@ -454,23 +439,33 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                 ),
               FractionallySizedBox(
                 widthFactor: .80,
-                child: NavigationBar(
-                  animationDuration: motion,
-                  selectedIndex: _tab,
-                  onDestinationSelected: _navigate,
-                  destinations: [
-                    for (final (i, (label, icon, selected)) in [
-                      (s.home, Icons.home_outlined, Icons.home_rounded),
-                      (s.explore, Icons.explore_outlined, Icons.explore_rounded),
-                      (s.library, Icons.library_books_outlined, Icons.library_books_rounded),
-                    ].indexed)
-                      NavigationDestination(
-                        key: _destinationKeys[i],
-                        icon: Icon(icon),
-                        selectedIcon: Icon(selected),
-                        label: label,
-                      ),
-                  ],
+                child: RepaintBoundary(
+                  child: NavigationBar(
+                    animationDuration: motion,
+                    selectedIndex: _tab,
+                    onDestinationSelected: _navigate,
+                    destinations: [
+                      for (final (i, (label, icon, selected)) in [
+                        (s.home, const Icon(Icons.home_outlined), const Icon(Icons.home_rounded)),
+                        (
+                          s.explore,
+                          const Icon(Icons.explore_outlined),
+                          const Icon(Icons.explore_rounded),
+                        ),
+                        (
+                          s.library,
+                          const Icon(Icons.library_books_outlined),
+                          const Icon(Icons.library_books_rounded),
+                        ),
+                      ].indexed)
+                        NavigationDestination(
+                          key: _destinationKeys[i],
+                          icon: icon,
+                          selectedIcon: selected,
+                          label: label,
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ],
@@ -666,25 +661,152 @@ class _TopBarChromeOverlayState extends State<_TopBarChromeOverlay> {
   }
 
   @override
-  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
-    value:
-        (widget.dark || !_flags.darkIcons ? SystemUiOverlayStyle.light : SystemUiOverlayStyle.dark)
-            .copyWith(
-              statusBarColor: Colors.transparent,
-              systemNavigationBarColor: Colors.transparent,
-              systemNavigationBarIconBrightness: widget.dark ? Brightness.light : Brightness.dark,
-            ),
-    child: _flags.shield
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: SizedBox(
-              height: widget.header,
-              width: double.infinity,
-              child: const AbsorbPointer(child: SizedBox.expand()),
-            ),
-          )
-        : const SizedBox.shrink(),
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: AnnotatedRegion<SystemUiOverlayStyle>(
+      value:
+          (widget.dark || !_flags.darkIcons
+                  ? SystemUiOverlayStyle.light
+                  : SystemUiOverlayStyle.dark)
+              .copyWith(
+                statusBarColor: Colors.transparent,
+                systemNavigationBarColor: Colors.transparent,
+                systemNavigationBarIconBrightness: widget.dark ? Brightness.light : Brightness.dark,
+              ),
+      child: _flags.shield
+          ? Align(
+              alignment: Alignment.topCenter,
+              child: SizedBox(
+                height: widget.header,
+                width: double.infinity,
+                child: const AbsorbPointer(child: SizedBox.expand()),
+              ),
+            )
+          : const SizedBox.shrink(),
+    ),
   );
+}
+
+class _HomeDestination extends StatefulWidget {
+  const _HomeDestination({required this.animation, required this.interactive, required this.child});
+
+  final Animation<double> animation;
+  final bool interactive;
+  final Widget child;
+
+  @override
+  State<_HomeDestination> createState() => _HomeDestinationState();
+}
+
+class _HomeDestinationState extends State<_HomeDestination> {
+  late bool _visible = widget.animation.value > 0;
+
+  void _onTick() {
+    final next = widget.animation.value > 0;
+    if (next != _visible) setState(() => _visible = next);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addListener(_onTick);
+  }
+
+  @override
+  void didUpdateWidget(_HomeDestination oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeListener(_onTick);
+      widget.animation.addListener(_onTick);
+    }
+    _visible = widget.animation.value > 0;
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeListener(_onTick);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      _Destination(visible: _visible, interactive: widget.interactive, child: widget.child);
+}
+
+class _HomeFadeScrimPainter extends CustomPainter {
+  _HomeFadeScrimPainter(this.animation, this.color) : super(repaint: animation);
+
+  final Animation<double> animation;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final amount = animation.value;
+    if (amount <= 0 || amount >= 1) return;
+    canvas.drawRect(Offset.zero & size, Paint()..color = color.withValues(alpha: 1 - amount));
+  }
+
+  @override
+  bool shouldRepaint(_HomeFadeScrimPainter oldDelegate) =>
+      animation != oldDelegate.animation || color != oldDelegate.color;
+}
+
+class _EmptyUniverseNotice extends StatefulWidget {
+  const _EmptyUniverseNotice({required this.animation, required this.label, required this.color});
+
+  final Animation<double> animation;
+  final String label;
+  final Color color;
+
+  @override
+  State<_EmptyUniverseNotice> createState() => _EmptyUniverseNoticeState();
+}
+
+class _EmptyUniverseNoticeState extends State<_EmptyUniverseNotice> {
+  late bool _visible = widget.animation.value < .5;
+
+  void _onTick() {
+    final next = widget.animation.value < .5;
+    if (next || _visible) {
+      _visible = next;
+      setState(() {});
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.animation.addListener(_onTick);
+  }
+
+  @override
+  void didUpdateWidget(_EmptyUniverseNotice oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.animation != widget.animation) {
+      oldWidget.animation.removeListener(_onTick);
+      widget.animation.addListener(_onTick);
+    }
+    _visible = widget.animation.value < .5;
+  }
+
+  @override
+  void dispose() {
+    widget.animation.removeListener(_onTick);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_visible) return const SizedBox.shrink();
+    final alpha = (1 - 2 * widget.animation.value).clamp(0.0, 1.0);
+    return RepaintBoundary(
+      child: Center(
+        child: Text(
+          widget.label,
+          style: TextStyle(color: widget.color.withValues(alpha: alpha)),
+        ),
+      ),
+    );
+  }
 }
 
 class _Destination extends StatelessWidget {
@@ -702,7 +824,10 @@ class _Destination extends StatelessWidget {
         excluding: !interactive,
         child: ExcludeSemantics(
           excluding: !interactive,
-          child: IgnorePointer(ignoring: !interactive, child: child),
+          child: IgnorePointer(
+            ignoring: !interactive,
+            child: RepaintBoundary(child: child),
+          ),
         ),
       ),
     ),

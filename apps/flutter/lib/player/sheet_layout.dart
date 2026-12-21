@@ -5,6 +5,61 @@ import 'package:material_ui/material_ui.dart';
 
 import '../ui/tokens.dart';
 
+/// A manually-driven [Animation<double>] that notifies listeners when its
+/// value is mutated, letting [FadeTransition]/[RenderAnimatedOpacity] update
+/// `_alpha` and repaint directly without a parent widget rebuild.
+///
+/// Values are clamped to `[0, 1]` with snapshots at `<= 0 -> 0.0` and
+/// `>= .999 -> 1.0`. [notifyListeners] fires on every effective change;
+/// [notifyStatusListeners] fires only when the derived [AnimationStatus]
+/// changes.
+final class FrameOpacity extends Animation<double>
+    with AnimationLocalListenersMixin, AnimationLocalStatusListenersMixin {
+  FrameOpacity(double value) : _value = _clamp(value) {
+    _status = _deriveStatus(_value, _value);
+  }
+
+  double _value;
+  late AnimationStatus _status;
+
+  static double _clamp(double v) => v <= 0
+      ? 0.0
+      : v >= .999
+      ? 1.0
+      : v;
+
+  static AnimationStatus _deriveStatus(double value, double previous) {
+    if (value <= 0) return AnimationStatus.dismissed;
+    if (value >= 1) return AnimationStatus.completed;
+    return value > previous ? AnimationStatus.forward : AnimationStatus.reverse;
+  }
+
+  @override
+  double get value => _value;
+
+  set value(double next) {
+    final clamped = _clamp(next);
+    if (clamped == _value) return;
+    final previous = _value;
+    _value = clamped;
+    notifyListeners();
+    final nextStatus = _deriveStatus(clamped, previous);
+    if (nextStatus != _status) {
+      _status = nextStatus;
+      notifyStatusListeners(nextStatus);
+    }
+  }
+
+  @override
+  AnimationStatus get status => _status;
+
+  @override
+  void didRegisterListener() {}
+
+  @override
+  void didUnregisterListener() {}
+}
+
 // Shared anchors in logical pixels. The fit checks and the interpolated
 // frame must agree at the expanded and detail detents.
 const _targetSize = 48.0;

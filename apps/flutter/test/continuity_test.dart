@@ -23,7 +23,7 @@ void main() {
     bool playing = true,
     VoidCallback? onPressed,
     bool disableAnimations = false,
-    bool attachClockConsumer = false,
+    bool attachClockConsumer = true,
   }) {
     final button = Builder(
       builder: (_) {

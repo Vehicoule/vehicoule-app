@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/play_button.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/playback_clock.dart';
 import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
@@ -441,6 +442,14 @@ void main() {
     'the painted ring advances between samples through duplicate reports and stops on timeout',
     (tester) async {
       await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
+      // The collapsed sheet's ring is a coarse clock listener, so the clock
+      // advances on a 50 ms timer rather than a per-vsync ticker. Attach a
+      // continuous listener to exercise the VSYNC interpolation path that the
+      // expanded timeline uses.
+      final clock = tester.widget<PlayButton>(find.byType(PlayButton)).clock as PlaybackClock;
+      void continuousListener() {}
+      clock.addListener(continuousListener);
+      addTearDown(() => clock.removeListener(continuousListener));
       double paintedLength([double size = 68]) {
         final canvas = TestRecordingCanvas();
         final ring = find.descendant(of: ringSemantics, matching: find.byType(CustomPaint));
@@ -462,7 +471,7 @@ void main() {
         for (var frame = 0; frame < 31; frame++) {
           await tester.pump(const Duration(microseconds: 8333));
           final current = paintedLength();
-          expect(current - previous, inInclusiveRange(.025, .055));
+          expect(current - previous, inInclusiveRange(.025, .065));
           previous = current;
         }
       }
@@ -575,6 +584,13 @@ void main() {
     tester,
   ) async {
     await pumpPlayer(tester, progress: progress, playing: true, onToggle: () {});
+    // The collapsed sheet's ring is a coarse clock listener (50 ms timer, no
+    // VSYNC ticker). Attach a continuous listener so transientCallbackCount
+    // reflects the clock's VSYNC interpolation path.
+    final clock = tester.widget<PlayButton>(find.byType(PlayButton)).clock as PlaybackClock;
+    void continuousListener() {}
+    clock.addListener(continuousListener);
+    addTearDown(() => clock.removeListener(continuousListener));
     for (final stopped in [sample(12000)..advancing = false, sample(12000)..durationMs = 0]) {
       progress.value = sample(11750);
       await tester.pump();

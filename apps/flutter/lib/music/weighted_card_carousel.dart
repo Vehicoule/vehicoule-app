@@ -133,11 +133,13 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
           child: _WeightedCard(item: item, heroWidth: cardWidth, useReveal: false),
         ),
       );
-      return Padding(
-        padding: EdgeInsets.symmetric(horizontal: gutter),
-        child: items.length == 1
-            ? staticCard(items.first)
-            : Column(spacing: 10, children: [for (final item in items) staticCard(item)]),
+      return RepaintBoundary(
+        child: Padding(
+          padding: EdgeInsets.symmetric(horizontal: gutter),
+          child: items.length == 1
+              ? staticCard(items.first)
+              : Column(spacing: 10, children: [for (final item in items) staticCard(item)]),
+        ),
       );
     }
 
@@ -163,60 +165,63 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
         ? AxisDirection.left
         : AxisDirection.right;
 
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: EdgeInsets.symmetric(horizontal: gutter),
-          child: SizedBox(
-            height: effectiveHeight,
-            child: Scrollable(
-              key: widget.carouselKey,
-              axisDirection: axisDirection,
-              controller: controller,
-              physics: StepSnapPhysics(step: step),
-              viewportBuilder: (context, offset) => CustomMultiChildLayout(
-                delegate: _WeightedCarouselLayout(
-                  position: offset as _CarouselPosition,
-                  heroShare: heroShare,
-                  gap: _gap,
-                  step: step,
-                  textDirection: textDirection,
-                  count: items.length,
-                ),
-                children: [
-                  for (var i = 0; i < items.length; i++)
-                    LayoutId(
-                      id: i,
-                      child: _CarouselSlot(
-                        child: EdgeActions(
-                          kind: EdgeKind.card,
-                          radius: AppRadius.hero,
-                          child: _WeightedCard(
-                            item: items[i],
-                            heroWidth: heroWidth,
-                            hero: _heroes[i],
-                            onFocus: () => _focusItem(i),
-                            useReveal: true,
+    return RepaintBoundary(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Padding(
+            padding: EdgeInsets.symmetric(horizontal: gutter),
+            child: SizedBox(
+              height: effectiveHeight,
+              child: Scrollable(
+                key: widget.carouselKey,
+                axisDirection: axisDirection,
+                controller: controller,
+                physics: StepSnapPhysics(step: step),
+                viewportBuilder: (context, offset) => CustomMultiChildLayout(
+                  delegate: _WeightedCarouselLayout(
+                    position: offset as _CarouselPosition,
+                    heroShare: heroShare,
+                    gap: _gap,
+                    step: step,
+                    textDirection: textDirection,
+                    count: items.length,
+                  ),
+                  children: [
+                    for (var i = 0; i < items.length; i++)
+                      LayoutId(
+                        id: i,
+                        child: _CarouselSlot(
+                          child: EdgeActions(
+                            kind: EdgeKind.card,
+                            radius: AppRadius.hero,
+                            child: _WeightedCard(
+                              item: items[i],
+                              heroWidth: heroWidth,
+                              hero: _heroes[i],
+                              onFocus: () => _focusItem(i),
+                              useReveal: true,
+                            ),
                           ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
-        ),
-        EdgeTuck(
-          kind: EdgeKind.label,
-          child: Padding(
-            padding: const EdgeInsets.only(top: 10),
-            child: ExcludeSemantics(
-              child: _CarouselIndicator(controller: controller, count: items.length, step: step),
+          EdgeTuck(
+            kind: EdgeKind.label,
+            child: Padding(
+              padding: const EdgeInsets.only(top: 10),
+              child: ExcludeSemantics(
+                child: _CarouselIndicator(controller: controller, count: items.length, step: step),
+              ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }
@@ -263,6 +268,14 @@ class _CarouselPosition extends ScrollPositionWithSingleContext {
 
   void applyGeometry(double width, double newStep, int count) {
     final maxExtent = (count - 1) * newStep;
+    if (hasViewportDimension &&
+        hasContentDimensions &&
+        viewportDimension == width &&
+        step == newStep &&
+        minScrollExtent == 0.0 &&
+        maxScrollExtent == maxExtent) {
+      return;
+    }
     final resized = step != newStep;
     final shrunk = hasContentDimensions && maxExtent < maxScrollExtent;
     applyViewportDimension(width);
@@ -376,7 +389,39 @@ double _indicatorPage(ScrollController controller, double step, int count) {
   return (raw - nearest).abs() < 0.01 ? nearest : raw;
 }
 
-class _CarouselIndicator extends StatelessWidget {
+/// Drives the indicator dot layout only when the snapped page changes, not on
+/// every scroll pixel. The visual dots are painted by a single [CustomPaint]
+/// listening directly to the controller for smooth per-frame animation.
+class _IndicatorPageNotifier extends ValueNotifier<int> {
+  _IndicatorPageNotifier(this.controller, this.step, this.count)
+    : super(_computePage(controller, step, count)) {
+    controller.addListener(_tick);
+  }
+
+  final ScrollController controller;
+  final double step;
+  final int count;
+
+  static int _computePage(ScrollController controller, double step, int count) {
+    if (!controller.hasClients || step <= 0 || count <= 1) return 0;
+    final position = controller.position;
+    if (!position.hasPixels) return 0;
+    return (position.pixels / step).round().clamp(0, count - 1);
+  }
+
+  void _tick() {
+    final next = _computePage(controller, step, count);
+    if (next != value) value = next;
+  }
+
+  @override
+  void dispose() {
+    controller.removeListener(_tick);
+    super.dispose();
+  }
+}
+
+class _CarouselIndicator extends StatefulWidget {
   const _CarouselIndicator({required this.controller, required this.count, required this.step});
 
   final ScrollController controller;
@@ -384,19 +429,63 @@ class _CarouselIndicator extends StatelessWidget {
   final double step;
 
   @override
+  State<_CarouselIndicator> createState() => _CarouselIndicatorState();
+}
+
+class _CarouselIndicatorState extends State<_CarouselIndicator> {
+  late _IndicatorPageNotifier _page;
+
+  @override
+  void initState() {
+    super.initState();
+    _page = _IndicatorPageNotifier(widget.controller, widget.step, widget.count);
+  }
+
+  @override
+  void didUpdateWidget(_CarouselIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.step != widget.step ||
+        oldWidget.count != widget.count) {
+      _page.dispose();
+      _page = _IndicatorPageNotifier(widget.controller, widget.step, widget.count);
+    }
+  }
+
+  @override
+  void dispose() {
+    _page.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final painter = _CarouselDotPainter(outline: colors.outline, primary: colors.primary);
     return SizedBox(
       height: 6,
-      child: CustomMultiChildLayout(
-        delegate: _IndicatorLayoutDelegate(controller: controller, count: count, step: step),
+      child: Stack(
+        fit: StackFit.expand,
         children: [
-          for (var i = 0; i < count; i++)
-            LayoutId(
-              id: i,
-              child: CustomPaint(key: ValueKey('carousel-indicator-$i'), painter: painter),
+          CustomPaint(
+            painter: _CarouselDotsPainter(
+              controller: widget.controller,
+              count: widget.count,
+              step: widget.step,
+              outline: colors.outline,
+              primary: colors.primary,
             ),
+          ),
+          // Keyed zero-paint slots sized at rest for test and semantics contracts.
+          CustomMultiChildLayout(
+            delegate: _IndicatorLayoutDelegate(page: _page, count: widget.count),
+            children: [
+              for (var i = 0; i < widget.count; i++)
+                LayoutId(
+                  id: i,
+                  child: SizedBox(key: ValueKey('carousel-indicator-$i')),
+                ),
+            ],
+          ),
         ],
       ),
     );
@@ -404,17 +493,15 @@ class _CarouselIndicator extends StatelessWidget {
 }
 
 class _IndicatorLayoutDelegate extends MultiChildLayoutDelegate {
-  _IndicatorLayoutDelegate({required this.controller, required this.count, required this.step})
-    : super(relayout: controller);
+  _IndicatorLayoutDelegate({required this.page, required this.count}) : super(relayout: page);
 
   static const _dotHeight = 6.0;
   static const _dotGap = 6.0;
   static const _dotMinWidth = 6.0;
   static const _dotActiveExtra = 14.0;
 
-  final ScrollController controller;
+  final _IndicatorPageNotifier page;
   final int count;
-  final double step;
 
   static const _inactive = BoxConstraints.tightFor(width: _dotMinWidth, height: _dotHeight);
   static const _active = BoxConstraints.tightFor(
@@ -422,21 +509,14 @@ class _IndicatorLayoutDelegate extends MultiChildLayoutDelegate {
     height: _dotHeight,
   );
 
-  static BoxConstraints _dotConstraints(int index, double page) {
-    final t = (1.0 - (page - index).abs()).clamp(0.0, 1.0);
-    if (t == 0) return _inactive;
-    if (t == 1) return _active;
-    return BoxConstraints.tightFor(width: _dotMinWidth + _dotActiveExtra * t, height: _dotHeight);
-  }
-
   @override
   void performLayout(Size size) {
-    final page = _indicatorPage(controller, step, count);
+    final activePage = page.value;
     // The active extra is shared between adjacent dots, so total width is constant.
     final total = count * _dotMinWidth + (count - 1) * _dotGap + _dotActiveExtra;
     var x = (size.width - total) / 2.0;
     for (var i = 0; i < count; i++) {
-      final width = layoutChild(i, _dotConstraints(i, page)).width;
+      final width = layoutChild(i, i == activePage ? _active : _inactive).width;
       positionChild(i, Offset(x, 0.0));
       x += width + _dotGap;
     }
@@ -444,31 +524,55 @@ class _IndicatorLayoutDelegate extends MultiChildLayoutDelegate {
 
   @override
   bool shouldRelayout(_IndicatorLayoutDelegate oldDelegate) =>
-      controller != oldDelegate.controller ||
-      count != oldDelegate.count ||
-      step != oldDelegate.step;
+      page != oldDelegate.page || count != oldDelegate.count;
 }
 
-class _CarouselDotPainter extends CustomPainter {
-  _CarouselDotPainter({required this.outline, required this.primary});
+/// Paints all indicator dots and the active pill in a single pass, driven
+/// directly by the scroll controller for continuous per-frame animation
+/// without any layout.
+class _CarouselDotsPainter extends CustomPainter {
+  _CarouselDotsPainter({
+    required this.controller,
+    required this.count,
+    required this.step,
+    required this.outline,
+    required this.primary,
+  }) : super(repaint: controller);
 
+  final ScrollController controller;
+  final int count;
+  final double step;
   final Color outline;
   final Color primary;
+
   static final _shape = g2Border(BorderRadius.circular(3));
   final _paint = Paint();
 
   @override
   void paint(Canvas canvas, Size size) {
-    final t =
-        (size.width - _IndicatorLayoutDelegate._dotMinWidth) /
-        _IndicatorLayoutDelegate._dotActiveExtra;
-    _paint.color = Color.lerp(outline, primary, t)!;
-    _shape.paintInterior(canvas, Offset.zero & size, _paint);
+    final page = _indicatorPage(controller, step, count);
+    const dotMinWidth = _IndicatorLayoutDelegate._dotMinWidth;
+    const dotGap = _IndicatorLayoutDelegate._dotGap;
+    const dotActiveExtra = _IndicatorLayoutDelegate._dotActiveExtra;
+    const dotHeight = _IndicatorLayoutDelegate._dotHeight;
+    final total = count * dotMinWidth + (count - 1) * dotGap + dotActiveExtra;
+    var x = (size.width - total) / 2.0;
+    for (var i = 0; i < count; i++) {
+      final t = (1.0 - (page - i).abs()).clamp(0.0, 1.0);
+      final w = dotMinWidth + dotActiveExtra * t;
+      _paint.color = Color.lerp(outline, primary, t)!;
+      _shape.paintInterior(canvas, Rect.fromLTWH(x, 0, w, dotHeight), _paint);
+      x += w + dotGap;
+    }
   }
 
   @override
-  bool shouldRepaint(_CarouselDotPainter oldDelegate) =>
-      outline != oldDelegate.outline || primary != oldDelegate.primary;
+  bool shouldRepaint(_CarouselDotsPainter oldDelegate) =>
+      controller != oldDelegate.controller ||
+      count != oldDelegate.count ||
+      step != oldDelegate.step ||
+      outline != oldDelegate.outline ||
+      primary != oldDelegate.primary;
 }
 
 /// Gates a carousel card's paint, hit test, semantics and focus traversal on
@@ -553,8 +657,12 @@ class _RenderCarouselSlot extends RenderProxyBox {
 
   @override
   void performLayout() {
-    super.performLayout();
-    final next = size.width >= 1.0;
+    final next = constraints.maxWidth >= 1.0;
+    if (next) {
+      super.performLayout();
+    } else {
+      size = constraints.biggest;
+    }
     if (next == _visible) return;
     _visible = next;
     markNeedsPaint();
@@ -586,6 +694,12 @@ class _WeightedCard extends StatelessWidget {
     this.onFocus,
   });
 
+  static const _heroRadius = BorderRadius.all(Radius.circular(AppRadius.hero));
+  static final _badgeDecoration = ShapeDecoration(
+    color: Colors.black.withValues(alpha: 0.58),
+    shape: g2Border(BorderRadius.circular(AppRadius.concentric(AppRadius.hero, 14))),
+  );
+
   final MediaCardItem item;
   final double heroWidth;
   final bool useReveal;
@@ -609,10 +723,7 @@ class _WeightedCard extends StatelessWidget {
             child: Align(
               alignment: AlignmentDirectional.topStart,
               child: DecoratedBox(
-                decoration: ShapeDecoration(
-                  color: Colors.black.withValues(alpha: 0.58),
-                  shape: g2Border(BorderRadius.circular(AppRadius.concentric(AppRadius.hero, 14))),
-                ),
+                decoration: _badgeDecoration,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                   child: ellipsizedText(
@@ -647,9 +758,7 @@ class _WeightedCard extends StatelessWidget {
     final visuals = Stack(
       fit: StackFit.expand,
       children: [
-        RepaintBoundary(
-          child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
-        ),
+        CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
         if (item.active) ActiveEqualizer(card: true),
         if (useReveal)
           _WidthRevealOpacity(
@@ -658,7 +767,7 @@ class _WeightedCard extends StatelessWidget {
               minWidth: heroWidth,
               maxWidth: heroWidth,
               alignment: AlignmentDirectional.topStart,
-              child: overlay,
+              child: RepaintBoundary(child: overlay),
             ),
           )
         else
@@ -673,7 +782,7 @@ class _WeightedCard extends StatelessWidget {
         onTap: isHero ? item.onTap : onFocus,
         onTapHint: isHero ? null : s.focusCard,
         child: ClipRSuperellipse(
-          borderRadius: BorderRadius.circular(AppRadius.hero),
+          borderRadius: _heroRadius,
           child: Stack(
             fit: StackFit.expand,
             children: [

@@ -95,6 +95,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   // changes need to rebuild the slider and its accessibility actions.
   final _timeline = ValueNotifier<(int?, int, bool)?>(null);
 
+  // Per-frame motion values (transfer, labels, origin) for the timeline.
+  // Mutated on each open_close frame instead of rebuilding PlaybackTimeline.
+  final _timelineMotion = ValueNotifier<({double transfer, double labels, double origin})>((
+    transfer: 0.0,
+    labels: 0.0,
+    origin: 0.0,
+  ));
+
   void _syncTimeline() {
     final sample = widget.progress.value;
     _timeline.value = sample == null ? null : (sample.loadId, sample.durationMs, sample.advancing);
@@ -121,6 +129,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   void dispose() {
     widget.progress.removeListener(_syncTimeline);
     _timeline.dispose();
+    _timelineMotion.dispose();
     _queueScroll.dispose();
     _controller.dispose();
     _clock.dispose();
@@ -181,6 +190,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     if (old.current != null && widget.current == null) _controller.handleTrackCleared();
     _syncClock();
   }
+
+  static final _noBlur = ImageFilter.blur(sigmaX: 0, sigmaY: 0, tileMode: TileMode.clamp);
 
   @override
   Widget build(BuildContext context) {
@@ -254,6 +265,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       hasQueue: remaining > 0,
     );
 
+    final onToggle = _controller.admit(widget.onToggle);
+    final onLike = _controller.admit(widget.onLike);
+    final onCollapse = _controller.admit(_controller.handleBack);
+    final onOpenSheet = _controller.admit(() => _controller.settle(1));
+    final onLyricsTap = !m.canShowLyrics
+        ? null
+        : _controller.admit(
+            () => _controller.lyricsDocked ? _controller.settle(1) : _controller.openDetail(true),
+          );
+
     Widget trackChange(Widget child) => AnimatedSwitcher(
       duration: reduced ? Duration.zero : Durations.medium2,
       layoutBuilder: (cur, prev) => Stack(
@@ -301,6 +322,29 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               ),
       ),
     );
+    final unblurredCover = ImageFiltered(enabled: false, imageFilter: _noBlur, child: coverChild);
+    final motionTitleSize = (m.compactStack ? 22.0 : 42.0) * m.factor / m.large;
+    final motionArtistSize = (m.compactStack ? 13.0 : 18.0) * m.factor / m.large;
+    final motionTitleBase = text.titleMedium!.copyWith(
+      fontSize: motionTitleSize,
+      letterSpacing: m.compactStack ? -.6 : -1.7,
+      fontWeight: FontWeight.w700,
+    );
+    final motionArtistBase = text.bodyMedium!.copyWith(fontSize: motionArtistSize);
+    final motionMetadata = _MotionMetadataTexts(
+      baseTitleSize: motionTitleSize,
+      baseArtistSize: motionArtistSize,
+      lightTitle: ellipsizedText(track.title, motionTitleBase.copyWith(color: Colors.white)),
+      lightArtist: ellipsizedText(
+        track.artist,
+        motionArtistBase.copyWith(color: Colors.white.withValues(alpha: .85)),
+      ),
+      darkTitle: ellipsizedText(track.title, motionTitleBase.copyWith(color: colors.primary)),
+      darkArtist: ellipsizedText(
+        track.artist,
+        motionArtistBase.copyWith(color: colors.onSurfaceVariant),
+      ),
+    );
     final headerCollapse = DecoratedBox(
       decoration: ShapeDecoration(
         color: chrome.capsuleOverHero,
@@ -310,7 +354,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         padding: const EdgeInsets.all(3),
         child: ExpressiveIconButton(
           tooltip: s.collapse,
-          onPressed: _controller.admit(_controller.handleBack),
+          onPressed: onCollapse,
           background: Colors.transparent,
           foreground: chrome.capsuleInk,
           iconSize: 22,
@@ -357,6 +401,22 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         next: remaining == 0 ? null : _controller.admit(widget.play(rel(1))),
         previousLabel: s.previous,
         nextLabel: s.next,
+      ),
+    );
+    final openSheetDrag = _controller.wrapSheetGesture(owner: .sheet, tapToOpen: false);
+    final topDismissTap = GestureDetector(
+      excludeFromSemantics: true,
+      behavior: HitTestBehavior.opaque,
+      onTap: onCollapse,
+    );
+    final overlayRegion = IgnorePointer(
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: SystemUiOverlayStyle.light.copyWith(
+          statusBarColor: Colors.transparent,
+          systemNavigationBarColor: Colors.transparent,
+          systemNavigationBarIconBrightness: dark ? Brightness.light : Brightness.dark,
+        ),
+        child: const SizedBox.expand(),
       ),
     );
     Widget queueRow(int i, bool rowsReady) => buildQueueRow(
@@ -435,33 +495,405 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ],
           )
         : null;
+    Widget lyricsLabelChild(bool open) => Semantics(
+      label: open ? s.closeLyrics : s.lyrics,
+      excludeSemantics: true,
+      child: Tooltip(
+        message: open ? s.closeLyrics : (m.short ? s.lyrics : ''),
+        child: SizedBox.expand(
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(open ? Icons.lyrics_rounded : Icons.lyrics_outlined),
+              if (!m.short) ...[const SizedBox(width: 8), Text(s.lyrics)],
+            ],
+          ),
+        ),
+      ),
+    );
+    final lyricsClosedChild = m.showDetails ? lyricsLabelChild(false) : null;
+    final lyricsOpenChild = m.showDetails ? lyricsLabelChild(true) : null;
 
-    return AnimatedBuilder(
-      animation: _controller.animation,
-      child: host,
-      builder: (_, home) {
-        final f = SheetFrame.evaluate(
-          m,
-          motion: math.min(_controller.motion.value, _controller.maxDetent.toDouble()),
-          entrance: _controller.entrance.value,
-          lyricsBlend: m.canShowLyrics ? _controller.lyricsBlend : 0,
-          dragging: _controller.dragging,
-          target: _controller.target,
-        );
-        final moving = (f.p > 0 && f.p < 1) || (f.q > 0 && f.q < 1) || (f.words > 0 && f.words < 1);
-        final artRadius = f.frame
-            .subtract(BorderRadius.circular(6 * (1 - f.spread)))
-            .resolve(TextDirection.ltr);
+    // Share one SheetFrame evaluation per animation frame across outer and inner builders.
+    Object? cachedFrameKey;
+    SheetFrame? cachedFrame;
+    SheetFrame? cachedArtRadiusFrame;
+    BorderRadius? cachedArtRadius;
+    SheetFrame currentFrame() {
+      final motion = math.min(_controller.motion.value, _controller.maxDetent.toDouble());
+      final entrance = _controller.entrance.value;
+      final lyricsBlend = m.canShowLyrics ? _controller.lyricsBlend : 0.0;
+      final dragging = _controller.dragging;
+      final target = _controller.target;
+      final key = (motion, entrance, lyricsBlend, dragging, target);
+      if (cachedFrameKey == key && cachedFrame != null) return cachedFrame!;
+      cachedFrameKey = key;
+      return cachedFrame = SheetFrame.evaluate(
+        m,
+        motion: motion,
+        entrance: entrance,
+        lyricsBlend: lyricsBlend,
+        dragging: dragging,
+        target: target,
+      );
+    }
 
-        _controller.syncInteractionFrame();
-        _sheetOwnsBack = _controller.isOpen;
-        return PopScope(
-          canPop: !_sheetOwnsBack,
-          onPopInvokedWithResult: (popped, _) {
-            if (!popped && _controller.isOpen) _controller.handleBack();
+    BorderRadius artRadiusFor(SheetFrame f) {
+      if (identical(cachedArtRadiusFrame, f) && cachedArtRadius != null) {
+        return cachedArtRadius!;
+      }
+      cachedArtRadiusFrame = f;
+      return cachedArtRadius = f.frame
+          .subtract(BorderRadius.circular(6 * (1 - f.spread)))
+          .resolve(TextDirection.ltr);
+    }
+
+    // Per-build memoized slots avoid rebuilding unchanged controls across 120 Hz frames.
+    Object? cachedBackdropKey;
+    Widget? cachedBackdrop;
+    Widget backdropChild(Widget home, {required bool isOpen, required bool tickerEnabled}) {
+      final key = (isOpen, tickerEnabled);
+      if (cachedBackdropKey == key && cachedBackdrop != null) return cachedBackdrop!;
+      cachedBackdropKey = key;
+      return cachedBackdrop = ExcludeSemantics(
+        excluding: isOpen,
+        child: IgnorePointer(
+          ignoring: isOpen,
+          child: TickerMode(
+            enabled: tickerEnabled,
+            child: ExcludeFocus(
+              excluding: isOpen,
+              child: RepaintBoundary(child: home),
+            ),
+          ),
+        ),
+      );
+    }
+
+    double? cachedClosedDragX;
+    Widget? cachedClosedDrag;
+    Widget closedSheetDrag(double favoriteX) {
+      if (cachedClosedDragX == favoriteX && cachedClosedDrag != null) return cachedClosedDrag!;
+      cachedClosedDragX = favoriteX;
+      return cachedClosedDrag = _controller.wrapSheetGesture(
+        owner: .sheet,
+        tapToOpen: true,
+        child: Padding(
+          padding: EdgeInsets.only(left: m.start + 14, right: m.width - favoriteX + 24),
+          child: TextButton(
+            focusNode: _controller.openFocus,
+            style: _quietTapStyle,
+            onPressed: onOpenSheet,
+            child: Semantics(label: s.openPlayer),
+          ),
+        ),
+      );
+    }
+
+    // Decouple the favorite button's background alpha from the button subtree.
+    // The ExpressiveIconButton is built once per interaction generation with a
+    // transparent background; a FrameOpacity-driven FadeTransition paints the
+    // G2 squircle backdrop behind it, and an outer PressSpring morphs the
+    // backdrop radius in sync with the button's internal press spring.
+    final favoriteBgOpacity = FrameOpacity(0);
+    Object? cachedFavoriteKey;
+    Widget? cachedFavorite;
+    Widget favoriteChild(double bgAlpha) {
+      final key = _controller.interactionGeneration;
+      if (cachedFavoriteKey == key && cachedFavorite != null) {
+        favoriteBgOpacity.value = bgAlpha;
+        return cachedFavorite!;
+      }
+      cachedFavoriteKey = key;
+      favoriteBgOpacity.value = bgAlpha;
+      const size = 48.0;
+      const pressedRadius = 11.0;
+      const maxRadius = size / 2;
+      final button = ExpressiveIconButton(
+        tooltip: track.liked ? s.removeFavorite : s.addFavorite,
+        selected: track.liked,
+        itemScope: track.id,
+        actionIdentity: (_selection, track.liked, _controller.interactionGeneration),
+        onPressed: onLike,
+        background: Colors.transparent,
+        foreground: colors.primary,
+        icon: const Icon(Icons.favorite_border_rounded),
+        selectedIcon: const Icon(Icons.favorite_rounded),
+      );
+      return cachedFavorite = _controller.wrapSheetGesture(
+        owner: .favorite,
+        child: TweenAnimationBuilder<double>(
+          key: ValueKey(track.id),
+          tween: Tween(end: track.liked ? 15.0 : 24.0),
+          duration: reduced ? Duration.zero : AppMotion.short,
+          curve: AppMotion.shapeCurve,
+          child: button,
+          builder: (context, rest, child) => PressSpring(
+            weights: [onLike == null ? 0 : 1],
+            identities: [(track.id, _selection, track.liked, _controller.interactionGeneration)],
+            childBuilder: (_, _) => child!,
+            builder: (_, press, scope, buttonChild) {
+              final lo = math.min(rest, pressedRadius);
+              final hi = math.max(rest, pressedRadius);
+              final pad = (hi - lo) * .15;
+              final raw = rest + (pressedRadius - rest) * press;
+              final radius = raw
+                  .clamp(math.max(0.0, lo - pad), math.min(maxRadius, hi + pad))
+                  .toDouble();
+              return Stack(
+                alignment: Alignment.center,
+                children: [
+                  FadeTransition(
+                    opacity: favoriteBgOpacity,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: colors.surface,
+                        shape: g2Border(BorderRadius.circular(radius)),
+                      ),
+                      child: const SizedBox.square(dimension: size),
+                    ),
+                  ),
+                  scope.trackPointer(0, enabled: onLike != null, child: buttonChild!),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+    }
+
+    // Split opacity from interactive gating so 120 Hz fades do not rebuild
+    // ExcludeSemantics, ExcludeFocus/Focus, or IgnorePointer/AbsorbPointer.
+    // A single FrameOpacity drives the FadeTransition's RenderAnimatedOpacity
+    // directly; the FadeTransition widget is built once per inner change and
+    // returned as the same cached instance on every frame.
+    Widget Function(double opacity, bool interactive) memoizedGate(
+      Widget child, {
+      bool absorb = false,
+    }) {
+      bool? lastInteractive;
+      Widget? cachedInner;
+      final proxy = FrameOpacity(0);
+      Widget? cachedOuter;
+      Widget? cachedOuterInner;
+      return (double opacity, bool interactive) {
+        final Widget inner;
+        if (lastInteractive == interactive && cachedInner != null) {
+          inner = cachedInner!;
+        } else {
+          lastInteractive = interactive;
+          inner = cachedInner = ExcludeSemantics(
+            excluding: !interactive,
+            child: ExcludeFocus(
+              excluding: !interactive,
+              child: absorb
+                  ? AbsorbPointer(absorbing: !interactive, child: child)
+                  : IgnorePointer(ignoring: !interactive, child: child),
+            ),
+          );
+        }
+        if (cachedOuter == null || !identical(cachedOuterInner, inner)) {
+          cachedOuterInner = inner;
+          cachedOuter = FadeTransition(opacity: proxy, child: inner);
+        }
+        proxy.value = opacity;
+        return cachedOuter!;
+      };
+    }
+
+    final gatedHeaderCollapse = memoizedGate(headerCollapse);
+    final gatedHeaderToggles = headerToggles == null ? null : memoizedGate(headerToggles);
+    final gatedTransport = memoizedGate(transportChild);
+    final gatedModeActions = modeActions == null ? null : memoizedGate(modeActions);
+
+    final metadataChild = trackChange(
+      AnimatedBuilder(
+        animation: _controller.animation,
+        builder: (_, _) {
+          final f = currentFrame();
+          final isMoving =
+              (f.p > 0 && f.p < 1) || (f.q > 0 && f.q < 1) || (f.words > 0 && f.words < 1);
+          return _SheetMetadata(
+            m: m,
+            f: f,
+            moving: isMoving,
+            track: track,
+            text: text,
+            colors: colors,
+            motionTexts: motionMetadata,
+          );
+        },
+      ),
+    );
+
+    final handleOpacity = FrameOpacity(0);
+    Widget? cachedHandle;
+    Widget sheetHandle(double alpha) {
+      cachedHandle ??= IgnorePointer(
+        child: FadeTransition(
+          opacity: handleOpacity,
+          child: Container(
+            key: const ValueKey('sheet-handle'),
+            width: 36,
+            height: 4,
+            decoration: ShapeDecoration(
+              color: Colors.white,
+              shape: g2Border(BorderRadius.circular(2)),
+            ),
+          ),
+        ),
+      );
+      handleOpacity.value = alpha;
+      return cachedHandle!;
+    }
+
+    Object? cachedPlayKey;
+    Widget? cachedPlay;
+    final playbackControlChild = Focus(
+      focusNode: _controller.sheetFocus,
+      skipTraversal: true,
+      includeSemantics: false,
+      child: _controller.wrapSheetGesture(
+        owner: .play,
+        child: AnimatedBuilder(
+          animation: _controller.animation,
+          builder: (_, _) {
+            final f = currentFrame();
+            final isMoving =
+                (f.p > 0 && f.p < 1) || (f.q > 0 && f.q < 1) || (f.words > 0 && f.words < 1);
+            final key = (f.playSize, f.transfer, isMoving, _controller.interactionGeneration);
+            if (cachedPlayKey == key && cachedPlay != null) return cachedPlay!;
+            cachedPlayKey = key;
+            return cachedPlay = PlayButton(
+              clock: _clock,
+              identity: (_selection, _controller.interactionGeneration),
+              diameter: f.playSize,
+              transfer: f.transfer,
+              moving: isMoving,
+              playing: widget.playing,
+              progress: widget.progress,
+              onPressed: onToggle,
+            );
           },
-          child: Material(
-            color: canvas,
+        ),
+      ),
+    );
+
+    Widget? cachedTimeline;
+    final timelineGestureChild = _controller.wrapSheetGesture(
+      owner: .timeline,
+      child: AnimatedBuilder(
+        animation: _controller.animation,
+        builder: (_, _) {
+          final f = currentFrame();
+          if (f.transfer <= 0 || f.queueLift >= .3) return const SizedBox.shrink();
+          final transfer = f.transfer * (1 - f.queueLift / .3);
+          final labels = f.controls * (1 - f.queueLift / .3);
+          final origin = transfer < 1.0
+              ? f.playX - (m.width + f.controlLeft - 14 - m.trailing) / 2
+              : 0.0;
+          _timelineMotion.value = (transfer: transfer, labels: labels, origin: origin);
+          if (cachedTimeline != null) return cachedTimeline!;
+          return cachedTimeline = ValueListenableBuilder<(int?, int, bool)?>(
+            valueListenable: _timeline,
+            builder: (_, _, _) => PlaybackTimeline(
+              seekEpoch: widget.seekEpoch,
+              key: ValueKey(track.id),
+              sample: widget.progress.value,
+              progress: widget.progress,
+              clock: _clock,
+              onSeek: widget.onSeek == null ? null : _seek,
+              transfer: transfer,
+              labels: labels,
+              origin: origin,
+              motion: _timelineMotion,
+            ),
+          );
+        },
+      ),
+    );
+
+    bool? cachedTimelineEnabled;
+    Widget? cachedTimelineIgnore;
+    Widget timelineChild(bool enabled) {
+      if (cachedTimelineEnabled == enabled && cachedTimelineIgnore != null) {
+        return cachedTimelineIgnore!;
+      }
+      cachedTimelineEnabled = enabled;
+      return cachedTimelineIgnore = IgnorePointer(ignoring: !enabled, child: timelineGestureChild);
+    }
+
+    Object? cachedLyricsBtnKey;
+    Widget? cachedLyricsBtn;
+    Object? cachedLyricsInnerKey;
+    Widget? cachedLyricsInner;
+    final lyricsGateProxy = FrameOpacity(0);
+    Widget? cachedLyricsGate;
+    Widget? cachedLyricsGateInner;
+    Widget gatedLyricsToggle({
+      required bool open,
+      required double flight,
+      required double opacity,
+      required bool interactive,
+    }) {
+      final btnKey = (open, flight);
+      final Widget button;
+      if (cachedLyricsBtnKey == btnKey && cachedLyricsBtn != null) {
+        button = cachedLyricsBtn!;
+      } else {
+        cachedLyricsBtnKey = btnKey;
+        button = cachedLyricsBtn = Transform.scale(
+          scale: reduced ? 1.0 : 1.0 - .04 * math.sin(math.pi * flight),
+          child: ExpressivePillButton(
+            onPressed: onLyricsTap,
+            size: Size(m.short ? 48 : 120, 48),
+            // Swap both roles with the icon so the two never blend to grey.
+            background: open ? colors.surface.withValues(alpha: .94) : colors.primary,
+            foreground: open ? colors.primary : colors.onPrimary,
+            restingRadius: lerpDouble(24, 16, flight)!,
+            pressedRadius: 12,
+            child: open ? lyricsOpenChild! : lyricsClosedChild!,
+          ),
+        );
+      }
+      final innerKey = (interactive, button);
+      final Widget inner;
+      if (cachedLyricsInnerKey == innerKey && cachedLyricsInner != null) {
+        inner = cachedLyricsInner!;
+      } else {
+        cachedLyricsInnerKey = innerKey;
+        inner = cachedLyricsInner = ExcludeSemantics(
+          excluding: !interactive,
+          child: ExcludeFocus(
+            excluding: !interactive,
+            child: AbsorbPointer(absorbing: !interactive, child: button),
+          ),
+        );
+      }
+      if (cachedLyricsGate == null || !identical(cachedLyricsGateInner, inner)) {
+        cachedLyricsGateInner = inner;
+        cachedLyricsGate = FadeTransition(opacity: lyricsGateProxy, child: inner);
+      }
+      lyricsGateProxy.value = opacity;
+      return cachedLyricsGate!;
+    }
+
+    return Material(
+      color: canvas,
+      child: AnimatedBuilder(
+        animation: _controller.animation,
+        child: host,
+        builder: (_, home) {
+          final f = currentFrame();
+          final artRadius = artRadiusFor(f);
+
+          _controller.syncInteractionFrame();
+          _sheetOwnsBack = _controller.isOpen;
+          return PopScope(
+            canPop: !_sheetOwnsBack,
+            onPopInvokedWithResult: (popped, _) {
+              if (!popped && _controller.isOpen) _controller.handleBack();
+            },
             child: AbsorbPointer(
               absorbing: _controller.dragging,
               child: Listener(
@@ -472,29 +904,45 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                 child: Stack(
                   fit: StackFit.expand,
                   children: [
-                    ..._backdropLayers(m, f, canvas, home!),
-                    ..._surfaceLayers(
+                    ..._backdropLayers(
                       m,
                       f,
-                      moving: moving,
+                      canvas,
+                      backdropChild(home!, isOpen: _controller.isOpen, tickerEnabled: f.p < .95),
+                    ),
+                    ..._surfaceLayers(
+                      f,
                       artRadius: artRadius,
                       colors: colors,
-                      text: text,
-                      track: track,
                       coverChild: coverChild,
-                      trackChange: trackChange,
+                      unblurredCover: unblurredCover,
+                      metadataChild: metadataChild,
                     ),
-                    ..._dragLayers(m, f, s, colors, track),
+                    ..._dragLayers(
+                      m,
+                      f,
+                      openSheetDrag: openSheetDrag,
+                      closedSheetDrag: closedSheetDrag,
+                      favoriteChild: favoriteChild,
+                      topDismissTap: topDismissTap,
+                    ),
                     ..._headerAndLyricsLayers(
                       m,
                       f,
                       s,
                       text,
                       reduced: reduced,
-                      headerCollapse: headerCollapse,
-                      headerToggles: headerToggles,
+                      gatedHeaderCollapse: gatedHeaderCollapse,
+                      gatedHeaderToggles: gatedHeaderToggles,
+                      sheetHandle: sheetHandle,
                     ),
-                    ..._controlLayers(m, f, track: track, transportChild: transportChild),
+                    ..._controlLayers(
+                      m,
+                      f,
+                      gatedTransport: gatedTransport,
+                      playbackControlChild: playbackControlChild,
+                      timelineChild: timelineChild,
+                    ),
                     ..._detailAndChromeLayers(
                       m,
                       f,
@@ -502,212 +950,166 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                       text,
                       colors,
                       canvas,
-                      dark: dark,
-                      reduced: reduced,
                       remaining: remaining,
                       queueList: queueList,
-                      modeActions: modeActions,
+                      overlayRegion: overlayRegion,
+                      gatedModeActions: gatedModeActions,
+                      gatedLyricsToggle: gatedLyricsToggle,
                     ),
                   ],
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 
-  List<Widget> _backdropLayers(SheetMetrics m, SheetFrame f, Color canvas, Widget home) => [
-    Positioned(
-      left: 0,
-      right: 0,
-      top: 0,
-      height: f.backdropHeight.clamp(0.0, m.height),
-      child: ClipRect(
-        child: OverflowBox(
-          alignment: Alignment.topCenter,
-          minHeight: m.height,
-          maxHeight: m.height,
-          child: ExcludeSemantics(
-            excluding: _controller.isOpen,
-            child: IgnorePointer(
-              ignoring: _controller.isOpen,
-              child: TickerMode(
-                enabled: f.p < .95,
-                child: ExcludeFocus(
-                  excluding: _controller.isOpen,
-                  child: RepaintBoundary(child: home),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-    if (f.p > 0) ...[
+  List<Widget> _backdropLayers(SheetMetrics m, SheetFrame f, Color canvas, Widget backdropHost) {
+    final backdropH = f.backdropHeight.clamp(0.0, m.height);
+    return [
       Positioned(
         left: 0,
         right: 0,
         top: 0,
-        height: f.backdropHeight.clamp(0.0, m.height),
-        child: IgnorePointer(
-          child: ColoredBox(color: Colors.black.withValues(alpha: .78 * f.phase(0, .88))),
-        ),
-      ),
-      Positioned(
-        top: m.split ? f.top : f.bottom - 36,
-        bottom: 0,
-        left: 0,
-        right: 0,
-        child: IgnorePointer(
-          child: ColoredBox(color: canvas.withValues(alpha: f.phase(.01, .16))),
-        ),
-      ),
-    ],
-  ];
-
-  List<Widget> _surfaceLayers(
-    SheetMetrics m,
-    SheetFrame f, {
-    required bool moving,
-    required BorderRadius artRadius,
-    required ColorScheme colors,
-    required TextTheme text,
-    required Track track,
-    required Widget coverChild,
-    required Widget Function(Widget) trackChange,
-  }) => [
-    if (f.p < .27)
-      Positioned(
-        key: const ValueKey('sheet-surface'),
-        left: f.left,
-        top: f.top,
-        width: f.right - f.left,
-        height: f.bottom - f.top,
-        child: DecoratedBox(
-          decoration: ShapeDecoration(
-            shape: g2Border(f.frame, side: playerEdge(colors, 1 - f.spread)),
-            color: colors.surfaceContainer.withValues(alpha: 1 - f.phase(.24, .27)),
+        height: backdropH,
+        child: ClipRect(
+          child: OverflowBox(
+            alignment: Alignment.topCenter,
+            minHeight: m.height,
+            maxHeight: m.height,
+            child: backdropHost,
           ),
         ),
       ),
-    Positioned.fromRect(
-      key: const ValueKey('sheet-artwork'),
-      rect: f.art,
-      child: ClipRSuperellipse(
-        borderRadius: artRadius,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            ImageFiltered(
-              enabled: f.words > .02,
-              imageFilter: ImageFilter.blur(
-                sigmaX: 12 * f.words,
-                sigmaY: 12 * f.words,
-                tileMode: TileMode.clamp,
-              ),
-              child: coverChild,
+      if (f.p > 0) ...[
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          height: backdropH,
+          child: IgnorePointer(
+            child: ColoredBox(color: Colors.black.withValues(alpha: .78 * f.phase(0, .88))),
+          ),
+        ),
+        Positioned(
+          top: m.split ? f.top : f.bottom - 36,
+          bottom: 0,
+          left: 0,
+          right: 0,
+          child: IgnorePointer(
+            child: ColoredBox(color: canvas.withValues(alpha: f.phase(.01, .16))),
+          ),
+        ),
+      ],
+    ];
+  }
+
+  List<Widget> _surfaceLayers(
+    SheetFrame f, {
+    required BorderRadius artRadius,
+    required ColorScheme colors,
+    required Widget coverChild,
+    required Widget unblurredCover,
+    required Widget metadataChild,
+  }) {
+    final edgeFade = f.phase(0, .05);
+    return [
+      if (f.p < .27)
+        Positioned(
+          key: const ValueKey('sheet-surface'),
+          left: f.left,
+          top: f.top,
+          width: f.right - f.left,
+          height: f.bottom - f.top,
+          child: DecoratedBox(
+            decoration: ShapeDecoration(
+              shape: g2Border(f.frame, side: playerEdge(colors, 1 - f.spread)),
+              color: colors.surfaceContainer.withValues(alpha: 1 - f.phase(.24, .27)),
             ),
-            if (f.p > 0)
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: .56 * f.phase(.46, 1) + f.words * .18),
-                      Colors.black.withValues(
-                        alpha:
-                            .59 * f.phase(0, .045) * (1 - f.phase(.26, .65)) +
-                            .57 * f.q +
-                            f.words * .17,
+          ),
+        ),
+      Positioned.fromRect(
+        key: const ValueKey('sheet-artwork'),
+        rect: f.art,
+        child: ClipRSuperellipse(
+          borderRadius: artRadius,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              f.words > .02
+                  ? ImageFiltered(
+                      enabled: true,
+                      imageFilter: ImageFilter.blur(
+                        sigmaX: 12 * f.words,
+                        sigmaY: 12 * f.words,
+                        tileMode: TileMode.clamp,
                       ),
-                      Colors.black.withValues(
-                        alpha: (.65 + .06 * f.q + .03 * f.words) * f.phase(0, .05),
-                      ),
-                      Colors.black.withValues(alpha: .78 * f.phase(0, .05)),
-                    ],
-                    stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
+                      child: coverChild,
+                    )
+                  : unblurredCover,
+              if (f.p > 0)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: .56 * f.phase(.46, 1) + f.words * .18),
+                        Colors.black.withValues(
+                          alpha:
+                              .59 * f.phase(0, .045) * (1 - f.phase(.26, .65)) +
+                              .57 * f.q +
+                              f.words * .17,
+                        ),
+                        Colors.black.withValues(
+                          alpha: (.65 + .06 * f.q + .03 * f.words) * edgeFade,
+                        ),
+                        Colors.black.withValues(alpha: .78 * edgeFade),
+                      ],
+                      stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
+                    ),
                   ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
-    ),
-    Positioned(
-      key: const ValueKey('sheet-metadata'),
-      left: f.titleX,
-      top: f.titleY - 92,
-      width: f.titleWidth,
-      height: 184,
-      child: trackChange(
-        _SheetMetadata(m: m, f: f, moving: moving, track: track, text: text, colors: colors),
+      Positioned(
+        key: const ValueKey('sheet-metadata'),
+        left: f.titleX,
+        top: f.titleY - 92,
+        width: f.titleWidth,
+        height: 184,
+        child: metadataChild,
       ),
-    ),
-  ];
+    ];
+  }
 
   List<Widget> _dragLayers(
     SheetMetrics m,
-    SheetFrame f,
-    Strings s,
-    ColorScheme colors,
-    Track track,
-  ) => [
+    SheetFrame f, {
+    required Widget openSheetDrag,
+    required Widget Function(double favoriteX) closedSheetDrag,
+    required Widget Function(double bgAlpha) favoriteChild,
+    required Widget topDismissTap,
+  }) => [
     Positioned(
       key: const ValueKey('sheet-drag'),
       left: 0,
       right: 0,
       top: f.top,
       height: f.p == 0 ? m.bar : m.height - f.top,
-      child: _controller.wrapSheetGesture(
-        owner: .sheet,
-        tapToOpen: f.p == 0,
-        child: f.p == 0
-            ? Padding(
-                padding: EdgeInsets.only(left: m.start + 14, right: m.width - f.favoriteX + 24),
-                child: TextButton(
-                  focusNode: _controller.openFocus,
-                  style: _quietTapStyle,
-                  onPressed: _controller.admit(() => _controller.settle(1)),
-                  child: Semantics(label: s.openPlayer),
-                ),
-              )
-            : null,
-      ),
+      child: f.p == 0 ? closedSheetDrag(f.favoriteX) : openSheetDrag,
     ),
     Positioned(
       key: const ValueKey('favorite-drag'),
       left: f.favoriteX - 24,
       top: f.titleY - 24,
-      child: _controller.wrapSheetGesture(
-        owner: .favorite,
-        child: ExpressiveIconButton(
-          tooltip: track.liked ? s.removeFavorite : s.addFavorite,
-          selected: track.liked,
-          itemScope: track.id,
-          actionIdentity: (_selection, track.liked, _controller.interactionGeneration),
-          onPressed: _controller.admit(widget.onLike),
-          background: colors.surface.withValues(alpha: f.phase(.07, .15)),
-          foreground: colors.primary,
-          icon: const Icon(Icons.favorite_border_rounded),
-          selectedIcon: const Icon(Icons.favorite_rounded),
-        ),
-      ),
+      child: favoriteChild(f.phase(.07, .15)),
     ),
-    if (f.p > 0)
-      Positioned(
-        left: 0,
-        right: 0,
-        top: 0,
-        height: f.top,
-        child: GestureDetector(
-          excludeFromSemantics: true,
-          behavior: HitTestBehavior.opaque,
-          onTap: _controller.admit(_controller.handleBack),
-        ),
-      ),
+    if (f.p > 0) Positioned(left: 0, right: 0, top: 0, height: f.top, child: topDismissTap),
   ];
 
   List<Widget> _headerAndLyricsLayers(
@@ -716,44 +1118,33 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     Strings s,
     TextTheme text, {
     required bool reduced,
-    required Widget headerCollapse,
-    required Widget? headerToggles,
+    required Widget Function(double opacity, bool interactive) gatedHeaderCollapse,
+    required Widget Function(double opacity, bool interactive)? gatedHeaderToggles,
+    required Widget Function(double alpha) sheetHandle,
   }) => [
     Positioned(
       key: const ValueKey('sheet-header'),
       left: m.start + 14,
       top: f.panelTop - 3,
-      child: sheetGate(opacity: f.topActions, interactive: f.enabled, child: headerCollapse),
+      child: gatedHeaderCollapse(f.topActions, f.enabled),
     ),
     if (m.showDetails && f.words < .45)
       Positioned(
         key: const ValueKey('header-toggles'),
         right: m.artPadding + 14,
         top: f.panelTop - 3,
-        child: sheetGate(
-          opacity:
-              f.topActions *
+        child: gatedHeaderToggles!(
+          f.topActions *
               (1 - f.words / .42).clamp(0.0, 1.0) *
               (1 - f.compactQueueLift / .4).clamp(0.0, 1.0),
-          interactive: f.enabled && f.words <= 0 && f.compactQueueLift <= 0,
-          child: headerToggles!,
+          f.enabled && f.words <= 0 && f.compactQueueLift <= 0,
         ),
       ),
     if (m.inset > 0 && f.topActions > 0 && f.q < 1)
       Positioned(
         top: f.top + 9,
         left: m.width / 2 - 18,
-        child: IgnorePointer(
-          child: Container(
-            key: const ValueKey('sheet-handle'),
-            width: 36,
-            height: 4,
-            decoration: ShapeDecoration(
-              color: Colors.white.withValues(alpha: .80 * f.topActions * (1 - f.q)),
-              shape: g2Border(BorderRadius.circular(2)),
-            ),
-          ),
-        ),
+        child: sheetHandle(.80 * f.topActions * (1 - f.q)),
       ),
     // Keep the fixture getter unreachable to the release compiler.
     if (!kReleaseMode &&
@@ -795,8 +1186,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   List<Widget> _controlLayers(
     SheetMetrics m,
     SheetFrame f, {
-    required Track track,
-    required Widget transportChild,
+    required Widget Function(double opacity, bool interactive) gatedTransport,
+    required Widget playbackControlChild,
+    required Widget Function(bool enabled) timelineChild,
   }) => [
     Positioned(
       key: const ValueKey('transport-drag'),
@@ -804,33 +1196,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       top: f.controlY - TransportGroup.height / 2,
       width: TransportGroup.width,
       height: TransportGroup.height,
-      child: sheetGate(
-        opacity: f.controls * (1 - f.compactQueueLift / .4).clamp(0, 1),
-        interactive: f.enabled && f.compactQueueLift <= 0,
-        child: transportChild,
+      child: gatedTransport(
+        f.controls * (1 - f.compactQueueLift / .4).clamp(0, 1),
+        f.enabled && f.compactQueueLift <= 0,
       ),
     ),
     Positioned(
       key: const ValueKey('playback-control'),
       left: f.playX - f.playSize / 2,
       top: f.controlY - f.playSize / 2,
-      child: Focus(
-        focusNode: _controller.sheetFocus,
-        skipTraversal: true,
-        includeSemantics: false,
-        child: _controller.wrapSheetGesture(
-          owner: .play,
-          child: PlayButton(
-            clock: _clock,
-            identity: (_selection, _controller.interactionGeneration),
-            diameter: f.playSize,
-            transfer: f.transfer,
-            playing: widget.playing,
-            progress: widget.progress,
-            onPressed: _controller.admit(widget.onToggle),
-          ),
-        ),
-      ),
+      child: playbackControlChild,
     ),
     // Keep the arena owner mounted until a drag reverses, ends or cancels.
     if ((f.transfer > 0 && f.queueLift < .3) || _controller.draggingTimeline)
@@ -839,28 +1214,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         top: f.controlY + f.mix(34, m.sliderOffset, f.transfer),
         left: f.controlLeft,
         right: m.trailing + 14,
-        child: IgnorePointer(
-          ignoring: !f.enabled,
-          child: _controller.wrapSheetGesture(
-            owner: .timeline,
-            child: f.transfer <= 0 || f.queueLift >= .3
-                ? const SizedBox.shrink()
-                : ValueListenableBuilder<(int?, int, bool)?>(
-                    valueListenable: _timeline,
-                    builder: (_, _, _) => PlaybackTimeline(
-                      seekEpoch: widget.seekEpoch,
-                      key: ValueKey(track.id),
-                      sample: widget.progress.value,
-                      progress: widget.progress,
-                      clock: _clock,
-                      onSeek: widget.onSeek == null ? null : _seek,
-                      transfer: f.transfer * (1 - f.queueLift / .3),
-                      labels: f.controls * (1 - f.queueLift / .3),
-                      origin: f.playX - (m.width + f.controlLeft - 14 - m.trailing) / 2,
-                    ),
-                  ),
-          ),
-        ),
+        child: timelineChild(f.enabled),
       ),
   ];
 
@@ -871,11 +1225,17 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     TextTheme text,
     ColorScheme colors,
     Color canvas, {
-    required bool dark,
-    required bool reduced,
     required int remaining,
     required Widget Function(SheetFrame) queueList,
-    required Widget? modeActions,
+    required Widget overlayRegion,
+    required Widget Function(double opacity, bool interactive)? gatedModeActions,
+    required Widget Function({
+      required bool open,
+      required double flight,
+      required double opacity,
+      required bool interactive,
+    })
+    gatedLyricsToggle,
   }) {
     final lyricsOpen = f.words >= .5;
     final lyrics = m.canShowLyrics && _controller.lyrics;
@@ -916,66 +1276,22 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           key: const ValueKey('mode-actions'),
           right: m.trailing + 14,
           top: f.actionTop,
-          child: sheetGate(
-            opacity: f.controls * (1 - math.max(f.words, f.queueLift) / .45).clamp(0, 1),
-            interactive: f.enabled && f.words <= 0 && f.queueLift <= 0,
-            child: modeActions!,
+          child: gatedModeActions!(
+            f.controls * (1 - math.max(f.words, f.queueLift) / .45).clamp(0, 1),
+            f.enabled && f.words <= 0 && f.queueLift <= 0,
           ),
         ),
-      if (f.p > .9)
-        IgnorePointer(
-          child: AnnotatedRegion<SystemUiOverlayStyle>(
-            value: SystemUiOverlayStyle.light.copyWith(
-              statusBarColor: Colors.transparent,
-              systemNavigationBarColor: Colors.transparent,
-              systemNavigationBarIconBrightness: dark ? Brightness.light : Brightness.dark,
-            ),
-            child: const SizedBox.expand(),
-          ),
-        ),
+      if (f.p > .9) overlayRegion,
       if (m.showDetails && f.controls > 0 && (lyrics || m.hideQueueHeading || f.q < .25))
         Positioned(
           key: const ValueKey('lyrics-toggle'),
           left: f.lyricsLeft,
           top: f.lyricsTop,
-          child: sheetGate(
+          child: gatedLyricsToggle(
+            open: lyricsOpen,
+            flight: lyricsFlight,
             opacity: lyricsOpacity,
             interactive: f.enabled && !lyricsMoving && (!m.hideQueueHeading || f.queueLift <= 0),
-            absorb: true,
-            child: Transform.scale(
-              scale: reduced ? 1.0 : 1.0 - .04 * math.sin(math.pi * lyricsFlight),
-              child: ExpressivePillButton(
-                onPressed: !m.canShowLyrics
-                    ? null
-                    : _controller.admit(
-                        () => _controller.lyricsDocked
-                            ? _controller.settle(1)
-                            : _controller.openDetail(true),
-                      ),
-                size: Size(m.short ? 48 : 120, 48),
-                // Swap both roles with the icon so the two never blend to grey.
-                background: lyricsOpen ? colors.surface.withValues(alpha: .94) : colors.primary,
-                foreground: lyricsOpen ? colors.primary : colors.onPrimary,
-                restingRadius: lerpDouble(24, 16, lyricsFlight)!,
-                pressedRadius: 12,
-                child: Semantics(
-                  label: lyricsOpen ? s.closeLyrics : s.lyrics,
-                  excludeSemantics: true,
-                  child: Tooltip(
-                    message: lyricsOpen ? s.closeLyrics : (m.short ? s.lyrics : ''),
-                    child: SizedBox.expand(
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(lyricsOpen ? Icons.lyrics_rounded : Icons.lyrics_outlined),
-                          if (!m.short) ...[const SizedBox(width: 8), Text(s.lyrics)],
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
           ),
         ),
       if (widget.message != null)
@@ -1008,6 +1324,24 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   }
 }
 
+final class _MotionMetadataTexts {
+  const _MotionMetadataTexts({
+    required this.baseTitleSize,
+    required this.baseArtistSize,
+    required this.lightTitle,
+    required this.lightArtist,
+    required this.darkTitle,
+    required this.darkArtist,
+  });
+
+  final double baseTitleSize;
+  final double baseArtistSize;
+  final Widget lightTitle;
+  final Widget lightArtist;
+  final Widget darkTitle;
+  final Widget darkArtist;
+}
+
 /// Sheet title/artist block that renders native resting [TextStyle] at detents
 /// and GPU-scales a fixed expanded font style during sheet motion to avoid
 /// 120 Hz variable-font glyph-atlas thrashing.
@@ -1019,6 +1353,7 @@ class _SheetMetadata extends StatelessWidget {
     required this.track,
     required this.text,
     required this.colors,
+    required this.motionTexts,
   });
 
   final SheetMetrics m;
@@ -1027,9 +1362,10 @@ class _SheetMetadata extends StatelessWidget {
   final Track track;
   final TextTheme text;
   final ColorScheme colors;
+  final _MotionMetadataTexts motionTexts;
 
-  Widget _scaledLine(String data, TextStyle style, double scale, double maxWidth) {
-    if ((scale - 1.0).abs() < 1e-3) return ellipsizedText(data, style);
+  Widget _scaledLine(Widget line, double scale, double maxWidth) {
+    if ((scale - 1.0).abs() < 1e-3) return line;
     final unscaledWidth = maxWidth / scale;
     return SizedBox(
       width: maxWidth,
@@ -1044,7 +1380,7 @@ class _SheetMetadata extends StatelessWidget {
             fit: OverflowBoxFit.deferToChild,
             minWidth: 0,
             maxWidth: unscaledWidth,
-            child: ellipsizedText(data, style),
+            child: line,
           ),
         ),
       ),
@@ -1054,31 +1390,26 @@ class _SheetMetadata extends StatelessWidget {
   Widget _side(bool light, double fraction) {
     final liveTitleSize = f.mix(16, f.titleSize * m.factor / m.large, f.phase(.16, .97));
     final liveArtistSize = f.mix(13, f.mix(18, 13, f.headerMeta) * m.factor / m.large);
-    final titleColor = light ? Colors.white : colors.primary;
-    final artistColor = light ? Colors.white.withValues(alpha: .85) : colors.onSurfaceVariant;
 
-    final TextStyle titleStyle, artistStyle;
+    final Widget titleWidget, artistWidget;
     final double titleScale, artistScale;
     if (moving) {
-      final baseTitleSize = (m.compactStack ? 22.0 : 42.0) * m.factor / m.large;
-      final baseArtistSize = (m.compactStack ? 13.0 : 18.0) * m.factor / m.large;
-      titleStyle = text.titleMedium!.copyWith(
-        fontSize: baseTitleSize,
-        letterSpacing: m.compactStack ? -.6 : -1.7,
-        fontWeight: FontWeight.w700,
-        color: titleColor,
-      );
-      artistStyle = text.bodyMedium!.copyWith(fontSize: baseArtistSize, color: artistColor);
-      titleScale = (liveTitleSize / baseTitleSize).clamp(0.2, 1.5);
-      artistScale = (liveArtistSize / baseArtistSize).clamp(0.2, 1.5);
+      titleWidget = light ? motionTexts.lightTitle : motionTexts.darkTitle;
+      artistWidget = light ? motionTexts.lightArtist : motionTexts.darkArtist;
+      titleScale = (liveTitleSize / motionTexts.baseTitleSize).clamp(0.2, 1.5);
+      artistScale = (liveArtistSize / motionTexts.baseArtistSize).clamp(0.2, 1.5);
     } else {
-      titleStyle = text.titleMedium!.copyWith(
+      final titleColor = light ? Colors.white : colors.primary;
+      final artistColor = light ? Colors.white.withValues(alpha: .85) : colors.onSurfaceVariant;
+      final titleStyle = text.titleMedium!.copyWith(
         fontSize: liveTitleSize,
         letterSpacing: f.mix(-.15, f.mix(-1.7, -.6, f.headerMeta)),
         fontWeight: FontWeight.lerp(FontWeight.w600, FontWeight.w700, f.p),
         color: titleColor,
       );
-      artistStyle = text.bodyMedium!.copyWith(fontSize: liveArtistSize, color: artistColor);
+      final artistStyle = text.bodyMedium!.copyWith(fontSize: liveArtistSize, color: artistColor);
+      titleWidget = ellipsizedText(track.title, titleStyle);
+      artistWidget = ellipsizedText(track.artist, artistStyle);
       titleScale = 1.0;
       artistScale = 1.0;
     }
@@ -1096,8 +1427,8 @@ class _SheetMetadata extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: f.mix(2, f.mix(4, 2, f.headerMeta)),
               children: [
-                _scaledLine(track.title, titleStyle, titleScale, f.titleWidth),
-                _scaledLine(track.artist, artistStyle, artistScale, f.titleWidth),
+                _scaledLine(titleWidget, titleScale, f.titleWidth),
+                _scaledLine(artistWidget, artistScale, f.titleWidth),
               ],
             ),
           ),
