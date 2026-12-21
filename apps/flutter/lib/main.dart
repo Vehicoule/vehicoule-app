@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'artwork/artwork_scope.dart';
+import 'artwork/artwork_store.dart';
+import 'artwork/pigeon_artwork_source.dart';
 import 'music_library.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
@@ -38,6 +41,7 @@ Future<void> main() async {
       settingsRead: android ? api.appSettings : null,
       settingsWrite: android ? api.updateAppSettings : null,
       pluginApi: android ? PluginApi() : null,
+      artworkApi: android ? ArtworkApi() : null,
       home: android
           ? PlaybackShell(
               events: playbackEvents(),
@@ -61,6 +65,8 @@ class VehicouleApp extends StatefulWidget {
     this.settingsWrite,
     this.pluginsController,
     this.pluginApi,
+    this.artworkStore,
+    this.artworkApi,
   });
 
   final Widget home;
@@ -70,6 +76,8 @@ class VehicouleApp extends StatefulWidget {
   final AppSettingsWriter? settingsWrite;
   final PluginsController? pluginsController;
   final PluginApi? pluginApi;
+  final ArtworkStore? artworkStore;
+  final ArtworkApi? artworkApi;
 
   @override
   State<VehicouleApp> createState() => _VehicouleAppState();
@@ -80,6 +88,8 @@ class _VehicouleAppState extends State<VehicouleApp> {
   late bool _ownsController;
   PluginsController? _plugins;
   late bool _ownsPlugins;
+  ArtworkStore? _artwork;
+  late bool _ownsArtwork;
 
   void _initController() {
     _ownsController = widget.settingsController == null;
@@ -107,11 +117,25 @@ class _VehicouleAppState extends State<VehicouleApp> {
     }
   }
 
+  void _initArtwork() {
+    if (widget.artworkStore != null) {
+      _ownsArtwork = false;
+      _artwork = widget.artworkStore;
+    } else if (widget.artworkApi != null) {
+      _ownsArtwork = true;
+      _artwork = ArtworkStore(PigeonArtworkSource(widget.artworkApi!));
+    } else {
+      _ownsArtwork = false;
+      _artwork = null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _initController();
     _initPlugins();
+    _initArtwork();
   }
 
   @override
@@ -131,36 +155,46 @@ class _VehicouleAppState extends State<VehicouleApp> {
       if (_ownsPlugins) _plugins?.dispose();
       _initPlugins();
     }
+    if (widget.artworkStore != oldWidget.artworkStore ||
+        widget.artworkApi != oldWidget.artworkApi) {
+      if (_ownsArtwork) _artwork?.dispose();
+      _initArtwork();
+    }
   }
 
   @override
   void dispose() {
     if (_ownsController) _settings.dispose();
     if (_ownsPlugins) _plugins?.dispose();
+    if (_ownsArtwork) _artwork?.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: _settings,
-    child: AppSettingsScope(
-      controller: _settings,
-      child: _plugins != null
-          ? PluginsScope(controller: _plugins!, child: widget.home)
-          : widget.home,
-    ),
-    builder: (context, child) => MaterialApp(
-      title: 'Vehicoule',
-      debugShowCheckedModeBanner: false,
-      theme: playerTheme(.light),
-      darkTheme: playerTheme(.dark),
-      themeMode: _settings.themeMode,
-      locale: _settings.locale,
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      supportedLocales: const [Locale('en'), Locale('fr')],
-      home: child,
-    ),
-  );
+  Widget build(BuildContext context) {
+    var scopedHome = widget.home;
+    if (_plugins != null) {
+      scopedHome = PluginsScope(controller: _plugins!, child: scopedHome);
+    }
+    if (_artwork != null) {
+      scopedHome = ArtworkScope(key: ValueKey(_artwork), store: _artwork!, child: scopedHome);
+    }
+    return ListenableBuilder(
+      listenable: _settings,
+      child: AppSettingsScope(controller: _settings, child: scopedHome),
+      builder: (context, child) => MaterialApp(
+        title: 'Vehicoule',
+        debugShowCheckedModeBanner: false,
+        theme: playerTheme(.light),
+        darkTheme: playerTheme(.dark),
+        themeMode: _settings.themeMode,
+        locale: _settings.locale,
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        supportedLocales: const [Locale('en'), Locale('fr')],
+        home: child,
+      ),
+    );
+  }
 }
 
 class PlaybackShell extends StatefulWidget {

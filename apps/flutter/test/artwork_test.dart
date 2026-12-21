@@ -9,9 +9,26 @@ import 'package:vehicoule/artwork/artwork_scope.dart';
 import 'package:vehicoule/artwork/artwork_source.dart';
 import 'package:vehicoule/artwork/artwork_store.dart';
 import 'package:vehicoule/artwork/host_artwork_image.dart';
+import 'package:vehicoule/artwork/pigeon_artwork_source.dart';
 import 'package:vehicoule/cover.dart';
+import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music/media_card.dart';
+import 'package:vehicoule/playback.g.dart';
 
 import 'player_test_support.dart';
+
+class _FakeArtworkApi extends ArtworkApi {
+  _FakeArtworkApi(this.handler);
+
+  final Future<ArtworkBytes?> Function(String mediaId) handler;
+  final List<String> calls = <String>[];
+
+  @override
+  Future<ArtworkBytes?> artworkBytes(String mediaId) {
+    calls.add(mediaId);
+    return handler(mediaId);
+  }
+}
 
 class _FakeSource implements ArtworkByteSource {
   _FakeSource(this.handler);
@@ -732,6 +749,76 @@ void main() {
       );
       expect(mediaWithoutScope, isNull);
       expect(bundledWithoutScope, isA<ResizeImage>());
+    });
+
+    test('PigeonArtworkSource maps ArtworkBytes and rejects empty bytes', () async {
+      final api = _FakeArtworkApi((id) async {
+        if (id == 'hit') {
+          return ArtworkBytes(
+            bytes: Uint8List.fromList(<int>[1, 2, 3]),
+            accentR: 10,
+            accentG: 20,
+            accentB: 30,
+            accentIsFallback: false,
+          );
+        }
+        if (id == 'empty') {
+          return ArtworkBytes(
+            bytes: Uint8List(0),
+            accentR: 0,
+            accentG: 0,
+            accentB: 0,
+            accentIsFallback: true,
+          );
+        }
+        return null;
+      });
+      final source = PigeonArtworkSource(api);
+
+      final hit = await source.loadMediaArtwork('hit');
+      expect(hit, isNotNull);
+      expect(hit!.bytes, Uint8List.fromList(<int>[1, 2, 3]));
+      expect(hit.accentR, 10);
+      expect(hit.accentG, 20);
+      expect(hit.accentB, 30);
+      expect(hit.accentIsFallback, isFalse);
+
+      expect(await source.loadMediaArtwork('empty'), isNull);
+      expect(await source.loadMediaArtwork('missing'), isNull);
+      expect(api.calls, <String>['hit', 'empty', 'missing']);
+    });
+
+    testWidgets('VehicouleApp mounts ArtworkScope from artworkApi and artworkThumbnail degrades', (
+      tester,
+    ) async {
+      final api = _FakeArtworkApi((id) async => null);
+      ArtworkStore? mountedStore;
+
+      await tester.pumpWidget(
+        VehicouleApp(
+          artworkApi: api,
+          home: Builder(
+            builder: (context) {
+              mountedStore = ArtworkScope.maybeOf(context);
+              return SizedBox.square(
+                dimension: 80,
+                child: artworkThumbnail(
+                  context,
+                  artworkAsset: 'media:missing-album',
+                  size: 80,
+                  fallbackIcon: Icons.album_rounded,
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(mountedStore, isNotNull);
+      expect(api.calls, <String>['missing-album']);
+      expect(find.byIcon(Icons.album_rounded), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 }

@@ -1077,8 +1077,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open(
     ): Int
-    external fun uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open_desktop(
-    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_play(
@@ -1135,8 +1133,6 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_new(uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
-    ): Long
-    external fun uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open_desktop(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_add_to_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,`addedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
@@ -1922,9 +1918,6 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open() and 0xFFFF) != 20947) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open_desktop() and 0xFFFF) != 7556) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load() and 0xFFFF) != 16202) {
@@ -5603,26 +5596,6 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
             return FfiConverterTypeVehicouleHost.lift(
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open(
-    
-        
-        FfiConverterString.lower(`dataDir`),
-        FfiConverterString.lower(`cacheDir`),_status)
-}
-    )
-    }
-    
-
-        
-    /**
-     * Opens `library.db` and initializes the hardened libmpv backend for Desktop.
-     *
-     * libmpv owns transport and stream delivery on this host. The platform bridge and its
-     * stream tokens apply to hosts created with `open` or `new`.
-     */
-    @Throws(FfiException::class) fun `openDesktop`(`dataDir`: kotlin.String, `cacheDir`: kotlin.String): VehicouleHost {
-            return FfiConverterTypeVehicouleHost.lift(
-    uniffiRustCallWithError(FfiException) { _status ->
-    UniffiLib.uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open_desktop(
     
         
         FfiConverterString.lower(`dataDir`),

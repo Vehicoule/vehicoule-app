@@ -92,20 +92,23 @@ Widget artworkThumbnail(
   required IconData fallbackIcon,
   double fallbackIconSize = 34,
 }) {
-  if (artworkAsset != null) {
-    return Image(
-      key: ValueKey(artworkAsset),
-      image: Cover.thumbnail(context, artworkAsset, size),
-      fit: BoxFit.cover,
-      gaplessPlayback: true,
-      excludeFromSemantics: true,
-    );
-  }
   final colors = Theme.of(context).colorScheme;
-  return ColoredBox(
+  final placeholder = ColoredBox(
     color: colors.surfaceContainerHigh,
     child: Icon(fallbackIcon, color: colors.onSurfaceVariant, size: fallbackIconSize),
   );
+  final image = artworkAsset == null ? null : Cover.resolveImage(context, artworkAsset, size);
+  if (image != null) {
+    return Image(
+      key: ValueKey(artworkAsset),
+      image: image,
+      fit: BoxFit.cover,
+      gaplessPlayback: true,
+      excludeFromSemantics: true,
+      errorBuilder: (context, error, stackTrace) => placeholder,
+    );
+  }
+  return placeholder;
 }
 
 enum MediaCardVariant { cover, artist, feature, icon }
