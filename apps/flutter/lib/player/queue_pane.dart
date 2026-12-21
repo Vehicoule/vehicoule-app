@@ -9,6 +9,7 @@ import '../strings.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
+import 'player_actions.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
 
@@ -306,6 +307,7 @@ class QueuePane extends StatelessWidget {
     required this.remaining,
     required this.queueList,
     this.onClearQueue,
+    this.actionsController,
   });
 
   final SheetMetrics m;
@@ -317,6 +319,7 @@ class QueuePane extends StatelessWidget {
   final int remaining;
   final Widget Function(SheetFrame) queueList;
   final VoidCallback? onClearQueue;
+  final PlayerActionsController? actionsController;
 
   @override
   Widget build(BuildContext context) {

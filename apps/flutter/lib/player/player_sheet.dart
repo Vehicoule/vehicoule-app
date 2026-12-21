@@ -18,6 +18,9 @@ import '../transport.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import 'lyrics_pane.dart';
+import 'player_actions.dart';
+import 'player_actions_strings.dart';
+import 'playlist_picker_sheet.dart';
 import 'queue_pane.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
@@ -66,6 +69,7 @@ class PlayerSheet extends StatefulWidget {
     this.onRequestLyrics,
     this.onRetryLyrics,
     this.showDetails = true,
+    this.actionsController,
   });
 
   final List<Track> tracks;
@@ -87,6 +91,7 @@ class PlayerSheet extends StatefulWidget {
   final LyricsResult? lyrics;
   final bool lyricsLoading;
   final VoidCallback? onRequestLyrics, onRetryLyrics;
+  final PlayerActionsController? actionsController;
 
   @override
   State<PlayerSheet> createState() => _PlayerSheetState();
@@ -131,6 +136,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     super.initState();
     widget.progress.addListener(_syncTimeline);
     _syncTimeline();
+    widget.actionsController?.addListener(_onActionsChanged);
+    widget.actionsController?.setTrack(widget.current?.id);
+  }
+
+  void _onActionsChanged() {
+    if (mounted) setState(() {});
   }
 
   bool _sheetOwnsBack = false;
@@ -169,6 +180,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   @override
   void dispose() {
     widget.progress.removeListener(_syncTimeline);
+    widget.actionsController?.removeListener(_onActionsChanged);
     _timeline.dispose();
     _timelineMotion.dispose();
     _queueScroll.dispose();
@@ -231,6 +243,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       old.progress.removeListener(_syncTimeline);
       widget.progress.addListener(_syncTimeline);
       _syncTimeline();
+    }
+    if (old.actionsController != widget.actionsController) {
+      old.actionsController?.removeListener(_onActionsChanged);
+      widget.actionsController?.addListener(_onActionsChanged);
+    }
+    if (old.current?.id != widget.current?.id) {
+      widget.actionsController?.setTrack(widget.current?.id);
     }
     if (widget.seekEpoch != old.seekEpoch) _clock.cancelPendingSeek();
     _prepareNextCover();
@@ -381,6 +400,125 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       );
     }
 
+    Widget actionHeaderToggle({
+      required String tip,
+      required bool selected,
+      required IconData on,
+      required IconData off,
+      required VoidCallback? onPressed,
+    }) {
+      return ExpressiveIconButton(
+        tooltip: tip,
+        itemScope: track.id,
+        actionIdentity: (_selection, tip, selected),
+        selected: selected,
+        onPressed: onPressed == null ? null : _controller.admit(onPressed),
+        background: selected ? chrome.capsuleInk.withValues(alpha: .22) : Colors.transparent,
+        foreground: chrome.capsuleInk,
+        iconSize: 22,
+        restingRadius: AppRadius.pillCompact,
+        selectedRadius: 15,
+        pressedRadius: 11,
+        icon: Icon(off),
+        selectedIcon: Icon(on),
+      );
+    }
+
+    final actionsController = widget.actionsController;
+    final downloadState = actionsController?.downloadState ?? PlayerDownloadState.none;
+    final downloadBusy = actionsController?.busyDownload ?? false;
+
+    void onAddToPlaylist() {
+      final controller = actionsController;
+      if (controller == null) return;
+      showPlayerPlaylistPicker(
+        context: context,
+        controller: controller,
+        trackTitle: track.title,
+        onAdded: (name) {
+          final messenger = ScaffoldMessenger.maybeOf(context);
+          if (messenger != null) {
+            final s = Strings.of(context);
+            messenger.showSnackBar(SnackBar(content: Text(s.playerAddedToPlaylist(name))));
+          }
+        },
+      );
+    }
+
+    void onDownloadToggle() {
+      final controller = actionsController;
+      if (controller == null) return;
+      final state = controller.downloadState;
+      if (state.phase == PlayerDownloadPhase.completed) {
+        showRemoveOfflineCopyDialog(
+          context: context,
+          trackTitle: track.title,
+          reclaimableBytes: state.reclaimableBytes,
+        ).then((confirmed) {
+          if (confirmed) controller.confirmRemoveOfflineCopy();
+        });
+      } else {
+        controller.toggleDownload();
+      }
+    }
+
+    final headerToggles = m.showDetails && (actionsController != null || !kReleaseMode)
+        ? DecoratedBox(
+            decoration: ShapeDecoration(
+              color: chrome.capsuleOverHero,
+              shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(3),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (actionsController != null) ...[
+                    actionHeaderToggle(
+                      tip: s.addToPlaylist,
+                      selected: false,
+                      on: Icons.playlist_add_check_rounded,
+                      off: Icons.playlist_add_rounded,
+                      onPressed: onAddToPlaylist,
+                    ),
+                    actionHeaderToggle(
+                      tip: switch (downloadState.phase) {
+                        PlayerDownloadPhase.none || PlayerDownloadPhase.failed => s.download,
+                        PlayerDownloadPhase.queued ||
+                        PlayerDownloadPhase.downloading => s.playerCancelDownload,
+                        PlayerDownloadPhase.completed => s.playerRemoveOfflineCopy,
+                      },
+                      selected: downloadState.phase == PlayerDownloadPhase.completed,
+                      on: Icons.download_done_rounded,
+                      off: switch (downloadState.phase) {
+                        PlayerDownloadPhase.none ||
+                        PlayerDownloadPhase.failed => Icons.download_rounded,
+                        PlayerDownloadPhase.queued ||
+                        PlayerDownloadPhase.downloading => Icons.downloading_rounded,
+                        PlayerDownloadPhase.completed => Icons.download_done_rounded,
+                      },
+                      onPressed: downloadBusy ? null : onDownloadToggle,
+                    ),
+                  ] else ...[
+                    headerToggle(
+                      s.addToPlaylist,
+                      _listed,
+                      Icons.playlist_add_check_rounded,
+                      Icons.playlist_add_rounded,
+                    ),
+                    headerToggle(
+                      s.download,
+                      _saved,
+                      Icons.download_done_rounded,
+                      Icons.download_rounded,
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          )
+        : null;
+
     // Keep artwork uncached by a resizing RepaintBoundary so sheet motion avoids
     // per-frame offscreen texture reallocations and composited RSuperellipse switches.
     final coverFallback = ColoredBox(color: colors.outline);
@@ -442,34 +580,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
       ),
     );
-    final headerToggles = !kReleaseMode && m.showDetails
-        ? DecoratedBox(
-            decoration: ShapeDecoration(
-              color: chrome.capsuleOverHero,
-              shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(3),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  headerToggle(
-                    s.addToPlaylist,
-                    _listed,
-                    Icons.playlist_add_check_rounded,
-                    Icons.playlist_add_rounded,
-                  ),
-                  headerToggle(
-                    s.download,
-                    _saved,
-                    Icons.download_done_rounded,
-                    Icons.download_rounded,
-                  ),
-                ],
-              ),
-            ),
-          )
-        : null;
     final queueEntries = widget.queue?.entries ?? const <QueueEntry>[];
     final queueCurrentIndex = resolvedQueue?.currentIndex ?? -1;
     // Matches Rust coordinator semantics: Previous restarts track 0 at 0:00 (or wraps on repeat-all);
@@ -1400,6 +1510,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             remaining: remaining,
             queueList: queueList,
             onClearQueue: _usesRealQueue ? widget.onClearQueue : null,
+            actionsController: widget.actionsController,
           ),
         ),
       if (gatedModeActions != null)
