@@ -35,6 +35,7 @@ pub use types::{
     FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCheckResult, FfiCatalogCollectionPage,
     FfiCatalogEntry, FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection,
     FfiCollectionKind, FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError,
+    FfiFailedProvider,
     FfiHistoryEntryWithItem, FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot,
     FfiLibrarySnapshot, FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem,
     FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage,
@@ -2105,11 +2106,15 @@ impl VehicouleHost {
         &self,
         query: String,
         universe: Option<FfiUniverse>,
+        kind: Option<FfiMediaKind>,
         limit: u32,
     ) -> Result<Vec<FfiMediaItem>, FfiError> {
-        let items = self
-            .store
-            .search_fts(&query, universe.map(Into::into), limit as usize)?;
+        let items = self.store.search_fts(
+            &query,
+            universe.map(Into::into),
+            kind.map(Into::into),
+            limit as usize,
+        )?;
         Ok(items.into_iter().map(Into::into).collect())
     }
 
@@ -2204,6 +2209,7 @@ impl VehicouleHost {
         &self,
         query: String,
         universe: FfiUniverse,
+        kind: Option<FfiMediaKind>,
         limit: u32,
         include_lyrics_search: bool,
     ) -> Result<FfiUnifiedSearchResults, FfiError> {
@@ -2219,6 +2225,7 @@ impl VehicouleHost {
         let res = self.tokio.block_on(self.catalog.search_unified(
             &query,
             universe.into(),
+            kind.map(Into::into),
             limit as usize,
             include_lyrics_search,
             cancel,
@@ -3072,6 +3079,7 @@ mod tests {
         .unwrap();
         let hit = |title| FfiRemoteSearchHit {
             plugin_id: plugin.into(),
+            provider_name: "YouTube Music".into(),
             provider_id: "song".into(),
             item: sample_ffi_item("transient", title),
             preview_url: None,
@@ -3930,7 +3938,7 @@ mod tests {
             host.set_liked("track-omt".into(), true, 2_000).unwrap();
 
             let hits = host
-                .search_local("One More".into(), Some(FfiUniverse::Music), 10)
+                .search_local("One More".into(), Some(FfiUniverse::Music), None, 10)
                 .unwrap();
             assert_eq!(hits.len(), 1);
             assert_eq!(hits[0].id, "track-omt");
@@ -7969,5 +7977,97 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_local_filters_by_kind_through_ffi() {
+        let host = VehicouleHost::new().unwrap();
+        for (id, kind) in [
+            ("t-neon", FfiMediaKind::Track),
+            ("al-neon", FfiMediaKind::Album),
+            ("ar-neon", FfiMediaKind::Artist),
+        ] {
+            let mut item = sample_ffi_item(id, "Neon Horizon");
+            item.kind = kind;
+            host.upsert_media_item(item).unwrap();
+        }
+
+        // No kind filter: all three match.
+        let all = host
+            .search_local("Neon".into(), Some(FfiUniverse::Music), None, 10)
+            .unwrap();
+        assert_eq!(all.len(), 3);
+
+        // Kind filter: only tracks.
+        let tracks = host
+            .search_local(
+                "Neon".into(),
+                Some(FfiUniverse::Music),
+                Some(FfiMediaKind::Track),
+                10,
+            )
+            .unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].kind, FfiMediaKind::Track);
+        assert_eq!(tracks[0].id, "t-neon");
+
+        // Kind filter: only albums.
+        let albums = host
+            .search_local(
+                "Neon".into(),
+                Some(FfiUniverse::Music),
+                Some(FfiMediaKind::Album),
+                10,
+            )
+            .unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].kind, FfiMediaKind::Album);
+
+        // Kind filter with no matches.
+        let playlists = host
+            .search_local(
+                "Neon".into(),
+                Some(FfiUniverse::Music),
+                Some(FfiMediaKind::Playlist),
+                10,
+            )
+            .unwrap();
+        assert!(playlists.is_empty());
+    }
+
+    #[test]
+    fn ffi_search_types_carry_provider_name_and_failed_provider() {
+        // Verify the FFI record conversions preserve the new fields.
+        let hit = FfiRemoteSearchHit {
+            plugin_id: "org.vehicoule.ytm".into(),
+            provider_name: "YouTube Music".into(),
+            provider_id: "song-1".into(),
+            item: sample_ffi_item("transient", "Song"),
+            preview_url: None,
+        };
+        let core_hit: vehicoule_core::RemoteSearchHit = hit.clone().into();
+        assert_eq!(core_hit.provider_name, "YouTube Music");
+        assert_eq!(core_hit.plugin_id, "org.vehicoule.ytm");
+        let round_trip: FfiRemoteSearchHit = core_hit.into();
+        assert_eq!(round_trip, hit);
+
+        let failed = FfiFailedProvider {
+            plugin_id: "org.vehicoule.broken".into(),
+            name: "Broken Provider".into(),
+        };
+        let core_failed: vehicoule_core::FailedProvider = failed.clone().into();
+        assert_eq!(core_failed.plugin_id, "org.vehicoule.broken");
+        assert_eq!(core_failed.name, "Broken Provider");
+
+        let lyric = FfiLyricMatch {
+            plugin_id: "org.vehicoule.lrclib".into(),
+            provider_name: "LRCLIB".into(),
+            provider_id: "lrc-1".into(),
+            title: "Bohemian Rhapsody".into(),
+            artists: vec!["Queen".into()],
+            album: Some("A Night at the Opera".into()),
+            duration_ms: Some(355_000),
+        };
+        assert_eq!(lyric.provider_name, "LRCLIB");
     }
 }

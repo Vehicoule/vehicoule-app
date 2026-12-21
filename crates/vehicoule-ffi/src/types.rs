@@ -2,14 +2,15 @@
 //! and foreign mobile bindings (Android Kotlin / future iOS Swift).
 
 use thiserror::Error;
-use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput, TrackCandidate};
+use vehicoule_core::contract::{CatalogItemRef, CatalogShelf, LyricsOutput};
 use vehicoule_core::{
     AccentSeed, BackupImportStats, CachedArtwork, Collection, CollectionKind, CoreError,
-    DownloadRecord, DownloadStatus, HomeCatalogShelf, HomeSnapshot, LibrarySnapshot, LocalFolder,
-    MediaId, MediaItem, MediaKind, MusicPlaylist, MusicPlaylistPage, OfflineAction, OfflineEntry,
-    PlayHistoryEntry, PlaybackProgress, PlaybackState, PlayerSnapshot, PlayheadSnapshot,
-    PlaylistAction, PlaylistEdit, PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit,
-    RepeatMode, UnifiedSearchResults, Universe,
+    DownloadRecord, DownloadStatus, FailedProvider, HomeCatalogShelf, HomeSnapshot,
+    LibrarySnapshot, LocalFolder, LyricMatch, MediaId, MediaItem, MediaKind, MusicPlaylist,
+    MusicPlaylistPage, OfflineAction, OfflineEntry, PlayHistoryEntry, PlaybackProgress,
+    PlaybackState, PlayerSnapshot, PlayheadSnapshot, PlaylistAction, PlaylistEdit,
+    PlaylistEditResult, QueueEntry, QueueSnapshot, RemoteSearchHit, RepeatMode,
+    UnifiedSearchResults, Universe,
 };
 use vehicoule_egress::{EgressError, ResourceIdentity};
 use vehicoule_plugins_host::HostError;
@@ -1233,6 +1234,7 @@ impl From<CachedArtwork> for FfiCachedArtwork {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiLyricMatch {
     pub plugin_id: String,
+    pub provider_name: String,
     pub provider_id: String,
     pub title: String,
     pub artists: Vec<String>,
@@ -1240,10 +1242,12 @@ pub struct FfiLyricMatch {
     pub duration_ms: Option<u64>,
 }
 
-impl FfiLyricMatch {
-    pub fn from_pair((plugin_id, cand): (String, TrackCandidate)) -> Self {
+impl From<LyricMatch> for FfiLyricMatch {
+    fn from(m: LyricMatch) -> Self {
+        let cand = m.candidate;
         Self {
-            plugin_id,
+            plugin_id: m.plugin_id,
+            provider_name: m.provider_name,
             provider_id: cand.provider_id,
             title: cand.title,
             artists: cand.artists,
@@ -1256,6 +1260,7 @@ impl FfiLyricMatch {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiRemoteSearchHit {
     pub plugin_id: String,
+    pub provider_name: String,
     pub provider_id: String,
     pub item: FfiMediaItem,
     pub preview_url: Option<String>,
@@ -1265,6 +1270,7 @@ impl From<RemoteSearchHit> for FfiRemoteSearchHit {
     fn from(hit: RemoteSearchHit) -> Self {
         Self {
             plugin_id: hit.plugin_id,
+            provider_name: hit.provider_name,
             provider_id: hit.provider_id,
             item: hit.item.into(),
             preview_url: hit.preview_url,
@@ -1276,9 +1282,34 @@ impl From<FfiRemoteSearchHit> for RemoteSearchHit {
     fn from(hit: FfiRemoteSearchHit) -> Self {
         Self {
             plugin_id: hit.plugin_id,
+            provider_name: hit.provider_name,
             provider_id: hit.provider_id,
             item: hit.item.into(),
             preview_url: hit.preview_url,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFailedProvider {
+    pub plugin_id: String,
+    pub name: String,
+}
+
+impl From<FailedProvider> for FfiFailedProvider {
+    fn from(f: FailedProvider) -> Self {
+        Self {
+            plugin_id: f.plugin_id,
+            name: f.name,
+        }
+    }
+}
+
+impl From<FfiFailedProvider> for FailedProvider {
+    fn from(f: FfiFailedProvider) -> Self {
+        Self {
+            plugin_id: f.plugin_id,
+            name: f.name,
         }
     }
 }
@@ -1289,7 +1320,7 @@ pub struct FfiUnifiedSearchResults {
     pub local_items: Vec<FfiMediaItem>,
     pub remote_items: Vec<FfiRemoteSearchHit>,
     pub lyric_matches: Vec<FfiLyricMatch>,
-    pub failed_providers: Vec<String>,
+    pub failed_providers: Vec<FfiFailedProvider>,
 }
 
 impl From<UnifiedSearchResults> for FfiUnifiedSearchResults {
@@ -1298,12 +1329,8 @@ impl From<UnifiedSearchResults> for FfiUnifiedSearchResults {
             query: r.query,
             local_items: r.local_items.into_iter().map(Into::into).collect(),
             remote_items: r.remote_items.into_iter().map(Into::into).collect(),
-            failed_providers: r.failed_providers,
-            lyric_matches: r
-                .lyric_matches
-                .into_iter()
-                .map(FfiLyricMatch::from_pair)
-                .collect(),
+            failed_providers: r.failed_providers.into_iter().map(Into::into).collect(),
+            lyric_matches: r.lyric_matches.into_iter().map(Into::into).collect(),
         }
     }
 }
