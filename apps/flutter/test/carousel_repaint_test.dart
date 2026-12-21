@@ -605,6 +605,11 @@ void main() {
       expect(eqRepaints, greaterThan(0), reason: 'ActiveEqualizer should animate while visible');
       expect(carouselRepaints, 0);
       expect(viewportRepaints, 0);
+      expect(
+        tester.binding.transientCallbackCount,
+        0,
+        reason: 'Shared timer clock registers zero VSYNC callbacks',
+      );
     },
   );
 

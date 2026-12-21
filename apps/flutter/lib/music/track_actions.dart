@@ -1,7 +1,7 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/rendering.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../playback.g.dart';
@@ -137,8 +137,91 @@ class FavoriteButton extends StatelessWidget {
   }
 }
 
-/// Viewport-aware playing equalizer overlay throttled to ~30 Hz that stops its
-/// ticker immediately when scrolled past the viewport edge cutoff or hidden.
+/// Shared ref-counted ~30 Hz animation clock for all visible [ActiveEqualizer]
+/// instances. A single [Timer.periodic] advances a shared [ValueNotifier]
+/// phase, eliminating the per-instance VSYNC [Ticker] that previously woke the
+/// UI thread at display refresh rate (e.g. 120 Hz) even though only ~30 Hz of
+/// distinct frames were produced. The phase derives from the timer fire count,
+/// which is deterministic under both wall-clock and `flutter_test` fake async.
+class _EqualizerClock with WidgetsBindingObserver {
+  _EqualizerClock._();
+
+  static const _stepMs = 33;
+  static const _cycleMs = 2400;
+
+  static final instance = _EqualizerClock._();
+
+  final phase = ValueNotifier<double>(0);
+
+  Timer? _timer;
+  int _ticks = 0;
+  int _subscribers = 0;
+  bool _backgrounded = false;
+
+  static bool _isBackgroundState(AppLifecycleState? state) =>
+      state == AppLifecycleState.hidden ||
+      state == AppLifecycleState.paused ||
+      state == AppLifecycleState.detached;
+
+  void _startTimer() {
+    if (_timer != null) return;
+    _timer = Timer.periodic(const Duration(milliseconds: _stepMs), (_) => _onTick());
+  }
+
+  void _stopTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void subscribe() {
+    _subscribers++;
+    if (_subscribers == 1) {
+      final binding = WidgetsBinding.instance;
+      binding.addObserver(this);
+      _backgrounded = _isBackgroundState(binding.lifecycleState);
+      if (!_backgrounded) _startTimer();
+    }
+  }
+
+  void unsubscribe() {
+    assert(_subscribers > 0);
+    _subscribers--;
+    if (_subscribers <= 0) {
+      _subscribers = 0;
+      WidgetsBinding.instance.removeObserver(this);
+      _stopTimer();
+      _backgrounded = false;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bg = _isBackgroundState(state);
+    if (bg == _backgrounded) return;
+    _backgrounded = bg;
+    if (_subscribers <= 0) return;
+    if (bg) {
+      _stopTimer();
+    } else {
+      _startTimer();
+    }
+  }
+
+  void _onTick() {
+    _ticks++;
+    phase.value = (_ticks * _stepMs % _cycleMs) / _cycleMs;
+  }
+
+  @visibleForTesting
+  int get subscriberCount => _subscribers;
+
+  @visibleForTesting
+  bool get timerRunning => _timer != null;
+}
+
+/// Viewport-aware playing equalizer overlay throttled to ~30 Hz that detaches
+/// from the shared [_EqualizerClock] immediately when scrolled past the
+/// viewport edge cutoff, hidden, reduced-motion, or [TickerMode]-disabled.
 class ActiveEqualizer extends StatefulWidget {
   const ActiveEqualizer({super.key, this.card = false, bool? centered})
     : centered = centered ?? !card;
@@ -146,37 +229,35 @@ class ActiveEqualizer extends StatefulWidget {
   final bool card;
   final bool centered;
 
+  /// Number of visible instances currently subscribed to the shared clock.
+  /// Replaces the old per-instance `transientCallbackCount` assertions.
+  @visibleForTesting
+  static int get subscriberCount => _EqualizerClock.instance.subscriberCount;
+
+  /// Whether the shared 30 Hz timer is currently active.
+  @visibleForTesting
+  static bool get clockRunning => _EqualizerClock.instance.timerRunning;
+
   @override
   State<ActiveEqualizer> createState() => _ActiveEqualizerState();
 }
 
-class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProviderStateMixin {
-  static const _cycleMs = 2400;
-  static const _stepMs = 33; // ~30 Hz quantized paint cadence.
+class _ActiveEqualizerState extends State<ActiveEqualizer> {
   static const _marginPad = 16.0;
 
-  late final Ticker _ticker = createTicker(_onTick);
-  final _phase = ValueNotifier<double>(0);
-  late final _painter = _Bars(_phase);
+  late final _painter = _Bars(_EqualizerClock.instance.phase);
   ScrollNotificationObserverState? _scroll;
   Listenable? _layout;
   double _header = 0;
   bool _reduced = false;
+  bool _tickerMode = true;
+  bool _subscribed = false;
   bool _syncScheduled = false;
   bool _checked = false;
-  int _lastStep = -1;
   double _vMargin = 0;
   double _hMargin = 0;
   double _vAccum = 0;
   double _hAccum = 0;
-
-  void _onTick(Duration elapsed) {
-    final ms = elapsed.inMilliseconds;
-    final step = ms ~/ _stepMs;
-    if (step == _lastStep) return;
-    _lastStep = step;
-    _phase.value = (ms % _cycleMs) / _cycleMs;
-  }
 
   @override
   void didChangeDependencies() {
@@ -189,6 +270,8 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
       MediaQuery.sizeOf(context);
     }
     _reduced = AppMotion.isReduced(context);
+    _tickerMode = TickerMode.valuesOf(context).enabled;
+    if (_reduced || !_tickerMode) _updateSubscription(false);
     _scroll?.removeListener(_onScroll);
     _scroll = ScrollNotificationObserver.maybeOf(context)?..addListener(_onScroll);
     _resetMargins();
@@ -306,14 +389,17 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
     _hMargin = result.hMargin;
     _vAccum = 0;
     _hAccum = 0;
-    if (_reduced || !result.visible) {
-      if (_ticker.isActive) {
-        _ticker.stop();
-        _lastStep = -1;
-      }
-    } else if (!_ticker.isActive) {
-      _lastStep = -1;
-      _ticker.start();
+    _updateSubscription(result.visible);
+  }
+
+  void _updateSubscription(bool visible) {
+    final shouldSubscribe = !_reduced && _tickerMode && visible;
+    if (shouldSubscribe && !_subscribed) {
+      _EqualizerClock.instance.subscribe();
+      _subscribed = true;
+    } else if (!shouldSubscribe && _subscribed) {
+      _EqualizerClock.instance.unsubscribe();
+      _subscribed = false;
     }
   }
 
@@ -321,8 +407,10 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
   void dispose() {
     _scroll?.removeListener(_onScroll);
     _layout?.removeListener(_scheduleSync);
-    _ticker.dispose();
-    _phase.dispose();
+    if (_subscribed) {
+      _EqualizerClock.instance.unsubscribe();
+      _subscribed = false;
+    }
     super.dispose();
   }
 

@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/theme.dart';
@@ -105,7 +106,7 @@ Future<(ScrollController, double, double)> _mountLastRowVisible(
   expect(offset, inInclusiveRange(0, scroll.position.maxScrollExtent));
   scroll.jumpTo(offset);
   await tester.pump();
-  expect(tester.binding.transientCallbackCount, greaterThan(0));
+  expect(ActiveEqualizer.subscriberCount, greaterThan(0));
   return (scroll, viewport, offset);
 }
 
@@ -113,7 +114,7 @@ Future<void> _scrollToTop(WidgetTester tester, ScrollController scroll) async {
   scroll.jumpTo(0);
   await tester.pump();
   await tester.pump();
-  expect(tester.binding.transientCallbackCount, 0);
+  expect(ActiveEqualizer.subscriberCount, 0);
 }
 
 Rect _leftGroup(WidgetTester tester) {
@@ -280,7 +281,7 @@ void main() {
       );
       final scroll = _scrollOf(tester);
       final viewport = _viewportHeight(tester);
-      expect(tester.binding.transientCallbackCount, edge == 'top' ? greaterThan(0) : 0);
+      expect(ActiveEqualizer.subscriberCount, edge == 'top' ? greaterThan(0) : 0);
       if (edge == 'bottom') {
         scroll.jumpTo(scroll.position.maxScrollExtent);
         await tester.pump();
@@ -299,7 +300,7 @@ void main() {
       // At the top edge, 'Outside In' is also the active lead for Milo Jane in
       // the tonal Artistes shelf once it scrolls into the viewport.
       final expectedBefore = edge == 'top' ? 2 : 1;
-      expect(tester.binding.transientCallbackCount, expectedBefore);
+      expect(ActiveEqualizer.subscriberCount, expectedBefore);
 
       final visible = cut - 4;
       final target = edge == 'top' ? _header() + visible - rowHeight : viewport - visible;
@@ -309,7 +310,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       expect(tester.getTopLeft(row).dy, closeTo(target, .01));
-      expect(tester.binding.transientCallbackCount, expectedBefore - 1);
+      expect(ActiveEqualizer.subscriberCount, expectedBefore - 1);
     });
   }
 
@@ -344,17 +345,17 @@ void main() {
     // horizontal edge cutoff until the shelf scrolls left.
     final shelf = find.byKey(const ValueKey('quick-picks-shelf'));
     expect(shelf, findsOneWidget);
-    expect(tester.binding.transientCallbackCount, 0);
+    expect(ActiveEqualizer.subscriberCount, 0);
 
     await tester.drag(shelf, const Offset(-400, 0));
     await tester.pump();
     await tester.pump();
-    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    expect(ActiveEqualizer.subscriberCount, greaterThan(0));
 
     await tester.drag(shelf, const Offset(400, 0));
     await tester.pump();
     await tester.pump();
-    expect(tester.binding.transientCallbackCount, 0);
+    expect(ActiveEqualizer.subscriberCount, 0);
   });
 
   testWidgets('equalizer follows viewport height changes without scrolling', (tester) async {
@@ -368,14 +369,14 @@ void main() {
     expect(find.text('Track unavailable'), findsOneWidget);
     expect(_viewportHeight(tester), lessThan(viewport - 4));
     expect(scroll.offset, offset);
-    expect(tester.binding.transientCallbackCount, 0);
+    expect(ActiveEqualizer.subscriberCount, 0);
 
     message.value = null;
     await tester.pump();
     await tester.pump();
     expect(_viewportHeight(tester), closeTo(viewport, .01));
     expect(scroll.offset, offset);
-    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    expect(ActiveEqualizer.subscriberCount, greaterThan(0));
 
     await _scrollToTop(tester, scroll);
   });
@@ -391,7 +392,7 @@ void main() {
     await tester.pump();
     expect(_viewportHeight(tester), lessThan(viewport - 70));
     expect(scroll.offset, offset);
-    expect(tester.binding.transientCallbackCount, 0);
+    expect(ActiveEqualizer.subscriberCount, 0);
 
     miniPlayer.value = null;
     await tester.pump();
@@ -399,7 +400,7 @@ void main() {
     await tester.pump();
     expect(_viewportHeight(tester), closeTo(viewport, .01));
     expect(scroll.offset, offset);
-    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    expect(ActiveEqualizer.subscriberCount, greaterThan(0));
 
     await _scrollToTop(tester, scroll);
   });
@@ -412,11 +413,11 @@ void main() {
     // A clipped row updates its native Focus descendants at the frame boundary.
     // Drain that one-shot layout callback without advancing the equalizer.
     await tester.pump();
-    expect(tester.binding.transientCallbackCount, 0);
+    expect(ActiveEqualizer.subscriberCount, 0);
 
     await tester.binding.setSurfaceSize(const Size(400, 890));
     await tester.pump();
-    expect(tester.binding.transientCallbackCount, greaterThan(0));
+    expect(ActiveEqualizer.subscriberCount, greaterThan(0));
 
     await _scrollToTop(tester, scroll);
   });
