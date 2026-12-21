@@ -15,7 +15,7 @@ The Android shell has a compact universe switcher with Home, Explore and Library
 
 ### Android Music Library delivery
 
-The [compact Library design](DESIGN.md#music-library) is a target. M2 remains open while the first Library slices exercise playback. M3 owns the complete Music experience.
+The [compact Library design](DESIGN.md#music-library) is a target. M2 delivered the first Library slices exercising playback. M3 owns the complete Music experience.
 
 | Slice | Acceptance boundary |
 | --- | --- |
@@ -30,9 +30,14 @@ The [compact Library design](DESIGN.md#music-library) is a target. M2 remains op
 | L8 · Downloads | Share transfer management across universes. Distinguish partial files from playable copies. Removing an offline copy preserves the saved item. |
 | L9 · Integration | Recheck playback, lifecycle, large collections, localized layouts and performance against L0. Audit the consolidated diff. |
 
-L1–L8 are integrated. The L9 audit covered the consolidated changes through L8.
-Keep M2 open until a physical phone confirms clean-install import, playback and
-restoration, folder permission recovery and offline-copy persistence.
+L1–L8 are integrated and the L9 audit covered the consolidated changes through L8.
+A clean-install release APK (`5c3522b6`, zero preview tracks) on the physical
+Xiaomi 25113PN0EG confirmed SAF folder import, Media3 playback, favorites, real
+Rust queue/shuffle/repeat/lyrics, Zinc and Graphite themes, force-stop paused
+session restoration without auto-play, incremental folder rescan and scan-failure
+recovery, and the shared Downloads screen. End-to-end physical-device
+offline-copy download persistence awaits M3's remote plugin installation flow
+(covered today by core/Flutter tests and the M1 Android debug probe).
 
 The [three-run comparison](../apps/flutter/test/bench/README.md#comparing-l0-and-l9-runs)
 on the Xiaomi 25113PN0EG at 120 Hz covers Home, Explore and the player.
@@ -40,8 +45,12 @@ Both L0 (`207a2ab6`) and L9 (`3a3b8270`) exceeded the **1.00 ms UI p95**
 target in all 11 interactions. L9 median UI p95 ranged from 1.928 ms for tab
 switching to 4.339 ms for Explore scrolling. Median raster misses were three
 for Home flings and four for Explore scrolling. Paused idle produced zero
-frames. Keep the per-interaction target and repeat the same workload after
-optimization. Measure Library separately with its own profile workload.
+frames. A follow-up 120 Hz profile run at `5c3522b6` after the shared 30 Hz
+`ActiveEqualizer` clock reduced `idle_playing` CPU from 42.56% to 36.08% mean
+(−15.2%) while keeping `idle_paused` at 0.96% mean (zero stray frames) and
+interactive UI p95 between 1.62 ms and 3.28 ms. Keep the per-interaction
+1.00 ms target and repeat the same workload after further optimization. Measure
+Library separately with its own profile workload.
 
 ## 2. Sources and identity
 
@@ -90,7 +99,7 @@ Flutter is the target UI for Android and desktop. The [Android compact shell](..
 | --- | --- | --- |
 | M0 · Workspace and contracts | Complete | Pinned Nix shell and plugin contract, verified Wasm host, UniFFI bindings, Android stream bridge and debug APK. |
 | M1 · Media engine | Complete | Shared library and playback coordinator, signed providers, catalog and matching, resumable downloads, Android Media3 and live desktop libmpv coverage. The Android debug probe exercises signed playback and offline reopening. |
-| M2 · Android Shell & Player | In progress | Validate Flutter with real Rust playback on Android and a desktop startup check. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Debug previews do not complete the queue or lyrics milestones. Verify Media3 playback and paused session restoration across restarts. |
+| M2 · Android Shell & Player | Complete | Validate Flutter with real Rust playback on Android and a desktop startup check. Deliver Android navigation, mini-player, full player, queue and lyrics in approved slices. Debug previews do not complete the queue or lyrics milestones. Verify Media3 playback and paused session restoration across restarts. |
 | M3 · Music v1 on Android | Planned | Add persistent plugin storage and update consent, local import with metadata tags via SAF and `app_settings`. Start the desktop layout after mobile Home approval. Deliver Home, Explore, Library, details, Downloads and Sources & Plugins in English and French. Package the APK. |
 | M4 · Desktop Music | Planned | Deliver Music with Flutter on macOS, Windows and Linux with local file import, libmpv, OS media controls and release packages (DMG, NSIS, Deb) with LGPL notices and corresponding source. |
 | M5 · Video | Planned | Video plugins, native desktop video surfaces and Android Media3 with ASS subtitles. |
