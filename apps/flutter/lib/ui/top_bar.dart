@@ -167,7 +167,12 @@ final class TopBarIconAction {
 /// Sub-page override for the shared pinned [FloatingTopBar].
 @immutable
 final class TopBarSpec {
-  const TopBarSpec({required this.onBack, this.trailingActions, this.solid});
+  const TopBarSpec({
+    required this.onBack,
+    this.trailingActions,
+    this.solid,
+    this.hideTrailing = false,
+  });
 
   factory TopBarSpec.playable(
     Strings s, {
@@ -211,6 +216,9 @@ final class TopBarSpec {
   /// Optional top-bar capsule solidity (`0` over artwork -> `1` solid).
   /// When null, the shell falls back to its default banner solidity.
   final ValueListenable<double>? solid;
+
+  /// When true, omits any trailing capsule (including shell utilities).
+  final bool hideTrailing;
 }
 
 /// Shared horizontal top-bar layout keeping leading flush-start and trailing flush-end.

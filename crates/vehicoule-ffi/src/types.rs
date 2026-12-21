@@ -1360,3 +1360,81 @@ impl From<LocalFolder> for FfiLocalFolder {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppTheme {
+    System,
+    Zinc,
+    Graphite,
+}
+
+impl From<vehicoule_core::AppTheme> for FfiAppTheme {
+    fn from(value: vehicoule_core::AppTheme) -> Self {
+        match value {
+            vehicoule_core::AppTheme::System => Self::System,
+            vehicoule_core::AppTheme::Zinc => Self::Zinc,
+            vehicoule_core::AppTheme::Graphite => Self::Graphite,
+        }
+    }
+}
+
+impl From<FfiAppTheme> for vehicoule_core::AppTheme {
+    fn from(value: FfiAppTheme) -> Self {
+        match value {
+            FfiAppTheme::System => Self::System,
+            FfiAppTheme::Zinc => Self::Zinc,
+            FfiAppTheme::Graphite => Self::Graphite,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAppLanguage {
+    System,
+    En,
+    Fr,
+}
+
+impl From<vehicoule_core::AppLanguage> for FfiAppLanguage {
+    fn from(value: vehicoule_core::AppLanguage) -> Self {
+        match value {
+            vehicoule_core::AppLanguage::System => Self::System,
+            vehicoule_core::AppLanguage::En => Self::En,
+            vehicoule_core::AppLanguage::Fr => Self::Fr,
+        }
+    }
+}
+
+impl From<FfiAppLanguage> for vehicoule_core::AppLanguage {
+    fn from(value: FfiAppLanguage) -> Self {
+        match value {
+            FfiAppLanguage::System => Self::System,
+            FfiAppLanguage::En => Self::En,
+            FfiAppLanguage::Fr => Self::Fr,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAppSettings {
+    pub theme: FfiAppTheme,
+    pub language: FfiAppLanguage,
+}
+
+impl From<vehicoule_core::AppSettings> for FfiAppSettings {
+    fn from(value: vehicoule_core::AppSettings) -> Self {
+        Self {
+            theme: value.theme.into(),
+            language: value.language.into(),
+        }
+    }
+}
+
+impl From<FfiAppSettings> for vehicoule_core::AppSettings {
+    fn from(value: FfiAppSettings) -> Self {
+        Self {
+            theme: value.theme.into(),
+            language: value.language.into(),
+        }
+    }
+}

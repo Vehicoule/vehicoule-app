@@ -13,6 +13,8 @@ import '../music/media_card.dart';
 import '../music/media_row.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
+import '../settings/settings_controller.dart';
+import '../settings/settings_page.dart';
 import '../strings.dart';
 import '../theme.dart';
 import '../ui/feed.dart';
@@ -33,6 +35,9 @@ class CompactShell extends StatefulWidget {
     this.miniPlayer,
     this.onPlayerBack,
     this.message,
+    this.settings,
+    this.pendingPluginUpdates = 0,
+    this.onOpenSources,
   });
 
   final List<Track> tracks;
@@ -43,29 +48,36 @@ class CompactShell extends StatefulWidget {
   final Object? playbackIdentity;
   final bool Function()? onPlayerBack;
   final String? message;
+  final AppSettingsController? settings;
+  final int pendingPluginUpdates;
+  final VoidCallback? onOpenSources;
 
   @override
   State<CompactShell> createState() => _CompactShellState();
 }
 
 class _CompactShellState extends State<CompactShell> with SingleTickerProviderStateMixin {
-  // Three universe controls and two disabled utilities, plus both capsule insets.
+  // Three universe controls and two utilities, plus both capsule insets.
   static const _headerWidthWithUtilities = 5 * 48 + 2 * 6;
   static const _headerGap = 12.0;
 
   int _tab = 0, _world = 0;
   final _scroll = ScrollController();
   final _worldLibraryScrolls = [ScrollController(), ScrollController()];
+  final _settingsScroll = ScrollController();
+  final _settingsSolid = ValueNotifier<double>(1.0);
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
   final _worldLibraryPointers = PagePointers();
+  final _settingsPointers = PagePointers();
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   final _downloads = GlobalKey<DownloadsFlowState>();
   final _downloadsOpen = [false, false, false];
   final _visitedWorldLibrary = [false, false];
   bool _visitedExplore = false;
+  bool _settingsOpen = false;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
@@ -78,29 +90,36 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _reduced = false;
   double _fadeTarget = 1;
 
-  bool get _isHome => _world == 0 && _tab == 0;
-  bool get _isExplore => _world == 0 && _tab == 1;
-  bool get _isDownloads => _tab == 2 && _downloadsOpen[_world];
-  bool get _isLibrary => _world == 0 && _tab == 2 && !_downloadsOpen[0];
-  bool get _isWorldLibrary => _world != 0 && _tab == 2 && !_downloadsOpen[_world];
+  bool get _isHome => !_settingsOpen && _world == 0 && _tab == 0;
+  bool get _isExplore => !_settingsOpen && _world == 0 && _tab == 1;
+  bool get _isDownloads => !_settingsOpen && _tab == 2 && _downloadsOpen[_world];
+  bool get _isLibrary => !_settingsOpen && _world == 0 && _tab == 2 && !_downloadsOpen[0];
+  bool get _isWorldLibrary => !_settingsOpen && _world != 0 && _tab == 2 && !_downloadsOpen[_world];
 
   @override
   void didUpdateWidget(CompactShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     // Cold-start library loads toggle the banner action on the same frame.
     _banner.featured = widget.tracks.length >= 5;
+    if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
+      _settingsOpen = false;
+      _syncHomeFade();
+    }
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduced = MediaQuery.disableAnimationsOf(context);
+    if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
+      _settingsOpen = false;
+    }
     _syncHomeFade();
   }
 
   void _syncHomeFade() {
     final target = _isHome ? 1.0 : 0.0;
-    if (_reduced || _isExplore || _isLibrary || _isWorldLibrary || _isDownloads) {
+    if (_reduced || _settingsOpen || _isExplore || _isLibrary || _isWorldLibrary || _isDownloads) {
       if (_homeFade.isAnimating || _homeFade.value != target) _homeFade.value = target;
     } else if (_fadeTarget != target) {
       _homeFade.animateTo(target);
@@ -115,6 +134,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     for (final controller in _worldLibraryScrolls) {
       controller.dispose();
     }
+    _settingsScroll.dispose();
+    _settingsSolid.dispose();
     _homeCurve.dispose();
     _homeFade.dispose();
     super.dispose();
@@ -124,9 +145,24 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _headerPointers.cancel();
     _homePointers.cancel();
     _worldLibraryPointers.cancel();
+    _settingsPointers.cancel();
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
     _downloads.currentState?.cancelPointers();
+  }
+
+  void _openSettings() {
+    if (_settingsOpen) return;
+    _cancelPagePointers();
+    setState(() => _settingsOpen = true);
+    _syncHomeFade();
+  }
+
+  void _exitSettings() {
+    if (!_settingsOpen) return;
+    _cancelPagePointers();
+    setState(() => _settingsOpen = false);
+    _syncHomeFade();
   }
 
   void _openDownloadsFor(int world) {
@@ -156,7 +192,26 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
   }
 
+  void _selectTabState(int index) {
+    _destinationKeys[_tab] = UniqueKey();
+    if (FocusManager.instance.highlightMode == FocusHighlightMode.touch) {
+      _destinationKeys[index] = UniqueKey();
+    }
+    _tab = index;
+    _visitedExplore |= _isExplore;
+    if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
+  }
+
   void _navigate(int index) {
+    if (_settingsOpen) {
+      _cancelPagePointers();
+      setState(() {
+        _settingsOpen = false;
+        if (index != _tab) _selectTabState(index);
+      });
+      _syncHomeFade();
+      return;
+    }
     if (index == _tab) {
       if (_isDownloads) {
         _exitDownloads();
@@ -168,15 +223,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       return;
     }
     _cancelPagePointers();
-    setState(() {
-      _destinationKeys[_tab] = UniqueKey();
-      if (FocusManager.instance.highlightMode == FocusHighlightMode.touch) {
-        _destinationKeys[index] = UniqueKey();
-      }
-      _tab = index;
-      _visitedExplore |= _isExplore;
-      if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
-    });
+    setState(() => _selectTabState(index));
     _syncHomeFade();
   }
 
@@ -286,6 +333,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       favorite: widget.favorite,
     );
 
+    final settingsController = widget.settings ?? AppSettingsScope.maybeOf(context);
+    final showSettings = _settingsOpen && settingsController != null;
+
     Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
       key: _library,
       header: header,
@@ -302,7 +352,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         onExit: _exitDownloads,
         onCancelPointers: _cancelPagePointers,
         builder: (downloadsLayer, downloadsBar) {
-          final activeSpec = _isDownloads
+          final activeSpec = showSettings
+              ? TopBarSpec(onBack: _exitSettings, solid: _settingsSolid, hideTrailing: true)
+              : _isDownloads
               ? downloadsBar
               : _isLibrary
               ? libraryBar
@@ -338,6 +390,23 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   interactive: _isDownloads,
                   child: ColoredBox(color: canvas, child: downloadsLayer),
                 ),
+              if (showSettings)
+                _Destination(
+                  visible: true,
+                  interactive: true,
+                  child: ColoredBox(
+                    color: canvas,
+                    child: _settingsPointers.listen(
+                      SettingsPage(
+                        scroll: _settingsScroll,
+                        header: header,
+                        controller: settingsController,
+                        pendingPluginUpdates: widget.pendingPluginUpdates,
+                        onOpenSources: widget.onOpenSources,
+                      ),
+                    ),
+                  ),
+                ),
               _TopBarChromeOverlay(
                 bannerFlags: _banner.flags,
                 overrideSolid: activeSpec?.solid,
@@ -356,6 +425,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                     extra,
                     spec: activeSpec,
                     showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+                    hasSettings: settingsController != null,
                   ),
                 ),
               ),
@@ -367,10 +437,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     return PopScope(
-      canPop: _tab == 0,
+      canPop: _tab == 0 && !showSettings,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (showSettings) {
+          _exitSettings();
+          return;
+        }
         if (_isDownloads) {
           if (_downloads.currentState?.pop() == true) return;
           _exitDownloads();
@@ -394,7 +468,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   child: CustomPaint(painter: _HomeFadeScrimPainter(_homeCurve, canvas)),
                 ),
               ),
-              if (_world != 0 && _tab != 2)
+              if (!showSettings && _world != 0 && _tab != 2)
                 _EmptyUniverseNotice(
                   animation: _homeCurve,
                   label: s.noContent,
@@ -482,6 +556,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     double extra, {
     required TopBarSpec? spec,
     required bool showUtilities,
+    required bool hasSettings,
   }) {
     final chrome = shellChromeColors(colors);
     Widget capsule(Widget child) => TopBarCapsule(
@@ -491,46 +566,74 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       child: child,
     );
 
-    Widget utilitiesCapsule() => capsule(
-      Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TopBarIconButton(
-            tooltip: s.search,
-            icon: Icons.search_rounded,
-            chrome: chrome,
-            onPressed: null,
-          ),
-          TopBarIconButton(
-            tooltip: s.settings,
-            icon: Icons.settings_rounded,
-            chrome: chrome,
-            onPressed: null,
-          ),
-        ],
-      ),
-    );
+    Widget utilitiesCapsule() {
+      final settingsButton = TopBarIconButton(
+        key: const ValueKey('shell-settings'),
+        tooltip: widget.pendingPluginUpdates > 0
+            ? '${s.settings} (${widget.pendingPluginUpdates})'
+            : s.settings,
+        icon: Icons.settings_rounded,
+        actionIdentity: 'shell-settings',
+        chrome: chrome,
+        onPressed: hasSettings ? _openSettings : null,
+      );
+      return capsule(
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TopBarIconButton(
+              tooltip: s.search,
+              icon: Icons.search_rounded,
+              chrome: chrome,
+              onPressed: null,
+            ),
+            if (widget.pendingPluginUpdates > 0)
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  settingsButton,
+                  PositionedDirectional(
+                    top: 10,
+                    end: 10,
+                    child: IgnorePointer(
+                      child: DecoratedBox(
+                        key: const ValueKey('shell-settings-badge'),
+                        decoration: BoxDecoration(color: colors.primary, shape: BoxShape.circle),
+                        child: const SizedBox.square(dimension: 8),
+                      ),
+                    ),
+                  ),
+                ],
+              )
+            else
+              settingsButton,
+          ],
+        ),
+      );
+    }
 
     if (spec != null) {
-      final trailing = switch (spec.trailingActions) {
-        final actions? when actions.isNotEmpty => capsule(
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final a in actions)
-                TopBarIconButton(
-                  key: a.key,
-                  chrome: chrome,
-                  tooltip: a.tooltip,
-                  icon: a.icon,
-                  actionIdentity: a.actionIdentity,
-                  onPressed: a.onPressed,
+      final trailing = spec.hideTrailing
+          ? null
+          : switch (spec.trailingActions) {
+              final actions? when actions.isNotEmpty => capsule(
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final a in actions)
+                      TopBarIconButton(
+                        key: a.key,
+                        chrome: chrome,
+                        tooltip: a.tooltip,
+                        icon: a.icon,
+                        actionIdentity: a.actionIdentity,
+                        onPressed: a.onPressed,
+                      ),
+                  ],
                 ),
-            ],
-          ),
-        ),
-        _ => utilitiesCapsule(),
-      };
+              ),
+              _ => utilitiesCapsule(),
+            };
       return FloatingTopBar(
         leading: capsule(
           TopBarIconButton(

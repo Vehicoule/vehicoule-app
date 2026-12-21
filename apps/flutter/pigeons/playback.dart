@@ -334,6 +334,22 @@ class LyricsResult {
   String? synced;
 }
 
+enum AppThemeMode { system, zinc, graphite }
+
+enum AppLanguageMode { system, en, fr }
+
+class AppSettings {
+  AppSettings(this.theme, this.language);
+  AppThemeMode theme;
+  AppLanguageMode language;
+}
+
+class AppSettingsResult {
+  AppSettingsResult(this.settings, this.problem);
+  AppSettings? settings;
+  PlaybackProblem? problem;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
@@ -413,6 +429,12 @@ abstract class PlaybackApi {
 
   @async
   LyricsResult? fetchLyrics(String mediaId);
+
+  @async
+  AppSettingsResult? appSettings();
+
+  @async
+  AppSettingsResult? updateAppSettings(AppSettings settings);
 }
 
 @EventChannelApi()

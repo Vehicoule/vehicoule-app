@@ -354,3 +354,68 @@ impl AccentSeed {
         }
     }
 }
+
+/// User-selected visual theme preference persisted in `app_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTheme {
+    #[default]
+    System,
+    Zinc,
+    Graphite,
+}
+
+impl AppTheme {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Zinc => "zinc",
+            Self::Graphite => "graphite",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value.trim() {
+            "system" => Some(Self::System),
+            "zinc" => Some(Self::Zinc),
+            "graphite" => Some(Self::Graphite),
+            _ => None,
+        }
+    }
+}
+
+/// User-selected interface language preference persisted in `app_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppLanguage {
+    #[default]
+    System,
+    En,
+    Fr,
+}
+
+impl AppLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::En => "en",
+            Self::Fr => "fr",
+        }
+    }
+
+    pub fn from_db_str(value: &str) -> Option<Self> {
+        match value.trim() {
+            "system" => Some(Self::System),
+            "en" => Some(Self::En),
+            "fr" => Some(Self::Fr),
+            _ => None,
+        }
+    }
+}
+
+/// Typed application settings stored in SQLite `app_settings`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme: AppTheme,
+    pub language: AppLanguage,
+}

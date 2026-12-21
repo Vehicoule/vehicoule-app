@@ -23,6 +23,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.vehicoule.ffi.FfiAppLanguage
+import org.vehicoule.ffi.FfiAppSettings
+import org.vehicoule.ffi.FfiAppTheme
 import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLocalFolder
@@ -1342,3 +1345,59 @@ internal fun ListeningView.windows(end: ZonedDateTime): Triple<Long, Long, Long>
     }.toInstant().toEpochMilli()
     return Triple(boundary(2), boundary(1), end.toInstant().toEpochMilli())
 }
+
+internal fun FfiAppTheme.toPigeon(): AppThemeMode = when (this) {
+    FfiAppTheme.SYSTEM -> AppThemeMode.SYSTEM
+    FfiAppTheme.ZINC -> AppThemeMode.ZINC
+    FfiAppTheme.GRAPHITE -> AppThemeMode.GRAPHITE
+}
+
+internal fun AppThemeMode.toFfi(): FfiAppTheme = when (this) {
+    AppThemeMode.SYSTEM -> FfiAppTheme.SYSTEM
+    AppThemeMode.ZINC -> FfiAppTheme.ZINC
+    AppThemeMode.GRAPHITE -> FfiAppTheme.GRAPHITE
+}
+
+internal fun FfiAppLanguage.toPigeon(): AppLanguageMode = when (this) {
+    FfiAppLanguage.SYSTEM -> AppLanguageMode.SYSTEM
+    FfiAppLanguage.EN -> AppLanguageMode.EN
+    FfiAppLanguage.FR -> AppLanguageMode.FR
+}
+
+internal fun AppLanguageMode.toFfi(): FfiAppLanguage = when (this) {
+    AppLanguageMode.SYSTEM -> FfiAppLanguage.SYSTEM
+    AppLanguageMode.EN -> FfiAppLanguage.EN
+    AppLanguageMode.FR -> FfiAppLanguage.FR
+}
+
+internal fun FfiAppSettings.toPigeon(): AppSettings =
+    AppSettings(theme = theme.toPigeon(), language = language.toPigeon())
+
+internal fun AppSettings.toFfi(): FfiAppSettings =
+    FfiAppSettings(theme = theme.toFfi(), language = language.toFfi())
+
+internal suspend fun PlaybackRuntime.readAppSettings(): AppSettingsResult =
+    withContext(executor) {
+        try {
+            AppSettingsResult(settings = host.appSettings().toPigeon(), problem = null)
+        } catch (error: FfiException) {
+            AppSettingsResult(settings = null, problem = error.problem())
+        } catch (_: IllegalStateException) {
+            AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        }
+    }
+
+internal suspend fun PlaybackRuntime.writeAppSettings(settings: AppSettings): AppSettingsResult =
+    withContext(executor) {
+        try {
+            AppSettingsResult(
+                settings = host.setAppSettings(settings.toFfi()).toPigeon(),
+                problem = null,
+            )
+        } catch (error: FfiException) {
+            AppSettingsResult(settings = null, problem = error.problem())
+        } catch (_: IllegalStateException) {
+            AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        }
+    }
+
