@@ -25,17 +25,17 @@ use vehicoule_plugins_host::{Limits, PluginRuntime};
 
 pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
 pub use types::{
-    FfiAccentSeed, FfiAudioTags, FfiBackupImportStats, FfiCachedArtwork, FfiCatalogCollectionPage,
-    FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
-    FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
-    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
-    FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind,
-    FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiOfflineAction,
-    FfiOfflineEntry, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
-    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit,
-    FfiPlaylistResult, FfiQueueEntry, FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode,
-    FfiSnapshotKind, FfiTopPlayedEntry, FfiUnifiedSearchResults, FfiUniverse, PluginSummary,
-    StreamIdentity,
+    FfiAccentSeed, FfiAppLanguage, FfiAppSettings, FfiAppTheme, FfiAudioTags, FfiBackupImportStats,
+    FfiCachedArtwork, FfiCatalogCollectionPage, FfiCatalogHomePage, FfiCatalogItemRef,
+    FfiCatalogShelf, FfiCollection, FfiCollectionKind, FfiDownloadParams, FfiDownloadRecord,
+    FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem, FfiHomeCatalogShelf, FfiHomeResumeEntry,
+    FfiHomeSnapshot, FfiLibrarySnapshot, FfiListeningEntry, FfiLocalFolder, FfiLyricMatch,
+    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist,
+    FfiMusicPlaylistPage, FfiOfflineAction, FfiOfflineEntry, FfiPlayHistoryEntry,
+    FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot,
+    FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit, FfiPlaylistResult, FfiQueueEntry,
+    FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry,
+    FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
 };
 
 use bridge::{FfiPlaybackBackend, SnapshotObserverRelay};
@@ -1272,6 +1272,16 @@ impl VehicouleHost {
         let stats = self.store.import_backup_json(&json)?;
         self.snapshots.refresh_active_library(&self.store);
         Ok(stats.into())
+    }
+
+    pub fn app_settings(&self) -> Result<FfiAppSettings, FfiError> {
+        Ok(self.store.get_app_settings()?.into())
+    }
+
+    pub fn set_app_settings(&self, settings: FfiAppSettings) -> Result<FfiAppSettings, FfiError> {
+        let core_settings: vehicoule_core::AppSettings = settings.into();
+        let saved = self.store.set_app_settings(&core_settings, now_unix_ms())?;
+        Ok(saved.into())
     }
 
     // -------------------------------------------------------------------------
@@ -6314,5 +6324,54 @@ mod tests {
         assert!(books_after.version > books_snap.version);
         assert!(books_after.downloads.is_empty());
         assert_eq!(wait_for_version(books_after.version), books_after.version);
+    }
+
+    #[test]
+    fn app_settings_persist_across_host_reopen() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-ffi-settings-{}", Uuid::new_v4()));
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            assert_eq!(
+                host.app_settings().unwrap(),
+                FfiAppSettings {
+                    theme: FfiAppTheme::System,
+                    language: FfiAppLanguage::System,
+                }
+            );
+            let updated = host
+                .set_app_settings(FfiAppSettings {
+                    theme: FfiAppTheme::Graphite,
+                    language: FfiAppLanguage::Fr,
+                })
+                .unwrap();
+            assert_eq!(updated.theme, FfiAppTheme::Graphite);
+            assert_eq!(updated.language, FfiAppLanguage::Fr);
+        }
+
+        {
+            let reopened = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            assert_eq!(
+                reopened.app_settings().unwrap(),
+                FfiAppSettings {
+                    theme: FfiAppTheme::Graphite,
+                    language: FfiAppLanguage::Fr,
+                }
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

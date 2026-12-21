@@ -47,6 +47,9 @@ import org.vehicoule.ffi.FfiMusicOverview
 import org.vehicoule.ffi.FfiMusicPage
 import org.vehicoule.ffi.FfiMusicPlaylist
 import org.vehicoule.ffi.FfiMusicPlaylistPage
+import org.vehicoule.ffi.FfiAppLanguage
+import org.vehicoule.ffi.FfiAppSettings
+import org.vehicoule.ffi.FfiAppTheme
 import org.vehicoule.ffi.FfiOfflineAction
 import org.vehicoule.ffi.FfiOfflineEntry
 import org.vehicoule.ffi.FfiPlaybackState
@@ -85,6 +88,103 @@ class PlaybackSessionTest {
         assertEquals(end.toInstant().toEpochMilli(), until)
         assertEquals(end.minusYears(2).toInstant().toEpochMilli(), ListeningView.YEAR.windows(end).first)
         assertEquals(end.minusDays(30).toInstant().toEpochMilli(), ListeningView.DAYS30.windows(end).second)
+    }
+
+    @Test
+    fun appSettingsReadWriteAndErrorMappingRespectBridgeAttachment() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher)
+                val saved = mutableListOf<FfiAppSettings>()
+                runtime.appSettingsHandler = {
+                    FfiAppSettings(FfiAppTheme.ZINC, FfiAppLanguage.FR)
+                }
+                runtime.setAppSettingsHandler = { next ->
+                    saved += next
+                    next
+                }
+                val owner = FakeLifecycleOwner()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle)
+
+                // Detached bridge rejects reads and writes cleanly.
+                assertEquals(PlaybackProblem.DISCONNECTED, bridge.appSettings()?.problem)
+                assertEquals(
+                    PlaybackProblem.DISCONNECTED,
+                    bridge.updateAppSettings(AppSettings(AppThemeMode.GRAPHITE, AppLanguageMode.EN))?.problem,
+                )
+
+                // Attached bridge reads and writes through runtime.executor without requiring an active playback session.
+                val messenger = FakeBinaryMessenger()
+                bridge.attach(messenger)
+                try {
+                    val loaded = messenger.appSettings()
+                    assertNull(loaded?.problem)
+                    assertEquals(AppThemeMode.ZINC, loaded?.settings?.theme)
+                    assertEquals(AppLanguageMode.FR, loaded?.settings?.language)
+
+                    val written = messenger.updateAppSettings(
+                        AppSettings(AppThemeMode.GRAPHITE, AppLanguageMode.EN),
+                    )
+                    assertNull(written?.problem)
+                    assertEquals(AppThemeMode.GRAPHITE, written?.settings?.theme)
+                    assertEquals(AppLanguageMode.EN, written?.settings?.language)
+                    assertEquals(
+                        listOf(FfiAppSettings(FfiAppTheme.GRAPHITE, FfiAppLanguage.EN)),
+                        saved,
+                    )
+
+                    runtime.setAppSettingsHandler = { throw FfiException.Storage("disk full") }
+                    val storageFailure = messenger.updateAppSettings(
+                        AppSettings(AppThemeMode.SYSTEM, AppLanguageMode.SYSTEM),
+                    )
+                    assertNull(storageFailure?.settings)
+                    assertEquals(PlaybackProblem.STORAGE, storageFailure?.problem)
+
+                    runtime.appSettingsHandler = { throw IllegalStateException("closed") }
+                    val closedFailure = messenger.appSettings()
+                    assertNull(closedFailure?.settings)
+                    assertEquals(PlaybackProblem.DISCONNECTED, closedFailure?.problem)
+                } finally {
+                    bridge.detach(messenger)
+                }
+
+                assertEquals(PlaybackProblem.DISCONNECTED, bridge.appSettings()?.problem)
+            }
+        }
+    }
+
+    @Test
+    fun appSettingsReturnsDisconnectedWhenDetachedMidFlight() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val gatedExecutor = GatedDispatcher(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, executor = gatedExecutor)
+                runtime.appSettingsHandler = {
+                    FfiAppSettings(FfiAppTheme.GRAPHITE, FfiAppLanguage.FR)
+                }
+                val owner = FakeLifecycleOwner()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle)
+                val messenger = FakeBinaryMessenger()
+                bridge.attach(messenger)
+                try {
+                    gatedExecutor.pauseNext()
+                    val pendingRead = async { messenger.appSettings() }
+                    gatedExecutor.awaitPaused()
+
+                    bridge.detach(messenger)
+                    gatedExecutor.release()
+
+                    val result = pendingRead.await()
+                    assertNull(result?.settings)
+                    assertEquals(PlaybackProblem.DISCONNECTED, result?.problem)
+                } finally {
+                    gatedExecutor.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
     }
 
     @Test
@@ -5193,6 +5293,16 @@ class PlaybackSessionTest {
             listOf(mediaId),
         ) as LyricsResult?
 
+        suspend fun appSettings(): AppSettingsResult? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.appSettings",
+            emptyList(),
+        ) as AppSettingsResult?
+
+        suspend fun updateAppSettings(settings: AppSettings): AppSettingsResult? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.updateAppSettings",
+            listOf(settings),
+        ) as AppSettingsResult?
+
         private suspend fun call(channel: String, args: List<Any?>): Any? {
             val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
             val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(args))
@@ -5411,6 +5521,10 @@ class PlaybackSessionTest {
         @Volatile var fetchLyricsHandler: (String, String?) -> FfiLyrics = { _, _ ->
             throw FfiException.NoActiveProvider()
         }
+        @Volatile var appSettingsHandler: () -> FfiAppSettings = {
+            FfiAppSettings(FfiAppTheme.SYSTEM, FfiAppLanguage.SYSTEM)
+        }
+        @Volatile var setAppSettingsHandler: (FfiAppSettings) -> FfiAppSettings = { it }
         @Volatile var queue: FfiQueueSnapshot = FfiQueueSnapshot(emptyList(), null, null, false, 0uL)
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
@@ -5539,6 +5653,11 @@ class PlaybackSessionTest {
                 lyricsCalls += mediaId to pluginId
                 return fetchLyricsHandler(mediaId, pluginId)
             }
+
+            override fun appSettings(): FfiAppSettings = appSettingsHandler()
+
+            override fun setAppSettings(settings: FfiAppSettings): FfiAppSettings =
+                setAppSettingsHandler(settings)
         }
 
         override suspend fun maintainConnection(

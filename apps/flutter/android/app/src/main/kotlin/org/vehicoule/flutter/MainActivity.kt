@@ -59,11 +59,13 @@ internal class PlaybackBridge(
     private val tick: suspend () -> Unit = { delay(250) },
     private val connectTimeoutMs: Long = 5_000,
 ) : PlaybackApi {
+    @Volatile private var attached = false
     private var active: PlaybackSession? = null
     private var subscription: Job? = null
     private var channel: PlaybackEventsEventChannel? = null
 
     fun attach(messenger: BinaryMessenger) {
+        attached = true
         subscription?.cancel()
         subscription = null
         active = null
@@ -233,7 +235,22 @@ internal class PlaybackBridge(
         return session.fetchLyrics(mediaId)
     }
 
+    override suspend fun appSettings(): AppSettingsResult? {
+        if (!attached) return AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        val result = runtime.readAppSettings()
+        if (!attached) return AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        return result
+    }
+
+    override suspend fun updateAppSettings(settings: AppSettings): AppSettingsResult? {
+        if (!attached) return AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        val result = runtime.writeAppSettings(settings)
+        if (!attached) return AppSettingsResult(settings = null, problem = PlaybackProblem.DISCONNECTED)
+        return result
+    }
+
     fun detach(messenger: BinaryMessenger) {
+        attached = false
         subscription?.cancel()
         subscription = null
         active = null

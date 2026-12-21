@@ -817,6 +817,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_add_to_collection(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_app_settings(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge(
@@ -1023,6 +1025,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_unified(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_app_settings(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override(
@@ -1112,6 +1116,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_add_to_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,`addedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_app_settings(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_attach_player_bridge(`ptr`: Long,`bridge`: Long,uniffi_out_err: Pointer, 
@@ -1318,6 +1324,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_search_unified(`ptr`: Long,`query`: RustBuffer.ByValue,`universe`: RustBuffer.ByValue,`limit`: Int,`includeLyricsSearch`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_app_settings(`ptr`: Long,`settings`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_liked(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`liked`: Byte,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_playback_override(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`providerItemId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
@@ -1480,6 +1488,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_add_to_collection() and 0xFFFF) != 2705) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_app_settings() and 0xFFFF) != 26788) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media() and 0xFFFF) != 11643) {
@@ -1789,6 +1800,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_unified() and 0xFFFF) != 27962) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_app_settings() and 0xFFFF) != 26469) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked() and 0xFFFF) != 53793) {
@@ -2736,6 +2750,8 @@ public interface VehicouleHostInterface {
     
     fun `addToCollection`(`collectionId`: kotlin.String, `mediaId`: kotlin.String, `addedAtMs`: kotlin.Long)
     
+    fun `appSettings`(): FfiAppSettings
+    
     /**
      * Resolves the library item's artwork through the Rust cache and active plugin, if any.
      */
@@ -3079,6 +3095,8 @@ public interface VehicouleHostInterface {
     
     fun `searchUnified`(`query`: kotlin.String, `universe`: FfiUniverse, `limit`: kotlin.UInt, `includeLyricsSearch`: kotlin.Boolean): FfiUnifiedSearchResults
     
+    fun `setAppSettings`(`settings`: FfiAppSettings): FfiAppSettings
+    
     fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
     
     fun `setPlaybackOverride`(`mediaId`: kotlin.String, `pluginId`: kotlin.String, `providerItemId`: kotlin.String, `nowMs`: kotlin.Long)
@@ -3265,6 +3283,20 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    @Throws(FfiException::class)override fun `appSettings`(): FfiAppSettings {
+            return FfiConverterTypeFfiAppSettings.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_app_settings(
+        it,
+        _status)
+}
+    }
+    )
+    }
     
 
     
@@ -4962,6 +4994,21 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    @Throws(FfiException::class)override fun `setAppSettings`(`settings`: FfiAppSettings): FfiAppSettings {
+            return FfiConverterTypeFfiAppSettings.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_app_settings(
+        it,
+        
+        FfiConverterTypeFfiAppSettings.lower(`settings`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
         = 
     callWithHandle {
@@ -5288,6 +5335,44 @@ public object FfiConverterTypeFfiAccentSeed: FfiConverterRustBuffer<FfiAccentSee
             FfiConverterUByte.write(value.`g`, buf)
             FfiConverterUByte.write(value.`b`, buf)
             FfiConverterBoolean.write(value.`isFallback`, buf)
+    }
+}
+
+
+
+data class FfiAppSettings (
+    var `theme`: FfiAppTheme
+    , 
+    var `language`: FfiAppLanguage
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAppSettings: FfiConverterRustBuffer<FfiAppSettings> {
+    override fun read(buf: ByteBuffer): FfiAppSettings {
+        return FfiAppSettings(
+            FfiConverterTypeFfiAppTheme.read(buf),
+            FfiConverterTypeFfiAppLanguage.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiAppSettings) = (
+            FfiConverterTypeFfiAppTheme.allocationSize(value.`theme`) +
+            FfiConverterTypeFfiAppLanguage.allocationSize(value.`language`)
+    )
+
+    override fun write(value: FfiAppSettings, buf: ByteBuffer) {
+            FfiConverterTypeFfiAppTheme.write(value.`theme`, buf)
+            FfiConverterTypeFfiAppLanguage.write(value.`language`, buf)
     }
 }
 
@@ -7473,6 +7558,76 @@ public object FfiConverterTypeStreamIdentity: FfiConverterRustBuffer<StreamIdent
             FfiConverterOptionalString.write(value.`lastModified`, buf)
     }
 }
+
+
+
+
+enum class FfiAppLanguage {
+    
+    SYSTEM,
+    EN,
+    FR;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAppLanguage: FfiConverterRustBuffer<FfiAppLanguage> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiAppLanguage.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiAppLanguage) = 4UL
+
+    override fun write(value: FfiAppLanguage, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
+enum class FfiAppTheme {
+    
+    SYSTEM,
+    ZINC,
+    GRAPHITE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiAppTheme: FfiConverterRustBuffer<FfiAppTheme> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiAppTheme.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiAppTheme) = 4UL
+
+    override fun write(value: FfiAppTheme, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 

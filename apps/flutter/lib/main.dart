@@ -8,10 +8,11 @@ import 'music_library.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'player/player_sheet.dart';
+import 'settings/settings_controller.dart';
 import 'strings.dart';
 import 'theme.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks([
@@ -21,14 +22,20 @@ void main() {
   final android = defaultTargetPlatform == .android;
   if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
   final api = PlaybackApi();
+  AppSettings? initialSettings;
+  if (android) {
+    try {
+      final result = await api.appSettings().timeout(const Duration(milliseconds: 250));
+      if (result?.problem == null) initialSettings = result?.settings;
+    } catch (_) {
+      // Fall back to VehicouleApp's background load + retry path.
+    }
+  }
   runApp(
-    MaterialApp(
-      title: 'Vehicoule',
-      debugShowCheckedModeBanner: false,
-      theme: playerTheme(.light),
-      darkTheme: playerTheme(.dark),
-      localizationsDelegates: GlobalMaterialLocalizations.delegates,
-      supportedLocales: const [Locale('en'), Locale('fr')],
+    VehicouleApp(
+      initialSettings: initialSettings,
+      settingsRead: android ? api.appSettings : null,
+      settingsWrite: android ? api.updateAppSettings : null,
       home: android
           ? PlaybackShell(
               events: playbackEvents(),
@@ -38,6 +45,86 @@ void main() {
               readLyrics: api.fetchLyrics,
             )
           : const Scaffold(body: Center(child: Text('Vehicoule'))),
+    ),
+  );
+}
+
+class VehicouleApp extends StatefulWidget {
+  const VehicouleApp({
+    super.key,
+    required this.home,
+    this.initialSettings,
+    this.settingsController,
+    this.settingsRead,
+    this.settingsWrite,
+  });
+
+  final Widget home;
+  final AppSettings? initialSettings;
+  final AppSettingsController? settingsController;
+  final AppSettingsReader? settingsRead;
+  final AppSettingsWriter? settingsWrite;
+
+  @override
+  State<VehicouleApp> createState() => _VehicouleAppState();
+}
+
+class _VehicouleAppState extends State<VehicouleApp> {
+  late AppSettingsController _settings;
+  late bool _ownsController;
+
+  void _initController() {
+    _ownsController = widget.settingsController == null;
+    _settings =
+        widget.settingsController ??
+        AppSettingsController(
+          initial: widget.initialSettings,
+          read: widget.settingsRead,
+          write: widget.settingsWrite,
+        );
+    if (_ownsController && !_settings.hydrated) unawaited(_settings.load());
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _initController();
+  }
+
+  @override
+  void didUpdateWidget(VehicouleApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final controllerChanged = widget.settingsController != oldWidget.settingsController;
+    final callbacksChanged =
+        _ownsController &&
+        (widget.settingsRead != oldWidget.settingsRead ||
+            widget.settingsWrite != oldWidget.settingsWrite);
+    if (controllerChanged || callbacksChanged) {
+      if (_ownsController) _settings.dispose();
+      _initController();
+    }
+  }
+
+  @override
+  void dispose() {
+    if (_ownsController) _settings.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _settings,
+    child: AppSettingsScope(controller: _settings, child: widget.home),
+    builder: (context, child) => MaterialApp(
+      title: 'Vehicoule',
+      debugShowCheckedModeBanner: false,
+      theme: playerTheme(.light),
+      darkTheme: playerTheme(.dark),
+      themeMode: _settings.themeMode,
+      locale: _settings.locale,
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en'), Locale('fr')],
+      home: child,
     ),
   );
 }

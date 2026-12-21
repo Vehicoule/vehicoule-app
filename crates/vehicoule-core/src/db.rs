@@ -11,11 +11,16 @@ use vehicoule_egress::EgressError;
 
 use crate::error::CoreError;
 use crate::model::{
-    Collection, CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem,
-    MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
+    AppLanguage, AppSettings, AppTheme, Collection, CollectionItem, CollectionKind, DownloadRecord,
+    DownloadStatus, MediaId, MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef,
+    RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
+const APP_SETTING_THEME_KEY: &str = "ui.theme";
+const APP_SETTING_LANGUAGE_KEY: &str = "ui.language";
+const MAX_SETTING_KEY_BYTES: usize = 128;
+const MAX_SETTING_VALUE_BYTES: usize = 4096;
 const TITLE_BUCKET_BACKFILL_BATCH_SIZE: usize = 512;
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
@@ -652,7 +657,12 @@ impl LibraryStore {
                      SET cas_rev = cas_rev + 1,
                          cas_version = printf('%d:%s', cas_rev + 1, lower(hex(randomblob(16))))
                      WHERE id IN (SELECT collection_id FROM collection_items WHERE media_id = NEW.id);
-                 END;",
+                 END;
+                 CREATE TABLE IF NOT EXISTS app_settings (
+                     key TEXT PRIMARY KEY NOT NULL,
+                     value TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -3452,6 +3462,105 @@ impl LibraryStore {
             play_history: doc.play_history.len(),
         })
     }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, CoreError> {
+        validate_setting_key(key)?;
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str, now_ms: i64) -> Result<(), CoreError> {
+        validate_setting_key(key)?;
+        if value.len() > MAX_SETTING_VALUE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "setting value exceeds {MAX_SETTING_VALUE_BYTES} bytes"
+            )));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_setting_tx(&tx, key, value, now_ms)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<bool, CoreError> {
+        validate_setting_key(key)?;
+        let conn = self.lock();
+        let deleted = conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+
+    pub fn get_app_settings(&self) -> Result<AppSettings, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT key, value FROM app_settings WHERE key IN (?1, ?2)")?;
+        let mut settings = AppSettings::default();
+        let mut rows = stmt.query(params![APP_SETTING_THEME_KEY, APP_SETTING_LANGUAGE_KEY])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let value: String = row.get(1)?;
+            match key.as_str() {
+                APP_SETTING_THEME_KEY => {
+                    if let Some(theme) = AppTheme::from_db_str(&value) {
+                        settings.theme = theme;
+                    }
+                }
+                APP_SETTING_LANGUAGE_KEY => {
+                    if let Some(language) = AppLanguage::from_db_str(&value) {
+                        settings.language = language;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(settings)
+    }
+
+    pub fn set_app_settings(
+        &self,
+        settings: &AppSettings,
+        now_ms: i64,
+    ) -> Result<AppSettings, CoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upsert_setting_tx(&tx, APP_SETTING_THEME_KEY, settings.theme.as_str(), now_ms)?;
+        upsert_setting_tx(
+            &tx,
+            APP_SETTING_LANGUAGE_KEY,
+            settings.language.as_str(),
+            now_ms,
+        )?;
+        tx.commit()?;
+        Ok(*settings)
+    }
+}
+
+fn validate_setting_key(key: &str) -> Result<(), CoreError> {
+    if key.is_empty() || key.len() > MAX_SETTING_KEY_BYTES || key.trim() != key {
+        return Err(CoreError::InvalidInput(
+            "setting key must be non-empty, trimmed, and at most 128 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn upsert_setting_tx(
+    tx: &rusqlite::Transaction<'_>,
+    key: &str,
+    value: &str,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT INTO app_settings (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+        params![key, value, now_ms],
+    )?;
+    Ok(())
 }
 
 fn import_collections(
@@ -10097,7 +10206,7 @@ mod tests {
             let version: i64 = conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 9);
+            assert_eq!(version, i64::from(SCHEMA_VERSION));
             for index in [
                 "idx_downloads_status_updated_id",
                 "idx_downloads_updated_id",
@@ -10120,5 +10229,110 @@ mod tests {
         assert_eq!(migrated.refs_for_media(&track.id).unwrap().len(), 1);
         drop(migrated);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v9_to_v10_migration_creates_app_settings_without_data_loss() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-v9-v10-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite");
+
+        let store = LibraryStore::open(&db_path).unwrap();
+        let track = sample_track("v9-track", "Artist", Universe::Music, MediaKind::Track);
+        store.upsert_media_item(&track).unwrap();
+        drop(store);
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "DROP TABLE IF EXISTS app_settings;
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+
+        let migrated = LibraryStore::open(&db_path).unwrap();
+        {
+            let conn = migrated.lock();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, i64::from(SCHEMA_VERSION));
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_settings')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                exists,
+                "expected app_settings table after v9->v10 migration"
+            );
+        }
+        assert_eq!(
+            migrated.get_media_item(&track.id).unwrap().unwrap().title,
+            "v9-track"
+        );
+        assert_eq!(migrated.get_app_settings().unwrap(), AppSettings::default());
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_settings_round_trip_validation_and_unknown_fallback() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        assert_eq!(store.get_app_settings().unwrap(), AppSettings::default());
+
+        let saved = store
+            .set_app_settings(
+                &AppSettings {
+                    theme: AppTheme::Zinc,
+                    language: AppLanguage::Fr,
+                },
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(
+            saved,
+            AppSettings {
+                theme: AppTheme::Zinc,
+                language: AppLanguage::Fr,
+            }
+        );
+        assert_eq!(store.get_app_settings().unwrap(), saved);
+
+        // Generic key-value settings validation and deletion.
+        assert!(store.set_setting("", "x", 1_000).is_err());
+        assert!(store.set_setting(" padded ", "x", 1_000).is_err());
+        assert!(
+            store
+                .set_setting(&"k".repeat(MAX_SETTING_KEY_BYTES + 1), "x", 1_000)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_setting("valid.key", &"v".repeat(MAX_SETTING_VALUE_BYTES + 1), 1_000)
+                .is_err()
+        );
+        store
+            .set_setting("plugins.onboarding", "not_now", 1_100)
+            .unwrap();
+        assert_eq!(
+            store.get_setting("plugins.onboarding").unwrap().as_deref(),
+            Some("not_now")
+        );
+        assert!(store.delete_setting("plugins.onboarding").unwrap());
+        assert!(!store.delete_setting("plugins.onboarding").unwrap());
+        assert_eq!(store.get_setting("plugins.onboarding").unwrap(), None);
+
+        // Corrupt or future enum values fall back safely to defaults on read.
+        store
+            .set_setting(APP_SETTING_THEME_KEY, "future_theme", 1_200)
+            .unwrap();
+        store
+            .set_setting(APP_SETTING_LANGUAGE_KEY, "de", 1_200)
+            .unwrap();
+        assert_eq!(store.get_app_settings().unwrap(), AppSettings::default());
     }
 }
