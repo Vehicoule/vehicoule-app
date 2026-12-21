@@ -20,6 +20,7 @@ void main() {
   });
   final android = defaultTargetPlatform == .android;
   if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
+  final api = PlaybackApi();
   runApp(
     MaterialApp(
       title: 'Vehicoule',
@@ -29,17 +30,30 @@ void main() {
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       supportedLocales: const [Locale('en'), Locale('fr')],
       home: android
-          ? PlaybackShell(events: playbackEvents(), send: PlaybackApi().send)
+          ? PlaybackShell(
+              events: playbackEvents(),
+              send: api.send,
+              sendQueue: api.sendQueue,
+              readQueue: api.queueSnapshot,
+            )
           : const Scaffold(body: Center(child: Text('Vehicoule'))),
     ),
   );
 }
 
 class PlaybackShell extends StatefulWidget {
-  const PlaybackShell({super.key, required this.events, required this.send});
+  const PlaybackShell({
+    super.key,
+    required this.events,
+    required this.send,
+    this.sendQueue,
+    this.readQueue,
+  });
 
   final Stream<PlaybackEvent> events;
   final Future<PlaybackProblem?> Function(PlaybackCommand) send;
+  final Future<PlaybackProblem?> Function(QueueCommand)? sendQueue;
+  final Future<QueueSnapshot?> Function(int queueRevision, int libraryRevision)? readQueue;
 
   @override
   State<PlaybackShell> createState() => _PlaybackShellState();
@@ -49,7 +63,8 @@ class PlaybackShell extends StatefulWidget {
 enum _Link { idle, ready, lost }
 
 class _PlaybackShellState extends State<PlaybackShell> {
-  final _library = MusicLibrary(PlaybackApi());
+  final _api = PlaybackApi();
+  late final _library = MusicLibrary(_api);
   final _progress = ValueNotifier<Position?>(null);
   late StreamSubscription<PlaybackEvent> _subscription;
   _Link _link = .idle;
@@ -61,7 +76,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
   ({Object token, bool awaitingConnection})? _start;
   Player? _player;
   List<Track> _choices = const [];
-  ({PlaybackAction action, PlaybackProblem problem})? _failure;
+  int? _libraryRevision;
+  int? _queueRevision;
+  QueueSnapshot? _queue;
+  int _queueFetchSeq = 0;
+  (int, int)? _queueInFlightRev;
+  bool _queueStale = false;
+  ({PlaybackAction? action, PlaybackProblem problem})? _failure;
+
+  bool get _hasRealQueue => _queueRevision != null;
 
   bool _canCommand(Player player, {bool library = false}) {
     if (_link == .lost) return false;
@@ -87,6 +110,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
     _link = .idle;
     _player = null;
     _choices = const [];
+    _libraryRevision = null;
+    _queueRevision = null;
+    _queue = null;
+    _queueFetchSeq++;
+    _queueInFlightRev = null;
+    _queueStale = false;
     _start = null;
     _failure = null;
     _progress.value = null;
@@ -101,9 +130,61 @@ class _PlaybackShellState extends State<PlaybackShell> {
     );
   }
 
+  void _fetchQueue() {
+    final qRev = _queueRevision;
+    final lRev = _libraryRevision;
+    if (qRev == null || lRev == null || _link == .lost) return;
+    if (_queueInFlightRev == (qRev, lRev) && !_queueStale) return;
+    _queueStale = false;
+    _queueInFlightRev = (qRev, lRev);
+    final seq = ++_queueFetchSeq;
+    final reader = widget.readQueue ?? _api.queueSnapshot;
+    unawaited(_runQueueFetch(seq, qRev, lRev, reader));
+  }
+
+  Future<void> _runQueueFetch(
+    int seq,
+    int qRev,
+    int lRev,
+    Future<QueueSnapshot?> Function(int, int) reader,
+  ) async {
+    QueueSnapshot? snap;
+    var failed = false;
+    try {
+      snap = await reader(qRev, lRev);
+    } on PlatformException {
+      failed = true;
+    } catch (_) {
+      failed = true;
+    }
+    if (!mounted || seq != _queueFetchSeq || _link == .lost) return;
+    _queueInFlightRev = null;
+    if (failed || snap == null) {
+      _queueStale = true;
+      return;
+    }
+    if (snap.problem != null) {
+      _queueStale = true;
+      return;
+    }
+    if (_queueRevision != qRev || _libraryRevision != lRev) return;
+    if (_queue == snap) return;
+    setState(() => _queue = snap);
+  }
+
   void _setLink(_Link next) {
     if (!mounted) return;
-    if (next == .lost) _library.value = null;
+    if (next == .lost) {
+      _library.value = null;
+      _queue = null;
+      _queueFetchSeq++;
+      _queueInFlightRev = null;
+      _queueStale = false;
+    } else if (next == .idle) {
+      _queueFetchSeq++;
+      _queueInFlightRev = null;
+      _queueStale = true;
+    }
     setState(() {
       if (next == .idle) {
         // A new activity starts disconnected, even if the old one never connected.
@@ -143,23 +224,55 @@ class _PlaybackShellState extends State<PlaybackShell> {
         }
       case Connection(:final ready):
         _setLink(ready ? .ready : .idle);
+      case QueueChanged(:final revision):
+        if (_link == .lost) return;
+        _snapshots++;
+        final changed = _queueRevision == null || revision > _queueRevision!;
+        if (changed) _queueRevision = revision;
+        if (_player?.selected == true && (changed || _queue == null || _queueStale)) {
+          _fetchQueue();
+        }
       case Player():
+        final prevLib = _libraryRevision;
+        final prevQueueRev = _queueRevision;
         if (event.libraryRevision case final revision?) {
           _library.attach(revision);
+          _libraryRevision = revision;
         } else if (event.choices != null) {
           _library.value = null;
+          _libraryRevision = null;
+        }
+        if (event.queueRevision case final qRev?
+            when _queueRevision == null || qRev >= _queueRevision!) {
+          _queueRevision = qRev;
         }
         final prev = _player;
         // Even a duplicate snapshot supersedes pending command replies.
         _snapshots++;
-        if (_failure == null && _start == null && prev == event) return;
         final trackChanged = prev?.track?.id != event.track?.id;
         final selectionChanged =
             trackChanged || prev?.loadId != event.loadId || prev?.selected != event.selected;
+        final shouldFetchQueue =
+            event.selected &&
+            _queueRevision != null &&
+            _libraryRevision != null &&
+            (_queue == null ||
+                _queueStale ||
+                _queueRevision != prevQueueRev ||
+                _libraryRevision != prevLib ||
+                selectionChanged);
+        final clearQueue = !event.selected && _queue != null;
+        if (clearQueue) {
+          _queueFetchSeq++;
+          _queueInFlightRev = null;
+        }
+        if (shouldFetchQueue) _fetchQueue();
+        if (!clearQueue && _failure == null && _start == null && prev == event) return;
         if (selectionChanged) _inputEpoch++;
         if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
         if (!event.selected || selectionChanged) _progress.value = null;
         setState(() {
+          if (clearQueue) _queue = null;
           if (event.selected || trackChanged || event.problem != null) {
             _start = null;
           }
@@ -195,6 +308,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Track item, {
     required bool targeted,
     required bool library,
+    required bool fromQueue,
     PlaybackSeek? seek,
   }) {
     // Events can replace the selection before Flutter rebuilds the controls.
@@ -205,7 +319,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
         !_canCommand(player, library: library)) {
       return false;
     }
-    if (targeted && !library && !_choices.contains(item)) return false;
+    if (fromQueue) {
+      if (action != .favorite || !displayed.selected) return false;
+      if (_queue?.entries.any((e) => e.track.id == item.id) != true) return false;
+    } else if (targeted && !library && !_choices.contains(item)) {
+      return false;
+    }
     if (library && _hasConflictingOrigins(item)) return false;
     if (player.track?.id != displayed.track?.id ||
         player.loadId != displayed.loadId ||
@@ -232,6 +351,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Player displayed, {
     Track? target,
     bool library = false,
+    bool fromQueue = false,
     PlaybackSeek? seek,
   }) async {
     final item = target ?? displayed.track;
@@ -243,6 +363,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           item,
           targeted: target != null,
           library: library,
+          fromQueue: fromQueue,
           seek: seek,
         )) {
       return false;
@@ -253,6 +374,15 @@ class _PlaybackShellState extends State<PlaybackShell> {
     if (seek != null && !seek.admitted) return false;
     final token = previewStart ? Object() : null;
     if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
+    final queueIds =
+        action == .start &&
+            !library &&
+            _hasRealQueue &&
+            _choices.length > 1 &&
+            _choices.length <= 500 &&
+            _choices.any((t) => t.id == item.id)
+        ? [for (final t in _choices) t.id]
+        : null;
     PlaybackProblem? problem;
     try {
       problem = await widget.send(
@@ -286,6 +416,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
           playlistId: library ? item.playlistId : null,
           localOrigin: library ? item.localOrigin : null,
           downloadId: library ? item.downloadId : null,
+          fromQueue: fromQueue ? true : null,
+          queueIds: queueIds,
         ),
       );
     } on PlatformException {
@@ -307,6 +439,55 @@ class _PlaybackShellState extends State<PlaybackShell> {
       if (token != null) _start = null;
       _failure = failure;
     });
+    return false;
+  }
+
+  Future<bool> _sendQueue(
+    int session,
+    QueueAction action,
+    Player displayed, {
+    int? queueVersion,
+    int? entryId,
+    int? toIndex,
+  }) async {
+    final player = _player;
+    if (!mounted ||
+        session != _session ||
+        player == null ||
+        !_canCommand(player) ||
+        !displayed.selected ||
+        player.track?.id != displayed.track?.id ||
+        player.loadId != displayed.loadId ||
+        player.selected != displayed.selected) {
+      return false;
+    }
+    // Drop stale callbacks (e.g. an open row overflow menu after a background queue mutation)
+    // locally without sending a doomed command or flashing an error banner.
+    if (queueVersion != null && _queue?.version != queueVersion) return false;
+    if (entryId != null && _queue?.entries.any((e) => e.entryId == entryId) != true) return false;
+    final snapshot = _snapshots;
+    final sender = widget.sendQueue ?? _api.sendQueue;
+    PlaybackProblem? problem;
+    try {
+      problem = await sender(
+        QueueCommand(
+          action: action,
+          selectedId: displayed.track?.id,
+          loadId: displayed.loadId,
+          queueVersion: queueVersion,
+          entryId: entryId,
+          toIndex: toIndex,
+        ),
+      );
+    } on PlatformException {
+      problem = .disconnected;
+    } catch (_) {
+      problem = .failed;
+    }
+    final fresh = snapshot == _snapshots && session == _session;
+    if (problem == null) return mounted && session == _session;
+    if (!mounted || !fresh) return false;
+    setState(() => _failure = (action: null, problem: problem!));
     return false;
   }
 
@@ -339,7 +520,23 @@ class _PlaybackShellState extends State<PlaybackShell> {
       };
     }
 
+    VoidCallback? bindQueue(QueueAction action, {int? queueVersion, int? entryId, int? toIndex}) {
+      if (!canCommand || !selected || !_hasRealQueue) return null;
+      return () {
+        if (inputEpoch != _inputEpoch) return;
+        _sendQueue(
+          session,
+          action,
+          player,
+          queueVersion: queueVersion,
+          entryId: entryId,
+          toIndex: toIndex,
+        );
+      };
+    }
+
     final toggle = selected ? bind(.toggle) : (_start == null ? bind(.start) : null);
+    final queue = _hasRealQueue ? _queue : null;
     final message = switch (_link == .lost
         ? PlaybackProblem.disconnected
         : _failure?.problem ?? player?.problem) {
@@ -383,6 +580,36 @@ class _PlaybackShellState extends State<PlaybackShell> {
                 if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
               }
             : null,
+        queue: queue,
+        repeatMode: _hasRealQueue ? (player?.repeatMode ?? PlaybackRepeatMode.off) : null,
+        shuffle: _hasRealQueue ? (player?.shuffle ?? false) : null,
+        onNext: bindQueue(.next),
+        onPrevious: bindQueue(.previous),
+        onToggleShuffle: bindQueue(.toggleShuffle),
+        onCycleRepeat: bindQueue(.cycleRepeat),
+        jumpToEntry: queue == null
+            ? null
+            : (entry) =>
+                  bindQueue(.jumpToEntry, queueVersion: queue.version, entryId: entry.entryId),
+        removeEntry: queue == null
+            ? null
+            : (entry) =>
+                  bindQueue(.removeEntry, queueVersion: queue.version, entryId: entry.entryId),
+        moveEntry: queue == null
+            ? null
+            : (entry, toIndex) => bindQueue(
+                .moveEntry,
+                queueVersion: queue.version,
+                entryId: entry.entryId,
+                toIndex: toIndex,
+              ),
+        onClearQueue: queue == null ? null : bindQueue(.clearQueue, queueVersion: queue.version),
+        favoriteQueueEntry: queue == null || !canCommand || !selected
+            ? null
+            : (entry) => () {
+                if (inputEpoch != _inputEpoch) return;
+                _send(session, .favorite, player, target: entry.track, fromQueue: true);
+              },
       ),
     );
   }

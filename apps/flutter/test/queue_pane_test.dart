@@ -433,4 +433,345 @@ void main() {
       expect(t.widget<InkWell>(openerInkWell).customBorder, equals(shape));
     });
   }
+
+  testWidgets(
+    'real queue renders entries with stable keys, overflow actions, and clear button without overlap',
+    (t) async {
+      await t.binding.setSurfaceSize(_portrait);
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      await loadPlayerFonts(t);
+
+      final tracks = sheetTracks(count: 4);
+      final entries = [
+        QueueEntry(entryId: 100, track: tracks[0]),
+        QueueEntry(entryId: 101, track: tracks[1]),
+        QueueEntry(entryId: 102, track: tracks[2]),
+        QueueEntry(entryId: 103, track: tracks[1]), // duplicate track ID with distinct entryId
+      ];
+      final queue = QueueSnapshot(
+        version: 7,
+        currentIndex: 0,
+        currentEntryId: 100,
+        entries: entries,
+      );
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 12000, durationMs: 45000, advancing: false, loadId: 1),
+      );
+      addTearDown(progress.dispose);
+
+      final log = <String>[];
+      await t.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.light),
+          locale: const Locale('en'),
+          supportedLocales: const [Locale('en'), Locale('fr')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: MediaQuery(
+            data: const MediaQueryData(size: _portrait, padding: _padding, devicePixelRatio: 1),
+            child: PlayerSheet(
+              tracks: tracks,
+              current: tracks[0],
+              playing: true,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              progress: progress,
+              onToggle: () {},
+              onLike: () {},
+              queue: queue,
+              repeatMode: PlaybackRepeatMode.off,
+              shuffle: false,
+              onNext: () => log.add('next'),
+              onPrevious: () => log.add('previous'),
+              onToggleShuffle: () => log.add('shuffle'),
+              onCycleRepeat: () => log.add('repeat'),
+              jumpToEntry: (e) =>
+                  () => log.add('jump:${e.entryId}'),
+              removeEntry: (e) =>
+                  () => log.add('remove:${e.entryId}'),
+              moveEntry: (e, to) =>
+                  () => log.add('move:${e.entryId}->$to'),
+              onClearQueue: () => log.add('clear'),
+              favoriteQueueEntry: (e) =>
+                  () => log.add('fav:${e.entryId}'),
+            ),
+          ),
+        ),
+      );
+      await t.pump();
+      await t.tap(find.bySemanticsLabel('Open player'));
+      await settleSheet(t);
+
+      // Clear queue button is hidden while resting (f.q == 0).
+      expect(find.byTooltip('Clear queue'), findsNothing);
+      // Overflow actions are hidden while resting.
+      expect(find.byTooltip('Queue actions'), findsNothing);
+
+      // Expand queue.
+      await t.tap(find.bySemanticsLabel('Up next'));
+      await settleSheet(t);
+
+      // Distinct entryIds render both duplicate track rows cleanly.
+      expect(find.byKey(const ValueKey<Object>(101)), findsOneWidget);
+      expect(find.byKey(const ValueKey<Object>(102)), findsOneWidget);
+      expect(find.byKey(const ValueKey<Object>(103)), findsOneWidget);
+
+      // Clear queue button is visible and does not overlap Shuffle or Repeat.
+      final clearFinder = find.byTooltip('Clear queue');
+      final shuffleFinder = find.byTooltip('Shuffle');
+      expect(clearFinder, findsOneWidget);
+      expect(t.getRect(clearFinder).overlaps(t.getRect(shuffleFinder)), isFalse);
+      await t.tap(clearFinder);
+      await t.pump();
+      expect(log, ['clear']);
+
+      // Tapping an entry jumps to that entryId (not the catalog play callback).
+      await t.tap(find.byKey(const ValueKey<Object>(103)));
+      await t.pump();
+      expect(log, ['clear', 'jump:103']);
+
+      // First upcoming row (entry 101) has Move down + Remove (no Move up).
+      final firstMenu = find.descendant(
+        of: find.byKey(const ValueKey<Object>(101)),
+        matching: find.byTooltip('Queue actions'),
+      );
+      await t.tap(firstMenu);
+      await t.pumpAndSettle();
+      expect(find.text('Move up'), findsNothing);
+      expect(find.text('Move down'), findsOneWidget);
+      expect(find.text('Remove from queue'), findsOneWidget);
+      await t.tap(find.text('Move down'));
+      await t.pumpAndSettle();
+      expect(log.last, 'move:101->2');
+
+      // Last upcoming row (entry 103) has Move up + Remove (no Move down).
+      final lastMenu = find.descendant(
+        of: find.byKey(const ValueKey<Object>(103)),
+        matching: find.byTooltip('Queue actions'),
+      );
+      await t.tap(lastMenu);
+      await t.pumpAndSettle();
+      expect(find.text('Move up'), findsOneWidget);
+      expect(find.text('Move down'), findsNothing);
+      await t.tap(find.text('Remove from queue'));
+      await t.pumpAndSettle();
+      expect(log.last, 'remove:103');
+    },
+  );
+
+  testWidgets(
+    'real queue disables Next on last track when repeat is off, enables when repeat is all',
+    (t) async {
+      await t.binding.setSurfaceSize(_portrait);
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      await loadPlayerFonts(t);
+
+      final tracks = sheetTracks(count: 2);
+      final queue = QueueSnapshot(
+        version: 3,
+        currentIndex: 1,
+        currentEntryId: 202,
+        entries: [
+          QueueEntry(entryId: 201, track: tracks[0]),
+          QueueEntry(entryId: 202, track: tracks[1]),
+        ],
+      );
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 12000, durationMs: 45000, advancing: false, loadId: 1),
+      );
+      addTearDown(progress.dispose);
+      final repeat = ValueNotifier<PlaybackRepeatMode>(PlaybackRepeatMode.off);
+      addTearDown(repeat.dispose);
+      var nextTaps = 0;
+
+      await t.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.light),
+          locale: const Locale('en'),
+          supportedLocales: const [Locale('en'), Locale('fr')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: MediaQuery(
+            data: const MediaQueryData(size: _portrait, padding: _padding, devicePixelRatio: 1),
+            child: ValueListenableBuilder<PlaybackRepeatMode>(
+              valueListenable: repeat,
+              builder: (_, mode, _) => PlayerSheet(
+                tracks: tracks,
+                current: tracks[1],
+                playing: true,
+                play: (_) => () {},
+                favorite: (_) => () {},
+                progress: progress,
+                onToggle: () {},
+                onLike: () {},
+                queue: queue,
+                repeatMode: mode,
+                shuffle: false,
+                onNext: () => nextTaps++,
+                onPrevious: () {},
+                onToggleShuffle: () {},
+                onCycleRepeat: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pump();
+      await t.tap(find.bySemanticsLabel('Open player'));
+      await settleSheet(t);
+
+      await t.tap(find.byTooltip('Next'));
+      await t.pump();
+      expect(nextTaps, 0);
+
+      repeat.value = PlaybackRepeatMode.all;
+      await t.pump();
+      await t.tap(find.byTooltip('Next'));
+      await t.pump();
+      expect(nextTaps, 1);
+    },
+  );
+
+  testWidgets('single-entry real queue enables Next when repeat is all', (t) async {
+    await t.binding.setSurfaceSize(_portrait);
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    await loadPlayerFonts(t);
+
+    final tracks = sheetTracks(count: 1);
+    final queue = QueueSnapshot(
+      version: 1,
+      currentIndex: 0,
+      currentEntryId: 301,
+      entries: [QueueEntry(entryId: 301, track: tracks[0])],
+    );
+    final progress = ValueNotifier<Position?>(
+      Position(positionMs: 5000, durationMs: 45000, advancing: false, loadId: 1),
+    );
+    addTearDown(progress.dispose);
+    var nextTaps = 0;
+
+    await t.pumpWidget(
+      MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: playerTheme(Brightness.light),
+        locale: const Locale('en'),
+        supportedLocales: const [Locale('en'), Locale('fr')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: MediaQuery(
+          data: const MediaQueryData(size: _portrait, padding: _padding, devicePixelRatio: 1),
+          child: PlayerSheet(
+            tracks: tracks,
+            current: tracks[0],
+            playing: true,
+            play: (_) => () {},
+            favorite: (_) => () {},
+            progress: progress,
+            onToggle: () {},
+            onLike: () {},
+            queue: queue,
+            repeatMode: PlaybackRepeatMode.all,
+            shuffle: false,
+            onNext: () => nextTaps++,
+            onPrevious: () {},
+            onToggleShuffle: () {},
+            onCycleRepeat: () {},
+          ),
+        ),
+      ),
+    );
+    await t.pump();
+    await t.tap(find.bySemanticsLabel('Open player'));
+    await settleSheet(t);
+
+    await t.tap(find.byTooltip('Next'));
+    await t.pump();
+    expect(nextTaps, 1);
+  });
+
+  for (final (label, size, french, scale) in [
+    ('compact FR dark 1.45x', const Size(360, 640), true, 1.45),
+    ('split landscape FR dark', const Size(800, 360), true, 1.0),
+  ]) {
+    testWidgets('expanded real queue Clear action and overflow menu stay clear on $label', (
+      t,
+    ) async {
+      await t.binding.setSurfaceSize(size);
+      addTearDown(() => t.binding.setSurfaceSize(null));
+      await loadPlayerFonts(t);
+
+      final tracks = sheetTracks(count: 3);
+      final queue = QueueSnapshot(
+        version: 4,
+        currentIndex: 0,
+        currentEntryId: 400,
+        entries: [
+          QueueEntry(entryId: 400, track: tracks[0]),
+          QueueEntry(entryId: 401, track: tracks[1]),
+          QueueEntry(entryId: 402, track: tracks[2]),
+        ],
+      );
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 12000, durationMs: 45000, advancing: false, loadId: 1),
+      );
+      addTearDown(progress.dispose);
+      var cleared = 0;
+
+      await t.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.dark),
+          locale: Locale(french ? 'fr' : 'en'),
+          supportedLocales: const [Locale('en'), Locale('fr')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: size,
+              padding: const EdgeInsets.only(top: 24, bottom: 16),
+              devicePixelRatio: 1,
+              textScaler: TextScaler.linear(scale),
+            ),
+            child: PlayerSheet(
+              tracks: tracks,
+              current: tracks[0],
+              playing: true,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              progress: progress,
+              onToggle: () {},
+              onLike: () {},
+              queue: queue,
+              repeatMode: PlaybackRepeatMode.off,
+              shuffle: false,
+              onNext: () {},
+              onPrevious: () {},
+              onToggleShuffle: () {},
+              onCycleRepeat: () {},
+              jumpToEntry: (_) => () {},
+              removeEntry: (_) => () {},
+              moveEntry: (_, _) => () {},
+              onClearQueue: () => cleared++,
+              favoriteQueueEntry: (_) => () {},
+            ),
+          ),
+        ),
+      );
+      await t.pump();
+      await t.tap(find.bySemanticsLabel('Ouvrir le lecteur'));
+      await settleSheet(t);
+      await t.tap(find.bySemanticsLabel('À suivre'));
+      await settleSheet(t);
+
+      final clear = find.byTooltip('Vider la file');
+      expect(clear, findsOneWidget);
+      final heading = find.text('À suivre');
+      if (heading.evaluate().isNotEmpty) {
+        expect(t.getRect(clear).overlaps(t.getRect(heading)), isFalse);
+      }
+      await t.tap(clear);
+      await t.pump();
+      expect(cleared, 1);
+
+      expect(find.byTooltip('Actions de la file'), findsWidgets);
+    });
+  }
 }

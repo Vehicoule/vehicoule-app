@@ -78,6 +78,11 @@ final class Strings {
   String get next => _fr ? 'Suivant' : 'Next';
   String get previous => _fr ? 'Précédent' : 'Previous';
   String get coming => _fr ? 'À suivre' : 'Up next';
+  String get queueActions => _fr ? 'Actions de la file' : 'Queue actions';
+  String get moveUp => _fr ? 'Monter' : 'Move up';
+  String get moveDown => _fr ? 'Descendre' : 'Move down';
+  String get removeFromQueue => _fr ? 'Retirer de la file' : 'Remove from queue';
+  String get clearQueue => _fr ? 'Vider la file' : 'Clear queue';
   String get addToPlaylist => _fr ? 'Ajouter à une playlist' : 'Add to playlist';
   String get download => _fr ? 'Télécharger' : 'Download';
   String get shuffle => _fr ? 'Aléatoire' : 'Shuffle';

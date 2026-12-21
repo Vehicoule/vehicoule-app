@@ -11,11 +11,29 @@ enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
+enum PlaybackRepeatMode { off, all, one }
+
+enum QueueAction {
+  next,
+  previous,
+  toggleShuffle,
+  cycleRepeat,
+  jumpToEntry,
+  removeEntry,
+  moveEntry,
+  clearQueue,
+}
+
 sealed class PlaybackEvent {}
 
 class Connection extends PlaybackEvent {
   Connection(this.ready);
   bool ready;
+}
+
+class QueueChanged extends PlaybackEvent {
+  QueueChanged(this.revision);
+  int revision;
 }
 
 enum ListeningView { history, days30, months6, year, shuffleHistory }
@@ -59,6 +77,21 @@ class Track {
   String? downloadId;
 }
 
+class QueueEntry {
+  QueueEntry(this.entryId, this.track);
+  int entryId;
+  Track track;
+}
+
+class QueueSnapshot {
+  QueueSnapshot(this.entries, this.currentIndex, this.currentEntryId, this.version, this.problem);
+  List<QueueEntry> entries;
+  int? currentIndex;
+  int? currentEntryId;
+  int version;
+  PlaybackProblem? problem;
+}
+
 class Player extends PlaybackEvent {
   Player(
     this.track,
@@ -69,6 +102,9 @@ class Player extends PlaybackEvent {
     this.choices,
     this.seekable,
     this.libraryRevision,
+    this.repeatMode,
+    this.shuffle,
+    this.queueRevision,
   );
   List<Track>? choices;
   Track? track;
@@ -78,6 +114,9 @@ class Player extends PlaybackEvent {
   PlaybackProblem? problem;
   bool seekable;
   int? libraryRevision;
+  PlaybackRepeatMode? repeatMode;
+  bool? shuffle;
+  int? queueRevision;
 }
 
 class Position extends PlaybackEvent {
@@ -103,6 +142,8 @@ class PlaybackCommand {
     this.playlistId,
     this.localOrigin,
     this.downloadId,
+    this.fromQueue,
+    this.queueIds,
   );
   PlaybackAction action;
   String mediaId;
@@ -117,6 +158,25 @@ class PlaybackCommand {
   String? playlistId;
   String? localOrigin;
   String? downloadId;
+  bool? fromQueue;
+  List<String>? queueIds;
+}
+
+class QueueCommand {
+  QueueCommand(
+    this.action,
+    this.selectedId,
+    this.loadId,
+    this.queueVersion,
+    this.entryId,
+    this.toIndex,
+  );
+  QueueAction action;
+  String? selectedId;
+  int? loadId;
+  int? queueVersion;
+  int? entryId;
+  int? toIndex;
 }
 
 class MusicOverview {
@@ -335,6 +395,12 @@ abstract class PlaybackApi {
 
   @async
   PlaybackProblem? manageDownload(int revision, String id, String version, OfflineAction action);
+
+  @async
+  QueueSnapshot? queueSnapshot(int queueRevision, int libraryRevision);
+
+  @async
+  PlaybackProblem? sendQueue(QueueCommand command);
 }
 
 @EventChannelApi()

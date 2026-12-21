@@ -50,7 +50,7 @@ Keep white controls distinct from the Zinc canvas. Check pressed, selected and d
 
 ## Layout and interaction
 
-These are product targets. The [current Android slice](../apps/flutter/README.md) follows the system theme and supports tapping or dragging up to expand. Swipe-to-stop, sideways track changes and manual theme selection are deferred. The queue and lyrics are debug studies with local fixtures. They do not yet reflect Rust queue order or support synchronized lyric navigation.
+These are product targets. The [current Android slice](../apps/flutter/README.md) follows the system theme and supports tapping or dragging up to expand. Swipe-to-stop, sideways track changes and manual theme selection are deferred. The queue, shuffle and repeat controls reflect live Rust playback queue state in release builds; lyrics remain a debug-only study with local fixtures until real Rust lyrics are wired.
 
 - Android first. Use Material 3 Expressive selectively, including shape changes for play/pause. Prefer existing widgets and natural composition. Discuss a custom control replacement before building it. Keep touch targets at least 48 dp, label icons and test large text, system insets and Back.
 - The immersive Home banner scrolls away at its natural size. Keep image, title and action moving together. Align the invisible rounded scrolling boundaries with adjacent controls. Check the spacing between nested corners as content passes through those boundaries.

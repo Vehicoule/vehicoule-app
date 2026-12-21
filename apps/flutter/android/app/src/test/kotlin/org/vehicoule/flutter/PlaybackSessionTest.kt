@@ -55,6 +55,8 @@ import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiPlaylistAction
 import org.vehicoule.ffi.FfiPlaylistEdit
 import org.vehicoule.ffi.FfiPlaylistResult
+import org.vehicoule.ffi.FfiQueueEntry
+import org.vehicoule.ffi.FfiQueueSnapshot
 import org.vehicoule.ffi.FfiRepeatMode
 import org.vehicoule.ffi.FfiSnapshotKind
 import org.vehicoule.ffi.FfiUniverse
@@ -4442,6 +4444,369 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun queueSnapshotAndQueueChangedRevisionFencing() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val owner = FakeLifecycleOwner()
+                owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+                val runtime = FakePlaybackRuntime(dispatcher)
+                runtime.items["a"] = mediaItem("a", liked = true)
+                runtime.items["b"] = mediaItem("b", liked = false)
+                runtime.items["c"] = mediaItem("c", liked = false)
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("a"),
+                    loadId = 7uL,
+                    state = FfiPlaybackState.PAUSED,
+                    seekable = true,
+                ).copy(repeatMode = FfiRepeatMode.ALL, shuffle = true)
+                runtime.queue = FfiQueueSnapshot(
+                    entries = listOf(
+                        queueEntry(10uL, "a"),
+                        queueEntry(11uL, "b"),
+                        queueEntry(12uL, "a"),
+                    ),
+                    currentIndex = 0uL,
+                    currentEntryId = 10uL,
+                    preResolvedNext = true,
+                    version = 5uL,
+                )
+                val messenger = FakeBinaryMessenger()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    val initial = messenger.events.receive() as Player
+                    assertEquals(PlaybackRepeatMode.ALL, initial.repeatMode)
+                    assertEquals(true, initial.shuffle)
+                    assertEquals(0L, initial.queueRevision)
+                    assertEquals(0L, initial.libraryRevision)
+
+                    runtime.itemReads.clear()
+                    val snap = requireNotNull(messenger.queueSnapshot(0L, 0L))
+                    assertEquals(5L, snap.version)
+                    assertEquals(0L, snap.currentIndex)
+                    assertEquals(10L, snap.currentEntryId)
+                    assertEquals(listOf(10L, 11L, 12L), snap.entries.map { it.entryId })
+                    assertEquals(listOf(true, false, true), snap.entries.map { it.track.liked })
+                    // Deduplicated SQLite lookup: "a" appears twice in queue, read once.
+                    assertEquals(listOf("a", "b"), runtime.itemReads)
+
+                    // Stale queue or library revision returns null.
+                    assertNull(messenger.queueSnapshot(1L, 0L))
+                    assertNull(messenger.queueSnapshot(0L, 1L))
+
+                    // FfiSnapshotKind.QUEUE emits QueueChanged(1L) independently of Player.
+                    runtime.queue = runtime.queue.copy(
+                        entries = listOf(queueEntry(10uL, "a"), queueEntry(13uL, "c")),
+                        version = 6uL,
+                    )
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.QUEUE, 6uL)
+                    assertEquals(QueueChanged(1L), messenger.events.receive())
+                    assertNull(messenger.queueSnapshot(0L, 0L))
+
+                    // Updating library liked state refreshes liked flags on next revision.
+                    runtime.items["c"] = mediaItem("c", liked = true)
+                    runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+                    val refreshedPlayer = messenger.events.receive() as Player
+                    assertEquals(1L, refreshedPlayer.libraryRevision)
+                    assertEquals(1L, refreshedPlayer.queueRevision)
+                    val updated = requireNotNull(messenger.queueSnapshot(1L, 1L))
+                    assertEquals(6L, updated.version)
+                    assertEquals(listOf("a", "c"), updated.entries.map { it.track.id })
+                    assertEquals(listOf(true, true), updated.entries.map { it.track.liked })
+                } finally {
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun sendQueueActionsAndFencing() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val owner = FakeLifecycleOwner()
+                owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+                val gatedExecutor = GatedDispatcher(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, executor = gatedExecutor)
+                runtime.items["a"] = mediaItem("a")
+                runtime.items["b"] = mediaItem("b")
+                runtime.items["c"] = mediaItem("c")
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("a"),
+                    loadId = 3uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.queue = FfiQueueSnapshot(
+                    entries = listOf(
+                        queueEntry(10uL, "a"),
+                        queueEntry(11uL, "b"),
+                        queueEntry(12uL, "c"),
+                    ),
+                    currentIndex = 0uL,
+                    currentEntryId = 10uL,
+                    preResolvedNext = true,
+                    version = 9uL,
+                )
+                val messenger = FakeBinaryMessenger()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    messenger.events.receive() as Player
+                    val conn = runtime.connections.receive()
+                    // Disconnected before Media3 lease ready -> DISCONNECTED.
+                    assertEquals(
+                        PlaybackProblem.DISCONNECTED,
+                        messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "a", loadId = 3L)),
+                    )
+
+                    runtime.playbackGeneration = Any()
+                    conn.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    // Valid queue commands dispatch cleanly.
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "a", loadId = 3L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.PREVIOUS, selectedId = "a", loadId = 3L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.TOGGLE_SHUFFLE, selectedId = "a", loadId = 3L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.CYCLE_REPEAT, selectedId = "a", loadId = 3L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.JUMP_TO_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 9L, entryId = 12L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.REMOVE_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 9L, entryId = 11L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.MOVE_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 9L, entryId = 12L, toIndex = 1L)))
+                    assertNull(messenger.sendQueue(QueueCommand(QueueAction.CLEAR_QUEUE, selectedId = "a", loadId = 3L, queueVersion = 9L)))
+                    assertEquals(
+                        listOf("next", "previous", "toggleShuffle", "cycleRepeat", "jump:12", "remove:11", "move:12->1", "clear"),
+                        runtime.queueActionLog,
+                    )
+
+                    // Fencing checks: wrong selection/load, wrong queueVersion, missing entryId, out-of-bounds toIndex, stray args.
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "b", loadId = 3L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "a", loadId = 4L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "a", loadId = 3L, entryId = 10L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.JUMP_TO_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 8L, entryId = 11L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.REMOVE_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 9L, entryId = 999L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.MOVE_ENTRY, selectedId = "a", loadId = 3L, queueVersion = 9L, entryId = 12L, toIndex = 3L)),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendQueue(QueueCommand(QueueAction.CLEAR_QUEUE, selectedId = "a", loadId = 3L, queueVersion = 8L)),
+                    )
+                    assertEquals(8, runtime.queueActionLog.size)
+
+                    // Generation change mid-flight fences queued QueueCommand with DISCONNECTED.
+                    gatedExecutor.pauseNext()
+                    val stale = async {
+                        messenger.sendQueue(QueueCommand(QueueAction.NEXT, selectedId = "a", loadId = 3L))
+                    }
+                    gatedExecutor.awaitPaused()
+                    runtime.playbackGeneration = Any()
+                    gatedExecutor.release()
+                    assertEquals(PlaybackProblem.DISCONNECTED, stale.await())
+                    assertEquals(8, runtime.queueActionLog.size)
+                } finally {
+                    gatedExecutor.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun fromQueueFavoriteAndMultiTrackQueueIdsStart() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val owner = FakeLifecycleOwner()
+                owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+                val runtime = FakePlaybackRuntime(dispatcher)
+                runtime.preview = listOf("a", "b")
+                runtime.items["a"] = mediaItem("a", liked = false)
+                runtime.items["b"] = mediaItem("b", liked = false)
+                runtime.items["qOnly"] = mediaItem("qOnly", liked = false)
+                runtime.items["secret"] = mediaItem("secret", liked = false)
+                runtime.snapshot = snapshotOf(
+                    currentItem = runtime.items.getValue("a"),
+                    loadId = 5uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                runtime.queue = FfiQueueSnapshot(
+                    entries = listOf(queueEntry(1uL, "a"), queueEntry(2uL, "qOnly")),
+                    currentIndex = 0uL,
+                    currentEntryId = 1uL,
+                    preResolvedNext = true,
+                    version = 1uL,
+                )
+                val messenger = FakeBinaryMessenger()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    messenger.events.receive() as Player
+                    val conn = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    // fromQueue allows liking a queue entry outside preview/imports.
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.FAVORITE,
+                                mediaId = "qOnly",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                fromQueue = true,
+                            ),
+                        ),
+                    )
+                    assertEquals(1, runtime.likeCalls.size)
+                    assertEquals("qOnly", runtime.likeCalls.single().mediaId)
+                    assertEquals(true, runtime.likeCalls.single().liked)
+
+                    // Stale liked flag on fromQueue is rejected.
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.FAVORITE,
+                                mediaId = "qOnly",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                fromQueue = true,
+                            ),
+                        ),
+                    )
+                    // Non-queue ID or fromQueue on START is rejected.
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.FAVORITE,
+                                mediaId = "secret",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                fromQueue = true,
+                            ),
+                        ),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.START,
+                                mediaId = "qOnly",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                fromQueue = true,
+                            ),
+                        ),
+                    )
+
+                    // Multi-track queueIds on START passes full validated queue + startIndex.
+                    assertNull(
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.START,
+                                mediaId = "b",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                queueIds = listOf("a", "b"),
+                            ),
+                        ),
+                    )
+                    assertEquals(
+                        listOf(SetQueueCall(listOf("a", "b"), 1uL, "a", 5uL)),
+                        runtime.setQueueCalls,
+                    )
+
+                    // Rejects smuggled unprojected ID, missing target ID, or queueIds on non-START.
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.START,
+                                mediaId = "b",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                queueIds = listOf("b", "secret"),
+                            ),
+                        ),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.START,
+                                mediaId = "b",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                queueIds = listOf("a"),
+                            ),
+                        ),
+                    )
+                    assertEquals(
+                        PlaybackProblem.UNAVAILABLE,
+                        messenger.sendCommand(
+                            PlaybackCommand(
+                                action = PlaybackAction.TOGGLE,
+                                mediaId = "a",
+                                selectedId = "a",
+                                loadId = 5L,
+                                playing = true,
+                                liked = false,
+                                queueIds = listOf("a", "b"),
+                            ),
+                        ),
+                    )
+                    assertEquals(1, runtime.setQueueCalls.size)
+                } finally {
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
 
@@ -4639,6 +5004,19 @@ class PlaybackSessionTest {
         ): PlaybackProblem? = call(
             "dev.flutter.pigeon.vehicoule.PlaybackApi.manageDownload",
             listOf(revision, id, version, action),
+        ) as PlaybackProblem?
+
+        suspend fun queueSnapshot(
+            queueRevision: Long,
+            libraryRevision: Long,
+        ): QueueSnapshot? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.queueSnapshot",
+            listOf(queueRevision, libraryRevision),
+        ) as QueueSnapshot?
+
+        suspend fun sendQueue(command: QueueCommand): PlaybackProblem? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.sendQueue",
+            listOf(command),
         ) as PlaybackProblem?
 
         private suspend fun call(channel: String, args: List<Any?>): Any? {
@@ -4854,6 +5232,8 @@ class PlaybackSessionTest {
         val toggleCalls = mutableListOf<ToggleCall>()
         val seekCalls = mutableListOf<SeekCall>()
         val likeCalls = mutableListOf<LikeCall>()
+        val queueActionLog = mutableListOf<String>()
+        @Volatile var queue: FfiQueueSnapshot = FfiQueueSnapshot(emptyList(), null, null, false, 0uL)
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
             override fun heardTrack(id: String) = id in heardIds
@@ -4902,6 +5282,8 @@ class PlaybackSessionTest {
             override fun playerSnapshot(): FfiPlayerSnapshot =
                 playerSnapshotHook?.invoke() ?: snapshot
 
+            override fun queueSnapshot(): FfiQueueSnapshot = queue
+
             override fun playheadSnapshot(): FfiPlayheadSnapshot = playhead
 
             override fun getMediaItem(mediaId: String): FfiMediaItem? {
@@ -4937,6 +5319,39 @@ class PlaybackSessionTest {
                 return seekHandler(expectedMediaId, expectedLoadId, positionMs)
             }
 
+            override fun playbackNext() {
+                queueActionLog += "next"
+            }
+
+            override fun playbackPrevious() {
+                queueActionLog += "previous"
+            }
+
+            override fun playbackToggleShuffle() {
+                queueActionLog += "toggleShuffle"
+            }
+
+            override fun playbackCycleRepeat(): FfiRepeatMode {
+                queueActionLog += "cycleRepeat"
+                return FfiRepeatMode.ALL
+            }
+
+            override fun playbackJumpToEntry(entryId: ULong) {
+                queueActionLog += "jump:$entryId"
+            }
+
+            override fun playbackRemoveEntry(entryId: ULong) {
+                queueActionLog += "remove:$entryId"
+            }
+
+            override fun playbackMoveEntry(entryId: ULong, to: ULong) {
+                queueActionLog += "move:$entryId->$to"
+            }
+
+            override fun playbackClearQueue() {
+                queueActionLog += "clear"
+            }
+
             override fun setLiked(mediaId: String, liked: Boolean, nowMs: Long) {
                 likeCalls += LikeCall(mediaId, liked, nowMs)
                 setLikedHandler(mediaId, liked, nowMs)
@@ -4963,6 +5378,17 @@ class PlaybackSessionTest {
         ) { _, method, _ ->
             throw UnsupportedOperationException("Unexpected VehicouleHostInterface.${method.name}")
         } as VehicouleHostInterface
+
+        fun queueEntry(entryId: ULong, mediaId: String) = FfiQueueEntry(
+            entryId = entryId,
+            mediaId = mediaId,
+            title = mediaId,
+            artists = listOf("Artist"),
+            album = null,
+            durationMs = 60_000uL,
+            artworkUrl = null,
+        )
+
         fun mediaItem(id: String, liked: Boolean = false, durationMs: ULong? = 60_000uL) = FfiMediaItem(
             id = id,
             universe = FfiUniverse.MUSIC,

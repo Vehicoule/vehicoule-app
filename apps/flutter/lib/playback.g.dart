@@ -99,6 +99,19 @@ enum PlaybackAction { start, toggle, favorite, seek }
 
 enum PlaybackProblem { disconnected, storage, offline, unavailable, failed }
 
+enum PlaybackRepeatMode { off, all, one }
+
+enum QueueAction {
+  next,
+  previous,
+  toggleShuffle,
+  cycleRepeat,
+  jumpToEntry,
+  removeEntry,
+  moveEntry,
+  clearQueue,
+}
+
 enum ListeningView { history, days30, months6, year, shuffleHistory }
 
 enum PlaylistAction { create, rename, append, remove, move, delete }
@@ -152,6 +165,46 @@ class Connection extends PlaybackEvent {
   @override
   String toString() {
     return 'Connection(ready: $ready)';
+  }
+}
+
+class QueueChanged extends PlaybackEvent {
+  QueueChanged({required this.revision});
+
+  int revision;
+
+  List<Object?> _toList() {
+    return <Object?>[revision];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static QueueChanged decode(Object result) {
+    result as List<Object?>;
+    return QueueChanged(revision: result[0]! as int);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! QueueChanged || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(revision, other.revision);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'QueueChanged(revision: $revision)';
   }
 }
 
@@ -327,6 +380,112 @@ class Track {
   }
 }
 
+class QueueEntry {
+  QueueEntry({required this.entryId, required this.track});
+
+  int entryId;
+
+  Track track;
+
+  List<Object?> _toList() {
+    return <Object?>[entryId, track];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static QueueEntry decode(Object result) {
+    result as List<Object?>;
+    return QueueEntry(entryId: result[0]! as int, track: result[1]! as Track);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! QueueEntry || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(entryId, other.entryId) && _deepEquals(track, other.track);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'QueueEntry(entryId: $entryId, track: $track)';
+  }
+}
+
+class QueueSnapshot {
+  QueueSnapshot({
+    required this.entries,
+    this.currentIndex,
+    this.currentEntryId,
+    required this.version,
+    this.problem,
+  });
+
+  List<QueueEntry> entries;
+
+  int? currentIndex;
+
+  int? currentEntryId;
+
+  int version;
+
+  PlaybackProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[entries, currentIndex, currentEntryId, version, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static QueueSnapshot decode(Object result) {
+    result as List<Object?>;
+    return QueueSnapshot(
+      entries: (result[0]! as List<Object?>).cast<QueueEntry>(),
+      currentIndex: result[1] as int?,
+      currentEntryId: result[2] as int?,
+      version: result[3]! as int,
+      problem: result[4] as PlaybackProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! QueueSnapshot || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(entries, other.entries) &&
+        _deepEquals(currentIndex, other.currentIndex) &&
+        _deepEquals(currentEntryId, other.currentEntryId) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'QueueSnapshot(entries: $entries, currentIndex: $currentIndex, currentEntryId: $currentEntryId, version: $version, problem: $problem)';
+  }
+}
+
 class Player extends PlaybackEvent {
   Player({
     this.choices,
@@ -337,6 +496,9 @@ class Player extends PlaybackEvent {
     this.problem,
     required this.seekable,
     this.libraryRevision,
+    this.repeatMode,
+    this.shuffle,
+    this.queueRevision,
   });
 
   List<Track>? choices;
@@ -355,8 +517,26 @@ class Player extends PlaybackEvent {
 
   int? libraryRevision;
 
+  PlaybackRepeatMode? repeatMode;
+
+  bool? shuffle;
+
+  int? queueRevision;
+
   List<Object?> _toList() {
-    return <Object?>[choices, track, loadId, playing, selected, problem, seekable, libraryRevision];
+    return <Object?>[
+      choices,
+      track,
+      loadId,
+      playing,
+      selected,
+      problem,
+      seekable,
+      libraryRevision,
+      repeatMode,
+      shuffle,
+      queueRevision,
+    ];
   }
 
   Object encode() {
@@ -374,6 +554,9 @@ class Player extends PlaybackEvent {
       problem: result[5] as PlaybackProblem?,
       seekable: result[6]! as bool,
       libraryRevision: result[7] as int?,
+      repeatMode: result[8] as PlaybackRepeatMode?,
+      shuffle: result[9] as bool?,
+      queueRevision: result[10] as int?,
     );
   }
 
@@ -393,7 +576,10 @@ class Player extends PlaybackEvent {
         _deepEquals(selected, other.selected) &&
         _deepEquals(problem, other.problem) &&
         _deepEquals(seekable, other.seekable) &&
-        _deepEquals(libraryRevision, other.libraryRevision);
+        _deepEquals(libraryRevision, other.libraryRevision) &&
+        _deepEquals(repeatMode, other.repeatMode) &&
+        _deepEquals(shuffle, other.shuffle) &&
+        _deepEquals(queueRevision, other.queueRevision);
   }
 
   @override
@@ -402,7 +588,7 @@ class Player extends PlaybackEvent {
 
   @override
   String toString() {
-    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem, seekable: $seekable, libraryRevision: $libraryRevision)';
+    return 'Player(choices: $choices, track: $track, loadId: $loadId, playing: $playing, selected: $selected, problem: $problem, seekable: $seekable, libraryRevision: $libraryRevision, repeatMode: $repeatMode, shuffle: $shuffle, queueRevision: $queueRevision)';
   }
 }
 
@@ -480,6 +666,8 @@ class PlaybackCommand {
     this.playlistId,
     this.localOrigin,
     this.downloadId,
+    this.fromQueue,
+    this.queueIds,
   });
 
   PlaybackAction action;
@@ -508,6 +696,10 @@ class PlaybackCommand {
 
   String? downloadId;
 
+  bool? fromQueue;
+
+  List<String>? queueIds;
+
   List<Object?> _toList() {
     return <Object?>[
       action,
@@ -523,6 +715,8 @@ class PlaybackCommand {
       playlistId,
       localOrigin,
       downloadId,
+      fromQueue,
+      queueIds,
     ];
   }
 
@@ -546,6 +740,8 @@ class PlaybackCommand {
       playlistId: result[10] as String?,
       localOrigin: result[11] as String?,
       downloadId: result[12] as String?,
+      fromQueue: result[13] as bool?,
+      queueIds: (result[14] as List<Object?>?)?.cast<String>(),
     );
   }
 
@@ -570,7 +766,9 @@ class PlaybackCommand {
         _deepEquals(parentId, other.parentId) &&
         _deepEquals(playlistId, other.playlistId) &&
         _deepEquals(localOrigin, other.localOrigin) &&
-        _deepEquals(downloadId, other.downloadId);
+        _deepEquals(downloadId, other.downloadId) &&
+        _deepEquals(fromQueue, other.fromQueue) &&
+        _deepEquals(queueIds, other.queueIds);
   }
 
   @override
@@ -579,7 +777,76 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin, downloadId: $downloadId)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin, downloadId: $downloadId, fromQueue: $fromQueue, queueIds: $queueIds)';
+  }
+}
+
+class QueueCommand {
+  QueueCommand({
+    required this.action,
+    this.selectedId,
+    this.loadId,
+    this.queueVersion,
+    this.entryId,
+    this.toIndex,
+  });
+
+  QueueAction action;
+
+  String? selectedId;
+
+  int? loadId;
+
+  int? queueVersion;
+
+  int? entryId;
+
+  int? toIndex;
+
+  List<Object?> _toList() {
+    return <Object?>[action, selectedId, loadId, queueVersion, entryId, toIndex];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static QueueCommand decode(Object result) {
+    result as List<Object?>;
+    return QueueCommand(
+      action: result[0]! as QueueAction,
+      selectedId: result[1] as String?,
+      loadId: result[2] as int?,
+      queueVersion: result[3] as int?,
+      entryId: result[4] as int?,
+      toIndex: result[5] as int?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! QueueCommand || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(action, other.action) &&
+        _deepEquals(selectedId, other.selectedId) &&
+        _deepEquals(loadId, other.loadId) &&
+        _deepEquals(queueVersion, other.queueVersion) &&
+        _deepEquals(entryId, other.entryId) &&
+        _deepEquals(toIndex, other.toIndex);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'QueueCommand(action: $action, selectedId: $selectedId, loadId: $loadId, queueVersion: $queueVersion, entryId: $entryId, toIndex: $toIndex)';
   }
 }
 
@@ -1382,83 +1649,101 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is PlaybackProblem) {
       buffer.putUint8(130);
       writeValue(buffer, value.index);
-    } else if (value is ListeningView) {
+    } else if (value is PlaybackRepeatMode) {
       buffer.putUint8(131);
       writeValue(buffer, value.index);
-    } else if (value is PlaylistAction) {
+    } else if (value is QueueAction) {
       buffer.putUint8(132);
       writeValue(buffer, value.index);
-    } else if (value is OfflineUniverse) {
+    } else if (value is ListeningView) {
       buffer.putUint8(133);
       writeValue(buffer, value.index);
-    } else if (value is OfflineStatus) {
+    } else if (value is PlaylistAction) {
       buffer.putUint8(134);
       writeValue(buffer, value.index);
-    } else if (value is OfflineAction) {
+    } else if (value is OfflineUniverse) {
       buffer.putUint8(135);
       writeValue(buffer, value.index);
-    } else if (value is AudioImportResult) {
+    } else if (value is OfflineStatus) {
       buffer.putUint8(136);
       writeValue(buffer, value.index);
-    } else if (value is FolderResult) {
+    } else if (value is OfflineAction) {
       buffer.putUint8(137);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is AudioImportResult) {
       buffer.putUint8(138);
-      writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+      writeValue(buffer, value.index);
+    } else if (value is FolderResult) {
       buffer.putUint8(139);
-      writeValue(buffer, value.encode());
-    } else if (value is Track) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(140);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is QueueChanged) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Track) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is QueueEntry) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is QueueSnapshot) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is Player) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is Position) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPlaylist) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistDirectory) {
+    } else if (value is QueueCommand) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistEdit) {
+    } else if (value is MusicPage) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistResult) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is LocalFolder) {
+    } else if (value is DirectoryPage) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is FolderPage) {
+    } else if (value is MusicPlaylist) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    } else if (value is OfflineEntry) {
+    } else if (value is PlaylistDirectory) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    } else if (value is OfflinePage) {
+    } else if (value is PlaylistPage) {
       buffer.putUint8(156);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistEdit) {
+      buffer.putUint8(157);
+      writeValue(buffer, value.encode());
+    } else if (value is PlaylistResult) {
+      buffer.putUint8(158);
+      writeValue(buffer, value.encode());
+    } else if (value is LocalFolder) {
+      buffer.putUint8(159);
+      writeValue(buffer, value.encode());
+    } else if (value is FolderPage) {
+      buffer.putUint8(160);
+      writeValue(buffer, value.encode());
+    } else if (value is OfflineEntry) {
+      buffer.putUint8(161);
+      writeValue(buffer, value.encode());
+    } else if (value is OfflinePage) {
+      buffer.putUint8(162);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1476,62 +1761,76 @@ class _PigeonCodec extends StandardMessageCodec {
         return value == null ? null : PlaybackProblem.values[value];
       case 131:
         final value = readValue(buffer) as int?;
-        return value == null ? null : ListeningView.values[value];
+        return value == null ? null : PlaybackRepeatMode.values[value];
       case 132:
         final value = readValue(buffer) as int?;
-        return value == null ? null : PlaylistAction.values[value];
+        return value == null ? null : QueueAction.values[value];
       case 133:
         final value = readValue(buffer) as int?;
-        return value == null ? null : OfflineUniverse.values[value];
+        return value == null ? null : ListeningView.values[value];
       case 134:
         final value = readValue(buffer) as int?;
-        return value == null ? null : OfflineStatus.values[value];
+        return value == null ? null : PlaylistAction.values[value];
       case 135:
         final value = readValue(buffer) as int?;
-        return value == null ? null : OfflineAction.values[value];
+        return value == null ? null : OfflineUniverse.values[value];
       case 136:
         final value = readValue(buffer) as int?;
-        return value == null ? null : AudioImportResult.values[value];
+        return value == null ? null : OfflineStatus.values[value];
       case 137:
         final value = readValue(buffer) as int?;
-        return value == null ? null : FolderResult.values[value];
+        return value == null ? null : OfflineAction.values[value];
       case 138:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : AudioImportResult.values[value];
       case 139:
-        return ListeningInfo.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : FolderResult.values[value];
       case 140:
-        return Track.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 141:
-        return Player.decode(readValue(buffer)!);
+        return QueueChanged.decode(readValue(buffer)!);
       case 142:
-        return Position.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 143:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 144:
-        return MusicOverview.decode(readValue(buffer)!);
+        return QueueEntry.decode(readValue(buffer)!);
       case 145:
-        return MusicPage.decode(readValue(buffer)!);
+        return QueueSnapshot.decode(readValue(buffer)!);
       case 146:
-        return MusicDestination.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 147:
-        return DirectoryPage.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 148:
-        return MusicPlaylist.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 149:
-        return PlaylistDirectory.decode(readValue(buffer)!);
+        return QueueCommand.decode(readValue(buffer)!);
       case 150:
-        return PlaylistPage.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 151:
-        return PlaylistEdit.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 152:
-        return PlaylistResult.decode(readValue(buffer)!);
+        return MusicDestination.decode(readValue(buffer)!);
       case 153:
-        return LocalFolder.decode(readValue(buffer)!);
+        return DirectoryPage.decode(readValue(buffer)!);
       case 154:
-        return FolderPage.decode(readValue(buffer)!);
+        return MusicPlaylist.decode(readValue(buffer)!);
       case 155:
-        return OfflineEntry.decode(readValue(buffer)!);
+        return PlaylistDirectory.decode(readValue(buffer)!);
       case 156:
+        return PlaylistPage.decode(readValue(buffer)!);
+      case 157:
+        return PlaylistEdit.decode(readValue(buffer)!);
+      case 158:
+        return PlaylistResult.decode(readValue(buffer)!);
+      case 159:
+        return LocalFolder.decode(readValue(buffer)!);
+      case 160:
+        return FolderPage.decode(readValue(buffer)!);
+      case 161:
+        return OfflineEntry.decode(readValue(buffer)!);
+      case 162:
         return OfflinePage.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
@@ -2000,6 +2299,45 @@ class PlaybackApi {
       version,
       action,
     ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as PlaybackProblem?;
+  }
+
+  Future<QueueSnapshot?> queueSnapshot(int queueRevision, int libraryRevision) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.queueSnapshot$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      queueRevision,
+      libraryRevision,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as QueueSnapshot?;
+  }
+
+  Future<PlaybackProblem?> sendQueue(QueueCommand command) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.sendQueue$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[command]);
     final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
     final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
       pigeonVar_replyList,

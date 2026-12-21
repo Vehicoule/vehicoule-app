@@ -431,4 +431,213 @@ void main() {
     expect(player(t).play(item), isNull);
     expect(player(t).favorite(item), isNull);
   });
+
+  testWidgets(
+    'real queue fetches lazily, drops stale replies, and refreshes on QueueChanged and libraryRevision',
+    (t) async {
+      final queueRequests = <(int, int)>[];
+      final queueCommands = <QueueCommand>[];
+      final fullCommands = <PlaybackCommand>[];
+      var nextReply = Completer<QueueSnapshot?>();
+
+      await t.pumpWidget(
+        MaterialApp(
+          home: PlaybackShell(
+            events: events.stream,
+            send: (command) {
+              fullCommands.add(command);
+              return Future<PlaybackProblem?>.value();
+            },
+            sendQueue: (command) {
+              queueCommands.add(command);
+              return Future<PlaybackProblem?>.value();
+            },
+            readQueue: (qRev, lRev) {
+              queueRequests.add((qRev, lRev));
+              return nextReply.future;
+            },
+          ),
+        ),
+      );
+
+      final trackA = Track(id: 'a', title: 'Alpha', artist: 'Art', liked: false);
+      final trackB = Track(id: 'b', title: 'Beta', artist: 'Art', liked: false);
+      final trackC = Track(id: 'c', title: 'Gamma', artist: 'Art', liked: true);
+
+      events.add(Connection(ready: true));
+      events.add(
+        Player(
+          track: trackA,
+          choices: [trackA, trackB],
+          selected: true,
+          seekable: true,
+          playing: true,
+          loadId: 1,
+          libraryRevision: 0,
+          queueRevision: 0,
+          repeatMode: PlaybackRepeatMode.all,
+          shuffle: true,
+        ),
+      );
+      await t.pump();
+      expect(queueRequests, [(0, 0)]);
+      expect(player(t).repeatMode, PlaybackRepeatMode.all);
+      expect(player(t).shuffle, isTrue);
+
+      // QueueChanged supersedes the in-flight (0, 0) fetch before it resolves.
+      final staleReply = nextReply;
+      nextReply = Completer<QueueSnapshot?>();
+      events.add(QueueChanged(revision: 1));
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0)]);
+
+      staleReply.complete(
+        QueueSnapshot(
+          version: 1,
+          currentIndex: 0,
+          currentEntryId: 10,
+          entries: [QueueEntry(entryId: 10, track: trackA)],
+        ),
+      );
+      await t.pump();
+      expect(player(t).queue, isNull);
+
+      final snap1 = QueueSnapshot(
+        version: 2,
+        currentIndex: 0,
+        currentEntryId: 10,
+        entries: [
+          QueueEntry(entryId: 10, track: trackA),
+          QueueEntry(entryId: 11, track: trackB),
+          QueueEntry(entryId: 12, track: trackC),
+        ],
+      );
+      nextReply.complete(snap1);
+      await t.pump();
+      expect(player(t).queue, snap1);
+
+      // Queue transport & mutation callbacks dispatch fenced QueueCommands.
+      player(t).onNext!();
+      player(t).onPrevious!();
+      player(t).onToggleShuffle!();
+      player(t).onCycleRepeat!();
+      player(t).jumpToEntry!(snap1.entries[2])!();
+      player(t).removeEntry!(snap1.entries[1])!();
+      player(t).moveEntry!(snap1.entries[2], 1)!();
+      player(t).onClearQueue!();
+      expect(queueCommands.map((c) => c.action).toList(), [
+        QueueAction.next,
+        QueueAction.previous,
+        QueueAction.toggleShuffle,
+        QueueAction.cycleRepeat,
+        QueueAction.jumpToEntry,
+        QueueAction.removeEntry,
+        QueueAction.moveEntry,
+        QueueAction.clearQueue,
+      ]);
+      expect(queueCommands[4].queueVersion, 2);
+      expect(queueCommands[4].entryId, 12);
+      expect(queueCommands[6].entryId, 12);
+      expect(queueCommands[6].toIndex, 1);
+      expect(queueCommands[7].queueVersion, 2);
+
+      // Queue favorite sends fromQueue: true; Home track start sends multi-track queueIds.
+      player(t).favoriteQueueEntry!(snap1.entries[2])!();
+      player(t).play(trackB)!();
+      expect(fullCommands, hasLength(2));
+      expect(fullCommands[0].action, PlaybackAction.favorite);
+      expect(fullCommands[0].mediaId, 'c');
+      expect(fullCommands[0].fromQueue, isTrue);
+      expect(fullCommands[1].action, PlaybackAction.start);
+      expect(fullCommands[1].mediaId, 'b');
+      expect(fullCommands[1].queueIds, ['a', 'b']);
+
+      // Stale captured mutation callbacks (e.g. an open overflow menu while queue mutated)
+      // are dropped locally without IPC or an error banner.
+      final staleMove = player(t).moveEntry!(snap1.entries[2], 1)!;
+      final staleClear = player(t).onClearQueue!;
+      final countBeforeStale = queueCommands.length;
+
+      // Library revision bump refreshes queue liked flags.
+      nextReply = Completer<QueueSnapshot?>();
+      events.add(
+        Player(
+          track: trackA,
+          choices: [trackA, trackB],
+          selected: true,
+          seekable: true,
+          playing: true,
+          loadId: 1,
+          libraryRevision: 1,
+          queueRevision: 1,
+          repeatMode: PlaybackRepeatMode.one,
+          shuffle: false,
+        ),
+      );
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1)]);
+      final snap2 = QueueSnapshot(
+        version: 3,
+        currentIndex: 0,
+        currentEntryId: 10,
+        entries: [
+          QueueEntry(entryId: 10, track: trackA),
+          QueueEntry(
+            entryId: 11,
+            track: Track(id: 'b', title: 'Beta', artist: 'Art', liked: true),
+          ),
+        ],
+      );
+      nextReply.complete(snap2);
+      await t.pump();
+      expect(player(t).queue, snap2);
+      expect(player(t).repeatMode, PlaybackRepeatMode.one);
+      expect(player(t).shuffle, isFalse);
+
+      staleMove();
+      staleClear();
+      await t.pump();
+      expect(queueCommands, hasLength(countBeforeStale));
+      expect(player(t).message, isNull);
+
+      // Reconnect marks queue stale and refetches on next Player/QueueChanged.
+      nextReply = Completer<QueueSnapshot?>();
+      events.add(Connection(ready: false));
+      events.add(Connection(ready: true));
+      events.add(QueueChanged(revision: 1));
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1)]);
+      // A duplicate Player for the same (1, 1) while in-flight does not start a second fetch.
+      events.add(
+        Player(
+          track: trackA,
+          choices: [trackA, trackB],
+          selected: true,
+          seekable: true,
+          playing: false,
+          loadId: 1,
+          libraryRevision: 1,
+          queueRevision: 1,
+          repeatMode: PlaybackRepeatMode.one,
+          shuffle: false,
+        ),
+      );
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1)]);
+      // A failed fetch marks queue stale so the next event retries.
+      nextReply.completeError(StateError('transient'));
+      await t.pump();
+      nextReply = Completer<QueueSnapshot?>();
+      events.add(QueueChanged(revision: 1));
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1), (1, 1)]);
+      nextReply.complete(snap2);
+      await t.pump();
+
+      // Clearing selection drops the cached queue snapshot.
+      events.add(Player(selected: false, playing: false, seekable: false));
+      await t.pump();
+      expect(player(t).queue, isNull);
+    },
+  );
 }
