@@ -13,7 +13,9 @@ import '../ui/feed.dart';
 import '../ui/press.dart';
 import '../ui/text.dart';
 import '../ui/tokens.dart';
+import 'attributed_shelves.dart';
 import 'banner_progress.dart';
+import 'home_models.dart';
 
 class MusicHome extends StatelessWidget {
   const MusicHome({
@@ -28,6 +30,9 @@ class MusicHome extends StatelessWidget {
     required this.playing,
     required this.play,
     required this.favorite,
+    this.remoteShelves = const [],
+    this.onShelfItemTap,
+    this.onManageSources,
   });
 
   final ScrollController scroll;
@@ -38,6 +43,12 @@ class MusicHome extends StatelessWidget {
   final Object? playbackIdentity;
   final bool playing;
   final VoidCallback? Function(Track) play, favorite;
+
+  /// Attributed remote provider shelves appended after the local sections.
+  /// Empty by default: existing callers see no remote section at all.
+  final List<AttributedHomeShelf> remoteShelves;
+  final ValueChanged<HomeShelfItem>? onShelfItemTap;
+  final VoidCallback? onManageSources;
 
   bool get featured => tracks.length >= 5;
 
@@ -144,14 +155,16 @@ class MusicHome extends StatelessWidget {
               if (seenArtists.add(track.artist)) track,
           ]
         : const <Track>[];
-    final endsWithRows = !featured || offRadar.isNotEmpty;
+    final endsWithRows = remoteShelves.isEmpty && (!featured || offRadar.isNotEmpty);
 
     return Feed(
       scroll: scroll,
       header: header,
       top: featured ? 0 : header,
       // Grouped rows already include the final inter-row gap.
-      bottom: tracks.isEmpty ? 0 : AppSpace.feedBottom - (endsWithRows ? AppSpace.groupGap : 0),
+      bottom: tracks.isEmpty && remoteShelves.isEmpty
+          ? 0
+          : AppSpace.feedBottom - (endsWithRows ? AppSpace.groupGap : 0),
       onOffset: progress.update,
       slivers: [
         if (featured) ...[
@@ -199,6 +212,18 @@ class MusicHome extends StatelessWidget {
           ],
         ] else if (tracks.isNotEmpty)
           MediaCollection.rows(tracks: tracks, actions: actions),
+        for (final shelf in remoteShelves)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.only(top: AppSpace.sectionGap),
+              child: AttributedShelfSection(
+                key: ValueKey('remote-shelf-${shelf.id}'),
+                shelf: shelf,
+                onItemTap: onShelfItemTap,
+                onManageSources: onManageSources,
+              ),
+            ),
+          ),
       ],
     );
   }

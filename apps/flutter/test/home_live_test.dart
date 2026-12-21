@@ -1,0 +1,581 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/home/attributed_shelves.dart';
+import 'package:vehicoule/home/banner_progress.dart';
+import 'package:vehicoule/home/home_controller.dart';
+import 'package:vehicoule/home/home_models.dart';
+import 'package:vehicoule/home/music_home.dart';
+import 'package:vehicoule/home/shelf_detail_page.dart';
+import 'package:vehicoule/theme.dart';
+
+import 'player_test_support.dart';
+
+class FakeGateway implements HomeCatalogGateway {
+  Future<HomeSnapshotData?> Function()? onRead;
+  Future<HomeSnapshotData?> Function()? onRefresh;
+  Future<ShelfDetailData?> Function(String pluginId, String providerId, HomeItemKind kind)?
+  onDetail;
+  Future<String?> Function(HomeShelfItem item)? onIngest;
+
+  int reads = 0;
+  int refreshes = 0;
+  int detailLoads = 0;
+  final List<HomeShelfItem> ingested = [];
+
+  @override
+  Future<HomeSnapshotData?> readHomeSnapshot() {
+    reads++;
+    final handler = onRead;
+    return handler == null ? Future.value(null) : handler();
+  }
+
+  @override
+  Future<HomeSnapshotData?> refreshHome() {
+    refreshes++;
+    final handler = onRefresh;
+    return handler == null ? Future.value(null) : handler();
+  }
+
+  @override
+  Future<ShelfDetailData?> loadShelfDetail(String pluginId, String providerId, HomeItemKind kind) {
+    detailLoads++;
+    final handler = onDetail;
+    return handler == null ? Future.value(null) : handler(pluginId, providerId, kind);
+  }
+
+  @override
+  Future<String?> ingestAndPlayTrack(HomeShelfItem item) {
+    ingested.add(item);
+    final handler = onIngest;
+    return handler == null ? Future.value(null) : handler(item);
+  }
+}
+
+HomeShelfItem _item(
+  String id, {
+  HomeItemKind kind = HomeItemKind.track,
+  String title = 'Neon palms',
+  String? subtitle = 'Lina Mora',
+  bool explicit = false,
+}) => HomeShelfItem(
+  pluginId: 'plugin-soundwave',
+  providerId: id,
+  kind: kind,
+  title: title,
+  subtitle: subtitle,
+  explicit: explicit,
+);
+
+AttributedHomeShelf _shelf({String id = 'shelf-late-night', List<HomeShelfItem>? items}) =>
+    AttributedHomeShelf(
+      id: id,
+      pluginId: 'plugin-soundwave',
+      providerName: 'Soundwave',
+      title: 'Late night drives',
+      subtitle: 'Synthwave picks',
+      items:
+          items ??
+          [
+            _item('t1'),
+            _item('t2', title: 'Chrome sunset'),
+            _item('t3', title: 'Midnight drive', explicit: true),
+          ],
+    );
+
+HomeSnapshotData _snapshot(int version, {List<AttributedHomeShelf> shelves = const []}) =>
+    HomeSnapshotData(version: version, shelves: shelves);
+
+ShelfDetailData _detail({List<HomeShelfItem>? tracks}) => ShelfDetailData(
+  pluginId: 'plugin-soundwave',
+  providerId: 'album-1',
+  providerName: 'Soundwave',
+  kind: HomeItemKind.album,
+  title: 'Neon palms',
+  subtitle: 'Lina Mora',
+  tracks: tracks ?? [_item('t1', title: 'Midnight drive'), _item('t2', title: 'Chrome sunset')],
+);
+
+Widget _app(
+  Widget child, {
+  Brightness brightness = Brightness.light,
+  String language = 'en',
+  double scale = 1.0,
+  Size size = const Size(360, 640),
+}) => MaterialApp(
+  debugShowCheckedModeBanner: false,
+  theme: playerTheme(brightness),
+  locale: Locale(language),
+  supportedLocales: const [Locale('en'), Locale('fr')],
+  localizationsDelegates: GlobalMaterialLocalizations.delegates,
+  home: MediaQuery(
+    data: MediaQueryData(
+      size: size,
+      padding: const EdgeInsets.only(top: 44, bottom: 24),
+      devicePixelRatio: 3,
+      textScaler: TextScaler.linear(scale),
+    ),
+    child: DefaultAssetBundle(
+      bundle: ArtworkBundle(),
+      child: Scaffold(body: child),
+    ),
+  ),
+);
+
+Future<void> _pumpHome(
+  WidgetTester tester, {
+  List<AttributedHomeShelf> shelves = const [],
+  ValueChanged<HomeShelfItem>? onShelfItemTap,
+  VoidCallback? onManageSources,
+  Brightness brightness = Brightness.light,
+  String language = 'en',
+  double scale = 1.0,
+  Size size = const Size(360, 640),
+}) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await loadPlayerFonts(tester);
+  final scroll = ScrollController();
+  final progress = BannerProgress(const AlwaysStoppedAnimation(0.0), featured: false);
+  addTearDown(() {
+    scroll.dispose();
+    progress.dispose();
+  });
+  await tester.pumpWidget(
+    _app(
+      MusicHome(
+        scroll: scroll,
+        progress: progress,
+        header: 64,
+        bannerHeight: 320,
+        tracks: const [],
+        current: null,
+        playing: false,
+        play: (_) => () {},
+        favorite: (_) => () {},
+        remoteShelves: shelves,
+        onShelfItemTap: onShelfItemTap,
+        onManageSources: onManageSources,
+      ),
+      brightness: brightness,
+      language: language,
+      scale: scale,
+      size: size,
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _pumpDetail(
+  WidgetTester tester,
+  FakeGateway gateway, {
+  Brightness brightness = Brightness.light,
+  String language = 'en',
+  double scale = 1.0,
+  Size size = const Size(360, 640),
+}) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  await loadPlayerFonts(tester);
+  await tester.pumpWidget(
+    _app(
+      ShelfDetailPage(
+        gateway: gateway,
+        pluginId: 'plugin-soundwave',
+        providerId: 'album-1',
+        kind: HomeItemKind.album,
+        title: 'Neon palms',
+        subtitle: 'Lina Mora',
+        providerName: 'Soundwave',
+      ),
+      brightness: brightness,
+      language: language,
+      scale: scale,
+      size: size,
+    ),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+}
+
+void main() {
+  group('HomeController', () {
+    test('load reads the snapshot without any refresh (zero automatic network)', () async {
+      final gateway = FakeGateway()..onRead = () => Future.value(_snapshot(1, shelves: [_shelf()]));
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(gateway.reads, 1);
+      expect(gateway.refreshes, 0);
+      expect(controller.snapshot?.version, 1);
+      expect(controller.shelves.length, 1);
+      expect(controller.problem, isNull);
+      expect(controller.refreshing, isFalse);
+    });
+
+    test('stale load reply never overwrites a newer refresh', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      final slowRead = Completer<HomeSnapshotData?>();
+      gateway.onRead = () => slowRead.future;
+      final load = controller.load();
+      gateway.onRefresh = () => Future.value(_snapshot(2));
+      await controller.refresh();
+      expect(controller.snapshot?.version, 2);
+      slowRead.complete(_snapshot(1));
+      await load;
+      expect(controller.snapshot?.version, 2);
+      expect(controller.refreshing, isFalse);
+    });
+
+    test('superseded refresh reply still clears refreshing and keeps newer state', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      final slowRefresh = Completer<HomeSnapshotData?>();
+      gateway.onRefresh = () => slowRefresh.future;
+      final refresh = controller.refresh();
+      expect(controller.refreshing, isTrue);
+      gateway.onRead = () => Future.value(_snapshot(3));
+      await controller.load();
+      expect(controller.snapshot?.version, 3);
+      expect(controller.refreshing, isTrue);
+      slowRefresh.complete(_snapshot(1));
+      await refresh;
+      expect(controller.refreshing, isFalse);
+      expect(controller.snapshot?.version, 3);
+    });
+
+    test('a second refresh while one is in flight is ignored', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      final slowRefresh = Completer<HomeSnapshotData?>();
+      gateway.onRefresh = () => slowRefresh.future;
+      final first = controller.refresh();
+      await controller.refresh();
+      expect(gateway.refreshes, 1);
+      slowRefresh.complete(_snapshot(1));
+      await first;
+      expect(controller.refreshing, isFalse);
+      expect(controller.snapshot?.version, 1);
+    });
+
+    test('onHomeChanged re-reads only when the version moved', () async {
+      final gateway = FakeGateway()..onRead = () => Future.value(_snapshot(1));
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(gateway.reads, 1);
+      await controller.onHomeChanged(1);
+      expect(gateway.reads, 1);
+      gateway.onRead = () => Future.value(_snapshot(2));
+      await controller.onHomeChanged(2);
+      expect(gateway.reads, 2);
+      expect(controller.snapshot?.version, 2);
+    });
+
+    test('dispose during an in-flight load suppresses notifications', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+      final pending = Completer<HomeSnapshotData?>();
+      gateway.onRead = () => pending.future;
+      final load = controller.load();
+      controller.dispose();
+      pending.complete(_snapshot(1));
+      await load;
+      expect(notifications, 0);
+      expect(controller.snapshot, isNull);
+    });
+
+    test('dispose during an in-flight refresh suppresses notifications', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      var notifications = 0;
+      controller.addListener(() => notifications++);
+      final pending = Completer<HomeSnapshotData?>();
+      gateway.onRefresh = () => pending.future;
+      final refresh = controller.refresh();
+      expect(controller.refreshing, isTrue);
+      final countBefore = notifications;
+      controller.dispose();
+      pending.complete(_snapshot(1));
+      await refresh;
+      expect(notifications, countBefore);
+    });
+
+    test('offline zero-shelf snapshot stays clean', () async {
+      final gateway = FakeGateway()..onRead = () => Future.value(_snapshot(0));
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.snapshot?.version, 0);
+      expect(controller.shelves, isEmpty);
+      expect(controller.resumeItems, isEmpty);
+      expect(controller.randomPick, isNull);
+      expect(controller.problem, isNull);
+      expect(controller.refreshing, isFalse);
+    });
+
+    test('null snapshot read is offline-clean, not an error', () async {
+      final gateway = FakeGateway();
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.snapshot, isNull);
+      expect(controller.shelves, isEmpty);
+      expect(controller.problem, isNull);
+    });
+
+    test('null refresh result flags offline and keeps the snapshot', () async {
+      final gateway = FakeGateway()..onRead = () => Future.value(_snapshot(4));
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.refresh();
+      expect(controller.problem, HomeProblem.offline);
+      expect(controller.snapshot?.version, 4);
+      expect(controller.refreshing, isFalse);
+    });
+
+    test('gateway errors map to failed and PlatformException to disconnected', () async {
+      final gateway = FakeGateway()..onRead = () => Future.error(StateError('boom'));
+      final controller = HomeController(gateway: gateway);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(controller.problem, HomeProblem.failed);
+      gateway.onRead = () => Future.error(PlatformException(code: 'bridge'));
+      await controller.load();
+      expect(controller.problem, HomeProblem.disconnected);
+    });
+  });
+
+  group('HomeScope', () {
+    testWidgets('provides the controller to descendants', (tester) async {
+      final controller = HomeController(gateway: FakeGateway());
+      addTearDown(controller.dispose);
+      late HomeController found;
+      await tester.pumpWidget(
+        _app(
+          HomeScope(
+            controller: controller,
+            child: Builder(
+              builder: (context) {
+                found = HomeScope.of(context);
+                return const SizedBox.shrink();
+              },
+            ),
+          ),
+        ),
+      );
+      expect(found, same(controller));
+    });
+  });
+
+  group('MusicHome remote shelves', () {
+    testWidgets('renders attributed remote shelves with provider badge and tap', (tester) async {
+      final semantics = tester.ensureSemantics();
+      HomeShelfItem? tapped;
+      await _pumpHome(tester, shelves: [_shelf()], onShelfItemTap: (item) => tapped = item);
+      expect(find.byType(AttributedShelfSection), findsOneWidget);
+      expect(find.text('Late night drives'), findsOneWidget);
+      expect(find.text('Soundwave'), findsOneWidget);
+      expect(find.bySemanticsLabel('Provided by Soundwave'), findsOneWidget);
+      expect(find.text('Neon palms'), findsOneWidget);
+      await tester.tap(find.text('Neon palms'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(tapped?.providerId, 't1');
+      expect(tester.takeException(), isNull);
+      semantics.dispose();
+    });
+
+    testWidgets('hides the remote section when remoteShelves is empty', (tester) async {
+      await _pumpHome(tester);
+      expect(find.byType(AttributedShelfSection), findsNothing);
+      expect(find.text('Soundwave'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('empty shelf shows offline hint and Manage sources shortcut', (tester) async {
+      var manageTaps = 0;
+      await _pumpHome(
+        tester,
+        shelves: [_shelf(id: 'shelf-empty', items: const [])],
+        onManageSources: () => manageTaps++,
+      );
+      expect(find.textContaining('No catalog to show'), findsOneWidget);
+      expect(find.text('Pull to refresh'), findsOneWidget);
+      expect(find.text('Manage sources'), findsOneWidget);
+      await tester.tap(find.text('Manage sources'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(manageTaps, 1);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('French copy renders on remote shelves', (tester) async {
+      final semantics = tester.ensureSemantics();
+      await _pumpHome(
+        tester,
+        shelves: [_shelf(id: 'shelf-empty', items: const [])],
+        onManageSources: () {},
+        language: 'fr',
+      );
+      expect(find.text('Gérer les sources'), findsOneWidget);
+      expect(find.text('Tirez pour actualiser'), findsOneWidget);
+      expect(find.textContaining('Aucun catalogue'), findsOneWidget);
+      expect(find.bySemanticsLabel('Fourni par Soundwave'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      semantics.dispose();
+    });
+  });
+
+  group('ShelfDetailPage', () {
+    testWidgets('loads and displays tracks, track tap ingests and plays', (tester) async {
+      final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(_detail());
+      await _pumpDetail(tester, gateway);
+      expect(gateway.detailLoads, 1);
+      expect(find.text('Tracks'), findsOneWidget);
+      expect(find.text('Midnight drive'), findsOneWidget);
+      expect(find.text('Chrome sunset'), findsOneWidget);
+      expect(find.text('Provided by Soundwave'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('shelf-track-t1')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(gateway.ingested.length, 1);
+      expect(gateway.ingested.first.providerId, 't1');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('shows a loading state while the detail is in flight', (tester) async {
+      final gateway = FakeGateway();
+      final pending = Completer<ShelfDetailData?>();
+      gateway.onDetail = (_, _, _) => pending.future;
+      await _pumpDetail(tester, gateway);
+      expect(find.text('Loading…'), findsOneWidget);
+      pending.complete(_detail());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Midnight drive'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('error state offers Retry which reloads the detail', (tester) async {
+      final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(null);
+      await _pumpDetail(tester, gateway);
+      expect(find.text('Could not load this selection.'), findsOneWidget);
+      expect(find.text('Retry'), findsOneWidget);
+      gateway.onDetail = (_, _, _) => Future.value(_detail());
+      await tester.tap(find.byKey(const ValueKey('shelf-detail-retry')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(gateway.detailLoads, 2);
+      expect(find.text('Midnight drive'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('empty detail shows the empty state', (tester) async {
+      final gateway = FakeGateway()
+        ..onDetail = (_, _, _) => Future.value(_detail(tracks: const []));
+      await _pumpDetail(tester, gateway);
+      expect(find.text('No tracks in this selection.'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('ingest problem surfaces an inline banner', (tester) async {
+      final gateway = FakeGateway();
+      gateway.onDetail = (_, _, _) => Future.value(_detail());
+      gateway.onIngest = (_) => Future.value('Stream unavailable');
+      await _pumpDetail(tester, gateway);
+      await tester.tap(find.byKey(const ValueKey('shelf-track-t1')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Stream unavailable'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('French copy renders on the detail page', (tester) async {
+      final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(null);
+      await _pumpDetail(tester, gateway, language: 'fr');
+      expect(find.text('Impossible de charger cette sélection.'), findsOneWidget);
+      expect(find.text('Réessayer'), findsOneWidget);
+      gateway.onDetail = (_, _, _) => Future.value(_detail());
+      await tester.tap(find.byKey(const ValueKey('shelf-detail-retry')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Titres'), findsOneWidget);
+      expect(find.text('Lire'), findsOneWidget);
+      expect(find.text('Fourni par Soundwave'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Layout guards at 2.0x text scale on 360x640', () {
+    for (final (brightness, language) in [(Brightness.light, 'en'), (Brightness.dark, 'fr')]) {
+      final theme = brightness == Brightness.light ? 'Zinc' : 'Graphite';
+
+      testWidgets('Home remote shelves: $theme $language, no overflow, 48 dp targets', (
+        tester,
+      ) async {
+        await _pumpHome(
+          tester,
+          shelves: [_shelf()],
+          brightness: brightness,
+          language: language,
+          scale: 2.0,
+        );
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        final card = tester.getSize(find.byKey(const ValueKey('shelf-card-shelf-late-night-0')));
+        expect(card.width >= 48, isTrue);
+        expect(card.height >= 48, isTrue);
+      });
+
+      testWidgets('Home empty shelf: $theme $language, no overflow, 48 dp targets', (tester) async {
+        await _pumpHome(
+          tester,
+          shelves: [_shelf(id: 'shelf-empty', items: const [])],
+          onManageSources: () {},
+          brightness: brightness,
+          language: language,
+          scale: 2.0,
+        );
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        final pill = tester.getSize(find.byKey(const ValueKey('manage-sources')));
+        expect(pill.width >= 48, isTrue);
+        expect(pill.height >= 48, isTrue);
+      });
+
+      testWidgets('ShelfDetailPage: $theme $language, no overflow, 48 dp targets', (tester) async {
+        final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(_detail());
+        await _pumpDetail(tester, gateway, brightness: brightness, language: language, scale: 2.0);
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        final back = tester.getSize(find.byKey(const ValueKey('shelf-detail-back')));
+        expect(back.width >= 48, isTrue);
+        expect(back.height >= 48, isTrue);
+        final play = tester.getSize(find.byKey(const ValueKey('shelf-detail-play')));
+        expect(play.width >= 48, isTrue);
+        expect(play.height >= 48, isTrue);
+        final row = tester.getSize(find.byKey(const ValueKey('shelf-track-t1')));
+        expect(row.width >= 48, isTrue);
+        expect(row.height >= 48, isTrue);
+      });
+
+      testWidgets('ShelfDetailPage error: $theme $language, Retry stays 48 dp', (tester) async {
+        final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(null);
+        await _pumpDetail(tester, gateway, brightness: brightness, language: language, scale: 2.0);
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        final retry = tester.getSize(find.byKey(const ValueKey('shelf-detail-retry')));
+        expect(retry.width >= 48, isTrue);
+        expect(retry.height >= 48, isTrue);
+      });
+    }
+  });
+}
