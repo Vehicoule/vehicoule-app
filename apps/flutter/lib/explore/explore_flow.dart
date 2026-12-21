@@ -14,6 +14,7 @@ import 'explore_model.dart';
 import 'explore_repository.dart';
 import 'genre_page.dart';
 import 'genre_ranker.dart';
+import 'host_catalog_gateway.dart';
 import 'moods_genres_page.dart';
 import 'releases_page.dart';
 
@@ -85,6 +86,8 @@ class ExploreFlow extends StatefulWidget {
     required this.playing,
     required this.play,
     required this.favorite,
+    this.hostGateway,
+    this.onOpenSources,
   });
 
   final Widget Function(Widget navigator, TopBarSpec? bar) builder;
@@ -98,6 +101,17 @@ class ExploreFlow extends StatefulWidget {
   final Object? playbackIdentity;
   final bool playing;
   final VoidCallback? Function(Track) play, favorite;
+
+  /// Optional gateway to a remote host catalog plugin. When provided alongside
+  /// [catalogSource], the gateway is used for detail loads (album, artist,
+  /// playlist). Does not replace [catalogSource]; use
+  /// `resolveExploreCatalogSource` to construct the effective source.
+  final HostExploreGateway? hostGateway;
+
+  /// Optional callback to open the Sources & Plugins settings page. Forwarded
+  /// to [ExploreHub] to render the offline/no-plugins empty state with a
+  /// call-to-action pill when the catalog is empty.
+  final VoidCallback? onOpenSources;
 
   @override
   State<ExploreFlow> createState() => ExploreFlowState();
@@ -595,6 +609,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         onOpenAlbum: openAlbum,
         region: region,
         onRegionChanged: changeRegion,
+        onOpenSources: widget.onOpenSources,
       ),
       (_RouteKind.moodsGenres, _) => MoodsGenresPage(
         scroll: scroll,
