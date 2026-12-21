@@ -8,6 +8,7 @@ import 'music_library.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'player/player_sheet.dart';
+import 'plugins/plugins_controller.dart';
 import 'settings/settings_controller.dart';
 import 'strings.dart';
 import 'theme.dart';
@@ -36,6 +37,7 @@ Future<void> main() async {
       initialSettings: initialSettings,
       settingsRead: android ? api.appSettings : null,
       settingsWrite: android ? api.updateAppSettings : null,
+      pluginApi: android ? PluginApi() : null,
       home: android
           ? PlaybackShell(
               events: playbackEvents(),
@@ -57,6 +59,8 @@ class VehicouleApp extends StatefulWidget {
     this.settingsController,
     this.settingsRead,
     this.settingsWrite,
+    this.pluginsController,
+    this.pluginApi,
   });
 
   final Widget home;
@@ -64,6 +68,8 @@ class VehicouleApp extends StatefulWidget {
   final AppSettingsController? settingsController;
   final AppSettingsReader? settingsRead;
   final AppSettingsWriter? settingsWrite;
+  final PluginsController? pluginsController;
+  final PluginApi? pluginApi;
 
   @override
   State<VehicouleApp> createState() => _VehicouleAppState();
@@ -72,6 +78,8 @@ class VehicouleApp extends StatefulWidget {
 class _VehicouleAppState extends State<VehicouleApp> {
   late AppSettingsController _settings;
   late bool _ownsController;
+  PluginsController? _plugins;
+  late bool _ownsPlugins;
 
   void _initController() {
     _ownsController = widget.settingsController == null;
@@ -85,10 +93,25 @@ class _VehicouleAppState extends State<VehicouleApp> {
     if (_ownsController && !_settings.hydrated) unawaited(_settings.load());
   }
 
+  void _initPlugins() {
+    if (widget.pluginsController != null) {
+      _ownsPlugins = false;
+      _plugins = widget.pluginsController;
+    } else if (widget.pluginApi != null) {
+      _ownsPlugins = true;
+      _plugins = PluginsController.fromApi(widget.pluginApi!);
+      unawaited(_plugins!.load());
+    } else {
+      _ownsPlugins = false;
+      _plugins = null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _initController();
+    _initPlugins();
   }
 
   @override
@@ -103,18 +126,29 @@ class _VehicouleAppState extends State<VehicouleApp> {
       if (_ownsController) _settings.dispose();
       _initController();
     }
+    if (widget.pluginsController != oldWidget.pluginsController ||
+        widget.pluginApi != oldWidget.pluginApi) {
+      if (_ownsPlugins) _plugins?.dispose();
+      _initPlugins();
+    }
   }
 
   @override
   void dispose() {
     if (_ownsController) _settings.dispose();
+    if (_ownsPlugins) _plugins?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: _settings,
-    child: AppSettingsScope(controller: _settings, child: widget.home),
+    child: AppSettingsScope(
+      controller: _settings,
+      child: _plugins != null
+          ? PluginsScope(controller: _plugins!, child: widget.home)
+          : widget.home,
+    ),
     builder: (context, child) => MaterialApp(
       title: 'Vehicoule',
       debugShowCheckedModeBanner: false,

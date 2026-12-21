@@ -50,6 +50,8 @@ import org.vehicoule.ffi.FfiMusicPlaylistPage
 import org.vehicoule.ffi.FfiAppLanguage
 import org.vehicoule.ffi.FfiAppSettings
 import org.vehicoule.ffi.FfiAppTheme
+import org.vehicoule.ffi.FfiCatalogCheckResult
+import org.vehicoule.ffi.FfiCatalogEntry
 import org.vehicoule.ffi.FfiOfflineAction
 import org.vehicoule.ffi.FfiOfflineEntry
 import org.vehicoule.ffi.FfiPlaybackState
@@ -59,6 +61,9 @@ import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiPlaylistAction
 import org.vehicoule.ffi.FfiPlaylistEdit
 import org.vehicoule.ffi.FfiPlaylistResult
+import org.vehicoule.ffi.FfiPluginActionResult
+import org.vehicoule.ffi.FfiPluginCatalogState
+import org.vehicoule.ffi.FfiPluginInfo
 import org.vehicoule.ffi.FfiQueueEntry
 import org.vehicoule.ffi.FfiQueueSnapshot
 import org.vehicoule.ffi.FfiRepeatMode
@@ -181,6 +186,198 @@ class PlaybackSessionTest {
                     assertEquals(PlaybackProblem.DISCONNECTED, result?.problem)
                 } finally {
                     gatedExecutor.release()
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pluginBridgeRoundTripsStateActionsErrorMappingAndDisconnectWhenDetached() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val runtime = FakePlaybackRuntime(dispatcher)
+                val installedPlugin = FfiPluginInfo(
+                    id = "music.test",
+                    name = "Test Music",
+                    version = "1.0.0",
+                    contractVersion = "1.0.0",
+                    universes = listOf("music"),
+                    capabilities = listOf("search", "artwork"),
+                    enabled = true,
+                    active = true,
+                    updateAvailableVersion = "1.1.0",
+                )
+                val baseState = FfiPluginCatalogState(
+                    firstRunComplete = false,
+                    catalogUrl = null,
+                    defaultCatalogUrl = "https://plugins.vehicoule.org/catalog/index.json",
+                    plugins = listOf(installedPlugin),
+                    pendingUpdateCount = 1u,
+                )
+                val catalogEntry = FfiCatalogEntry(
+                    id = "music.test",
+                    name = "Test Music",
+                    version = "1.1.0",
+                    contractVersion = "1.0.0",
+                    universes = listOf("music"),
+                    capabilities = listOf("search", "artwork"),
+                    installedVersion = "1.0.0",
+                    updateAvailable = true,
+                )
+                runtime.pluginStateHandler = { baseState }
+                runtime.completeFirstRunHandler = { installAll ->
+                    baseState.copy(firstRunComplete = true, pendingUpdateCount = if (installAll) 0u else 1u)
+                }
+                runtime.setCatalogSourceHandler = { url -> baseState.copy(catalogUrl = url) }
+                runtime.checkCatalogUpdatesHandler = {
+                    FfiCatalogCheckResult(listOf(catalogEntry), baseState)
+                }
+                runtime.installCatalogPluginHandler = { id ->
+                    FfiPluginActionResult(installedPlugin.copy(id = id), baseState)
+                }
+                runtime.updatePluginHandler = { id ->
+                    val updated = installedPlugin.copy(
+                        id = id,
+                        version = "1.1.0",
+                        updateAvailableVersion = null,
+                    )
+                    FfiPluginActionResult(updated, baseState.copy(plugins = listOf(updated), pendingUpdateCount = 0u))
+                }
+                runtime.dismissPluginUpdateHandler = { _ ->
+                    baseState.copy(
+                        plugins = listOf(installedPlugin.copy(updateAvailableVersion = null)),
+                        pendingUpdateCount = 0u,
+                    )
+                }
+                runtime.setPluginEnabledHandler = { id, enabled ->
+                    val toggled = installedPlugin.copy(id = id, enabled = enabled, active = enabled)
+                    FfiPluginActionResult(toggled, baseState.copy(plugins = listOf(toggled)))
+                }
+                runtime.uninstallPluginHandler = { _ ->
+                    baseState.copy(plugins = emptyList(), pendingUpdateCount = 0u)
+                }
+
+                val bridge = PluginBridge(runtime)
+                val messenger = FakeBinaryMessenger()
+
+                // Detached calls fail closed with DISCONNECTED.
+                assertEquals(PluginProblem.DISCONNECTED, bridge.pluginState().problem)
+                assertEquals(PluginProblem.DISCONNECTED, bridge.checkCatalogUpdates().problem)
+                assertEquals(PluginProblem.DISCONNECTED, bridge.installPlugin("music.test").problem)
+
+                bridge.attach(messenger)
+                try {
+                    val state = messenger.pluginState()
+                    assertNull(state.problem)
+                    assertEquals(false, state.state?.firstRunComplete)
+                    assertEquals(1L, state.state?.pendingUpdateCount)
+                    assertEquals("music.test", state.state?.plugins?.single()?.id)
+                    assertEquals("1.1.0", state.state?.plugins?.single()?.updateAvailableVersion)
+
+                    val firstRun = messenger.completeFirstRun(installAll = true)
+                    assertNull(firstRun.problem)
+                    assertEquals(true, firstRun.state?.firstRunComplete)
+                    assertEquals(0L, firstRun.state?.pendingUpdateCount)
+
+                    val source = messenger.setCatalogSource("https://mirror.example.org/index.json")
+                    assertNull(source.problem)
+                    assertEquals("https://mirror.example.org/index.json", source.state?.catalogUrl)
+
+                    val check = messenger.checkCatalogUpdates()
+                    assertNull(check.problem)
+                    assertEquals("1.1.0", check.entries?.single()?.version)
+                    assertEquals(true, check.entries?.single()?.updateAvailable)
+
+                    val installed = messenger.installPlugin("music.extra")
+                    assertNull(installed.problem)
+                    assertEquals("music.extra", installed.plugin?.id)
+
+                    val updated = messenger.updatePlugin("music.test")
+                    assertNull(updated.problem)
+                    assertEquals("1.1.0", updated.plugin?.version)
+                    assertNull(updated.plugin?.updateAvailableVersion)
+
+                    val dismissed = messenger.dismissPluginUpdate("music.test")
+                    assertNull(dismissed.problem)
+                    assertEquals(0L, dismissed.state?.pendingUpdateCount)
+
+                    val disabled = messenger.setPluginEnabled("music.test", false)
+                    assertNull(disabled.problem)
+                    assertEquals(false, disabled.plugin?.enabled)
+                    assertEquals(false, disabled.plugin?.active)
+
+                    val uninstalled = messenger.uninstallPlugin("music.test")
+                    assertNull(uninstalled.problem)
+                    assertTrue(uninstalled.state?.plugins?.isEmpty() == true)
+
+                    // Error mapping across representative FfiException variants and closed host.
+                    runtime.checkCatalogUpdatesHandler = { throw FfiException.Offline("offline") }
+                    assertEquals(PluginProblem.OFFLINE, messenger.checkCatalogUpdates().problem)
+
+                    runtime.checkCatalogUpdatesHandler = { throw FfiException.UpstreamTimeout("timeout") }
+                    assertEquals(PluginProblem.TIMEOUT, messenger.checkCatalogUpdates().problem)
+
+                    runtime.setCatalogSourceHandler = { throw FfiException.InvalidArgument("bad url") }
+                    assertEquals(PluginProblem.INVALID_SOURCE, messenger.setCatalogSource("http://x").problem)
+
+                    runtime.installCatalogPluginHandler = { throw FfiException.BadSignature("bad sig") }
+                    assertEquals(PluginProblem.VERIFICATION_FAILED, messenger.installPlugin("music.test").problem)
+
+                    runtime.updatePluginHandler = { throw FfiException.NotFound("missing") }
+                    assertEquals(PluginProblem.NOT_FOUND, messenger.updatePlugin("missing").problem)
+
+                    runtime.pluginStateHandler = { throw FfiException.Storage("disk") }
+                    assertEquals(PluginProblem.STORAGE, messenger.pluginState().problem)
+
+                    runtime.pluginStateHandler = { throw IllegalStateException("closed") }
+                    assertEquals(PluginProblem.DISCONNECTED, messenger.pluginState().problem)
+                } finally {
+                    bridge.detach(messenger)
+                }
+
+                assertEquals(PluginProblem.DISCONNECTED, bridge.pluginState().problem)
+            }
+        }
+    }
+
+    @Test
+    fun pluginBridgeRunsNetworkCallsOnIoAndReturnsDisconnectedWhenDetachedMidFlight() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val gatedIo = GatedDispatcher(dispatcher)
+                val runtime = FakePlaybackRuntime(dispatcher, io = gatedIo)
+                runtime.checkCatalogUpdatesHandler = {
+                    FfiCatalogCheckResult(
+                        entries = emptyList(),
+                        state = FfiPluginCatalogState(
+                            firstRunComplete = true,
+                            catalogUrl = null,
+                            defaultCatalogUrl = "https://plugins.vehicoule.org/catalog/index.json",
+                            plugins = emptyList(),
+                            pendingUpdateCount = 0u,
+                        ),
+                    )
+                }
+                val bridge = PluginBridge(runtime)
+                val messenger = FakeBinaryMessenger()
+                bridge.attach(messenger)
+                try {
+                    gatedIo.pauseNext()
+                    val pendingCheck = async { messenger.checkCatalogUpdates() }
+                    gatedIo.awaitPaused()
+
+                    bridge.detach(messenger)
+                    gatedIo.release()
+
+                    val result = pendingCheck.await()
+                    assertNull(result.entries)
+                    assertNull(result.state)
+                    assertEquals(PluginProblem.DISCONNECTED, result.problem)
+                } finally {
+                    gatedIo.release()
                     bridge.detach(messenger)
                 }
             }
@@ -5303,6 +5500,51 @@ class PlaybackSessionTest {
             listOf(settings),
         ) as AppSettingsResult?
 
+        suspend fun pluginState(): PluginStateResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.pluginState",
+            emptyList(),
+        ) as PluginStateResult
+
+        suspend fun completeFirstRun(installAll: Boolean): PluginStateResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.completeFirstRun",
+            listOf(installAll),
+        ) as PluginStateResult
+
+        suspend fun setCatalogSource(url: String?): PluginStateResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.setCatalogSource",
+            listOf(url),
+        ) as PluginStateResult
+
+        suspend fun checkCatalogUpdates(): CatalogCheckResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.checkCatalogUpdates",
+            emptyList(),
+        ) as CatalogCheckResult
+
+        suspend fun installPlugin(pluginId: String): PluginActionResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.installPlugin",
+            listOf(pluginId),
+        ) as PluginActionResult
+
+        suspend fun updatePlugin(pluginId: String): PluginActionResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.updatePlugin",
+            listOf(pluginId),
+        ) as PluginActionResult
+
+        suspend fun dismissPluginUpdate(pluginId: String): PluginStateResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.dismissPluginUpdate",
+            listOf(pluginId),
+        ) as PluginStateResult
+
+        suspend fun setPluginEnabled(pluginId: String, enabled: Boolean): PluginActionResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.setPluginEnabled",
+            listOf(pluginId, enabled),
+        ) as PluginActionResult
+
+        suspend fun uninstallPlugin(pluginId: String): PluginStateResult = call(
+            "dev.flutter.pigeon.vehicoule.PluginApi.uninstallPlugin",
+            listOf(pluginId),
+        ) as PluginStateResult
+
         private suspend fun call(channel: String, args: List<Any?>): Any? {
             val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
             val encoded = requireNotNull(PlaybackApi.codec.encodeMessage(args))
@@ -5525,6 +5767,31 @@ class PlaybackSessionTest {
             FfiAppSettings(FfiAppTheme.SYSTEM, FfiAppLanguage.SYSTEM)
         }
         @Volatile var setAppSettingsHandler: (FfiAppSettings) -> FfiAppSettings = { it }
+        @Volatile var pluginStateHandler: () -> FfiPluginCatalogState = {
+            FfiPluginCatalogState(
+                firstRunComplete = true,
+                catalogUrl = null,
+                defaultCatalogUrl = "https://plugins.vehicoule.org/catalog/index.json",
+                plugins = emptyList(),
+                pendingUpdateCount = 0u,
+            )
+        }
+        @Volatile var completeFirstRunHandler: (Boolean) -> FfiPluginCatalogState = { pluginStateHandler() }
+        @Volatile var setCatalogSourceHandler: (String?) -> FfiPluginCatalogState = { pluginStateHandler() }
+        @Volatile var checkCatalogUpdatesHandler: () -> FfiCatalogCheckResult = {
+            FfiCatalogCheckResult(emptyList(), pluginStateHandler())
+        }
+        @Volatile var installCatalogPluginHandler: (String) -> FfiPluginActionResult = {
+            error("Unexpected installCatalogPlugin($it)")
+        }
+        @Volatile var updatePluginHandler: (String) -> FfiPluginActionResult = {
+            error("Unexpected updatePlugin($it)")
+        }
+        @Volatile var dismissPluginUpdateHandler: (String) -> FfiPluginCatalogState = { pluginStateHandler() }
+        @Volatile var setPluginEnabledHandler: (String, Boolean) -> FfiPluginActionResult = { id, _ ->
+            error("Unexpected setPluginEnabled($id)")
+        }
+        @Volatile var uninstallPluginHandler: (String) -> FfiPluginCatalogState = { pluginStateHandler() }
         @Volatile var queue: FfiQueueSnapshot = FfiQueueSnapshot(emptyList(), null, null, false, 0uL)
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
@@ -5658,6 +5925,32 @@ class PlaybackSessionTest {
 
             override fun setAppSettings(settings: FfiAppSettings): FfiAppSettings =
                 setAppSettingsHandler(settings)
+
+            override fun pluginCatalogState(): FfiPluginCatalogState = pluginStateHandler()
+
+            override fun completeFirstRun(installAll: Boolean): FfiPluginCatalogState =
+                completeFirstRunHandler(installAll)
+
+            override fun setCatalogSource(url: String?): FfiPluginCatalogState =
+                setCatalogSourceHandler(url)
+
+            override fun checkCatalogUpdates(): FfiCatalogCheckResult =
+                checkCatalogUpdatesHandler()
+
+            override fun installCatalogPlugin(pluginId: String): FfiPluginActionResult =
+                installCatalogPluginHandler(pluginId)
+
+            override fun updatePlugin(pluginId: String): FfiPluginActionResult =
+                updatePluginHandler(pluginId)
+
+            override fun dismissPluginUpdate(pluginId: String): FfiPluginCatalogState =
+                dismissPluginUpdateHandler(pluginId)
+
+            override fun setPluginEnabled(pluginId: String, enabled: Boolean): FfiPluginActionResult =
+                setPluginEnabledHandler(pluginId, enabled)
+
+            override fun uninstallPlugin(pluginId: String): FfiPluginCatalogState =
+                uninstallPluginHandler(pluginId)
         }
 
         override suspend fun maintainConnection(

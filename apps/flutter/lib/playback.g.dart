@@ -132,6 +132,17 @@ enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
 enum FolderResult { completed, cancelled, revoked, failed }
 
+enum PluginProblem {
+  disconnected,
+  offline,
+  timeout,
+  invalidSource,
+  verificationFailed,
+  notFound,
+  storage,
+  failed,
+}
+
 sealed class PlaybackEvent {}
 
 class Connection extends PlaybackEvent {
@@ -1779,6 +1790,397 @@ class AppSettingsResult {
   }
 }
 
+class PluginInfo {
+  PluginInfo({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.contractVersion,
+    required this.universes,
+    required this.capabilities,
+    required this.enabled,
+    required this.active,
+    this.updateAvailableVersion,
+  });
+
+  String id;
+
+  String name;
+
+  String version;
+
+  String contractVersion;
+
+  List<String> universes;
+
+  List<String> capabilities;
+
+  bool enabled;
+
+  bool active;
+
+  String? updateAvailableVersion;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      name,
+      version,
+      contractVersion,
+      universes,
+      capabilities,
+      enabled,
+      active,
+      updateAvailableVersion,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PluginInfo decode(Object result) {
+    result as List<Object?>;
+    return PluginInfo(
+      id: result[0]! as String,
+      name: result[1]! as String,
+      version: result[2]! as String,
+      contractVersion: result[3]! as String,
+      universes: (result[4]! as List<Object?>).cast<String>(),
+      capabilities: (result[5]! as List<Object?>).cast<String>(),
+      enabled: result[6]! as bool,
+      active: result[7]! as bool,
+      updateAvailableVersion: result[8] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PluginInfo || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(name, other.name) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(contractVersion, other.contractVersion) &&
+        _deepEquals(universes, other.universes) &&
+        _deepEquals(capabilities, other.capabilities) &&
+        _deepEquals(enabled, other.enabled) &&
+        _deepEquals(active, other.active) &&
+        _deepEquals(updateAvailableVersion, other.updateAvailableVersion);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PluginInfo(id: $id, name: $name, version: $version, contractVersion: $contractVersion, universes: $universes, capabilities: $capabilities, enabled: $enabled, active: $active, updateAvailableVersion: $updateAvailableVersion)';
+  }
+}
+
+class CatalogEntry {
+  CatalogEntry({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.contractVersion,
+    required this.universes,
+    required this.capabilities,
+    this.installedVersion,
+    required this.updateAvailable,
+  });
+
+  String id;
+
+  String name;
+
+  String version;
+
+  String contractVersion;
+
+  List<String> universes;
+
+  List<String> capabilities;
+
+  String? installedVersion;
+
+  bool updateAvailable;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      id,
+      name,
+      version,
+      contractVersion,
+      universes,
+      capabilities,
+      installedVersion,
+      updateAvailable,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static CatalogEntry decode(Object result) {
+    result as List<Object?>;
+    return CatalogEntry(
+      id: result[0]! as String,
+      name: result[1]! as String,
+      version: result[2]! as String,
+      contractVersion: result[3]! as String,
+      universes: (result[4]! as List<Object?>).cast<String>(),
+      capabilities: (result[5]! as List<Object?>).cast<String>(),
+      installedVersion: result[6] as String?,
+      updateAvailable: result[7]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! CatalogEntry || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(name, other.name) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(contractVersion, other.contractVersion) &&
+        _deepEquals(universes, other.universes) &&
+        _deepEquals(capabilities, other.capabilities) &&
+        _deepEquals(installedVersion, other.installedVersion) &&
+        _deepEquals(updateAvailable, other.updateAvailable);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'CatalogEntry(id: $id, name: $name, version: $version, contractVersion: $contractVersion, universes: $universes, capabilities: $capabilities, installedVersion: $installedVersion, updateAvailable: $updateAvailable)';
+  }
+}
+
+class PluginCatalogState {
+  PluginCatalogState({
+    required this.firstRunComplete,
+    this.catalogUrl,
+    required this.defaultCatalogUrl,
+    required this.plugins,
+    required this.pendingUpdateCount,
+  });
+
+  bool firstRunComplete;
+
+  String? catalogUrl;
+
+  String defaultCatalogUrl;
+
+  List<PluginInfo> plugins;
+
+  int pendingUpdateCount;
+
+  List<Object?> _toList() {
+    return <Object?>[firstRunComplete, catalogUrl, defaultCatalogUrl, plugins, pendingUpdateCount];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PluginCatalogState decode(Object result) {
+    result as List<Object?>;
+    return PluginCatalogState(
+      firstRunComplete: result[0]! as bool,
+      catalogUrl: result[1] as String?,
+      defaultCatalogUrl: result[2]! as String,
+      plugins: (result[3]! as List<Object?>).cast<PluginInfo>(),
+      pendingUpdateCount: result[4]! as int,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PluginCatalogState || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(firstRunComplete, other.firstRunComplete) &&
+        _deepEquals(catalogUrl, other.catalogUrl) &&
+        _deepEquals(defaultCatalogUrl, other.defaultCatalogUrl) &&
+        _deepEquals(plugins, other.plugins) &&
+        _deepEquals(pendingUpdateCount, other.pendingUpdateCount);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PluginCatalogState(firstRunComplete: $firstRunComplete, catalogUrl: $catalogUrl, defaultCatalogUrl: $defaultCatalogUrl, plugins: $plugins, pendingUpdateCount: $pendingUpdateCount)';
+  }
+}
+
+class PluginStateResult {
+  PluginStateResult({this.state, this.problem});
+
+  PluginCatalogState? state;
+
+  PluginProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[state, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PluginStateResult decode(Object result) {
+    result as List<Object?>;
+    return PluginStateResult(
+      state: result[0] as PluginCatalogState?,
+      problem: result[1] as PluginProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PluginStateResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(state, other.state) && _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PluginStateResult(state: $state, problem: $problem)';
+  }
+}
+
+class CatalogCheckResult {
+  CatalogCheckResult({this.entries, this.state, this.problem});
+
+  List<CatalogEntry>? entries;
+
+  PluginCatalogState? state;
+
+  PluginProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[entries, state, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static CatalogCheckResult decode(Object result) {
+    result as List<Object?>;
+    return CatalogCheckResult(
+      entries: (result[0] as List<Object?>?)?.cast<CatalogEntry>(),
+      state: result[1] as PluginCatalogState?,
+      problem: result[2] as PluginProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! CatalogCheckResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(entries, other.entries) &&
+        _deepEquals(state, other.state) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'CatalogCheckResult(entries: $entries, state: $state, problem: $problem)';
+  }
+}
+
+class PluginActionResult {
+  PluginActionResult({this.plugin, this.state, this.problem});
+
+  PluginInfo? plugin;
+
+  PluginCatalogState? state;
+
+  PluginProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[plugin, state, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static PluginActionResult decode(Object result) {
+    result as List<Object?>;
+    return PluginActionResult(
+      plugin: result[0] as PluginInfo?,
+      state: result[1] as PluginCatalogState?,
+      problem: result[2] as PluginProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! PluginActionResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(plugin, other.plugin) &&
+        _deepEquals(state, other.state) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'PluginActionResult(plugin: $plugin, state: $state, problem: $problem)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -1828,83 +2230,104 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is FolderResult) {
       buffer.putUint8(142);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is PluginProblem) {
       buffer.putUint8(143);
-      writeValue(buffer, value.encode());
-    } else if (value is QueueChanged) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+    } else if (value is QueueChanged) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is Track) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is QueueEntry) {
+    } else if (value is Track) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is QueueSnapshot) {
+    } else if (value is QueueEntry) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is QueueSnapshot) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Player) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Position) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is QueueCommand) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is QueueCommand) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is MusicPage) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(156);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPlaylist) {
+    } else if (value is DirectoryPage) {
       buffer.putUint8(157);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistDirectory) {
+    } else if (value is MusicPlaylist) {
       buffer.putUint8(158);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistPage) {
+    } else if (value is PlaylistDirectory) {
       buffer.putUint8(159);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistEdit) {
+    } else if (value is PlaylistPage) {
       buffer.putUint8(160);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistResult) {
+    } else if (value is PlaylistEdit) {
       buffer.putUint8(161);
       writeValue(buffer, value.encode());
-    } else if (value is LocalFolder) {
+    } else if (value is PlaylistResult) {
       buffer.putUint8(162);
       writeValue(buffer, value.encode());
-    } else if (value is FolderPage) {
+    } else if (value is LocalFolder) {
       buffer.putUint8(163);
       writeValue(buffer, value.encode());
-    } else if (value is OfflineEntry) {
+    } else if (value is FolderPage) {
       buffer.putUint8(164);
       writeValue(buffer, value.encode());
-    } else if (value is OfflinePage) {
+    } else if (value is OfflineEntry) {
       buffer.putUint8(165);
       writeValue(buffer, value.encode());
-    } else if (value is LyricsResult) {
+    } else if (value is OfflinePage) {
       buffer.putUint8(166);
       writeValue(buffer, value.encode());
-    } else if (value is AppSettings) {
+    } else if (value is LyricsResult) {
       buffer.putUint8(167);
       writeValue(buffer, value.encode());
-    } else if (value is AppSettingsResult) {
+    } else if (value is AppSettings) {
       buffer.putUint8(168);
+      writeValue(buffer, value.encode());
+    } else if (value is AppSettingsResult) {
+      buffer.putUint8(169);
+      writeValue(buffer, value.encode());
+    } else if (value is PluginInfo) {
+      buffer.putUint8(170);
+      writeValue(buffer, value.encode());
+    } else if (value is CatalogEntry) {
+      buffer.putUint8(171);
+      writeValue(buffer, value.encode());
+    } else if (value is PluginCatalogState) {
+      buffer.putUint8(172);
+      writeValue(buffer, value.encode());
+    } else if (value is PluginStateResult) {
+      buffer.putUint8(173);
+      writeValue(buffer, value.encode());
+    } else if (value is CatalogCheckResult) {
+      buffer.putUint8(174);
+      writeValue(buffer, value.encode());
+    } else if (value is PluginActionResult) {
+      buffer.putUint8(175);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1957,57 +2380,72 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : FolderResult.values[value];
       case 143:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : PluginProblem.values[value];
       case 144:
-        return QueueChanged.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 145:
-        return ListeningInfo.decode(readValue(buffer)!);
+        return QueueChanged.decode(readValue(buffer)!);
       case 146:
-        return Track.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 147:
-        return QueueEntry.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 148:
-        return QueueSnapshot.decode(readValue(buffer)!);
+        return QueueEntry.decode(readValue(buffer)!);
       case 149:
-        return Player.decode(readValue(buffer)!);
+        return QueueSnapshot.decode(readValue(buffer)!);
       case 150:
-        return Position.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 151:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 152:
-        return QueueCommand.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 153:
-        return MusicOverview.decode(readValue(buffer)!);
+        return QueueCommand.decode(readValue(buffer)!);
       case 154:
-        return MusicPage.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 155:
-        return MusicDestination.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 156:
-        return DirectoryPage.decode(readValue(buffer)!);
+        return MusicDestination.decode(readValue(buffer)!);
       case 157:
-        return MusicPlaylist.decode(readValue(buffer)!);
+        return DirectoryPage.decode(readValue(buffer)!);
       case 158:
-        return PlaylistDirectory.decode(readValue(buffer)!);
+        return MusicPlaylist.decode(readValue(buffer)!);
       case 159:
-        return PlaylistPage.decode(readValue(buffer)!);
+        return PlaylistDirectory.decode(readValue(buffer)!);
       case 160:
-        return PlaylistEdit.decode(readValue(buffer)!);
+        return PlaylistPage.decode(readValue(buffer)!);
       case 161:
-        return PlaylistResult.decode(readValue(buffer)!);
+        return PlaylistEdit.decode(readValue(buffer)!);
       case 162:
-        return LocalFolder.decode(readValue(buffer)!);
+        return PlaylistResult.decode(readValue(buffer)!);
       case 163:
-        return FolderPage.decode(readValue(buffer)!);
+        return LocalFolder.decode(readValue(buffer)!);
       case 164:
-        return OfflineEntry.decode(readValue(buffer)!);
+        return FolderPage.decode(readValue(buffer)!);
       case 165:
-        return OfflinePage.decode(readValue(buffer)!);
+        return OfflineEntry.decode(readValue(buffer)!);
       case 166:
-        return LyricsResult.decode(readValue(buffer)!);
+        return OfflinePage.decode(readValue(buffer)!);
       case 167:
-        return AppSettings.decode(readValue(buffer)!);
+        return LyricsResult.decode(readValue(buffer)!);
       case 168:
+        return AppSettings.decode(readValue(buffer)!);
+      case 169:
         return AppSettingsResult.decode(readValue(buffer)!);
+      case 170:
+        return PluginInfo.decode(readValue(buffer)!);
+      case 171:
+        return CatalogEntry.decode(readValue(buffer)!);
+      case 172:
+        return PluginCatalogState.decode(readValue(buffer)!);
+      case 173:
+        return PluginStateResult.decode(readValue(buffer)!);
+      case 174:
+        return CatalogCheckResult.decode(readValue(buffer)!);
+      case 175:
+        return PluginActionResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -2682,5 +3120,186 @@ class AudioImportApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as FolderResult;
+  }
+}
+
+class PluginApi {
+  /// Constructor for [PluginApi]. The [binaryMessenger] named argument is
+  /// available for dependency injection. If it is left null, the default
+  /// BinaryMessenger will be used which routes to the host platform.
+  PluginApi({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
+    : pigeonVar_binaryMessenger = binaryMessenger,
+      pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty
+          ? '.$messageChannelSuffix'
+          : '';
+
+  final BinaryMessenger? pigeonVar_binaryMessenger;
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  final String pigeonVar_messageChannelSuffix;
+
+  Future<PluginStateResult> pluginState() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.pluginState$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginStateResult;
+  }
+
+  Future<PluginStateResult> completeFirstRun(bool installAll) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.completeFirstRun$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[installAll]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginStateResult;
+  }
+
+  Future<PluginStateResult> setCatalogSource(String? url) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.setCatalogSource$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[url]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginStateResult;
+  }
+
+  Future<CatalogCheckResult> checkCatalogUpdates() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.checkCatalogUpdates$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as CatalogCheckResult;
+  }
+
+  Future<PluginActionResult> installPlugin(String pluginId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.installPlugin$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[pluginId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginActionResult;
+  }
+
+  Future<PluginActionResult> updatePlugin(String pluginId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.updatePlugin$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[pluginId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginActionResult;
+  }
+
+  Future<PluginStateResult> dismissPluginUpdate(String pluginId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.dismissPluginUpdate$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[pluginId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginStateResult;
+  }
+
+  Future<PluginActionResult> setPluginEnabled(String pluginId, bool enabled) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.setPluginEnabled$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      pluginId,
+      enabled,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginActionResult;
+  }
+
+  Future<PluginStateResult> uninstallPlugin(String pluginId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PluginApi.uninstallPlugin$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[pluginId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as PluginStateResult;
   }
 }

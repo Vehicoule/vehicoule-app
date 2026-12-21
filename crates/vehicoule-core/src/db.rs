@@ -12,11 +12,11 @@ use vehicoule_egress::EgressError;
 use crate::error::CoreError;
 use crate::model::{
     AppLanguage, AppSettings, AppTheme, Collection, CollectionItem, CollectionKind, DownloadRecord,
-    DownloadStatus, MediaId, MediaItem, MediaKind, PlayHistoryEntry, PlaybackProgress, ProviderRef,
-    RefRole, SessionQueue, Universe,
+    DownloadStatus, InstalledPluginRecord, MediaId, MediaItem, MediaKind, PendingPluginUpdate,
+    PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, SessionQueue, Universe,
 };
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 const APP_SETTING_THEME_KEY: &str = "ui.theme";
 const APP_SETTING_LANGUAGE_KEY: &str = "ui.language";
 const MAX_SETTING_KEY_BYTES: usize = 128;
@@ -662,6 +662,35 @@ impl LibraryStore {
                      key TEXT PRIMARY KEY NOT NULL,
                      value TEXT NOT NULL,
                      updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS installed_plugins (
+                     plugin_id TEXT PRIMARY KEY NOT NULL,
+                     repository TEXT NOT NULL,
+                     channel TEXT NOT NULL,
+                     version TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     contract_version TEXT NOT NULL,
+                     universes_json TEXT NOT NULL,
+                     capabilities_json TEXT NOT NULL,
+                     allowlist_json TEXT NOT NULL,
+                     index_revision INTEGER NOT NULL,
+                     installed_at_ms INTEGER NOT NULL,
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     signed_index_json TEXT NOT NULL,
+                     signed_keys_json TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS plugin_consent (
+                     key TEXT PRIMARY KEY NOT NULL,
+                     value TEXT NOT NULL,
+                     updated_at_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS pending_updates (
+                     plugin_id TEXT PRIMARY KEY NOT NULL,
+                     available_version TEXT NOT NULL,
+                     available_sha256 TEXT NOT NULL,
+                     index_revision INTEGER NOT NULL,
+                     detected_at_ms INTEGER NOT NULL
                  );",
             )?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -3538,6 +3567,319 @@ impl LibraryStore {
         tx.commit()?;
         Ok(*settings)
     }
+
+    // -------------------------------------------------------------------------
+    // Persistent plugin registry, update consent & catalog consent (M3.2)
+    // -------------------------------------------------------------------------
+
+    /// Atomically upserts an installed plugin record and clears any matching pending update.
+    /// Returns the previously recorded `sha256` if an older version was replaced so the caller
+    /// can garbage-collect unreferenced `.wasm` files.
+    pub fn commit_plugin_install(
+        &self,
+        record: &InstalledPluginRecord,
+    ) -> Result<Option<String>, CoreError> {
+        validate_plugin_id(&record.plugin_id)?;
+        let universes_json = serde_json::to_string(&record.universes)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let capabilities_json = serde_json::to_string(&record.capabilities)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let allowlist_json = serde_json::to_string(&record.allowlist)
+            .map_err(|e| CoreError::Storage(e.to_string()))?;
+        let revision = i64::try_from(record.index_revision)
+            .map_err(|_| CoreError::InvalidInput("index revision exceeds i64".into()))?;
+
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous_sha256: Option<String> = tx
+            .query_row(
+                "SELECT sha256 FROM installed_plugins WHERE plugin_id = ?1",
+                params![record.plugin_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "INSERT INTO installed_plugins (
+                 plugin_id, repository, channel, version, sha256, name, contract_version,
+                 universes_json, capabilities_json, allowlist_json, index_revision,
+                 installed_at_ms, enabled, signed_index_json, signed_keys_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(plugin_id) DO UPDATE SET
+                 repository = excluded.repository,
+                 channel = excluded.channel,
+                 version = excluded.version,
+                 sha256 = excluded.sha256,
+                 name = excluded.name,
+                 contract_version = excluded.contract_version,
+                 universes_json = excluded.universes_json,
+                 capabilities_json = excluded.capabilities_json,
+                 allowlist_json = excluded.allowlist_json,
+                 index_revision = excluded.index_revision,
+                 installed_at_ms = excluded.installed_at_ms,
+                 enabled = excluded.enabled,
+                 signed_index_json = excluded.signed_index_json,
+                 signed_keys_json = excluded.signed_keys_json",
+            params![
+                record.plugin_id,
+                record.repository,
+                record.channel,
+                record.version,
+                record.sha256,
+                record.name,
+                record.contract_version,
+                universes_json,
+                capabilities_json,
+                allowlist_json,
+                revision,
+                record.installed_at_ms,
+                i64::from(record.enabled),
+                record.signed_index_json,
+                record.signed_keys_json,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_updates WHERE plugin_id = ?1",
+            params![record.plugin_id],
+        )?;
+        tx.commit()?;
+        Ok(previous_sha256.filter(|prev| prev != &record.sha256))
+    }
+
+    pub fn list_installed_plugins(&self) -> Result<Vec<InstalledPluginRecord>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT plugin_id, repository, channel, version, sha256, name, contract_version,
+                    universes_json, capabilities_json, allowlist_json, index_revision,
+                    installed_at_ms, enabled, signed_index_json, signed_keys_json
+             FROM installed_plugins
+             ORDER BY plugin_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(row_to_installed_plugin(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_installed_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<InstalledPluginRecord>, CoreError> {
+        validate_plugin_id(plugin_id)?;
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT plugin_id, repository, channel, version, sha256, name, contract_version,
+                    universes_json, capabilities_json, allowlist_json, index_revision,
+                    installed_at_ms, enabled, signed_index_json, signed_keys_json
+             FROM installed_plugins
+             WHERE plugin_id = ?1",
+            params![plugin_id],
+            row_to_installed_plugin,
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn set_installed_plugin_enabled(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+    ) -> Result<bool, CoreError> {
+        validate_plugin_id(plugin_id)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE installed_plugins SET enabled = ?2 WHERE plugin_id = ?1",
+            params![plugin_id, i64::from(enabled)],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    /// Atomically removes an installed plugin and any pending update row, returning the
+    /// deleted record so the caller can remove unreferenced `.wasm` files.
+    pub fn delete_installed_plugin(
+        &self,
+        plugin_id: &str,
+    ) -> Result<Option<InstalledPluginRecord>, CoreError> {
+        validate_plugin_id(plugin_id)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT plugin_id, repository, channel, version, sha256, name, contract_version,
+                        universes_json, capabilities_json, allowlist_json, index_revision,
+                        installed_at_ms, enabled, signed_index_json, signed_keys_json
+                 FROM installed_plugins
+                 WHERE plugin_id = ?1",
+                params![plugin_id],
+                row_to_installed_plugin,
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM installed_plugins WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        tx.execute(
+            "DELETE FROM pending_updates WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        tx.commit()?;
+        Ok(existing)
+    }
+
+    pub fn is_plugin_wasm_referenced(&self, sha256: &str) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM installed_plugins WHERE sha256 = ?1)",
+            params![sha256],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    pub fn upsert_pending_plugin_update(
+        &self,
+        update: &PendingPluginUpdate,
+    ) -> Result<(), CoreError> {
+        validate_plugin_id(&update.plugin_id)?;
+        let revision = i64::try_from(update.index_revision)
+            .map_err(|_| CoreError::InvalidInput("index revision exceeds i64".into()))?;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO pending_updates (
+                 plugin_id, available_version, available_sha256, index_revision, detected_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(plugin_id) DO UPDATE SET
+                 available_version = excluded.available_version,
+                 available_sha256 = excluded.available_sha256,
+                 index_revision = excluded.index_revision,
+                 detected_at_ms = excluded.detected_at_ms",
+            params![
+                update.plugin_id,
+                update.available_version,
+                update.available_sha256,
+                revision,
+                update.detected_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn list_pending_plugin_updates(&self) -> Result<Vec<PendingPluginUpdate>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT plugin_id, available_version, available_sha256, index_revision, detected_at_ms
+             FROM pending_updates
+             ORDER BY plugin_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let revision: i64 = row.get(3)?;
+            out.push(PendingPluginUpdate {
+                plugin_id: row.get(0)?,
+                available_version: row.get(1)?,
+                available_sha256: row.get(2)?,
+                index_revision: u64::try_from(revision).unwrap_or(0),
+                detected_at_ms: row.get(4)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn delete_pending_plugin_update(&self, plugin_id: &str) -> Result<bool, CoreError> {
+        validate_plugin_id(plugin_id)?;
+        let conn = self.lock();
+        let deleted = conn.execute(
+            "DELETE FROM pending_updates WHERE plugin_id = ?1",
+            params![plugin_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_pending_plugin_updates(&self) -> Result<(), CoreError> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM pending_updates", [])?;
+        Ok(())
+    }
+
+    pub fn get_plugin_consent(&self, key: &str) -> Result<Option<String>, CoreError> {
+        validate_setting_key(key)?;
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT value FROM plugin_consent WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(CoreError::from)
+    }
+
+    pub fn set_plugin_consent(&self, key: &str, value: &str, now_ms: i64) -> Result<(), CoreError> {
+        validate_setting_key(key)?;
+        if value.len() > MAX_SETTING_VALUE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "consent value exceeds {MAX_SETTING_VALUE_BYTES} bytes"
+            )));
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO plugin_consent (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            params![key, value, now_ms],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn delete_plugin_consent(&self, key: &str) -> Result<bool, CoreError> {
+        validate_setting_key(key)?;
+        let conn = self.lock();
+        let deleted = conn.execute("DELETE FROM plugin_consent WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+}
+
+fn validate_plugin_id(plugin_id: &str) -> Result<(), CoreError> {
+    if plugin_id.is_empty() || plugin_id.len() > 128 || plugin_id.trim() != plugin_id {
+        return Err(CoreError::InvalidInput(
+            "plugin_id must be non-empty, trimmed, and at most 128 bytes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn row_to_installed_plugin(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstalledPluginRecord> {
+    let universes_json: String = row.get(7)?;
+    let capabilities_json: String = row.get(8)?;
+    let allowlist_json: String = row.get(9)?;
+    let revision: i64 = row.get(10)?;
+    let enabled: i64 = row.get(12)?;
+    let universes: Vec<String> = serde_json::from_str(&universes_json).unwrap_or_default();
+    let capabilities: Vec<String> = serde_json::from_str(&capabilities_json).unwrap_or_default();
+    let allowlist: Vec<String> = serde_json::from_str(&allowlist_json).unwrap_or_default();
+    Ok(InstalledPluginRecord {
+        plugin_id: row.get(0)?,
+        repository: row.get(1)?,
+        channel: row.get(2)?,
+        version: row.get(3)?,
+        sha256: row.get(4)?,
+        name: row.get(5)?,
+        contract_version: row.get(6)?,
+        universes,
+        capabilities,
+        allowlist,
+        index_revision: u64::try_from(revision).unwrap_or(0),
+        installed_at_ms: row.get(11)?,
+        enabled: enabled != 0,
+        signed_index_json: row.get(13)?,
+        signed_keys_json: row.get(14)?,
+    })
 }
 
 fn validate_setting_key(key: &str) -> Result<(), CoreError> {
@@ -10334,5 +10676,139 @@ mod tests {
             .set_setting(APP_SETTING_LANGUAGE_KEY, "de", 1_200)
             .unwrap();
         assert_eq!(store.get_app_settings().unwrap(), AppSettings::default());
+    }
+
+    #[test]
+    fn migrates_v10_database_to_v11_and_persists_plugins_consent_and_updates() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-db-v10-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("library.sqlite");
+
+        let store = LibraryStore::open(&db_path).unwrap();
+        store
+            .set_app_settings(
+                &AppSettings {
+                    theme: AppTheme::Graphite,
+                    language: AppLanguage::Fr,
+                },
+                100,
+            )
+            .unwrap();
+        drop(store);
+
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "DROP TABLE IF EXISTS installed_plugins;
+                 DROP TABLE IF EXISTS plugin_consent;
+                 DROP TABLE IF EXISTS pending_updates;
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+
+        let migrated = LibraryStore::open(&db_path).unwrap();
+        assert_eq!(
+            migrated.get_app_settings().unwrap(),
+            AppSettings {
+                theme: AppTheme::Graphite,
+                language: AppLanguage::Fr,
+            }
+        );
+
+        let rec_v1 = InstalledPluginRecord {
+            plugin_id: "org.vehicoule.lrclib".into(),
+            repository: "vehicoule-plugins".into(),
+            channel: "team".into(),
+            version: "0.3.0".into(),
+            sha256: "a".repeat(64),
+            name: "LRCLIB".into(),
+            contract_version: "1.0".into(),
+            universes: vec!["music".into()],
+            capabilities: vec!["lyrics".into()],
+            allowlist: vec!["lrclib.net".into()],
+            index_revision: 8,
+            installed_at_ms: 1_000,
+            enabled: true,
+            signed_index_json: "{}".into(),
+            signed_keys_json: "[]".into(),
+        };
+        assert_eq!(migrated.commit_plugin_install(&rec_v1).unwrap(), None);
+        assert_eq!(
+            migrated
+                .get_installed_plugin("org.vehicoule.lrclib")
+                .unwrap(),
+            Some(rec_v1.clone())
+        );
+        assert!(migrated.is_plugin_wasm_referenced(&rec_v1.sha256).unwrap());
+
+        let pending = PendingPluginUpdate {
+            plugin_id: "org.vehicoule.lrclib".into(),
+            available_version: "0.4.0".into(),
+            available_sha256: "b".repeat(64),
+            index_revision: 9,
+            detected_at_ms: 2_000,
+        };
+        migrated.upsert_pending_plugin_update(&pending).unwrap();
+        assert_eq!(
+            migrated.list_pending_plugin_updates().unwrap(),
+            vec![pending.clone()]
+        );
+
+        // Committing an updated version returns the previous sha256 and atomically clears pending_updates.
+        let mut rec_v2 = rec_v1.clone();
+        rec_v2.version = "0.4.0".into();
+        rec_v2.sha256 = "b".repeat(64);
+        rec_v2.index_revision = 9;
+        assert_eq!(
+            migrated.commit_plugin_install(&rec_v2).unwrap(),
+            Some(rec_v1.sha256.clone())
+        );
+        assert!(migrated.list_pending_plugin_updates().unwrap().is_empty());
+        assert!(!migrated.is_plugin_wasm_referenced(&rec_v1.sha256).unwrap());
+        assert!(migrated.is_plugin_wasm_referenced(&rec_v2.sha256).unwrap());
+
+        assert!(
+            migrated
+                .set_installed_plugin_enabled("org.vehicoule.lrclib", false)
+                .unwrap()
+        );
+        assert!(
+            !migrated
+                .get_installed_plugin("org.vehicoule.lrclib")
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+
+        migrated
+            .set_plugin_consent("first_run_complete", "1", 3_000)
+            .unwrap();
+        assert_eq!(
+            migrated
+                .get_plugin_consent("first_run_complete")
+                .unwrap()
+                .as_deref(),
+            Some("1")
+        );
+        assert!(
+            migrated
+                .delete_plugin_consent("first_run_complete")
+                .unwrap()
+        );
+        assert_eq!(
+            migrated.get_plugin_consent("first_run_complete").unwrap(),
+            None
+        );
+
+        let deleted = migrated
+            .delete_installed_plugin("org.vehicoule.lrclib")
+            .unwrap()
+            .unwrap();
+        assert_eq!(deleted.sha256, rec_v2.sha256);
+        assert!(migrated.list_installed_plugins().unwrap().is_empty());
+
+        drop(migrated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

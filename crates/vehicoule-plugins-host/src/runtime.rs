@@ -14,7 +14,10 @@ use vehicoule_contract::{
     CONTRACT_MINOR, ContractError, ErrorCode, InvokeResponse, Manifest, PluginFailureSubcode,
 };
 use vehicoule_egress::{CallCancel, EgressClient, GrantToken, HostAllowlist};
-use vehicoule_trust::{InstallStatus, PluginEntry, TrustState, VerifiedIndex};
+use vehicoule_trust::{
+    InstallStatus, PluginEntry, TrustState, VerifiedIndex, parse_index_document, parse_timestamp,
+    verify_catalog,
+};
 use wasmi::{Engine, Module};
 
 use crate::HostError;
@@ -203,6 +206,53 @@ impl PreparedPlugin {
     pub fn plugin_id(&self) -> &str {
         &self.manifest.id
     }
+
+    pub fn repository(&self) -> &str {
+        &self.repository
+    }
+
+    pub fn channel(&self) -> &str {
+        &self.channel
+    }
+
+    pub fn index_revision(&self) -> u64 {
+        self.index_revision
+    }
+
+    pub fn entry(&self) -> &PluginEntry {
+        &self.slot.entry
+    }
+}
+
+/// Result of checking a persisted plugin version against the latest monotonic [`TrustState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistedTrustStatus {
+    Allowed,
+    UpdateAvailable {
+        available_version: String,
+        available_sha256: String,
+        index_revision: u64,
+    },
+    Evicted {
+        reason: String,
+    },
+}
+
+/// Outcome of offline startup reactivation for a persisted plugin (`docs/PLAN.md` §4.1).
+#[derive(Debug, Clone)]
+pub enum ReactivationOutcome {
+    Active {
+        manifest: Manifest,
+    },
+    ActiveWithUpdate {
+        manifest: Manifest,
+        available_version: String,
+        available_sha256: String,
+        index_revision: u64,
+    },
+    Evicted {
+        reason: String,
+    },
 }
 
 /// Manages activated Wasm plugins in-process on `wasmi 2.0.4` and serialized catalog trust state.
@@ -413,6 +463,162 @@ impl PluginRuntime {
             prev.retire();
         }
         Ok(manifest)
+    }
+
+    /// Checks whether a persisted `(plugin_id, version, sha256)` from `(repository, channel)`
+    /// is still authorized by the latest persisted monotonic [`TrustState`] without network access.
+    pub fn check_persisted_trust_status(
+        &self,
+        anchor_bytes: &[u8],
+        repository: &str,
+        channel: &str,
+        plugin_id: &str,
+        version: &str,
+        sha256: &str,
+    ) -> Result<PersistedTrustStatus, HostError> {
+        let Some(latest) = self
+            .trust
+            .load_current_state(anchor_bytes, repository, channel)?
+        else {
+            return Ok(PersistedTrustStatus::Allowed);
+        };
+        Ok(persisted_trust_status(&latest, plugin_id, version, sha256))
+    }
+
+    /// Cryptographically reactivates a persisted plugin completely offline (`docs/PLAN.md` §4.1):
+    ///
+    /// 1. Re-verifies the persisted `signed_keys_bytes` + `signed_index_bytes` against
+    ///    `anchor_bytes` at the index's `generated_at` timestamp (full Ed25519 root → keys → index
+    ///    chain without failing offline freshness or mutating monotonic `TrustState`).
+    /// 2. Verifies `wasm_bytes` SHA-256 + size, runs strict Wasm preflight, parses the module,
+    ///    and bootstraps `manifest` with network strictly denied.
+    /// 3. Under the serialized `TrustStateStore` lock (strict lock order `trust.inner` →
+    ///    `runtime.slots`), checks the latest persisted monotonic `TrustState` for revocations,
+    ///    delistings, or newer authorized versions before inserting the live slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reactivate_persisted(
+        &self,
+        anchor_bytes: &[u8],
+        signed_keys_docs: &[&[u8]],
+        signed_index_bytes: &[u8],
+        plugin_id: &str,
+        expected_version: &str,
+        expected_sha256: &str,
+        wasm_bytes: &[u8],
+        evicted_out: &mut Vec<String>,
+    ) -> Result<ReactivationOutcome, HostError> {
+        let parsed = parse_index_document(signed_index_bytes).map_err(|e| HostError::Trust {
+            code: e.code.to_string(),
+            detail: e.detail,
+        })?;
+        let repository = parsed.signed.repository.clone();
+        let channel = parsed.signed.channel.clone();
+        let verified_at =
+            parse_timestamp(&parsed.signed.generated_at).map_err(|e| HostError::Trust {
+                code: e.code.to_string(),
+                detail: e.detail,
+            })?;
+
+        let ephemeral_state =
+            TrustState::from_anchor(anchor_bytes, &channel).map_err(|e| HostError::Trust {
+                code: e.code.to_string(),
+                detail: e.detail,
+            })?;
+        let (_ephemeral_next, verified) = verify_catalog(
+            &ephemeral_state,
+            signed_keys_docs,
+            signed_index_bytes,
+            verified_at,
+        )
+        .map_err(|e| HostError::Trust {
+            code: e.code.to_string(),
+            detail: e.detail,
+        })?;
+
+        let matched_entry = verified
+            .payload()
+            .plugins
+            .iter()
+            .find(|p| p.id == plugin_id)
+            .ok_or_else(|| {
+                HostError::BadSignature(format!(
+                    "persisted signed index does not contain plugin {plugin_id}"
+                ))
+            })?;
+        if matched_entry.version != expected_version || matched_entry.sha256 != expected_sha256 {
+            return Err(HostError::BadSignature(format!(
+                "persisted metadata mismatch for {plugin_id}: expected {expected_version}@{expected_sha256}, index has {}@{}",
+                matched_entry.version, matched_entry.sha256
+            )));
+        }
+
+        let (manifest, slot) = self.build_verified_slot(&verified, plugin_id, wasm_bytes)?;
+        let slot_entry = slot.entry.clone();
+
+        self.trust.with_latest_state(
+            anchor_bytes,
+            &repository,
+            &channel,
+            |repo, chan, synced_state| {
+                evicted_out.extend(self.evict_unauthorized_slots(repo, chan, synced_state));
+            },
+            move |latest_state| {
+                let status = latest_state
+                    .map(|state| {
+                        persisted_trust_status(
+                            state,
+                            &slot_entry.id,
+                            &slot_entry.version,
+                            &slot_entry.sha256,
+                        )
+                    })
+                    .unwrap_or(PersistedTrustStatus::Allowed);
+
+                match status {
+                    PersistedTrustStatus::Evicted { reason } => {
+                        slot.retire();
+                        ReactivationOutcome::Evicted { reason }
+                    }
+                    PersistedTrustStatus::Allowed => {
+                        let mut slots = self
+                            .slots
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(prev) = slots.insert(slot.entry.id.clone(), slot) {
+                            prev.retire();
+                        }
+                        ReactivationOutcome::Active { manifest }
+                    }
+                    PersistedTrustStatus::UpdateAvailable {
+                        available_version,
+                        available_sha256,
+                        index_revision,
+                    } => {
+                        let mut slots = self
+                            .slots
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if let Some(prev) = slots.insert(slot.entry.id.clone(), slot) {
+                            prev.retire();
+                        }
+                        ReactivationOutcome::ActiveWithUpdate {
+                            manifest,
+                            available_version,
+                            available_sha256,
+                            index_revision,
+                        }
+                    }
+                }
+            },
+        )
+    }
+
+    /// Returns whether `plugin_id` currently has an active live slot.
+    pub fn is_active(&self, plugin_id: &str) -> bool {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(plugin_id)
     }
 
     fn build_verified_slot(
@@ -701,20 +907,156 @@ fn verify_manifest_matches_entry(
     Ok(())
 }
 
-fn slot_must_be_evicted(state: &TrustState, entry: &PluginEntry) -> bool {
-    match state.install_status(&entry.id, &entry.version, &entry.sha256) {
-        InstallStatus::Allowed => false,
-        InstallStatus::Revoked { .. } => true,
+fn persisted_trust_status(
+    state: &TrustState,
+    plugin_id: &str,
+    version: &str,
+    sha256: &str,
+) -> PersistedTrustStatus {
+    match state.install_status(plugin_id, version, sha256) {
+        InstallStatus::Allowed => PersistedTrustStatus::Allowed,
+        InstallStatus::Revoked { reason } => PersistedTrustStatus::Evicted { reason },
         InstallStatus::NotListed => {
             // Keep a non-revoked older version active while awaiting user update consent
-            // ONLY when the plugin ID is still listed in `authorized` at a newer/different version.
-            // Delisted plugins (ID absent from `authorized`) or same-version digest mismatches
-            // are evicted immediately.
-            !state
+            // ONLY when the plugin ID is still listed in `authorized` at a strictly newer
+            // semver version. Delisted plugins, catalog rollbacks/downgrades, or same-version
+            // digest mismatches are evicted immediately.
+            if let Some(newer) = state
                 .authorized
                 .iter()
-                .any(|a| a.id == entry.id && a.version != entry.version)
+                .find(|a| a.id == plugin_id && is_newer_version(&a.version, version))
+            {
+                PersistedTrustStatus::UpdateAvailable {
+                    available_version: newer.version.clone(),
+                    available_sha256: newer.sha256.clone(),
+                    index_revision: state.index_revision,
+                }
+            } else {
+                PersistedTrustStatus::Evicted {
+                    reason: format!("{plugin_id}@{version} is no longer authorized by catalog"),
+                }
+            }
         }
+    }
+}
+
+fn slot_must_be_evicted(state: &TrustState, entry: &PluginEntry) -> bool {
+    matches!(
+        persisted_trust_status(state, &entry.id, &entry.version, &entry.sha256),
+        PersistedTrustStatus::Evicted { .. }
+    )
+}
+
+/// Compares two SemVer 2.0.0 version strings (ignoring `+build` metadata).
+/// Returns `None` if either version is malformed.
+pub fn compare_semver(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    #[derive(PartialEq, Eq)]
+    enum PreId<'a> {
+        Num(u64),
+        Text(&'a str),
+    }
+
+    fn parse_semver(raw: &str) -> Option<((u64, u64, u64), Vec<PreId<'_>>)> {
+        let without_build = raw.split_once('+').map_or(raw, |(v, _)| v);
+        let (core, pre_raw) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major: u64 = parts.next()?.parse().ok()?;
+        let minor: u64 = parts.next()?.parse().ok()?;
+        let patch: u64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let mut pre = Vec::new();
+        if let Some(pre_str) = pre_raw {
+            if pre_str.is_empty() {
+                return None;
+            }
+            for seg in pre_str.split('.') {
+                if seg.is_empty() {
+                    return None;
+                }
+                if seg.bytes().all(|b| b.is_ascii_digit()) {
+                    pre.push(PreId::Num(seg.parse().ok()?));
+                } else {
+                    pre.push(PreId::Text(seg));
+                }
+            }
+        }
+        Some(((major, minor, patch), pre))
+    }
+
+    let (core_a, pre_a) = parse_semver(a)?;
+    let (core_b, pre_b) = parse_semver(b)?;
+    match core_a.cmp(&core_b) {
+        std::cmp::Ordering::Equal => {}
+        ord => return Some(ord),
+    }
+    match (pre_a.is_empty(), pre_b.is_empty()) {
+        (true, true) => Some(std::cmp::Ordering::Equal),
+        (true, false) => Some(std::cmp::Ordering::Greater),
+        (false, true) => Some(std::cmp::Ordering::Less),
+        (false, false) => {
+            for (ia, ib) in pre_a.iter().zip(pre_b.iter()) {
+                let ord = match (ia, ib) {
+                    (PreId::Num(x), PreId::Num(y)) => x.cmp(y),
+                    (PreId::Num(_), PreId::Text(_)) => std::cmp::Ordering::Less,
+                    (PreId::Text(_), PreId::Num(_)) => std::cmp::Ordering::Greater,
+                    (PreId::Text(x), PreId::Text(y)) => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return Some(ord);
+                }
+            }
+            Some(pre_a.len().cmp(&pre_b.len()))
+        }
+    }
+}
+
+/// Returns `true` iff both versions are valid SemVer and `candidate > current`.
+pub fn is_newer_version(candidate: &str, current: &str) -> bool {
+    compare_semver(candidate, current) == Some(std::cmp::Ordering::Greater)
+}
+
+/// Serializes one or more signed `keys.json` documents into a single JSON string for SQLite
+/// persistence (single document stored verbatim; multi-document rotation chains stored as a JSON
+/// array of strings).
+pub fn encode_signed_keys(keys_chain: &[&[u8]]) -> Result<String, HostError> {
+    if keys_chain.is_empty() {
+        return Err(HostError::BadSignature(
+            "keys chain must contain at least one keys.json document".into(),
+        ));
+    }
+    let mut docs = Vec::with_capacity(keys_chain.len());
+    for doc in keys_chain {
+        let s = std::str::from_utf8(doc)
+            .map_err(|_| HostError::BadSignature("keys.json is not valid UTF-8".into()))?;
+        docs.push(s.to_owned());
+    }
+    if docs.len() == 1 {
+        Ok(docs.remove(0))
+    } else {
+        serde_json::to_string(&docs).map_err(|e| HostError::MalformedOutput(e.to_string()))
+    }
+}
+
+/// Decodes a persisted `signed_keys_json` column back into one or more signed `keys.json`
+/// documents.
+pub fn decode_signed_keys(raw: &str) -> Result<Vec<String>, HostError> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('[') {
+        let docs: Vec<String> = serde_json::from_str(trimmed)
+            .map_err(|e| HostError::BadSignature(format!("invalid persisted keys chain: {e}")))?;
+        if docs.is_empty() {
+            return Err(HostError::BadSignature(
+                "persisted keys chain must not be empty".into(),
+            ));
+        }
+        Ok(docs)
+    } else {
+        Ok(vec![raw.to_owned()])
     }
 }
 

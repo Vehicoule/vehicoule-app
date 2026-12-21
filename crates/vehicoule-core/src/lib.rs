@@ -43,8 +43,9 @@ pub use matcher::{
 };
 pub use model::{
     AccentSeed, AppLanguage, AppSettings, AppTheme, BRAND_ACCENT_SEED_RGB, Collection,
-    CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, MediaId, MediaItem, MediaKind,
-    PlayHistoryEntry, PlaybackProgress, ProviderRef, RefRole, RepeatMode, Universe,
+    CollectionItem, CollectionKind, DownloadRecord, DownloadStatus, InstalledPluginRecord, MediaId,
+    MediaItem, MediaKind, PendingPluginUpdate, PlayHistoryEntry, PlaybackProgress, ProviderRef,
+    RefRole, RepeatMode, Universe,
 };
 pub use palette::{
     AccentPalette, decode_and_extract_accent, extract_accent_from_bytes, rgb_to_hex,

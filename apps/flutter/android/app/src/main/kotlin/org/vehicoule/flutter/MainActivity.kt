@@ -260,10 +260,99 @@ internal class PlaybackBridge(
     }
 }
 
+internal class PluginBridge(
+    private val runtime: PlaybackRuntime,
+) : PluginApi {
+    @Volatile private var attached = false
+
+    fun attach(messenger: BinaryMessenger) {
+        attached = true
+        PluginApi.setUp(messenger, this)
+    }
+
+    fun detach(messenger: BinaryMessenger) {
+        attached = false
+        PluginApi.setUp(messenger, null)
+    }
+
+    private fun disconnectedState() =
+        PluginStateResult(state = null, problem = PluginProblem.DISCONNECTED)
+
+    private fun disconnectedCheck() =
+        CatalogCheckResult(entries = null, state = null, problem = PluginProblem.DISCONNECTED)
+
+    private fun disconnectedAction() =
+        PluginActionResult(plugin = null, state = null, problem = PluginProblem.DISCONNECTED)
+
+    override suspend fun pluginState(): PluginStateResult {
+        if (!attached) return disconnectedState()
+        val result = runtime.readPluginState()
+        if (!attached) return disconnectedState()
+        return result
+    }
+
+    override suspend fun completeFirstRun(installAll: Boolean): PluginStateResult {
+        if (!attached) return disconnectedState()
+        val result = runtime.completePluginFirstRun(installAll)
+        if (!attached) return disconnectedState()
+        return result
+    }
+
+    override suspend fun setCatalogSource(url: String?): PluginStateResult {
+        if (!attached) return disconnectedState()
+        val result = runtime.updateCatalogSource(url)
+        if (!attached) return disconnectedState()
+        return result
+    }
+
+    override suspend fun checkCatalogUpdates(): CatalogCheckResult {
+        if (!attached) return disconnectedCheck()
+        val result = runtime.checkCatalogUpdates()
+        if (!attached) return disconnectedCheck()
+        return result
+    }
+
+    override suspend fun installPlugin(pluginId: String): PluginActionResult {
+        if (!attached) return disconnectedAction()
+        val result = runtime.installCatalogPlugin(pluginId)
+        if (!attached) return disconnectedAction()
+        return result
+    }
+
+    override suspend fun updatePlugin(pluginId: String): PluginActionResult {
+        if (!attached) return disconnectedAction()
+        val result = runtime.updateInstalledPlugin(pluginId)
+        if (!attached) return disconnectedAction()
+        return result
+    }
+
+    override suspend fun dismissPluginUpdate(pluginId: String): PluginStateResult {
+        if (!attached) return disconnectedState()
+        val result = runtime.dismissInstalledPluginUpdate(pluginId)
+        if (!attached) return disconnectedState()
+        return result
+    }
+
+    override suspend fun setPluginEnabled(pluginId: String, enabled: Boolean): PluginActionResult {
+        if (!attached) return disconnectedAction()
+        val result = runtime.setInstalledPluginEnabled(pluginId, enabled)
+        if (!attached) return disconnectedAction()
+        return result
+    }
+
+    override suspend fun uninstallPlugin(pluginId: String): PluginStateResult {
+        if (!attached) return disconnectedState()
+        val result = runtime.uninstallInstalledPlugin(pluginId)
+        if (!attached) return disconnectedState()
+        return result
+    }
+}
+
 class MainActivity : FlutterActivity(), AudioImportApi {
     private val picker = DocumentPickerSlot<Uri>()
     private var folderImport: FolderImportManager? = null
     private var bridge: PlaybackBridge? = null
+    private var pluginBridge: PluginBridge? = null
 
     override suspend fun pickAudio(): AudioImportResult {
         val outcome = picker.pick(
@@ -323,6 +412,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         super.configureFlutterEngine(flutterEngine)
         val app = application as FlutterPlaybackApplication
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        val runtime = AppPlaybackRuntime(app)
         folderImport?.cancelActive()
         folderImport = FolderImportManager(
             store = HostFolderStore(app.host),
@@ -331,7 +421,11 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         )
         AudioImportApi.setUp(messenger, this)
         bridge?.detach(messenger)
-        bridge = PlaybackBridge(AppPlaybackRuntime(app), lifecycleScope, lifecycle).also {
+        bridge = PlaybackBridge(runtime, lifecycleScope, lifecycle).also {
+            it.attach(messenger)
+        }
+        pluginBridge?.detach(messenger)
+        pluginBridge = PluginBridge(runtime).also {
             it.attach(messenger)
         }
     }
@@ -340,9 +434,12 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         picker.cancel()
         folderImport?.cancelActive()
         folderImport = null
-        AudioImportApi.setUp(flutterEngine.dartExecutor.binaryMessenger, null)
-        bridge?.detach(flutterEngine.dartExecutor.binaryMessenger)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        AudioImportApi.setUp(messenger, null)
+        bridge?.detach(messenger)
         bridge = null
+        pluginBridge?.detach(messenger)
+        pluginBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

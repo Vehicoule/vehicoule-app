@@ -94,16 +94,17 @@ impl TrustStateStore {
         let prev_mem = inner.states.get(&key).cloned();
         let on_disk = match state_path.as_deref() {
             Some(path) => load_saved_state(path, anchor_bytes, &channel)?,
-            None => None,
+            None => SavedTrustState::Missing,
         };
         let (current, disk_advanced) = match (prev_mem, on_disk) {
-            (Some(mem), Some(disk)) => {
+            (Some(mem), SavedTrustState::Restored(disk)) => {
+                let disk = *disk;
                 let advanced = is_newer_trust_state(&disk, &mem);
                 (newest_trust_state(mem, disk), advanced)
             }
-            (Some(mem), None) => (mem, false),
-            (None, Some(disk)) => (disk, true),
-            (None, None) => (
+            (Some(mem), SavedTrustState::Missing | SavedTrustState::Corrupt) => (mem, false),
+            (None, SavedTrustState::Restored(disk)) => (*disk, true),
+            (None, SavedTrustState::Missing | SavedTrustState::Corrupt) => (
                 TrustState::from_anchor(anchor_bytes, &channel).map_err(trust_err)?,
                 false,
             ),
@@ -174,16 +175,17 @@ impl TrustStateStore {
 
         let on_disk = match (state_path.as_deref(), inner.anchors.get(&key)) {
             (Some(path), Some(anchor)) => load_saved_state(path, anchor, check.channel)?,
-            _ => None,
+            _ => SavedTrustState::Missing,
         };
         let (current, disk_advanced) = match (inner.states.get(&key).cloned(), on_disk) {
-            (Some(mem), Some(disk)) => {
+            (Some(mem), SavedTrustState::Restored(disk)) => {
+                let disk = *disk;
                 let advanced = is_newer_trust_state(&disk, &mem);
                 (Some(newest_trust_state(mem, disk)), advanced)
             }
-            (Some(mem), None) => (Some(mem), false),
-            (None, Some(disk)) => (Some(disk), true),
-            (None, None) => (None, false),
+            (Some(mem), SavedTrustState::Missing) => (Some(mem), false),
+            (None, SavedTrustState::Restored(disk)) => (Some(*disk), true),
+            (_, SavedTrustState::Corrupt) | (None, SavedTrustState::Missing) => (None, false),
         };
         let Some(current) = current else {
             return Err(HostError::Trust {
@@ -220,6 +222,88 @@ impl TrustStateStore {
         }
     }
 
+    /// Loads and caches the latest persisted [`TrustState`] for `(repository, channel)` under
+    /// the in-process mutex and cross-process file lock without performing any network access.
+    pub(crate) fn load_current_state(
+        &self,
+        anchor_bytes: &[u8],
+        repository: &str,
+        channel: &str,
+    ) -> Result<Option<TrustState>, HostError> {
+        self.with_latest_state(
+            anchor_bytes,
+            repository,
+            channel,
+            |_, _, _| {},
+            |state| state.cloned(),
+        )
+    }
+
+    /// Loads the latest persisted [`TrustState`] for `(repository, channel)` and runs `f` while
+    /// holding both the in-process trust mutex and cross-process file lock (maintaining strict
+    /// lock order `trust.inner` -> `runtime.slots`).
+    ///
+    /// When persistent storage (`trust_dir`) is configured and the on-disk trust file is missing
+    /// or corrupt (and no in-memory state exists), this falls back to [`TrustState::from_anchor`]
+    /// so offline reactivation fails closed rather than silently bypassing prior revocations.
+    pub(crate) fn with_latest_state<R>(
+        &self,
+        anchor_bytes: &[u8],
+        repository: &str,
+        channel: &str,
+        on_disk_advanced: impl FnOnce(&str, &str, &TrustState),
+        f: impl FnOnce(Option<&TrustState>) -> R,
+    ) -> Result<R, HostError> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = (repository.to_string(), channel.to_string());
+        let state_path = self
+            .trust_dir
+            .as_deref()
+            .map(|dir| trust_state_path(dir, repository, channel));
+        let _file_lock = match (self.trust_dir.as_deref(), state_path.as_deref()) {
+            (Some(dir), Some(path)) => Some(acquire_trust_file_lock(dir, path)?),
+            _ => None,
+        };
+        let prev_mem = inner.states.get(&key).cloned();
+        let on_disk = match state_path.as_deref() {
+            Some(path) => load_saved_state(path, anchor_bytes, channel)?,
+            None => SavedTrustState::Missing,
+        };
+        let (resolved, disk_advanced, cache_resolved) = match (prev_mem, on_disk) {
+            (Some(mem), SavedTrustState::Restored(disk)) => {
+                let disk = *disk;
+                let advanced = is_newer_trust_state(&disk, &mem);
+                (Some(newest_trust_state(mem, disk)), advanced, true)
+            }
+            (Some(mem), SavedTrustState::Missing) => (Some(mem), false, true),
+            (None, SavedTrustState::Restored(disk)) => (Some(*disk), true, true),
+            // Per `vehicoule-trust::TrustState::restore`, corrupt state resets to anchor
+            // (fail-closed for offline reactivation since `authorized` is empty).
+            (_, SavedTrustState::Corrupt) => {
+                let reset = TrustState::from_anchor(anchor_bytes, channel).map_err(trust_err)?;
+                (Some(reset), false, false)
+            }
+            // Persistent trust store configured, yet no saved trust state exists on disk or in
+            // memory: return an anchor-only state so offline reactivation fails closed.
+            (None, SavedTrustState::Missing) if self.trust_dir.is_some() => {
+                let reset = TrustState::from_anchor(anchor_bytes, channel).map_err(trust_err)?;
+                (Some(reset), false, false)
+            }
+            (None, SavedTrustState::Missing) => (None, false, false),
+        };
+        if cache_resolved && let Some(state) = &resolved {
+            if disk_advanced {
+                on_disk_advanced(repository, channel, state);
+            }
+            inner.anchors.insert(key.clone(), anchor_bytes.to_vec());
+            inner.states.insert(key, state.clone());
+        }
+        Ok(f(resolved.as_ref()))
+    }
+
     /// Returns the currently loaded [`TrustState`] for `(repository, channel)`, if any.
     #[cfg(test)]
     pub(crate) fn state_for(&self, repository: &str, channel: &str) -> Option<TrustState> {
@@ -238,6 +322,12 @@ impl TrustStateStore {
             .as_deref()
             .map(|dir| trust_state_path(dir, repository, channel))
     }
+}
+
+enum SavedTrustState {
+    Restored(Box<TrustState>),
+    Missing,
+    Corrupt,
 }
 
 fn trust_err(err: VerifyError) -> HostError {
@@ -283,16 +373,13 @@ fn load_saved_state(
     path: &Path,
     anchor_bytes: &[u8],
     channel: &str,
-) -> Result<Option<TrustState>, HostError> {
+) -> Result<SavedTrustState, HostError> {
     match std::fs::read(path) {
-        Ok(saved) => {
-            if let Ok(restored) = TrustState::restore(&saved, anchor_bytes, channel) {
-                return Ok(Some(restored));
-            }
-            // Per `vehicoule-trust::TrustState::restore`, `corrupt_state` resets to anchor.
-            Ok(None)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Ok(saved) => match TrustState::restore(&saved, anchor_bytes, channel) {
+            Ok(restored) => Ok(SavedTrustState::Restored(Box::new(restored))),
+            Err(_) => Ok(SavedTrustState::Corrupt),
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(SavedTrustState::Missing),
         Err(err) => Err(HostError::Io(format!(
             "failed to read TrustState at {}: {err}",
             path.display()

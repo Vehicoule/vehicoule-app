@@ -413,6 +413,25 @@ enum class FolderResult(val raw: Int) {
   }
 }
 
+enum class PluginProblem(val raw: Int) {
+  DISCONNECTED(0),
+  OFFLINE(1),
+  TIMEOUT(2),
+  INVALID_SOURCE(3),
+  VERIFICATION_FAILED(4),
+  NOT_FOUND(5),
+  STORAGE(6),
+  FAILED(7);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): PluginProblem? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /**
  * Generated class from Pigeon that represents data sent in messages.
  * This class should not be extended by any user class outside of the generated file.
@@ -1787,6 +1806,324 @@ data class AppSettingsResult (
     return "AppSettingsResult(settings=$settings, problem=$problem)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PluginInfo (
+  val id: String,
+  val name: String,
+  val version: String,
+  val contractVersion: String,
+  val universes: List<String>,
+  val capabilities: List<String>,
+  val enabled: Boolean,
+  val active: Boolean,
+  val updateAvailableVersion: String? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PluginInfo {
+      val id = pigeonVar_list[0] as String
+      val name = pigeonVar_list[1] as String
+      val version = pigeonVar_list[2] as String
+      val contractVersion = pigeonVar_list[3] as String
+      val universes = pigeonVar_list[4] as List<String>
+      val capabilities = pigeonVar_list[5] as List<String>
+      val enabled = pigeonVar_list[6] as Boolean
+      val active = pigeonVar_list[7] as Boolean
+      val updateAvailableVersion = pigeonVar_list[8] as String?
+      return PluginInfo(id, name, version, contractVersion, universes, capabilities, enabled, active, updateAvailableVersion)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      name,
+      version,
+      contractVersion,
+      universes,
+      capabilities,
+      enabled,
+      active,
+      updateAvailableVersion,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PluginInfo
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.name, other.name) && PlaybackPigeonUtils.deepEquals(this.version, other.version) && PlaybackPigeonUtils.deepEquals(this.contractVersion, other.contractVersion) && PlaybackPigeonUtils.deepEquals(this.universes, other.universes) && PlaybackPigeonUtils.deepEquals(this.capabilities, other.capabilities) && PlaybackPigeonUtils.deepEquals(this.enabled, other.enabled) && PlaybackPigeonUtils.deepEquals(this.active, other.active) && PlaybackPigeonUtils.deepEquals(this.updateAvailableVersion, other.updateAvailableVersion)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.id)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.name)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.version)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.contractVersion)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.universes)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.capabilities)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.enabled)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.active)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.updateAvailableVersion)
+    return result
+  }
+  override fun toString(): String {
+    return "PluginInfo(id=$id, name=$name, version=$version, contractVersion=$contractVersion, universes=$universes, capabilities=$capabilities, enabled=$enabled, active=$active, updateAvailableVersion=$updateAvailableVersion)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class CatalogEntry (
+  val id: String,
+  val name: String,
+  val version: String,
+  val contractVersion: String,
+  val universes: List<String>,
+  val capabilities: List<String>,
+  val installedVersion: String? = null,
+  val updateAvailable: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): CatalogEntry {
+      val id = pigeonVar_list[0] as String
+      val name = pigeonVar_list[1] as String
+      val version = pigeonVar_list[2] as String
+      val contractVersion = pigeonVar_list[3] as String
+      val universes = pigeonVar_list[4] as List<String>
+      val capabilities = pigeonVar_list[5] as List<String>
+      val installedVersion = pigeonVar_list[6] as String?
+      val updateAvailable = pigeonVar_list[7] as Boolean
+      return CatalogEntry(id, name, version, contractVersion, universes, capabilities, installedVersion, updateAvailable)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      name,
+      version,
+      contractVersion,
+      universes,
+      capabilities,
+      installedVersion,
+      updateAvailable,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as CatalogEntry
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.name, other.name) && PlaybackPigeonUtils.deepEquals(this.version, other.version) && PlaybackPigeonUtils.deepEquals(this.contractVersion, other.contractVersion) && PlaybackPigeonUtils.deepEquals(this.universes, other.universes) && PlaybackPigeonUtils.deepEquals(this.capabilities, other.capabilities) && PlaybackPigeonUtils.deepEquals(this.installedVersion, other.installedVersion) && PlaybackPigeonUtils.deepEquals(this.updateAvailable, other.updateAvailable)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.id)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.name)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.version)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.contractVersion)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.universes)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.capabilities)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.installedVersion)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.updateAvailable)
+    return result
+  }
+  override fun toString(): String {
+    return "CatalogEntry(id=$id, name=$name, version=$version, contractVersion=$contractVersion, universes=$universes, capabilities=$capabilities, installedVersion=$installedVersion, updateAvailable=$updateAvailable)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PluginCatalogState (
+  val firstRunComplete: Boolean,
+  val catalogUrl: String? = null,
+  val defaultCatalogUrl: String,
+  val plugins: List<PluginInfo>,
+  val pendingUpdateCount: Long
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PluginCatalogState {
+      val firstRunComplete = pigeonVar_list[0] as Boolean
+      val catalogUrl = pigeonVar_list[1] as String?
+      val defaultCatalogUrl = pigeonVar_list[2] as String
+      val plugins = pigeonVar_list[3] as List<PluginInfo>
+      val pendingUpdateCount = pigeonVar_list[4] as Long
+      return PluginCatalogState(firstRunComplete, catalogUrl, defaultCatalogUrl, plugins, pendingUpdateCount)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      firstRunComplete,
+      catalogUrl,
+      defaultCatalogUrl,
+      plugins,
+      pendingUpdateCount,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PluginCatalogState
+    return PlaybackPigeonUtils.deepEquals(this.firstRunComplete, other.firstRunComplete) && PlaybackPigeonUtils.deepEquals(this.catalogUrl, other.catalogUrl) && PlaybackPigeonUtils.deepEquals(this.defaultCatalogUrl, other.defaultCatalogUrl) && PlaybackPigeonUtils.deepEquals(this.plugins, other.plugins) && PlaybackPigeonUtils.deepEquals(this.pendingUpdateCount, other.pendingUpdateCount)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.firstRunComplete)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.catalogUrl)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.defaultCatalogUrl)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.plugins)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.pendingUpdateCount)
+    return result
+  }
+  override fun toString(): String {
+    return "PluginCatalogState(firstRunComplete=$firstRunComplete, catalogUrl=$catalogUrl, defaultCatalogUrl=$defaultCatalogUrl, plugins=$plugins, pendingUpdateCount=$pendingUpdateCount)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PluginStateResult (
+  val state: PluginCatalogState? = null,
+  val problem: PluginProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PluginStateResult {
+      val state = pigeonVar_list[0] as PluginCatalogState?
+      val problem = pigeonVar_list[1] as PluginProblem?
+      return PluginStateResult(state, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      state,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PluginStateResult
+    return PlaybackPigeonUtils.deepEquals(this.state, other.state) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.state)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "PluginStateResult(state=$state, problem=$problem)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class CatalogCheckResult (
+  val entries: List<CatalogEntry>? = null,
+  val state: PluginCatalogState? = null,
+  val problem: PluginProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): CatalogCheckResult {
+      val entries = pigeonVar_list[0] as List<CatalogEntry>?
+      val state = pigeonVar_list[1] as PluginCatalogState?
+      val problem = pigeonVar_list[2] as PluginProblem?
+      return CatalogCheckResult(entries, state, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      entries,
+      state,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as CatalogCheckResult
+    return PlaybackPigeonUtils.deepEquals(this.entries, other.entries) && PlaybackPigeonUtils.deepEquals(this.state, other.state) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.entries)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.state)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "CatalogCheckResult(entries=$entries, state=$state, problem=$problem)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class PluginActionResult (
+  val plugin: PluginInfo? = null,
+  val state: PluginCatalogState? = null,
+  val problem: PluginProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): PluginActionResult {
+      val plugin = pigeonVar_list[0] as PluginInfo?
+      val state = pigeonVar_list[1] as PluginCatalogState?
+      val problem = pigeonVar_list[2] as PluginProblem?
+      return PluginActionResult(plugin, state, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      plugin,
+      state,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as PluginActionResult
+    return PlaybackPigeonUtils.deepEquals(this.plugin, other.plugin) && PlaybackPigeonUtils.deepEquals(this.state, other.state) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.plugin)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.state)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "PluginActionResult(plugin=$plugin, state=$state, problem=$problem)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -1861,133 +2198,168 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         }
       }
       143.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          Connection.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          PluginProblem.ofRaw(it.toInt())
         }
       }
       144.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueChanged.fromList(it)
+          Connection.fromList(it)
         }
       }
       145.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          ListeningInfo.fromList(it)
+          QueueChanged.fromList(it)
         }
       }
       146.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Track.fromList(it)
+          ListeningInfo.fromList(it)
         }
       }
       147.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueEntry.fromList(it)
+          Track.fromList(it)
         }
       }
       148.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueSnapshot.fromList(it)
+          QueueEntry.fromList(it)
         }
       }
       149.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Player.fromList(it)
+          QueueSnapshot.fromList(it)
         }
       }
       150.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Position.fromList(it)
+          Player.fromList(it)
         }
       }
       151.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaybackCommand.fromList(it)
+          Position.fromList(it)
         }
       }
       152.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueCommand.fromList(it)
+          PlaybackCommand.fromList(it)
         }
       }
       153.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicOverview.fromList(it)
+          QueueCommand.fromList(it)
         }
       }
       154.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPage.fromList(it)
+          MusicOverview.fromList(it)
         }
       }
       155.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicDestination.fromList(it)
+          MusicPage.fromList(it)
         }
       }
       156.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DirectoryPage.fromList(it)
+          MusicDestination.fromList(it)
         }
       }
       157.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPlaylist.fromList(it)
+          DirectoryPage.fromList(it)
         }
       }
       158.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistDirectory.fromList(it)
+          MusicPlaylist.fromList(it)
         }
       }
       159.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistPage.fromList(it)
+          PlaylistDirectory.fromList(it)
         }
       }
       160.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistEdit.fromList(it)
+          PlaylistPage.fromList(it)
         }
       }
       161.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistResult.fromList(it)
+          PlaylistEdit.fromList(it)
         }
       }
       162.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          LocalFolder.fromList(it)
+          PlaylistResult.fromList(it)
         }
       }
       163.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          FolderPage.fromList(it)
+          LocalFolder.fromList(it)
         }
       }
       164.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          OfflineEntry.fromList(it)
+          FolderPage.fromList(it)
         }
       }
       165.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          OfflinePage.fromList(it)
+          OfflineEntry.fromList(it)
         }
       }
       166.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          LyricsResult.fromList(it)
+          OfflinePage.fromList(it)
         }
       }
       167.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          AppSettings.fromList(it)
+          LyricsResult.fromList(it)
         }
       }
       168.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
+          AppSettings.fromList(it)
+        }
+      }
+      169.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
           AppSettingsResult.fromList(it)
+        }
+      }
+      170.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PluginInfo.fromList(it)
+        }
+      }
+      171.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          CatalogEntry.fromList(it)
+        }
+      }
+      172.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PluginCatalogState.fromList(it)
+        }
+      }
+      173.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PluginStateResult.fromList(it)
+        }
+      }
+      174.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          CatalogCheckResult.fromList(it)
+        }
+      }
+      175.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PluginActionResult.fromList(it)
         }
       }
       else -> super.readValueOfType(type, buffer)
@@ -2051,108 +2423,136 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(142)
         writeValue(stream, value.raw.toLong())
       }
-      is Connection -> {
+      is PluginProblem -> {
         stream.write(143)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is QueueChanged -> {
+      is Connection -> {
         stream.write(144)
         writeValue(stream, value.toList())
       }
-      is ListeningInfo -> {
+      is QueueChanged -> {
         stream.write(145)
         writeValue(stream, value.toList())
       }
-      is Track -> {
+      is ListeningInfo -> {
         stream.write(146)
         writeValue(stream, value.toList())
       }
-      is QueueEntry -> {
+      is Track -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is QueueSnapshot -> {
+      is QueueEntry -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is Player -> {
+      is QueueSnapshot -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is Position -> {
+      is Player -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is PlaybackCommand -> {
+      is Position -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is QueueCommand -> {
+      is PlaybackCommand -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is MusicOverview -> {
+      is QueueCommand -> {
         stream.write(153)
         writeValue(stream, value.toList())
       }
-      is MusicPage -> {
+      is MusicOverview -> {
         stream.write(154)
         writeValue(stream, value.toList())
       }
-      is MusicDestination -> {
+      is MusicPage -> {
         stream.write(155)
         writeValue(stream, value.toList())
       }
-      is DirectoryPage -> {
+      is MusicDestination -> {
         stream.write(156)
         writeValue(stream, value.toList())
       }
-      is MusicPlaylist -> {
+      is DirectoryPage -> {
         stream.write(157)
         writeValue(stream, value.toList())
       }
-      is PlaylistDirectory -> {
+      is MusicPlaylist -> {
         stream.write(158)
         writeValue(stream, value.toList())
       }
-      is PlaylistPage -> {
+      is PlaylistDirectory -> {
         stream.write(159)
         writeValue(stream, value.toList())
       }
-      is PlaylistEdit -> {
+      is PlaylistPage -> {
         stream.write(160)
         writeValue(stream, value.toList())
       }
-      is PlaylistResult -> {
+      is PlaylistEdit -> {
         stream.write(161)
         writeValue(stream, value.toList())
       }
-      is LocalFolder -> {
+      is PlaylistResult -> {
         stream.write(162)
         writeValue(stream, value.toList())
       }
-      is FolderPage -> {
+      is LocalFolder -> {
         stream.write(163)
         writeValue(stream, value.toList())
       }
-      is OfflineEntry -> {
+      is FolderPage -> {
         stream.write(164)
         writeValue(stream, value.toList())
       }
-      is OfflinePage -> {
+      is OfflineEntry -> {
         stream.write(165)
         writeValue(stream, value.toList())
       }
-      is LyricsResult -> {
+      is OfflinePage -> {
         stream.write(166)
         writeValue(stream, value.toList())
       }
-      is AppSettings -> {
+      is LyricsResult -> {
         stream.write(167)
         writeValue(stream, value.toList())
       }
-      is AppSettingsResult -> {
+      is AppSettings -> {
         stream.write(168)
+        writeValue(stream, value.toList())
+      }
+      is AppSettingsResult -> {
+        stream.write(169)
+        writeValue(stream, value.toList())
+      }
+      is PluginInfo -> {
+        stream.write(170)
+        writeValue(stream, value.toList())
+      }
+      is CatalogEntry -> {
+        stream.write(171)
+        writeValue(stream, value.toList())
+      }
+      is PluginCatalogState -> {
+        stream.write(172)
+        writeValue(stream, value.toList())
+      }
+      is PluginStateResult -> {
+        stream.write(173)
+        writeValue(stream, value.toList())
+      }
+      is CatalogCheckResult -> {
+        stream.write(174)
+        writeValue(stream, value.toList())
+      }
+      is PluginActionResult -> {
+        stream.write(175)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -2866,6 +3266,198 @@ interface AudioImportApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.stopFolder(idArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+    }
+  }
+}
+/** Generated interface from Pigeon that represents a handler of messages from Flutter. */
+interface PluginApi {
+  suspend fun pluginState(): PluginStateResult
+  suspend fun completeFirstRun(installAll: Boolean): PluginStateResult
+  suspend fun setCatalogSource(url: String?): PluginStateResult
+  suspend fun checkCatalogUpdates(): CatalogCheckResult
+  suspend fun installPlugin(pluginId: String): PluginActionResult
+  suspend fun updatePlugin(pluginId: String): PluginActionResult
+  suspend fun dismissPluginUpdate(pluginId: String): PluginStateResult
+  suspend fun setPluginEnabled(pluginId: String, enabled: Boolean): PluginActionResult
+  suspend fun uninstallPlugin(pluginId: String): PluginStateResult
+
+  companion object {
+    /** The codec used by PluginApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      PlaybackPigeonCodec()
+    }
+    /** Sets up an instance of `PluginApi` to handle messages through the `binaryMessenger`. */
+    @JvmOverloads
+    fun setUp(binaryMessenger: BinaryMessenger, api: PluginApi?, messageChannelSuffix: String = "") {
+      val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.pluginState$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.pluginState())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.completeFirstRun$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val installAllArg = args[0] as Boolean
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.completeFirstRun(installAllArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.setCatalogSource$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val urlArg = args[0] as String?
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.setCatalogSource(urlArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.checkCatalogUpdates$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.checkCatalogUpdates())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.installPlugin$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.installPlugin(pluginIdArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.updatePlugin$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.updatePlugin(pluginIdArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.dismissPluginUpdate$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.dismissPluginUpdate(pluginIdArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.setPluginEnabled$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            val enabledArg = args[1] as Boolean
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.setPluginEnabled(pluginIdArg, enabledArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.PluginApi.uninstallPlugin$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.uninstallPlugin(pluginIdArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

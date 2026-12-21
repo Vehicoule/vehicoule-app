@@ -419,3 +419,38 @@ pub struct AppSettings {
     pub theme: AppTheme,
     pub language: AppLanguage,
 }
+
+/// Persisted metadata and cryptographically signed catalog proof for an installed plugin.
+///
+/// The unsigned display fields (`name`, `universes`, `capabilities`, `allowlist`) exist only
+/// to render disabled plugins without re-instantiating Wasm. On activation or startup
+/// reactivation, the host MUST re-verify `signed_keys_json` + `signed_index_json` against
+/// the pinned trust anchor and latest monotonic `TrustState`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledPluginRecord {
+    pub plugin_id: String,
+    pub repository: String,
+    pub channel: String,
+    pub version: String,
+    pub sha256: String,
+    pub name: String,
+    pub contract_version: String,
+    pub universes: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub allowlist: Vec<String>,
+    pub index_revision: u64,
+    pub installed_at_ms: i64,
+    pub enabled: bool,
+    pub signed_index_json: String,
+    pub signed_keys_json: String,
+}
+
+/// Persisted pending plugin update waiting for explicit user consent (`docs/PLAN.md` §1, §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPluginUpdate {
+    pub plugin_id: String,
+    pub available_version: String,
+    pub available_sha256: String,
+    pub index_revision: u64,
+    pub detected_at_ms: i64,
+}

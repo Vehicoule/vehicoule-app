@@ -13,6 +13,9 @@ import '../music/media_card.dart';
 import '../music/media_row.dart';
 import '../music/track_actions.dart';
 import '../playback.g.dart';
+import '../plugins/first_run_sheet.dart';
+import '../plugins/plugins_controller.dart';
+import '../plugins/sources_plugins_page.dart';
 import '../settings/settings_controller.dart';
 import '../settings/settings_page.dart';
 import '../strings.dart';
@@ -36,6 +39,7 @@ class CompactShell extends StatefulWidget {
     this.onPlayerBack,
     this.message,
     this.settings,
+    this.pluginsController,
     this.pendingPluginUpdates = 0,
     this.onOpenSources,
   });
@@ -49,6 +53,7 @@ class CompactShell extends StatefulWidget {
   final bool Function()? onPlayerBack;
   final String? message;
   final AppSettingsController? settings;
+  final PluginsController? pluginsController;
   final int pendingPluginUpdates;
   final VoidCallback? onOpenSources;
 
@@ -65,12 +70,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   final _scroll = ScrollController();
   final _worldLibraryScrolls = [ScrollController(), ScrollController()];
   final _settingsScroll = ScrollController();
+  final _sourcesScroll = ScrollController();
   final _settingsSolid = ValueNotifier<double>(1.0);
+  final _sourcesSolid = ValueNotifier<double>(1.0);
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
   final _homePointers = PagePointers();
   final _headerPointers = PagePointers();
   final _worldLibraryPointers = PagePointers();
   final _settingsPointers = PagePointers();
+  final _sourcesPointers = PagePointers();
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   final _downloads = GlobalKey<DownloadsFlowState>();
@@ -78,6 +86,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   final _visitedWorldLibrary = [false, false];
   bool _visitedExplore = false;
   bool _settingsOpen = false;
+  bool _sourcesOpen = false;
+  bool _firstRunSheetShown = false;
+  PluginsController? _observedPlugins;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
@@ -90,11 +101,13 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _reduced = false;
   double _fadeTarget = 1;
 
-  bool get _isHome => !_settingsOpen && _world == 0 && _tab == 0;
-  bool get _isExplore => !_settingsOpen && _world == 0 && _tab == 1;
-  bool get _isDownloads => !_settingsOpen && _tab == 2 && _downloadsOpen[_world];
-  bool get _isLibrary => !_settingsOpen && _world == 0 && _tab == 2 && !_downloadsOpen[0];
-  bool get _isWorldLibrary => !_settingsOpen && _world != 0 && _tab == 2 && !_downloadsOpen[_world];
+  bool get _isHome => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 0;
+  bool get _isExplore => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 1;
+  bool get _isDownloads => !_settingsOpen && !_sourcesOpen && _tab == 2 && _downloadsOpen[_world];
+  bool get _isLibrary =>
+      !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 2 && !_downloadsOpen[0];
+  bool get _isWorldLibrary =>
+      !_settingsOpen && !_sourcesOpen && _world != 0 && _tab == 2 && !_downloadsOpen[_world];
 
   @override
   void didUpdateWidget(CompactShell oldWidget) {
@@ -103,6 +116,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _banner.featured = widget.tracks.length >= 5;
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
+      _syncHomeFade();
+    }
+    if (_sourcesOpen && _pluginsController == null) {
+      _sourcesOpen = false;
       _syncHomeFade();
     }
   }
@@ -114,12 +131,57 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
     }
+    if (_sourcesOpen && _pluginsController == null) {
+      _sourcesOpen = false;
+    }
+    final plugins = _pluginsController;
+    if (!identical(plugins, _observedPlugins)) {
+      _observedPlugins?.removeListener(_onPluginsChanged);
+      _observedPlugins = plugins;
+      plugins?.addListener(_onPluginsChanged);
+    }
     _syncHomeFade();
+    // Check immediately in case the controller hydrated before the shell mounted.
+    if (plugins != null && !_firstRunSheetShown && plugins.needsFirstRunPrompt) {
+      _firstRunSheetShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !plugins.needsFirstRunPrompt) return;
+        showFirstRunConsentSheet(context, controller: plugins);
+      });
+    }
+  }
+
+  void _onPluginsChanged() {
+    final plugins = _observedPlugins;
+    if (plugins == null || !mounted) return;
+    // Refresh badge + sources visibility when plugin state changes.
+    if (mounted) setState(() {});
+    if (!_firstRunSheetShown && plugins.needsFirstRunPrompt && !_sourcesOpen && !_settingsOpen) {
+      _firstRunSheetShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !plugins.needsFirstRunPrompt) return;
+        showFirstRunConsentSheet(context, controller: plugins);
+      });
+    }
+  }
+
+  PluginsController? get _pluginsController =>
+      widget.pluginsController ?? PluginsScope.maybeOf(context);
+
+  int get _effectivePendingUpdates {
+    if (widget.pendingPluginUpdates > 0) return widget.pendingPluginUpdates;
+    return _pluginsController?.pendingUpdateCount ?? 0;
   }
 
   void _syncHomeFade() {
     final target = _isHome ? 1.0 : 0.0;
-    if (_reduced || _settingsOpen || _isExplore || _isLibrary || _isWorldLibrary || _isDownloads) {
+    if (_reduced ||
+        _settingsOpen ||
+        _sourcesOpen ||
+        _isExplore ||
+        _isLibrary ||
+        _isWorldLibrary ||
+        _isDownloads) {
       if (_homeFade.isAnimating || _homeFade.value != target) _homeFade.value = target;
     } else if (_fadeTarget != target) {
       _homeFade.animateTo(target);
@@ -129,13 +191,17 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   @override
   void dispose() {
+    _observedPlugins?.removeListener(_onPluginsChanged);
+    _observedPlugins = null;
     _banner.dispose();
     _scroll.dispose();
     for (final controller in _worldLibraryScrolls) {
       controller.dispose();
     }
     _settingsScroll.dispose();
+    _sourcesScroll.dispose();
     _settingsSolid.dispose();
+    _sourcesSolid.dispose();
     _homeCurve.dispose();
     _homeFade.dispose();
     super.dispose();
@@ -146,6 +212,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _homePointers.cancel();
     _worldLibraryPointers.cancel();
     _settingsPointers.cancel();
+    _sourcesPointers.cancel();
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
     _downloads.currentState?.cancelPointers();
@@ -162,6 +229,20 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (!_settingsOpen) return;
     _cancelPagePointers();
     setState(() => _settingsOpen = false);
+    _syncHomeFade();
+  }
+
+  void _openSources() {
+    if (_sourcesOpen || _pluginsController == null) return;
+    _cancelPagePointers();
+    setState(() => _sourcesOpen = true);
+    _syncHomeFade();
+  }
+
+  void _exitSources() {
+    if (!_sourcesOpen) return;
+    _cancelPagePointers();
+    setState(() => _sourcesOpen = false);
     _syncHomeFade();
   }
 
@@ -203,6 +284,16 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   }
 
   void _navigate(int index) {
+    if (_sourcesOpen) {
+      _cancelPagePointers();
+      setState(() {
+        _sourcesOpen = false;
+        _settingsOpen = false;
+        if (index != _tab) _selectTabState(index);
+      });
+      _syncHomeFade();
+      return;
+    }
     if (_settingsOpen) {
       _cancelPagePointers();
       setState(() {
@@ -335,6 +426,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
     final settingsController = widget.settings ?? AppSettingsScope.maybeOf(context);
     final showSettings = _settingsOpen && settingsController != null;
+    final pluginsController = _pluginsController;
+    final showSources = _sourcesOpen && pluginsController != null;
+    final effectivePendingUpdates = _effectivePendingUpdates;
 
     Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
       key: _library,
@@ -352,7 +446,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         onExit: _exitDownloads,
         onCancelPointers: _cancelPagePointers,
         builder: (downloadsLayer, downloadsBar) {
-          final activeSpec = showSettings
+          final activeSpec = showSources
+              ? TopBarSpec(onBack: _exitSources, solid: _sourcesSolid, hideTrailing: true)
+              : showSettings
               ? TopBarSpec(onBack: _exitSettings, solid: _settingsSolid, hideTrailing: true)
               : _isDownloads
               ? downloadsBar
@@ -392,8 +488,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                 ),
               if (showSettings)
                 _Destination(
-                  visible: true,
-                  interactive: true,
+                  visible: !showSources,
+                  interactive: !showSources,
                   child: ColoredBox(
                     color: canvas,
                     child: _settingsPointers.listen(
@@ -401,8 +497,25 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         scroll: _settingsScroll,
                         header: header,
                         controller: settingsController,
-                        pendingPluginUpdates: widget.pendingPluginUpdates,
-                        onOpenSources: widget.onOpenSources,
+                        pendingPluginUpdates: effectivePendingUpdates,
+                        onOpenSources:
+                            widget.onOpenSources ??
+                            (pluginsController != null ? _openSources : null),
+                      ),
+                    ),
+                  ),
+                ),
+              if (showSources)
+                _Destination(
+                  visible: true,
+                  interactive: true,
+                  child: ColoredBox(
+                    color: canvas,
+                    child: _sourcesPointers.listen(
+                      SourcesPluginsPage(
+                        scroll: _sourcesScroll,
+                        header: header,
+                        controller: pluginsController,
                       ),
                     ),
                   ),
@@ -437,10 +550,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     return PopScope(
-      canPop: _tab == 0 && !showSettings,
+      canPop: _tab == 0 && !showSettings && !showSources,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (showSources) {
+          _exitSources();
+          return;
+        }
         if (showSettings) {
           _exitSettings();
           return;
@@ -468,7 +585,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   child: CustomPaint(painter: _HomeFadeScrimPainter(_homeCurve, canvas)),
                 ),
               ),
-              if (!showSettings && _world != 0 && _tab != 2)
+              if (!showSettings && !showSources && _world != 0 && _tab != 2)
                 _EmptyUniverseNotice(
                   animation: _homeCurve,
                   label: s.noContent,
@@ -567,11 +684,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     );
 
     Widget utilitiesCapsule() {
+      final pendingUpdates = _effectivePendingUpdates;
       final settingsButton = TopBarIconButton(
         key: const ValueKey('shell-settings'),
-        tooltip: widget.pendingPluginUpdates > 0
-            ? '${s.settings} (${widget.pendingPluginUpdates})'
-            : s.settings,
+        tooltip: pendingUpdates > 0 ? '${s.settings} ($pendingUpdates)' : s.settings,
         icon: Icons.settings_rounded,
         actionIdentity: 'shell-settings',
         chrome: chrome,
@@ -587,7 +703,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
               chrome: chrome,
               onPressed: null,
             ),
-            if (widget.pendingPluginUpdates > 0)
+            if (pendingUpdates > 0)
               Stack(
                 clipBehavior: Clip.none,
                 children: [
