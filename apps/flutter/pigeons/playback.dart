@@ -460,3 +460,123 @@ abstract class AudioImportApi {
   @async
   FolderResult stopFolder(String id);
 }
+
+enum PluginProblem {
+  disconnected,
+  offline,
+  timeout,
+  invalidSource,
+  verificationFailed,
+  notFound,
+  storage,
+  failed,
+}
+
+class PluginInfo {
+  PluginInfo(
+    this.id,
+    this.name,
+    this.version,
+    this.contractVersion,
+    this.universes,
+    this.capabilities,
+    this.enabled,
+    this.active,
+    this.updateAvailableVersion,
+  );
+  String id;
+  String name;
+  String version;
+  String contractVersion;
+  List<String> universes;
+  List<String> capabilities;
+  bool enabled;
+  bool active;
+  String? updateAvailableVersion;
+}
+
+class CatalogEntry {
+  CatalogEntry(
+    this.id,
+    this.name,
+    this.version,
+    this.contractVersion,
+    this.universes,
+    this.capabilities,
+    this.installedVersion,
+    this.updateAvailable,
+  );
+  String id;
+  String name;
+  String version;
+  String contractVersion;
+  List<String> universes;
+  List<String> capabilities;
+  String? installedVersion;
+  bool updateAvailable;
+}
+
+class PluginCatalogState {
+  PluginCatalogState(
+    this.firstRunComplete,
+    this.catalogUrl,
+    this.defaultCatalogUrl,
+    this.plugins,
+    this.pendingUpdateCount,
+  );
+  bool firstRunComplete;
+  String? catalogUrl;
+  String defaultCatalogUrl;
+  List<PluginInfo> plugins;
+  int pendingUpdateCount;
+}
+
+class PluginStateResult {
+  PluginStateResult(this.state, this.problem);
+  PluginCatalogState? state;
+  PluginProblem? problem;
+}
+
+class CatalogCheckResult {
+  CatalogCheckResult(this.entries, this.state, this.problem);
+  List<CatalogEntry>? entries;
+  PluginCatalogState? state;
+  PluginProblem? problem;
+}
+
+class PluginActionResult {
+  PluginActionResult(this.plugin, this.state, this.problem);
+  PluginInfo? plugin;
+  PluginCatalogState? state;
+  PluginProblem? problem;
+}
+
+@HostApi()
+abstract class PluginApi {
+  @async
+  PluginStateResult pluginState();
+
+  @async
+  PluginStateResult completeFirstRun(bool installAll);
+
+  @async
+  PluginStateResult setCatalogSource(String? url);
+
+  @async
+  CatalogCheckResult checkCatalogUpdates();
+
+  @async
+  PluginActionResult installPlugin(String pluginId);
+
+  @async
+  PluginActionResult updatePlugin(String pluginId);
+
+  @async
+  PluginStateResult dismissPluginUpdate(String pluginId);
+
+  @async
+  PluginActionResult setPluginEnabled(String pluginId, bool enabled);
+
+  @async
+  PluginStateResult uninstallPlugin(String pluginId);
+}
