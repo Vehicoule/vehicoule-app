@@ -12,6 +12,8 @@ import '../ui/tokens.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
 
+enum _QueueRowAction { moveUp, moveDown, remove }
+
 Widget buildQueueRowContent({
   required Track track,
   required int index,
@@ -19,6 +21,10 @@ Widget buildQueueRowContent({
   required ThemeData theme,
   required Strings strings,
   VoidCallback? onFavorite,
+  VoidCallback? onMoveUp,
+  VoidCallback? onMoveDown,
+  VoidCallback? onRemove,
+  bool showActions = false,
   bool interactive = true,
   bool favoriteEnabled = true,
 }) {
@@ -29,6 +35,8 @@ Widget buildQueueRowContent({
   final text = theme.textTheme;
   final colors = theme.colorScheme;
   final favoriteColor = track.liked ? colors.primary : colors.onSurfaceVariant;
+  final hasMenu =
+      interactive && showActions && (onMoveUp != null || onMoveDown != null || onRemove != null);
   return Padding(
     padding: const EdgeInsets.all(8),
     child: Row(
@@ -77,6 +85,56 @@ Widget buildQueueRowContent({
               ),
             ),
           ),
+        if (hasMenu)
+          PopupMenuButton<_QueueRowAction>(
+            tooltip: strings.queueActions,
+            icon: Icon(Icons.more_vert_rounded, color: colors.onSurfaceVariant),
+            onSelected: (action) {
+              switch (action) {
+                case _QueueRowAction.moveUp:
+                  onMoveUp?.call();
+                case _QueueRowAction.moveDown:
+                  onMoveDown?.call();
+                case _QueueRowAction.remove:
+                  onRemove?.call();
+              }
+            },
+            itemBuilder: (_) => [
+              if (onMoveUp != null)
+                PopupMenuItem(
+                  value: _QueueRowAction.moveUp,
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      const Icon(Icons.arrow_upward_rounded, size: 20),
+                      Text(strings.moveUp),
+                    ],
+                  ),
+                ),
+              if (onMoveDown != null)
+                PopupMenuItem(
+                  value: _QueueRowAction.moveDown,
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      const Icon(Icons.arrow_downward_rounded, size: 20),
+                      Text(strings.moveDown),
+                    ],
+                  ),
+                ),
+              if (onRemove != null)
+                PopupMenuItem(
+                  value: _QueueRowAction.remove,
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      const Icon(Icons.playlist_remove_rounded, size: 20),
+                      Text(strings.removeFromQueue),
+                    ],
+                  ),
+                ),
+            ],
+          ),
       ],
     ),
   );
@@ -84,6 +142,8 @@ Widget buildQueueRowContent({
 
 Widget buildQueueRow({
   bool interactive = true,
+  bool expanded = false,
+  Object? entryKey,
   required Track track,
   required int index,
   required int count,
@@ -91,6 +151,9 @@ Widget buildQueueRow({
   required Object selection,
   required VoidCallback? Function(Track) play,
   required VoidCallback? Function(Track) favorite,
+  VoidCallback? onMoveUp,
+  VoidCallback? onMoveDown,
+  VoidCallback? onRemove,
   required ThemeData theme,
   required Strings strings,
 }) {
@@ -119,7 +182,7 @@ Widget buildQueueRow({
     ),
     clipBehavior: Clip.antiAlias,
     child: PressGuard(
-      identity: (selection, track.id, track.liked, detent, generation),
+      identity: (selection, entryKey ?? track.id, track.liked, detent, generation),
       child: Semantics(
         container: true,
         button: true,
@@ -132,6 +195,10 @@ Widget buildQueueRow({
             theme: theme,
             strings: strings,
             onFavorite: whenSettled(favorite(track)),
+            onMoveUp: whenSettled(onMoveUp),
+            onMoveDown: whenSettled(onMoveDown),
+            onRemove: whenSettled(onRemove),
+            showActions: expanded,
           ),
         ),
       ),
@@ -149,6 +216,7 @@ Widget buildQueueRow({
     child: gated,
   );
   return Padding(
+    key: entryKey == null ? null : ValueKey(entryKey),
     padding: last ? EdgeInsets.zero : const EdgeInsets.only(bottom: AppSpace.groupGap),
     child: Builder(builder: (context) => FeedViewport.maybeOf(context) == null ? gated : tucked),
   );
@@ -163,7 +231,7 @@ Widget Function(SheetFrame) queueListBuilder({
   required Color surface,
   required int remaining,
   required Widget? nextPreview,
-  required Widget Function(int index, bool rowsReady) queueRow,
+  required Widget Function(int index, bool rowsReady, bool expanded) queueRow,
 }) {
   (int, bool, bool, bool, int)? previous;
   late ListView list;
@@ -220,7 +288,7 @@ Widget Function(SheetFrame) queueListBuilder({
           );
         }
         // Bind the current detent here, not in the static animation child.
-        return queueRow(i, rowsReady);
+        return queueRow(i, rowsReady, scrollable);
       },
     );
   };
@@ -237,6 +305,7 @@ class QueuePane extends StatelessWidget {
     required this.canvas,
     required this.remaining,
     required this.queueList,
+    this.onClearQueue,
   });
 
   final SheetMetrics m;
@@ -247,6 +316,7 @@ class QueuePane extends StatelessWidget {
   final Color canvas;
   final int remaining;
   final Widget Function(SheetFrame) queueList;
+  final VoidCallback? onClearQueue;
 
   @override
   Widget build(BuildContext context) {
@@ -254,6 +324,21 @@ class QueuePane extends StatelessWidget {
     final showQueueHeading = remaining > 0 && !m.hideQueueHeading;
     final queueHeadingInteractive =
         showQueueHeading && f.enabled && f.words <= 0 && f.headingVisibility > 0;
+    final showClearAction = remaining > 0 && onClearQueue != null && f.q > .5;
+    final clearInteractive =
+        showClearAction &&
+        f.enabled &&
+        f.words <= 0 &&
+        f.headingVisibility > 0 &&
+        f.q == 1 &&
+        !controller.dragging;
+    final clearRight = (m.compactQueue || m.split) ? 0.0 : 108.0;
+    final headingRight = m.inlineHeading
+        ? math.max(110 * f.inlineClear, showClearAction ? 56.0 : 0.0)
+        : showClearAction
+        ? clearRight + 54.0
+        : (m.short ? 0.0 : 120.0);
+    final colors = Theme.of(context).colorScheme;
 
     return sheetGate(
       opacity: (f.headingVisibility * (1 - f.words / .35)).clamp(0.0, 1.0),
@@ -265,7 +350,7 @@ class QueuePane extends StatelessWidget {
             if (showQueueHeading)
               Positioned(
                 left: 56 * f.inlineClear,
-                right: m.inlineHeading ? 110 * f.inlineClear : (m.short ? 0 : 120),
+                right: headingRight,
                 top: 0,
                 height: 48,
                 child: sheetGate(
@@ -294,6 +379,23 @@ class QueuePane extends StatelessWidget {
                         ),
                       ),
                     ),
+                  ),
+                ),
+              ),
+            if (showClearAction)
+              Positioned(
+                right: clearRight,
+                top: 0,
+                height: 48,
+                child: sheetGate(
+                  opacity: ((f.q - .5) * 2).clamp(0.0, 1.0),
+                  interactive: clearInteractive,
+                  child: ExpressiveIconButton(
+                    tooltip: strings.clearQueue,
+                    onPressed: controller.admit(onClearQueue),
+                    background: Colors.transparent,
+                    foreground: colors.onSurfaceVariant,
+                    icon: const Icon(Icons.clear_all_rounded),
                   ),
                 ),
               ),

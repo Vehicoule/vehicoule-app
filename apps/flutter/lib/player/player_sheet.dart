@@ -1,7 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' show ImageFilter, lerpDouble;
 
-import 'package:flutter/foundation.dart' show ValueListenable, kDebugMode, kReleaseMode;
+import 'package:flutter/foundation.dart' show ValueListenable, kReleaseMode;
 import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -22,23 +22,16 @@ import 'queue_pane.dart';
 import 'sheet_controller.dart';
 import 'sheet_layout.dart';
 
-const _forceDetails = !kReleaseMode && bool.fromEnvironment('VEHICOULE_SHOW_DETAILS');
 const _quietTapStyle = ButtonStyle(
   splashFactory: NoSplash.splashFactory,
   overlayColor: WidgetStateProperty.fromMap({WidgetState.pressed: Colors.transparent}),
 );
 
-enum _RepeatMode {
-  off,
-  all,
-  one;
-
-  _RepeatMode get next => switch (this) {
-    off => all,
-    all => one,
-    one => off,
-  };
-}
+PlaybackRepeatMode _nextPlaybackRepeatMode(PlaybackRepeatMode mode) => switch (mode) {
+  PlaybackRepeatMode.off => PlaybackRepeatMode.all,
+  PlaybackRepeatMode.all => PlaybackRepeatMode.one,
+  PlaybackRepeatMode.one => PlaybackRepeatMode.off,
+};
 
 class PlayerSheet extends StatefulWidget {
   const PlayerSheet({
@@ -56,8 +49,20 @@ class PlayerSheet extends StatefulWidget {
     required this.onLike,
     this.message,
     this.onSeek,
-    bool showDetails = kDebugMode || _forceDetails,
-  }) : showDetails = !kReleaseMode && showDetails;
+    this.queue,
+    this.repeatMode,
+    this.shuffle,
+    this.onNext,
+    this.onPrevious,
+    this.onToggleShuffle,
+    this.onCycleRepeat,
+    this.jumpToEntry,
+    this.removeEntry,
+    this.moveEntry,
+    this.onClearQueue,
+    this.favoriteQueueEntry,
+    this.showDetails = true,
+  });
 
   final List<Track> tracks;
   final Track? current;
@@ -69,6 +74,12 @@ class PlayerSheet extends StatefulWidget {
   final ValueListenable<Position?> progress;
   final VoidCallback? onToggle, onLike;
   final ValueChanged<PlaybackSeek>? onSeek;
+  final QueueSnapshot? queue;
+  final PlaybackRepeatMode? repeatMode;
+  final bool? shuffle;
+  final VoidCallback? onNext, onPrevious, onToggleShuffle, onCycleRepeat, onClearQueue;
+  final VoidCallback? Function(QueueEntry)? jumpToEntry, removeEntry, favoriteQueueEntry;
+  final VoidCallback? Function(QueueEntry, int toIndex)? moveEntry;
 
   @override
   State<PlayerSheet> createState() => _PlayerSheetState();
@@ -117,13 +128,36 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   bool _sheetOwnsBack = false;
   ImageProvider? _upNext, _upNextPeek;
-  _RepeatMode _repeat = _RepeatMode.off;
+  PlaybackRepeatMode _repeat = PlaybackRepeatMode.off;
   bool _shuffle = false;
   final _saved = <String>{}, _listed = <String>{};
 
   Object get _selection => (widget.inputEpoch, widget.current?.id, widget.loadId);
   bool get _clockActive => widget.current != null && widget.playing && widget.onToggle != null;
   int get _currentIndex => widget.tracks.indexWhere((t) => t.id == widget.current?.id);
+  bool get _usesRealQueue =>
+      widget.queue != null ||
+      widget.repeatMode != null ||
+      widget.shuffle != null ||
+      widget.onNext != null ||
+      widget.onPrevious != null ||
+      widget.onToggleShuffle != null ||
+      widget.onCycleRepeat != null;
+
+  ({int currentIndex, List<QueueEntry> upcoming}) _resolveRealQueue() {
+    final q = widget.queue;
+    if (q == null || q.entries.isEmpty) {
+      return (currentIndex: -1, upcoming: const []);
+    }
+    var idx = q.currentIndex ?? -1;
+    if (idx < 0 || idx >= q.entries.length) {
+      final eid = q.currentEntryId;
+      idx = eid == null ? -1 : q.entries.indexWhere((e) => e.entryId == eid);
+    }
+    if (idx < 0) return (currentIndex: -1, upcoming: const []);
+    final upcoming = idx + 1 < q.entries.length ? q.entries.sublist(idx + 1) : const <QueueEntry>[];
+    return (currentIndex: idx, upcoming: upcoming);
+  }
 
   @override
   void dispose() {
@@ -142,10 +176,17 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
 
   void _prepareNextCover() {
     if (!widget.showDetails) return;
-    final i = _currentIndex;
     ImageProvider? resolve(int offset, double size) {
-      if (i < 0 || widget.tracks.length <= offset) return null;
-      final asset = widget.tracks[(i + offset) % widget.tracks.length].artworkAsset;
+      String? asset;
+      if (_usesRealQueue) {
+        final upcoming = _resolveRealQueue().upcoming;
+        if (offset - 1 < 0 || offset - 1 >= upcoming.length) return null;
+        asset = upcoming[offset - 1].track.artworkAsset;
+      } else {
+        final i = _currentIndex;
+        if (i < 0 || widget.tracks.length <= offset) return null;
+        asset = widget.tracks[(i + offset) % widget.tracks.length].artworkAsset;
+      }
       return asset == null ? null : Cover.thumbnail(context, asset, size);
     }
 
@@ -239,8 +280,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final chrome = shellChromeColors(colors);
     final rows = widget.tracks;
     final index = _currentIndex;
-    final remaining = index < 0 ? 0 : rows.length - 1;
+    final realQueue = _usesRealQueue;
+    final resolvedQueue = realQueue ? _resolveRealQueue() : null;
+    final upcoming = resolvedQueue?.upcoming ?? const <QueueEntry>[];
+    final remaining = realQueue ? upcoming.length : (index < 0 ? 0 : rows.length - 1);
     Track rel(int offset) => rows[(index + offset) % rows.length];
+    Track upcomingTrack(int i) => realQueue ? upcoming[i].track : rel(i + 1);
+    final effectiveShuffle = realQueue ? (widget.shuffle ?? false) : _shuffle;
+    final effectiveRepeat = realQueue ? (widget.repeatMode ?? PlaybackRepeatMode.off) : _repeat;
 
     final m = SheetMetrics.compute(
       media: media,
@@ -251,17 +298,18 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ? math.max(
               72,
               16 +
-                  measureText(context, rel(1).title, text.titleLarge!).height +
-                  measureText(context, rel(1).artist, text.bodyMedium!).height,
+                  measureText(context, upcomingTrack(0).title, text.titleLarge!).height +
+                  measureText(context, upcomingTrack(0).artist, text.bodyMedium!).height,
             )
           : 72,
     );
+    final lyricsAvailable = !kReleaseMode && m.showDetails && m.canShowLyrics;
     _controller.updateMetrics(
       hasTrack: true,
       distance: m.distance,
       range: m.range,
       maxDetent: m.maxDetent,
-      canShowLyrics: m.showDetails && m.canShowLyrics,
+      canShowLyrics: lyricsAvailable,
       hasQueue: remaining > 0,
     );
 
@@ -269,7 +317,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final onLike = _controller.admit(widget.onLike);
     final onCollapse = _controller.admit(_controller.handleBack);
     final onOpenSheet = _controller.admit(() => _controller.settle(1));
-    final onLyricsTap = !m.canShowLyrics
+    final onLyricsTap = !lyricsAvailable
         ? null
         : _controller.admit(
             () => _controller.lyricsDocked ? _controller.settle(1) : _controller.openDetail(true),
@@ -364,7 +412,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
       ),
     );
-    final headerToggles = m.showDetails
+    final headerToggles = !kReleaseMode && m.showDetails
         ? DecoratedBox(
             decoration: ShapeDecoration(
               color: chrome.capsuleOverHero,
@@ -392,13 +440,29 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ),
           )
         : null;
+    final queueEntries = widget.queue?.entries ?? const <QueueEntry>[];
+    final queueCurrentIndex = resolvedQueue?.currentIndex ?? -1;
+    final canPrevious = realQueue
+        ? queueCurrentIndex >= 0 && queueEntries.isNotEmpty
+        : remaining > 0;
+    final canNext = realQueue
+        ? queueCurrentIndex >= 0 &&
+              (queueCurrentIndex + 1 < queueEntries.length ||
+                  (effectiveRepeat == PlaybackRepeatMode.all && queueEntries.length > 1))
+        : remaining > 0;
     final transportChild = _controller.wrapSheetGesture(
       owner: .transport,
       child: TransportGroup(
-        previousIdentity: remaining == 0 ? null : (_selection, rel(-1).id),
-        nextIdentity: remaining == 0 ? null : (_selection, rel(1).id),
-        previous: remaining == 0 ? null : _controller.admit(widget.play(rel(-1))),
-        next: remaining == 0 ? null : _controller.admit(widget.play(rel(1))),
+        previousIdentity: !canPrevious
+            ? null
+            : (realQueue ? (_selection, 'previous') : (_selection, rel(-1).id)),
+        nextIdentity: !canNext
+            ? null
+            : (realQueue ? (_selection, 'next') : (_selection, rel(1).id)),
+        previous: !canPrevious
+            ? null
+            : _controller.admit(realQueue ? widget.onPrevious : widget.play(rel(-1))),
+        next: !canNext ? null : _controller.admit(realQueue ? widget.onNext : widget.play(rel(1))),
         previousLabel: s.previous,
         nextLabel: s.next,
       ),
@@ -419,30 +483,56 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         child: const SizedBox.expand(),
       ),
     );
-    Widget queueRow(int i, bool rowsReady) => buildQueueRow(
-      interactive: rowsReady,
-      track: rel(i + 1),
-      index: i,
-      count: remaining,
-      controller: _controller,
-      selection: _selection,
-      play: widget.play,
-      favorite: widget.favorite,
-      theme: theme,
-      strings: s,
-    );
+    Widget queueRow(int i, bool rowsReady, bool expanded) {
+      if (realQueue) {
+        final entry = upcoming[i];
+        final absIndex = queueCurrentIndex + 1 + i;
+        return buildQueueRow(
+          interactive: rowsReady,
+          expanded: expanded,
+          entryKey: entry.entryId,
+          track: entry.track,
+          index: i,
+          count: remaining,
+          controller: _controller,
+          selection: _selection,
+          play: (_) => widget.jumpToEntry?.call(entry),
+          favorite: (_) => widget.favoriteQueueEntry?.call(entry),
+          onMoveUp: i > 0 ? widget.moveEntry?.call(entry, absIndex - 1) : null,
+          onMoveDown: i + 1 < remaining ? widget.moveEntry?.call(entry, absIndex + 1) : null,
+          onRemove: widget.removeEntry?.call(entry),
+          theme: theme,
+          strings: s,
+        );
+      }
+      return buildQueueRow(
+        interactive: rowsReady,
+        track: rel(i + 1),
+        index: i,
+        count: remaining,
+        controller: _controller,
+        selection: _selection,
+        play: widget.play,
+        favorite: widget.favorite,
+        theme: theme,
+        strings: s,
+      );
+    }
+
     final nextPreview = m.peek
         ? ExcludeSemantics(
             child: ExcludeFocus(
               child: IgnorePointer(
                 child: buildQueueRowContent(
-                  track: rel(2),
+                  track: upcomingTrack(1),
                   index: 1,
                   count: remaining,
                   theme: theme,
                   strings: s,
                   interactive: false,
-                  favoriteEnabled: widget.favorite(rel(2)) != null,
+                  favoriteEnabled: realQueue
+                      ? widget.favoriteQueueEntry?.call(upcoming[1]) != null
+                      : widget.favorite(rel(2)) != null,
                 ),
               ),
             ),
@@ -457,10 +547,10 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       nextPreview: nextPreview,
       queueRow: queueRow,
     );
-    final repeatTooltip = switch (_repeat) {
-      _RepeatMode.off => s.repeatMode,
-      _RepeatMode.all => s.repeatAll,
-      _RepeatMode.one => s.repeatOne,
+    final repeatTooltip = switch (effectiveRepeat) {
+      PlaybackRepeatMode.off => s.repeatMode,
+      PlaybackRepeatMode.all => s.repeatAll,
+      PlaybackRepeatMode.one => s.repeatOne,
     };
     final modeActions = m.showDetails
         ? Row(
@@ -468,10 +558,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             children: [
               ExpressiveIconButton(
                 tooltip: s.shuffle,
-                selected: _shuffle,
-                onPressed: _controller.admit(() => setState(() => _shuffle = !_shuffle)),
-                background: _shuffle ? colors.primary : surface,
-                foreground: _shuffle ? colors.onPrimary : colors.primary,
+                selected: effectiveShuffle,
+                onPressed: _controller.admit(
+                  realQueue ? widget.onToggleShuffle : () => setState(() => _shuffle = !_shuffle),
+                ),
+                background: effectiveShuffle ? colors.primary : surface,
+                foreground: effectiveShuffle ? colors.onPrimary : colors.primary,
                 restingRadius: 24,
                 selectedRadius: 14,
                 pressedRadius: 11,
@@ -480,16 +572,24 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               const SizedBox(width: 6),
               ExpressiveIconButton(
                 tooltip: repeatTooltip,
-                selected: _repeat != _RepeatMode.off,
-                popKey: _repeat,
-                onPressed: _controller.admit(() => setState(() => _repeat = _repeat.next)),
-                background: _repeat != _RepeatMode.off ? colors.primary : surface,
-                foreground: _repeat != _RepeatMode.off ? colors.onPrimary : colors.primary,
+                selected: effectiveRepeat != PlaybackRepeatMode.off,
+                popKey: effectiveRepeat,
+                onPressed: _controller.admit(
+                  realQueue
+                      ? widget.onCycleRepeat
+                      : () => setState(() => _repeat = _nextPlaybackRepeatMode(_repeat)),
+                ),
+                background: effectiveRepeat != PlaybackRepeatMode.off ? colors.primary : surface,
+                foreground: effectiveRepeat != PlaybackRepeatMode.off
+                    ? colors.onPrimary
+                    : colors.primary,
                 restingRadius: 24,
                 selectedRadius: 14,
                 pressedRadius: 11,
                 icon: Icon(
-                  _repeat == _RepeatMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
+                  effectiveRepeat == PlaybackRepeatMode.one
+                      ? Icons.repeat_one_rounded
+                      : Icons.repeat_rounded,
                 ),
               ),
             ],
@@ -511,8 +611,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         ),
       ),
     );
-    final lyricsClosedChild = m.showDetails ? lyricsLabelChild(false) : null;
-    final lyricsOpenChild = m.showDetails ? lyricsLabelChild(true) : null;
+    final lyricsClosedChild = !kReleaseMode && m.showDetails ? lyricsLabelChild(false) : null;
+    final lyricsOpenChild = !kReleaseMode && m.showDetails ? lyricsLabelChild(true) : null;
 
     // Share one SheetFrame evaluation per animation frame across outer and inner builders.
     Object? cachedFrameKey;
@@ -522,7 +622,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     SheetFrame currentFrame() {
       final motion = math.min(_controller.motion.value, _controller.maxDetent.toDouble());
       final entrance = _controller.entrance.value;
-      final lyricsBlend = m.canShowLyrics ? _controller.lyricsBlend : 0.0;
+      final lyricsBlend = lyricsAvailable ? _controller.lyricsBlend : 0.0;
       final dragging = _controller.dragging;
       final target = _controller.target;
       final key = (motion, entrance, lyricsBlend, dragging, target);
@@ -1128,12 +1228,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       top: f.panelTop - 3,
       child: gatedHeaderCollapse(f.topActions, f.enabled),
     ),
-    if (m.showDetails && f.words < .45)
+    if (gatedHeaderToggles != null && f.words < .45)
       Positioned(
         key: const ValueKey('header-toggles'),
         right: m.artPadding + 14,
         top: f.panelTop - 3,
-        child: gatedHeaderToggles!(
+        child: gatedHeaderToggles(
           f.topActions *
               (1 - f.words / .42).clamp(0.0, 1.0) *
               (1 - f.compactQueueLift / .4).clamp(0.0, 1.0),
@@ -1238,7 +1338,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     gatedLyricsToggle,
   }) {
     final lyricsOpen = f.words >= .5;
-    final lyrics = m.canShowLyrics && _controller.lyrics;
+    final lyrics = !kReleaseMode && m.canShowLyrics && _controller.lyrics;
     final lyricsFlight = f.lyricsFlight;
     final lyricsOpacity =
         f.controls *
@@ -1269,6 +1369,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             canvas: canvas,
             remaining: remaining,
             queueList: queueList,
+            onClearQueue: _usesRealQueue ? widget.onClearQueue : null,
           ),
         ),
       if (m.showDetails)
@@ -1282,7 +1383,10 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         ),
       if (f.p > .9) overlayRegion,
-      if (m.showDetails && f.controls > 0 && (lyrics || m.hideQueueHeading || f.q < .25))
+      if (!kReleaseMode &&
+          m.showDetails &&
+          f.controls > 0 &&
+          (lyrics || m.hideQueueHeading || f.q < .25))
         Positioned(
           key: const ValueKey('lyrics-toggle'),
           left: f.lyricsLeft,

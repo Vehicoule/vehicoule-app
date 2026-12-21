@@ -218,6 +218,16 @@ internal class PlaybackBridge(
         return session.manageDownload(revision, id, version, action)
     }
 
+    override suspend fun queueSnapshot(
+        queueRevision: Long,
+        libraryRevision: Long,
+    ): QueueSnapshot? = active?.queueSnapshot(queueRevision, libraryRevision)
+
+    override suspend fun sendQueue(command: QueueCommand): PlaybackProblem? {
+        val session = active ?: return PlaybackProblem.DISCONNECTED
+        return session.sendQueue(command)
+    }
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null
