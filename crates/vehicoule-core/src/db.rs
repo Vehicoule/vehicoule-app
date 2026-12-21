@@ -5956,6 +5956,39 @@ mod tests {
         solo.artwork_url = Some("embedded:ccc".into());
         let solo_saved = store.ingest_audio_import("/solo", None, solo).unwrap();
         assert!(solo_saved.album_id.is_none());
+
+        // Inverse order: track 1 without art leaves the album cover empty, then track 2 with art seeds it.
+        let mut late_one = sample_track("Late One", "Late Band", music, MediaKind::Track);
+        late_one.album = Some("Late Album".into());
+        late_one.artwork_url = None;
+        let late_saved_one = store
+            .ingest_audio_import("/late-one", Some("Late Band"), late_one)
+            .unwrap();
+        let late_album_id = MediaId(late_saved_one.album_id.clone().unwrap());
+        assert_eq!(
+            store
+                .get_media_item(&late_album_id)
+                .unwrap()
+                .unwrap()
+                .artwork_url,
+            None
+        );
+
+        let mut late_two = sample_track("Late Two", "Late Band", music, MediaKind::Track);
+        late_two.album = Some("Late Album".into());
+        late_two.artwork_url = Some("embedded:late-cover".into());
+        store
+            .ingest_audio_import("/late-two", Some("Late Band"), late_two)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_media_item(&late_album_id)
+                .unwrap()
+                .unwrap()
+                .artwork_url
+                .as_deref(),
+            Some("embedded:late-cover")
+        );
     }
 
     #[test]

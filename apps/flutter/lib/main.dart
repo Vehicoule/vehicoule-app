@@ -472,6 +472,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _library.value = null;
           _libraryRevision = null;
         }
+        if (prevLib != null && _libraryRevision != prevLib) {
+          ArtworkScope.maybeOf(context)?.clear();
+        }
         if (event.queueRevision case final qRev?
             when _queueRevision == null || qRev >= _queueRevision!) {
           _queueRevision = qRev;

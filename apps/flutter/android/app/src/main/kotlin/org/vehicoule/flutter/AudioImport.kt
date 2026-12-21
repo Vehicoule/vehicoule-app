@@ -18,17 +18,24 @@ internal fun fallbackAudioTitle(displayName: String?): String =
     displayName?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
 
 // Embedded artwork is fail-soft: unreadable, empty, or oversize payloads become null
-// and never reject the audio import (`M3.3`).
-private const val MAX_EMBEDDED_ART_BYTES = 4 * 1024 * 1024
+// and never reject the audio import (`M3.3`). Android's MediaMetadataRetriever does
+// not expose embedded picture size before allocation, so OOM/StackOverflowError from
+// malformed containers are caught fail-soft alongside RuntimeException.
+internal const val MAX_EMBEDDED_ART_BYTES = 4 * 1024 * 1024
 
-private fun embeddedPicture(reader: MediaMetadataRetriever): ByteArray? =
+internal fun readEmbeddedPicture(read: () -> ByteArray?): ByteArray? =
     try {
-        reader.embeddedPicture?.takeIf { it.isNotEmpty() && it.size <= MAX_EMBEDDED_ART_BYTES }
+        read()?.takeIf { it.isNotEmpty() && it.size <= MAX_EMBEDDED_ART_BYTES }
     } catch (_: RuntimeException) {
         null
     } catch (_: OutOfMemoryError) {
         null
+    } catch (_: StackOverflowError) {
+        null
     }
+
+private fun embeddedPicture(reader: MediaMetadataRetriever): ByteArray? =
+    readEmbeddedPicture { reader.embeddedPicture }
 
 internal fun audioTags(file: File, fallback: String): FfiAudioTags? {
     val reader = MediaMetadataRetriever()

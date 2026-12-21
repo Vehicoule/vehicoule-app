@@ -56,4 +56,16 @@ class AudioImportTest {
             }
         }
     }
+
+    @Test
+    fun readEmbeddedPictureRejectsEmptyOversizeAndFailsSoftOnErrors() {
+        val valid = byteArrayOf(1, 2, 3)
+        assertTrue(readEmbeddedPicture { valid }.contentEquals(valid))
+        assertEquals(null, readEmbeddedPicture { null })
+        assertEquals(null, readEmbeddedPicture { ByteArray(0) })
+        assertEquals(null, readEmbeddedPicture { ByteArray(MAX_EMBEDDED_ART_BYTES + 1) })
+        assertEquals(null, readEmbeddedPicture { throw RuntimeException("corrupt tag") })
+        assertEquals(null, readEmbeddedPicture { throw OutOfMemoryError("huge picture") })
+        assertEquals(null, readEmbeddedPicture { throw StackOverflowError("deep atom") })
+    }
 }

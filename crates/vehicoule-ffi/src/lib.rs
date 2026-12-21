@@ -2788,16 +2788,16 @@ impl VehicouleHost {
                     &grant,
                     &CallCancel::new(),
                 ))?;
-                // Remote cache keys are plugin-scoped, so read the fetched file directly.
-                std::fs::read(&cached.path)
-                    .ok()
-                    .map(|bytes| (bytes, cached.accent))
+                // Remote cache keys are plugin-scoped; read through the shared capped reader.
+                self.artwork.read_cached_bytes(&cached)
             } else {
                 self.artwork.read_bytes(&url)
             };
         let Some((bytes, accent)) = resolved else {
             return Ok(None);
         };
+        // Best-effort accent notification: an artwork byte read must not fail solely
+        // because the playback coordinator declined or ignored an accent update.
         let _ = self
             .tokio
             .block_on(self.coordinator.set_current_accent(id, accent));
@@ -5967,6 +5967,65 @@ mod tests {
             )
             .unwrap();
         assert!(host.artwork_bytes_for_media(empty_id).unwrap().is_none());
+
+        // Deleted disk cache file evicts cleanly and resolves to Ok(None).
+        let del_digest = "23".repeat(32);
+        std::fs::write(import_dir.join(&del_digest), b"audio-with-deleted-art").unwrap();
+        let del_id = host
+            .import_audio(
+                del_digest,
+                FfiAudioTags {
+                    title: "Deleted Art Track".into(),
+                    artist: Some("Band".into()),
+                    duration_ms: 60_000,
+                    album: None,
+                    album_artist: None,
+                    disc_number: None,
+                    track_number: None,
+                    embedded_art: Some(EMBEDDED_SAMPLE_PNG.to_vec()),
+                },
+            )
+            .unwrap();
+        assert!(
+            host.artwork_bytes_for_media(del_id.clone())
+                .unwrap()
+                .is_some()
+        );
+        let art_cache_dir = cache.join("artwork");
+        for entry in std::fs::read_dir(&art_cache_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        assert!(host.artwork_bytes_for_media(del_id).unwrap().is_none());
+
+        // Plugin-attributed artwork whose plugin is not installed resolves to Ok(None).
+        let remote_id = MediaId("remote-uninstalled-plugin-track".into());
+        host.store
+            .upsert_media_item(&MediaItem {
+                id: remote_id.clone(),
+                universe: vehicoule_core::Universe::Music,
+                kind: vehicoule_core::MediaKind::Track,
+                title: "Remote Track".into(),
+                subtitle: None,
+                artists: vec!["Remote Band".into()],
+                album: None,
+                album_id: None,
+                disc_number: None,
+                track_number: None,
+                duration_ms: Some(120_000),
+                isrc: None,
+                artwork_url: Some("https://cdn.example.invalid/cover.jpg".into()),
+                artwork_plugin_id: Some("org.vehicoule.uninstalled".into()),
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            })
+            .unwrap();
+        assert!(host.artwork_bytes_for_media(remote_id.0).unwrap().is_none());
     }
 
     #[test]

@@ -66,24 +66,29 @@ struct FlightWaiterGuard {
 
 impl Drop for FlightWaiterGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let cancel_to_trigger = {
-            let mut st = self
-                .flight
+            let mut map = self
+                .in_flight
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            st.waiters = st.waiters.saturating_sub(1);
-            if st.waiters == 0 && st.done_tx.borrow().is_none() {
-                Some(st.cancel.clone())
-            } else {
-                None
+            let cancel_to_trigger = {
+                let mut st = self
+                    .flight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                st.waiters = st.waiters.saturating_sub(1);
+                if st.waiters == 0 && st.done_tx.borrow().is_none() {
+                    Some(st.cancel.clone())
+                } else {
+                    None
+                }
+            };
+            if cancel_to_trigger.is_some() {
+                remove_flight_locked(&mut map, &self.key, &self.flight);
             }
+            cancel_to_trigger
         };
         if let Some(cancel) = cancel_to_trigger {
-            remove_flight_locked(&mut map, &self.key, &self.flight);
             cancel.cancel();
         }
     }
@@ -232,7 +237,7 @@ impl ArtworkCache {
             return Ok(hit);
         }
 
-        let (flight, mut rx, spawn_fetch) = {
+        let (flight, mut rx) = {
             let mut map = self
                 .in_flight
                 .lock()
@@ -269,7 +274,7 @@ impl ArtworkCache {
                     st.waiters += 1;
                     st.done_tx.subscribe()
                 };
-                (flight, rx, None)
+                (flight, rx)
             } else {
                 let flight_cancel = CallCancel::new();
                 let (done_tx, rx) = watch::channel(None);
@@ -280,7 +285,45 @@ impl ArtworkCache {
                     done_tx,
                 }));
                 list.push(Arc::clone(&flight));
-                (flight, rx, Some(flight_cancel))
+
+                // Spawn while holding the coordination lock so a joiner can never observe a
+                // published flight whose creator was cancelled before spawning the fetch task.
+                let task_in_flight = Arc::clone(&self.in_flight);
+                let task_flight = Arc::clone(&flight);
+                let task_key = key.clone();
+                let task_url = url.to_string();
+                let task_egress = egress.clone();
+                let task_grant = grant.clone();
+                let task_state = Arc::clone(&self.state);
+                let task_cache_dir = self.cache_dir.clone();
+                let max_bytes = self.max_bytes;
+                let max_response_bytes = self.max_response_bytes;
+
+                tokio::spawn(async move {
+                    let _cleanup = FlightTaskGuard {
+                        in_flight: task_in_flight,
+                        key: task_key.clone(),
+                        flight: Arc::clone(&task_flight),
+                    };
+                    let outcome = execute_artwork_fetch(FetchTaskParams {
+                        state: task_state,
+                        cache_dir: task_cache_dir,
+                        max_bytes,
+                        max_response_bytes,
+                        key: task_key,
+                        url: task_url,
+                        egress: task_egress,
+                        grant: task_grant,
+                        cancel: flight_cancel,
+                    })
+                    .await;
+                    let st = task_flight
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    st.done_tx.send_replace(Some(outcome));
+                });
+
+                (flight, rx)
             }
         };
 
@@ -289,43 +332,6 @@ impl ArtworkCache {
             key: key.clone(),
             flight: Arc::clone(&flight),
         };
-
-        if let Some(flight_cancel) = spawn_fetch {
-            let task_in_flight = Arc::clone(&self.in_flight);
-            let task_flight = Arc::clone(&flight);
-            let task_key = key.clone();
-            let task_url = url.to_string();
-            let task_egress = egress.clone();
-            let task_grant = grant.clone();
-            let task_state = Arc::clone(&self.state);
-            let task_cache_dir = self.cache_dir.clone();
-            let max_bytes = self.max_bytes;
-            let max_response_bytes = self.max_response_bytes;
-
-            tokio::spawn(async move {
-                let _cleanup = FlightTaskGuard {
-                    in_flight: task_in_flight,
-                    key: task_key.clone(),
-                    flight: Arc::clone(&task_flight),
-                };
-                let outcome = execute_artwork_fetch(FetchTaskParams {
-                    state: task_state,
-                    cache_dir: task_cache_dir,
-                    max_bytes,
-                    max_response_bytes,
-                    key: task_key,
-                    url: task_url,
-                    egress: task_egress,
-                    grant: task_grant,
-                    cancel: flight_cancel,
-                })
-                .await;
-                let st = task_flight
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                st.done_tx.send_replace(Some(outcome));
-            });
-        }
 
         let result = loop {
             if let Some(res) = rx.borrow().clone() {
@@ -391,16 +397,23 @@ impl ArtworkCache {
         self.store_bytes(&url, body).ok().map(|_| url)
     }
 
+    /// Reads cached artwork bytes plus their OkLab accent for an already-resolved
+    /// [`CachedArtwork`], enforcing `max_response_bytes` as defense-in-depth against
+    /// externally modified cache files.
+    pub fn read_cached_bytes(&self, cached: &CachedArtwork) -> Option<(Vec<u8>, AccentSeed)> {
+        let bytes = std::fs::read(&cached.path).ok()?;
+        if bytes.is_empty() || bytes.len() > self.max_response_bytes {
+            return None;
+        }
+        Some((bytes, cached.accent))
+    }
+
     /// Reads cached artwork bytes plus their OkLab accent for any cached `url_or_key`
     /// (embedded, local, or remote). Returns `None` on cache miss, unreadable file, or a
     /// payload exceeding the response cap.
     pub fn read_bytes(&self, url_or_key: &str) -> Option<(Vec<u8>, AccentSeed)> {
         let hit = self.get_cached(url_or_key)?;
-        let bytes = std::fs::read(&hit.path).ok()?;
-        if bytes.len() > self.max_response_bytes {
-            return None;
-        }
-        Some((bytes, hit.accent))
+        self.read_cached_bytes(&hit)
     }
 
     /// Publishes an image atomically. Clear any old derived accent before replacing its image.
@@ -431,37 +444,40 @@ impl ArtworkCache {
     }
 
     fn touch_hit(&self, key: &str, grant: Option<&GrantToken>) -> Option<CachedArtwork> {
-        let mut st = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        st.seq += 1;
-        let seq = st.seq;
-        let entry = st.entries.get_mut(key)?;
-        if let Some(grant) = grant
-            && (grant.is_revoked()
-                || !entry
-                    .grant
-                    .as_ref()
-                    .is_some_and(|cached| cached.same_activation(grant)))
-        {
-            return None;
-        }
-        if !entry.path.exists() {
-            let len = entry.bytes_len;
-            st.entries.remove(key);
-            st.total_bytes = st.total_bytes.saturating_sub(len);
-            return None;
-        }
-        entry.last_used_seq = seq;
-        if let Ok(file) = OpenOptions::new().write(true).open(&entry.path) {
+        let hit = {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.seq += 1;
+            let seq = st.seq;
+            let entry = st.entries.get_mut(key)?;
+            if let Some(grant) = grant
+                && (grant.is_revoked()
+                    || !entry
+                        .grant
+                        .as_ref()
+                        .is_some_and(|cached| cached.same_activation(grant)))
+            {
+                return None;
+            }
+            if !entry.path.exists() {
+                let len = entry.bytes_len;
+                st.entries.remove(key);
+                st.total_bytes = st.total_bytes.saturating_sub(len);
+                return None;
+            }
+            entry.last_used_seq = seq;
+            CachedArtwork {
+                path: entry.path.clone(),
+                accent: entry.accent,
+                bytes_len: entry.bytes_len,
+            }
+        };
+        if let Ok(file) = OpenOptions::new().write(true).open(&hit.path) {
             let _ = file.set_modified(SystemTime::now());
         }
-        Some(CachedArtwork {
-            path: entry.path.clone(),
-            accent: entry.accent,
-            bytes_len: entry.bytes_len,
-        })
+        Some(hit)
     }
 
     fn evict_if_needed(&self, keep_key: Option<&str>) {

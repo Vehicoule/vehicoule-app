@@ -53,18 +53,23 @@ class ArtworkStore {
   /// least recently used entry, the last key the most recently used one.
   final Map<String, _CacheEntry> _cache = <String, _CacheEntry>{};
   final Map<String, _InFlight> _inFlight = <String, _InFlight>{};
+  final Map<String, int> _mediaEpochs = <String, int>{};
+  int _epoch = 0;
   int _cachedBytes = 0;
   bool _disposed = false;
 
+  /// Monotonic invalidation counter for [mediaId], bumped by [clear] and
+  /// [evict] so framework [ImageCache] keys rotate when library artwork updates.
+  int epochFor(String mediaId) => _epoch + (_mediaEpochs[mediaId] ?? 0);
+
   /// Returns the cached or freshly loaded artwork for [mediaId].
   ///
-  /// Returns null after [dispose], and when the load was invalidated by
-  /// [evict], [clear] or [dispose] while in flight. Source errors propagate to
-  /// every waiter of the shared call and are not cached, so a later [load]
-  /// retries the source.
+  /// Returns null when [mediaId] is empty, after [dispose], and when the load
+  /// was invalidated by [evict], [clear] or [dispose] while in flight. Source
+  /// errors propagate to every waiter of the shared call and are not cached, so
+  /// a later [load] retries the source.
   Future<ArtworkPayload?> load(String mediaId) {
-    assert(mediaId.isNotEmpty);
-    if (_disposed) return Future<ArtworkPayload?>.value(null);
+    if (mediaId.isEmpty || _disposed) return Future<ArtworkPayload?>.value(null);
     final entry = _cache[mediaId];
     if (entry != null) {
       _touch(mediaId, entry);
@@ -111,11 +116,11 @@ class ArtworkStore {
 
   void _put(String mediaId, ArtworkPayload? payload) {
     final bytes = payload?.bytes.lengthInBytes ?? 0;
-    final old = _cache.remove(mediaId);
-    if (old != null) _cachedBytes -= old.bytes;
     // A payload over the whole byte budget is never cached: caching it would
     // evict every other entry and itself on the next insert anyway.
     if (bytes > maxBytes) return;
+    final old = _cache.remove(mediaId);
+    if (old != null) _cachedBytes -= old.bytes;
     _cache[mediaId] = _CacheEntry(payload, bytes);
     _cachedBytes += bytes;
     while (_cache.length > maxEntries || _cachedBytes > maxBytes) {
@@ -129,12 +134,15 @@ class ArtworkStore {
   void evict(String mediaId) {
     final entry = _cache.remove(mediaId);
     if (entry != null) _cachedBytes -= entry.bytes;
+    _mediaEpochs[mediaId] = (_mediaEpochs[mediaId] ?? 0) + 1;
     _inFlight.remove(mediaId)?.cancel();
   }
 
   /// Drops every cached entry and invalidates all in-flight loads.
   void clear() {
     _cache.clear();
+    _mediaEpochs.clear();
+    _epoch++;
     _cachedBytes = 0;
     final pending = _inFlight.values.toList(growable: false);
     _inFlight.clear();

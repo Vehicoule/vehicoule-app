@@ -171,7 +171,7 @@ class ArtworkBridgeTest {
     }
 
     @Test
-    fun ffiExceptionAndIllegalStateReturnNull() = runBlocking {
+    fun notFoundReturnsNullWhileTransientErrorsAndCancellationPropagate() = runBlocking {
         withTimeout(2_000) {
             val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
             withMainDispatcher(dispatcher) {
@@ -180,19 +180,47 @@ class ArtworkBridgeTest {
                 val messenger = FakeArtworkMessenger()
                 bridge.attach(messenger)
                 try {
-                    runtime.artworkHandler = { throw FfiException.Storage("disk full") }
-                    assertNull(bridge.artworkBytes("track-1"))
-
                     runtime.artworkHandler = { throw FfiException.NotFound("missing") }
                     assertNull(bridge.artworkBytes("track-1"))
 
-                    runtime.artworkHandler = { throw IllegalStateException("closed") }
+                    runtime.artworkHandler = { throw FfiException.Storage("disk full") }
+                    assertTrue(
+                        runCatching { bridge.artworkBytes("track-1") }.exceptionOrNull() is FfiException.Storage,
+                    )
+
+                    runtime.artworkHandler = { throw FfiException.Offline("offline") }
+                    assertTrue(
+                        runCatching { bridge.artworkBytes("track-1") }.exceptionOrNull() is FfiException.Offline,
+                    )
+
+                    runtime.artworkHandler = { throw kotlinx.coroutines.CancellationException("cancelled") }
+                    assertTrue(
+                        runCatching { bridge.artworkBytes("track-1") }.exceptionOrNull() is kotlinx.coroutines.CancellationException,
+                    )
+
+                    runtime.artworkHandler = {
+                        bridge.detach(messenger)
+                        throw IllegalStateException("closed during detach")
+                    }
                     assertNull(bridge.artworkBytes("track-1"))
                 } finally {
                     bridge.detach(messenger)
                 }
             }
         }
+    }
+
+    @Test
+    fun artworkRefHelpersRejectBlankIdsAndBlankUrls() {
+        assertNull(mediaArtworkRef(""))
+        assertNull(mediaArtworkRef("   "))
+        assertEquals("media:track-1", mediaArtworkRef("track-1"))
+
+        assertNull(artworkRefFor("track-1", null))
+        assertNull(artworkRefFor("track-1", ""))
+        assertNull(artworkRefFor("track-1", "   "))
+        assertNull(artworkRefFor("", "embedded:abc"))
+        assertEquals("media:track-1", artworkRefFor("track-1", "embedded:abc"))
     }
 
     @Test

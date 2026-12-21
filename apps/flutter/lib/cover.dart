@@ -72,7 +72,12 @@ class Cover extends StatelessWidget {
     if (mediaId != null) {
       final store = ArtworkScope.maybeOf(context);
       if (store != null) {
-        return HostArtworkImage(store: store, mediaId: mediaId, targetWidth: quantized);
+        return HostArtworkImage(
+          store: store,
+          mediaId: mediaId,
+          targetWidth: quantized,
+          epoch: store.epochFor(mediaId),
+        );
       }
     }
     final bundle = DefaultAssetBundle.of(context);
@@ -84,11 +89,13 @@ class Cover extends StatelessWidget {
   }
 
   /// Nullable variant of [thumbnail] for [Cover] and [CoverBackdrop]: returns
-  /// null when [asset] is a `media:` reference but no [ArtworkScope] is
-  /// mounted, so isolated widget tests render the placeholder instead of
-  /// trying to load `media:...` as a bundled asset.
+  /// null when [asset] is a `media:` reference with an empty ID or when no
+  /// [ArtworkScope] is mounted, so isolated widget tests and malformed refs
+  /// render the placeholder instead of trying to load `media:...` as a bundled
+  /// asset.
   static ImageProvider? resolveImage(BuildContext context, String asset, double size) {
-    if (parseMediaArtworkId(asset) != null && ArtworkScope.maybeOf(context) == null) {
+    if (asset.startsWith(mediaArtworkPrefix) &&
+        (parseMediaArtworkId(asset) == null || ArtworkScope.maybeOf(context) == null)) {
       return null;
     }
     return thumbnail(context, asset, size);

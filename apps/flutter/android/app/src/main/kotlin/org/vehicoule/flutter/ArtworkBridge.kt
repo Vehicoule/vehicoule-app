@@ -1,6 +1,7 @@
 package org.vehicoule.flutter
 
 import io.flutter.plugin.common.BinaryMessenger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import org.vehicoule.ffi.FfiException
 
@@ -8,6 +9,11 @@ import org.vehicoule.ffi.FfiException
 // strictly on the I/O dispatcher (never the playback executor) so a slow disk
 // read or plugin fetch cannot stall Media3 commands. Raw file paths and source
 // URLs never cross into Dart; only opaque bytes + accent seed are returned.
+//
+// Genuine misses (unknown media ID, detached bridge, FfiException.NotFound)
+// return null and may be negatively cached by Flutter. Transient host errors
+// (Offline, Storage, UpstreamTimeout, etc.) propagate so Flutter renders the
+// fallback placeholder without pinning a permanent negative cache entry.
 internal class ArtworkBridge(
     private val runtime: PlaybackRuntime,
 ) : ArtworkApi {
@@ -37,10 +43,12 @@ internal class ArtworkBridge(
                     accentB = result.accent.b.toLong(),
                     accentIsFallback = result.accent.isFallback,
                 )
-            } catch (_: FfiException) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: FfiException.NotFound) {
                 null
-            } catch (_: IllegalStateException) {
-                null
+            } catch (e: IllegalStateException) {
+                if (!attached) null else throw e
             }
         }
     }

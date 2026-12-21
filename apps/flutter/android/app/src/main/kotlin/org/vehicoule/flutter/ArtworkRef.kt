@@ -6,7 +6,8 @@ package org.vehicoule.flutter
 // the boundary (`docs/ARCHITECTURE.md`).
 internal const val MEDIA_ARTWORK_PREFIX = "media:"
 
-internal fun mediaArtworkRef(mediaId: String): String = "$MEDIA_ARTWORK_PREFIX$mediaId"
+internal fun mediaArtworkRef(mediaId: String): String? =
+    mediaId.takeIf { it.isNotBlank() }?.let { "$MEDIA_ARTWORK_PREFIX$it" }
 
 internal fun artworkRefFor(mediaId: String, artworkUrl: String?): String? =
     artworkUrl?.takeIf { it.isNotBlank() }?.let { mediaArtworkRef(mediaId) }

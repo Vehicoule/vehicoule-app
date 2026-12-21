@@ -14,6 +14,7 @@ import 'package:vehicoule/cover.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/music/media_card.dart';
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 
 import 'player_test_support.dart';
 
@@ -818,6 +819,264 @@ void main() {
       expect(mountedStore, isNotNull);
       expect(api.calls, <String>['missing-album']);
       expect(find.byIcon(Icons.album_rounded), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('HostArtworkImage clamps downscaling and never upscales small images', (
+      tester,
+    ) async {
+      final bytes = _fixtureBytes(_pngFixture); // 256x256 PNG
+      final store = ArtworkStore(
+        _FakeSource(
+          (id) async => ArtworkPayload(
+            bytes: bytes,
+            accentR: 1,
+            accentG: 2,
+            accentB: 3,
+            accentIsFallback: false,
+          ),
+        ),
+      );
+      addTearDown(store.dispose);
+
+      // targetWidth > intrinsic width (512 > 256): stays at intrinsic 256 px (no upscale).
+      final noUpscale = await _resolveOnRealLoop(
+        tester,
+        HostArtworkImage(store: store, mediaId: 'clamp-track', targetWidth: 512),
+      );
+      expect(noUpscale, isA<ImageInfo>());
+      expect((noUpscale as ImageInfo).image.width, 256);
+
+      // targetWidth < intrinsic width (64 < 256): downscales to 64 px.
+      final downscaled = await _resolveOnRealLoop(
+        tester,
+        HostArtworkImage(store: store, mediaId: 'clamp-track', targetWidth: 64),
+      );
+      expect(downscaled, isA<ImageInfo>());
+      expect((downscaled as ImageInfo).image.width, 64);
+    });
+
+    testWidgets(
+      'empty media: reference renders placeholder without hitting source or asset bundle',
+      (tester) async {
+        final source = _FakeSource((id) async => null);
+        final store = ArtworkStore(source);
+        addTearDown(store.dispose);
+
+        await tester.pumpWidget(_host(const Cover(asset: 'media:', size: 50), store: store));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(Image), findsNothing);
+        expect(find.byIcon(Icons.music_note_rounded), findsOneWidget);
+        expect(source.calls, isEmpty);
+        expect(await store.load(''), isNull);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('Cover recovers after transient host error evicts ImageCache entry', (
+      tester,
+    ) async {
+      final png = _fixtureBytes(_pngFixture);
+      var attempts = 0;
+      final source = _FakeSource((id) async {
+        attempts++;
+        if (attempts == 1) throw StateError('transient IO error');
+        return ArtworkPayload(
+          bytes: png,
+          accentR: 12,
+          accentG: 34,
+          accentB: 56,
+          accentIsFallback: false,
+        );
+      });
+      final store = ArtworkStore(source);
+      addTearDown(store.dispose);
+
+      // First mount fails transiently and renders placeholder.
+      await tester.pumpWidget(_host(const Cover(asset: 'media:flaky', size: 64), store: store));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pumpAndSettle();
+      expect(attempts, 1);
+      expect(find.byIcon(Icons.music_note_rounded), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Unmount and remount the same cover: evicted ImageCache key retries and succeeds.
+      await tester.pumpWidget(_host(const SizedBox.shrink(), store: store));
+      await tester.pumpWidget(_host(const Cover(asset: 'media:flaky', size: 64), store: store));
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pumpAndSettle();
+      expect(attempts, 2);
+      expect(find.byIcon(Icons.music_note_rounded), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('PlaybackShell clears ArtworkStore and rotates epoch on libraryRevision change', (
+      tester,
+    ) async {
+      final png = _fixtureBytes(_pngFixture);
+      var hasArtwork = false;
+      final source = _FakeSource((id) async {
+        if (!hasArtwork) return null;
+        return ArtworkPayload(
+          bytes: png,
+          accentR: 9,
+          accentG: 8,
+          accentB: 7,
+          accentIsFallback: false,
+        );
+      });
+      final store = ArtworkStore(source);
+      addTearDown(store.dispose);
+      final events = StreamController<PlaybackEvent>();
+      addTearDown(events.close);
+
+      await tester.pumpWidget(
+        VehicouleApp(
+          artworkStore: store,
+          home: PlaybackShell(events: events.stream, send: (_) async => null),
+        ),
+      );
+      events.add(Connection(ready: true));
+      events.add(
+        Player(
+          selected: true,
+          playing: false,
+          seekable: true,
+          track: Track(
+            id: 'reimport-1',
+            title: 'Track',
+            artist: 'Band',
+            liked: false,
+            artworkAsset: 'media:reimport-1',
+          ),
+          choices: const [],
+          libraryRevision: 1,
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump();
+      expect(source.calls, <String>['reimport-1']);
+      final epochBefore = store.epochFor('reimport-1');
+
+      // Re-import bumps libraryRevision to 2; ArtworkStore clears and rotates epoch.
+      hasArtwork = true;
+      events.add(
+        Player(
+          selected: true,
+          playing: false,
+          seekable: true,
+          track: Track(
+            id: 'reimport-1',
+            title: 'Track',
+            artist: 'Band',
+            liked: false,
+            artworkAsset: 'media:reimport-1',
+          ),
+          choices: const [],
+          libraryRevision: 2,
+        ),
+      );
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump();
+
+      expect(store.epochFor('reimport-1'), greaterThan(epochBefore));
+      expect(source.calls.length, greaterThanOrEqualTo(2));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('PlayerSheet handles media: artwork hit, miss fallback, and up-next precache', (
+      tester,
+    ) async {
+      final png = _fixtureBytes(_pngFixture);
+      final source = _FakeSource((id) async {
+        if (id == 'present') {
+          return ArtworkPayload(
+            bytes: png,
+            accentR: 10,
+            accentG: 20,
+            accentB: 30,
+            accentIsFallback: false,
+          );
+        }
+        return null;
+      });
+      final store = ArtworkStore(source);
+      addTearDown(store.dispose);
+      final progress = ValueNotifier<Position?>(null);
+      addTearDown(progress.dispose);
+
+      final tracks = <Track>[
+        Track(
+          id: 'present',
+          title: 'Has Art',
+          artist: 'Artist',
+          liked: false,
+          artworkAsset: 'media:present',
+        ),
+        Track(
+          id: 'missing-1',
+          title: 'Missing Next',
+          artist: 'Artist',
+          liked: false,
+          artworkAsset: 'media:missing-1',
+        ),
+        Track(
+          id: 'missing-2',
+          title: 'Missing Peek',
+          artist: 'Artist',
+          liked: false,
+          artworkAsset: 'media:missing-2',
+        ),
+      ];
+
+      await tester.pumpWidget(
+        VehicouleApp(
+          artworkStore: store,
+          home: Scaffold(
+            body: PlayerSheet(
+              tracks: tracks,
+              current: tracks[0],
+              playing: false,
+              showDetails: true,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              progress: progress,
+              onToggle: () {},
+              onLike: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+      await tester.pump();
+
+      expect(source.calls, containsAll(<String>['present', 'missing-1', 'missing-2']));
+      expect(tester.takeException(), isNull);
+
+      // Switch current track to one whose media: artwork is missing -> graceful fallback.
+      await tester.pumpWidget(
+        VehicouleApp(
+          artworkStore: store,
+          home: Scaffold(
+            body: PlayerSheet(
+              tracks: tracks,
+              current: tracks[1],
+              playing: false,
+              showDetails: true,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              progress: progress,
+              onToggle: () {},
+              onLike: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+      await tester.pump();
       expect(tester.takeException(), isNull);
     });
   });
