@@ -26,6 +26,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.vehicoule.ffi.FfiAppLanguage
 import org.vehicoule.ffi.FfiAppSettings
 import org.vehicoule.ffi.FfiAppTheme
+import org.vehicoule.ffi.FfiCatalogCheckResult
+import org.vehicoule.ffi.FfiCatalogEntry
 import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLocalFolder
@@ -41,6 +43,9 @@ import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiPlaylistAction
 import org.vehicoule.ffi.FfiPlaylistEdit
+import org.vehicoule.ffi.FfiPluginActionResult
+import org.vehicoule.ffi.FfiPluginCatalogState
+import org.vehicoule.ffi.FfiPluginInfo
 import org.vehicoule.ffi.FfiQueueSnapshot
 import org.vehicoule.ffi.FfiRepeatMode
 import org.vehicoule.ffi.FfiSnapshotKind
@@ -1401,3 +1406,128 @@ internal suspend fun PlaybackRuntime.writeAppSettings(settings: AppSettings): Ap
         }
     }
 
+private fun FfiException.pluginProblem(): PluginProblem = when (this) {
+    is FfiException.Offline -> PluginProblem.OFFLINE
+    is FfiException.UpstreamTimeout,
+    is FfiException.DeadlineExceeded,
+    -> PluginProblem.TIMEOUT
+    is FfiException.InvalidArgument,
+    is FfiException.PolicyDenied,
+    -> PluginProblem.INVALID_SOURCE
+    is FfiException.Trust,
+    is FfiException.BadSignature,
+    is FfiException.Preflight,
+    -> PluginProblem.VERIFICATION_FAILED
+    is FfiException.NotFound,
+    is FfiException.NotInstalled,
+    -> PluginProblem.NOT_FOUND
+    is FfiException.Storage,
+    is FfiException.Io,
+    -> PluginProblem.STORAGE
+    else -> PluginProblem.FAILED
+}
+
+internal fun FfiPluginInfo.toPigeon(): PluginInfo = PluginInfo(
+    id = id,
+    name = name,
+    version = version,
+    contractVersion = contractVersion,
+    universes = universes,
+    capabilities = capabilities,
+    enabled = enabled,
+    active = active,
+    updateAvailableVersion = updateAvailableVersion,
+)
+
+internal fun FfiCatalogEntry.toPigeon(): CatalogEntry = CatalogEntry(
+    id = id,
+    name = name,
+    version = version,
+    contractVersion = contractVersion,
+    universes = universes,
+    capabilities = capabilities,
+    installedVersion = installedVersion,
+    updateAvailable = updateAvailable,
+)
+
+internal fun FfiPluginCatalogState.toPigeon(): PluginCatalogState = PluginCatalogState(
+    firstRunComplete = firstRunComplete,
+    catalogUrl = catalogUrl,
+    defaultCatalogUrl = defaultCatalogUrl,
+    plugins = plugins.map { it.toPigeon() },
+    pendingUpdateCount = pendingUpdateCount.toLong(),
+)
+
+internal fun FfiCatalogCheckResult.toPigeon(): CatalogCheckResult = CatalogCheckResult(
+    entries = entries.map { it.toPigeon() },
+    state = state.toPigeon(),
+    problem = null,
+)
+
+internal fun FfiPluginActionResult.toPigeon(): PluginActionResult = PluginActionResult(
+    plugin = plugin.toPigeon(),
+    state = state.toPigeon(),
+    problem = null,
+)
+
+private suspend fun PlaybackRuntime.runPluginState(
+    call: VehicouleHostInterface.() -> FfiPluginCatalogState,
+): PluginStateResult = withContext(io) {
+    try {
+        PluginStateResult(state = host.call().toPigeon(), problem = null)
+    } catch (error: FfiException) {
+        PluginStateResult(state = null, problem = error.pluginProblem())
+    } catch (_: IllegalStateException) {
+        PluginStateResult(state = null, problem = PluginProblem.DISCONNECTED)
+    }
+}
+
+private suspend fun PlaybackRuntime.runPluginAction(
+    call: VehicouleHostInterface.() -> FfiPluginActionResult,
+): PluginActionResult = withContext(io) {
+    try {
+        host.call().toPigeon()
+    } catch (error: FfiException) {
+        PluginActionResult(plugin = null, state = null, problem = error.pluginProblem())
+    } catch (_: IllegalStateException) {
+        PluginActionResult(plugin = null, state = null, problem = PluginProblem.DISCONNECTED)
+    }
+}
+
+internal suspend fun PlaybackRuntime.readPluginState(): PluginStateResult =
+    runPluginState { pluginCatalogState() }
+
+internal suspend fun PlaybackRuntime.completePluginFirstRun(installAll: Boolean): PluginStateResult =
+    runPluginState { completeFirstRun(installAll) }
+
+internal suspend fun PlaybackRuntime.updateCatalogSource(url: String?): PluginStateResult =
+    runPluginState { setCatalogSource(url) }
+
+internal suspend fun PlaybackRuntime.checkCatalogUpdates(): CatalogCheckResult =
+    withContext(io) {
+        try {
+            host.checkCatalogUpdates().toPigeon()
+        } catch (error: FfiException) {
+            CatalogCheckResult(entries = null, state = null, problem = error.pluginProblem())
+        } catch (_: IllegalStateException) {
+            CatalogCheckResult(entries = null, state = null, problem = PluginProblem.DISCONNECTED)
+        }
+    }
+
+internal suspend fun PlaybackRuntime.installCatalogPlugin(pluginId: String): PluginActionResult =
+    runPluginAction { installCatalogPlugin(pluginId) }
+
+internal suspend fun PlaybackRuntime.updateInstalledPlugin(pluginId: String): PluginActionResult =
+    runPluginAction { updatePlugin(pluginId) }
+
+internal suspend fun PlaybackRuntime.dismissInstalledPluginUpdate(pluginId: String): PluginStateResult =
+    runPluginState { dismissPluginUpdate(pluginId) }
+
+internal suspend fun PlaybackRuntime.setInstalledPluginEnabled(
+    pluginId: String,
+    enabled: Boolean,
+): PluginActionResult =
+    runPluginAction { setPluginEnabled(pluginId, enabled) }
+
+internal suspend fun PlaybackRuntime.uninstallInstalledPlugin(pluginId: String): PluginStateResult =
+    runPluginState { uninstallPlugin(pluginId) }

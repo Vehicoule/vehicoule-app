@@ -6,6 +6,8 @@
 mod bridge;
 mod types;
 
+use std::collections::{BTreeMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,25 +17,30 @@ use tokio::sync::watch;
 use uuid::Uuid;
 use vehicoule_core::{
     ArtworkCache, CatalogService, Collection, CoordinatorConfig, CoreError, DownloadManager,
-    DownloadParams, LibraryStore, MediaId, MediaItem, OfflineActionOutcome, PlaybackCoordinator,
-    PlayheadSnapshot, SnapshotHub,
+    DownloadParams, InstalledPluginRecord, LibraryStore, MediaId, MediaItem, OfflineActionOutcome,
+    PendingPluginUpdate, PlaybackCoordinator, PlayheadSnapshot, SnapshotHub,
 };
 use vehicoule_egress::{CallCancel, EgressError, EgressRangeStream, GrantToken, ResourceIdentity};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use vehicoule_playback_desktop::{MpvConfig, start_desktop_playback};
-use vehicoule_plugins_host::{Limits, PluginRuntime};
+use vehicoule_plugins_host::{
+    CatalogFetcher, DEFAULT_CATALOG_URL, FetchedCatalog, Limits, PersistedTrustStatus,
+    PluginRuntime, ReactivationOutcome, VerifiedIndex, compare_semver, decode_signed_keys,
+    encode_signed_keys, is_newer_version, validate_catalog_url,
+};
 
 pub use bridge::{PlatformPlayerBridge, SnapshotObserver};
 pub use types::{
     FfiAccentSeed, FfiAppLanguage, FfiAppSettings, FfiAppTheme, FfiAudioTags, FfiBackupImportStats,
-    FfiCachedArtwork, FfiCatalogCollectionPage, FfiCatalogHomePage, FfiCatalogItemRef,
-    FfiCatalogShelf, FfiCollection, FfiCollectionKind, FfiDownloadParams, FfiDownloadRecord,
-    FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem, FfiHomeCatalogShelf, FfiHomeResumeEntry,
-    FfiHomeSnapshot, FfiLibrarySnapshot, FfiListeningEntry, FfiLocalFolder, FfiLyricMatch,
-    FfiLyrics, FfiMediaItem, FfiMediaKind, FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist,
-    FfiMusicPlaylistPage, FfiOfflineAction, FfiOfflineEntry, FfiPlayHistoryEntry,
-    FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState, FfiPlayerError, FfiPlayerSnapshot,
-    FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit, FfiPlaylistResult, FfiQueueEntry,
+    FfiCachedArtwork, FfiCatalogCheckResult, FfiCatalogCollectionPage, FfiCatalogEntry,
+    FfiCatalogHomePage, FfiCatalogItemRef, FfiCatalogShelf, FfiCollection, FfiCollectionKind,
+    FfiDownloadParams, FfiDownloadRecord, FfiDownloadStatus, FfiError, FfiHistoryEntryWithItem,
+    FfiHomeCatalogShelf, FfiHomeResumeEntry, FfiHomeSnapshot, FfiLibrarySnapshot,
+    FfiListeningEntry, FfiLocalFolder, FfiLyricMatch, FfiLyrics, FfiMediaItem, FfiMediaKind,
+    FfiMusicOverview, FfiMusicPage, FfiMusicPlaylist, FfiMusicPlaylistPage, FfiOfflineAction,
+    FfiOfflineEntry, FfiPlayHistoryEntry, FfiPlaybackProgress, FfiPlaybackSource, FfiPlaybackState,
+    FfiPlayerError, FfiPlayerSnapshot, FfiPlayheadSnapshot, FfiPlaylistAction, FfiPlaylistEdit,
+    FfiPlaylistResult, FfiPluginActionResult, FfiPluginCatalogState, FfiPluginInfo, FfiQueueEntry,
     FfiQueueSnapshot, FfiRemoteSearchHit, FfiRepeatMode, FfiSnapshotKind, FfiTopPlayedEntry,
     FfiUnifiedSearchResults, FfiUniverse, PluginSummary, StreamIdentity,
 };
@@ -47,6 +54,8 @@ const CATALOG_TRUST_ANCHOR: &str = include_str!(concat!(
 ));
 
 const DEFAULT_ARTWORK_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const CONSENT_FIRST_RUN_COMPLETE: &str = "first_run_complete";
+const CONSENT_CATALOG_URL: &str = "catalog_url";
 
 uniffi::setup_scaffolding!();
 
@@ -161,6 +170,12 @@ impl Drop for EgressStreamHandle {
 pub struct VehicouleHost {
     plugins: Arc<PluginRuntime>,
     plugin_changes: Mutex<()>,
+    plugins_dir: PathBuf,
+    catalog_cancel: CallCancel,
+    #[cfg(test)]
+    test_catalog_fetcher: Mutex<Option<CatalogFetcher>>,
+    #[cfg(test)]
+    test_clock: Mutex<Option<OffsetDateTime>>,
     gateway: Arc<PluginRuntimeGateway>,
     store: LibraryStore,
     catalog: CatalogService,
@@ -188,6 +203,7 @@ struct HostStorage {
     store: LibraryStore,
     artwork_dir: PathBuf,
     downloads_dir: PathBuf,
+    plugins_dir: PathBuf,
     trust_dir: Option<PathBuf>,
     ephemeral_root: Option<PathBuf>,
 }
@@ -243,6 +259,7 @@ impl VehicouleHost {
             store,
             artwork_dir,
             downloads_dir,
+            plugins_dir,
             trust_dir,
             ephemeral_root,
         } = storage;
@@ -299,9 +316,15 @@ impl VehicouleHost {
             library_snapshots.invalidate_library_downloads();
         }));
 
-        Ok(Arc::new(Self {
+        let host = Arc::new(Self {
             plugins,
             plugin_changes: Mutex::new(()),
+            plugins_dir,
+            catalog_cancel: CallCancel::new(),
+            #[cfg(test)]
+            test_catalog_fetcher: Mutex::new(None),
+            #[cfg(test)]
+            test_clock: Mutex::new(None),
             gateway,
             store,
             catalog,
@@ -320,7 +343,9 @@ impl VehicouleHost {
             audio_imports,
             ephemeral_root,
             tokio,
-        }))
+        });
+        host.reactivate_persisted_plugins_on_startup();
+        Ok(host)
     }
 
     fn open_persistent(
@@ -344,11 +369,448 @@ impl VehicouleHost {
                 store: LibraryStore::open(data.join(library_name))?,
                 artwork_dir: cache.join("artwork"),
                 downloads_dir: data.join("downloads"),
+                plugins_dir: data.join("plugins"),
                 trust_dir: Some(data.join("trust")),
                 ephemeral_root: None,
             },
             player,
         )
+    }
+
+    fn current_time(&self) -> OffsetDateTime {
+        #[cfg(test)]
+        if let Some(override_now) = *self
+            .test_clock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            return override_now;
+        }
+        OffsetDateTime::now_utc()
+    }
+
+    fn build_catalog_fetcher(
+        &self,
+        allow_default_if_unset: bool,
+    ) -> Result<(CatalogFetcher, String), FfiError> {
+        let configured = self.store.get_plugin_consent(CONSENT_CATALOG_URL)?;
+        let effective = match configured {
+            Some(url) => url,
+            None if allow_default_if_unset => DEFAULT_CATALOG_URL.to_string(),
+            None => {
+                return Err(FfiError::PolicyDenied {
+                    detail: "catalog source is turned off".into(),
+                });
+            }
+        };
+        #[cfg(test)]
+        if let Some(override_fetcher) = self
+            .test_catalog_fetcher
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Ok((override_fetcher, effective));
+        }
+        let fetcher = CatalogFetcher::new(&effective).map_err(FfiError::from)?;
+        Ok((fetcher, effective))
+    }
+
+    fn plugin_wasm_path(&self, sha256: &str) -> Result<PathBuf, FfiError> {
+        if !is_sha256_hex(sha256) {
+            return Err(FfiError::BadSignature {
+                detail: format!("invalid plugin sha256 digest: {sha256}"),
+            });
+        }
+        Ok(self.plugins_dir.join(format!("{sha256}.wasm")))
+    }
+
+    fn write_plugin_wasm_atomic(&self, sha256: &str, wasm_bytes: &[u8]) -> Result<(), FfiError> {
+        let target = self.plugin_wasm_path(sha256)?;
+        std::fs::create_dir_all(&self.plugins_dir).map_err(|e| FfiError::Io {
+            detail: format!("failed to create plugins dir: {e}"),
+        })?;
+        let tmp = self
+            .plugins_dir
+            .join(format!("{sha256}.{}.tmp", Uuid::new_v4()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(wasm_bytes)?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FfiError::Io {
+                detail: format!("failed to write plugin wasm temp file: {e}"),
+            });
+        }
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FfiError::Io {
+                detail: format!("failed to commit plugin wasm file: {e}"),
+            });
+        }
+        #[cfg(unix)]
+        if let Ok(dir_handle) = std::fs::File::open(&self.plugins_dir) {
+            let _ = dir_handle.sync_all();
+        }
+        Ok(())
+    }
+
+    fn remove_wasm_if_unreferenced(&self, sha256: &str) {
+        if matches!(self.store.is_plugin_wasm_referenced(sha256), Ok(false))
+            && let Ok(path) = self.plugin_wasm_path(sha256)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn gc_orphan_plugin_files(&self) {
+        let Ok(records) = self.store.list_installed_plugins() else {
+            return;
+        };
+        let referenced: HashSet<String> = records
+            .into_iter()
+            .map(|r| format!("{}.wasm", r.sha256))
+            .collect();
+        let Ok(entries) = std::fs::read_dir(&self.plugins_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") || (name.ends_with(".wasm") && !referenced.contains(name)) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn purge_evicted_plugin(&self, plugin_id: &str) {
+        self.plugins.deactivate(plugin_id);
+        self.invalidate_plugin_state(plugin_id);
+        if let Ok(Some(deleted)) = self.store.delete_installed_plugin(plugin_id) {
+            self.remove_wasm_if_unreferenced(&deleted.sha256);
+        }
+    }
+
+    fn reconcile_channel_evictions(&self, repository: &str, channel: &str) -> bool {
+        let Ok(records) = self.store.list_installed_plugins() else {
+            return false;
+        };
+        let mut evicted_any = false;
+        for rec in records {
+            if rec.repository != repository || rec.channel != channel {
+                continue;
+            }
+            if matches!(
+                self.plugins.check_persisted_trust_status(
+                    CATALOG_TRUST_ANCHOR.as_bytes(),
+                    repository,
+                    channel,
+                    &rec.plugin_id,
+                    &rec.version,
+                    &rec.sha256,
+                ),
+                Ok(PersistedTrustStatus::Evicted { .. })
+            ) {
+                self.purge_evicted_plugin(&rec.plugin_id);
+                evicted_any = true;
+            }
+        }
+        evicted_any
+    }
+
+    fn reactivate_persisted_plugins_on_startup(&self) {
+        let Ok(records) = self.store.list_installed_plugins() else {
+            return;
+        };
+        let mut evicted_slots = Vec::new();
+        for rec in records {
+            if !rec.enabled {
+                if matches!(
+                    self.plugins.check_persisted_trust_status(
+                        CATALOG_TRUST_ANCHOR.as_bytes(),
+                        &rec.repository,
+                        &rec.channel,
+                        &rec.plugin_id,
+                        &rec.version,
+                        &rec.sha256,
+                    ),
+                    Ok(PersistedTrustStatus::Evicted { .. })
+                ) && let Ok(Some(deleted)) = self.store.delete_installed_plugin(&rec.plugin_id)
+                {
+                    self.remove_wasm_if_unreferenced(&deleted.sha256);
+                }
+                continue;
+            }
+
+            let Ok(wasm_path) = self.plugin_wasm_path(&rec.sha256) else {
+                eprintln!(
+                    "Skipping persisted plugin {} with invalid digest",
+                    rec.plugin_id
+                );
+                continue;
+            };
+            let Ok(wasm_bytes) = std::fs::read(&wasm_path) else {
+                eprintln!(
+                    "Skipping persisted plugin {} because wasm file is missing",
+                    rec.plugin_id
+                );
+                continue;
+            };
+            let Ok(keys_docs) = decode_signed_keys(&rec.signed_keys_json) else {
+                eprintln!(
+                    "Skipping persisted plugin {} with malformed keys chain",
+                    rec.plugin_id
+                );
+                continue;
+            };
+            let key_slices: Vec<&[u8]> = keys_docs.iter().map(|s| s.as_bytes()).collect();
+            match self.plugins.reactivate_persisted(
+                CATALOG_TRUST_ANCHOR.as_bytes(),
+                &key_slices,
+                rec.signed_index_json.as_bytes(),
+                &rec.plugin_id,
+                &rec.version,
+                &rec.sha256,
+                &wasm_bytes,
+                &mut evicted_slots,
+            ) {
+                Ok(
+                    ReactivationOutcome::Active { .. }
+                    | ReactivationOutcome::ActiveWithUpdate { .. },
+                ) => {}
+                Ok(ReactivationOutcome::Evicted { reason }) => {
+                    eprintln!(
+                        "Evicting persisted plugin {} on startup: {reason}",
+                        rec.plugin_id
+                    );
+                    if let Ok(Some(deleted)) = self.store.delete_installed_plugin(&rec.plugin_id) {
+                        self.remove_wasm_if_unreferenced(&deleted.sha256);
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Could not reactivate persisted plugin {} on startup: {err}",
+                        rec.plugin_id
+                    );
+                }
+            }
+            for evicted_id in evicted_slots.drain(..) {
+                if let Ok(Some(deleted)) = self.store.delete_installed_plugin(&evicted_id) {
+                    self.remove_wasm_if_unreferenced(&deleted.sha256);
+                }
+            }
+        }
+        self.gc_orphan_plugin_files();
+    }
+
+    fn build_catalog_state(&self) -> Result<FfiPluginCatalogState, FfiError> {
+        let first_run_complete = self
+            .store
+            .get_plugin_consent(CONSENT_FIRST_RUN_COMPLETE)?
+            .as_deref()
+            == Some("true");
+        let catalog_url = self.store.get_plugin_consent(CONSENT_CATALOG_URL)?;
+        let installed = self.store.list_installed_plugins()?;
+        let pending = self.store.list_pending_plugin_updates()?;
+        let pending_map: BTreeMap<String, PendingPluginUpdate> = pending
+            .into_iter()
+            .map(|u| (u.plugin_id.clone(), u))
+            .collect();
+
+        let mut pending_update_count: u32 = 0;
+        let plugins: Vec<FfiPluginInfo> = installed
+            .into_iter()
+            .map(|rec| {
+                let update_available_version = pending_map
+                    .get(&rec.plugin_id)
+                    .filter(|u| is_newer_version(&u.available_version, &rec.version))
+                    .map(|u| {
+                        pending_update_count = pending_update_count.saturating_add(1);
+                        u.available_version.clone()
+                    });
+                let active = self.plugins.is_active(&rec.plugin_id);
+                FfiPluginInfo {
+                    id: rec.plugin_id,
+                    name: rec.name,
+                    version: rec.version,
+                    contract_version: rec.contract_version,
+                    universes: rec.universes,
+                    capabilities: rec.capabilities,
+                    enabled: rec.enabled,
+                    active,
+                    update_available_version,
+                }
+            })
+            .collect();
+
+        Ok(FfiPluginCatalogState {
+            first_run_complete,
+            catalog_url,
+            default_catalog_url: DEFAULT_CATALOG_URL.to_string(),
+            plugins,
+            pending_update_count,
+        })
+    }
+
+    fn reactivate_record_offline_best_effort(&self, rec: &InstalledPluginRecord) {
+        if !rec.enabled {
+            return;
+        }
+        let Ok(wasm_path) = self.plugin_wasm_path(&rec.sha256) else {
+            return;
+        };
+        let Ok(wasm_bytes) = std::fs::read(&wasm_path) else {
+            return;
+        };
+        let Ok(keys_docs) = decode_signed_keys(&rec.signed_keys_json) else {
+            return;
+        };
+        let keys_slices: Vec<&[u8]> = keys_docs.iter().map(String::as_bytes).collect();
+        let mut evicted = Vec::new();
+        let _ = self.plugins.reactivate_persisted(
+            CATALOG_TRUST_ANCHOR.as_bytes(),
+            &keys_slices,
+            rec.signed_index_json.as_bytes(),
+            &rec.plugin_id,
+            &rec.version,
+            &rec.sha256,
+            &wasm_bytes,
+            &mut evicted,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_prepared_plugin_locked(
+        &self,
+        prepared: vehicoule_plugins_host::PreparedPlugin,
+        keys_chain: &[&[u8]],
+        index_json: &[u8],
+        wasm_bytes: &[u8],
+        enabled: bool,
+        eligibility_changed: &mut bool,
+    ) -> Result<PluginSummary, FfiError> {
+        let entry = prepared.entry().clone();
+        let prev_record = self.store.get_installed_plugin(&entry.id)?;
+        let record = InstalledPluginRecord {
+            plugin_id: entry.id.clone(),
+            repository: prepared.repository().to_string(),
+            channel: prepared.channel().to_string(),
+            version: entry.version.clone(),
+            sha256: entry.sha256.clone(),
+            name: entry.name.clone(),
+            contract_version: entry.contract_version.clone(),
+            universes: entry.universes.clone(),
+            capabilities: entry.capabilities.clone(),
+            allowlist: entry.allowlist.clone(),
+            index_revision: prepared.index_revision(),
+            installed_at_ms: now_unix_ms(),
+            enabled,
+            signed_index_json: std::str::from_utf8(index_json)
+                .map_err(|_| FfiError::BadSignature {
+                    detail: "index.json is not valid UTF-8".into(),
+                })?
+                .to_string(),
+            signed_keys_json: encode_signed_keys(keys_chain)?,
+        };
+
+        // Write `.wasm` atomically BEFORE swapping live slot or committing SQLite so a crash
+        // leaves the previous plugin intact and startup orphan GC cleans up any unused file.
+        self.write_plugin_wasm_atomic(&record.sha256, wasm_bytes)?;
+
+        let summary = if enabled {
+            let mut evicted = Vec::new();
+            let commit_res = self
+                .plugins
+                .commit_prepared_plugin_collecting(prepared, &mut evicted);
+            for evicted_id in evicted.drain(..) {
+                *eligibility_changed = true;
+                self.purge_evicted_plugin(&evicted_id);
+            }
+            let manifest = match commit_res {
+                Ok(manifest) => manifest,
+                Err(err) => {
+                    self.remove_wasm_if_unreferenced(&record.sha256);
+                    return Err(err.into());
+                }
+            };
+            *eligibility_changed = true;
+            self.invalidate_revoked_plugin_state(&record.plugin_id);
+            PluginSummary {
+                id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
+                contract_version: manifest.contract_version,
+            }
+        } else {
+            let summary = PluginSummary {
+                id: entry.id,
+                name: entry.name,
+                version: entry.version,
+                contract_version: entry.contract_version,
+            };
+            drop(prepared);
+            summary
+        };
+
+        let previous_sha256 = match self.store.commit_plugin_install(&record) {
+            Ok(prev) => prev,
+            Err(err) => {
+                if enabled {
+                    self.plugins.deactivate(&record.plugin_id);
+                    self.invalidate_plugin_state(&record.plugin_id);
+                    if let Some(prev) = prev_record.as_ref() {
+                        // Restore the previously active slot so a SQLite failure never leaves
+                        // an already-working plugin stranded inactive until restart.
+                        self.reactivate_record_offline_best_effort(prev);
+                    }
+                }
+                self.remove_wasm_if_unreferenced(&record.sha256);
+                return Err(err.into());
+            }
+        };
+        if let Some(prev_sha) = previous_sha256 {
+            self.remove_wasm_if_unreferenced(&prev_sha);
+        }
+        Ok(summary)
+    }
+
+    fn fetch_and_verify_catalog_locked(
+        &self,
+        allow_default_if_unset: bool,
+        eligibility_changed: &mut bool,
+    ) -> Result<(CatalogFetcher, String, FetchedCatalog, VerifiedIndex), FfiError> {
+        let (fetcher, effective_url) = self.build_catalog_fetcher(allow_default_if_unset)?;
+        let fetched = self
+            .tokio
+            .block_on(fetcher.fetch_catalog(&self.catalog_cancel))?;
+        let mut evicted = Vec::new();
+        let verify_res = self.plugins.verify_catalog_collecting(
+            CATALOG_TRUST_ANCHOR.as_bytes(),
+            &[fetched.keys_json.as_bytes()],
+            fetched.index_json.as_bytes(),
+            self.current_time(),
+            &mut evicted,
+        );
+        for evicted_id in evicted.drain(..) {
+            *eligibility_changed = true;
+            self.purge_evicted_plugin(&evicted_id);
+        }
+        let verified = verify_res?;
+        if self.reconcile_channel_evictions(
+            &verified.payload().repository,
+            &verified.payload().channel,
+        ) {
+            *eligibility_changed = true;
+        }
+        Ok((fetcher, effective_url, fetched, verified))
     }
 
     fn activate_signed_plugin(
@@ -378,31 +840,26 @@ impl VehicouleHost {
             // even if activating `plugin_id` itself subsequently fails.
             for evicted_id in evicted.drain(..) {
                 eligibility_changed = true;
-                self.invalidate_plugin_state(&evicted_id);
+                self.purge_evicted_plugin(&evicted_id);
             }
             let verified_index = verify_res?;
+            if self.reconcile_channel_evictions(
+                &verified_index.payload().repository,
+                &verified_index.payload().channel,
+            ) {
+                eligibility_changed = true;
+            }
             let prepared =
                 self.plugins
                     .prepare_from_verified(&verified_index, plugin_id, wasm_bytes)?;
-            let prepared_id = prepared.plugin_id().to_string();
-            let commit_res = self
-                .plugins
-                .commit_prepared_plugin_collecting(prepared, &mut evicted);
-            for evicted_id in evicted.drain(..) {
-                eligibility_changed = true;
-                self.invalidate_plugin_state(&evicted_id);
-            }
-            let manifest = commit_res?;
-            eligibility_changed = true;
-            // Invalidate only revoked stream URLs, tokens, and playback AFTER committing the
-            // replacement slot so concurrent streams created under the fresh grant survive.
-            self.invalidate_revoked_plugin_state(&prepared_id);
-            Ok(PluginSummary {
-                id: manifest.id,
-                name: manifest.name,
-                version: manifest.version,
-                contract_version: manifest.contract_version,
-            })
+            self.persist_prepared_plugin_locked(
+                prepared,
+                keys_chain,
+                index_json,
+                wasm_bytes,
+                true,
+                &mut eligibility_changed,
+            )
         })();
         if eligibility_changed {
             self.snapshots.invalidate_library_revision();
@@ -507,9 +964,19 @@ fn is_sha256_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
+fn validate_ffi_plugin_id(plugin_id: &str) -> Result<(), FfiError> {
+    if plugin_id.is_empty() || plugin_id.len() > 128 || plugin_id.trim() != plugin_id {
+        return Err(FfiError::InvalidArgument {
+            detail: "plugin_id must be non-empty, trimmed, and at most 128 bytes".into(),
+        });
+    }
+    Ok(())
+}
+
 impl Drop for VehicouleHost {
     fn drop(&mut self) {
         self.observer_relay.detach();
+        self.catalog_cancel.cancel();
         self.snapshots.cancel_home_refresh();
         self.downloads.cancel_all();
         let handles = std::mem::take(
@@ -569,6 +1036,7 @@ impl VehicouleHost {
                 store,
                 artwork_dir: root.join("artwork"),
                 downloads_dir: root.join("downloads"),
+                plugins_dir: root.join("plugins"),
                 trust_dir: None,
                 ephemeral_root: Some(root),
             },
@@ -593,7 +1061,7 @@ impl VehicouleHost {
     }
 
     // -------------------------------------------------------------------------
-    // Plugin lifecycle & revocable egress streams
+    // Plugin lifecycle, signed catalog management & revocable egress streams
     // -------------------------------------------------------------------------
 
     /// Activates a plugin using the build-pinned catalog root and the current clock.
@@ -609,7 +1077,7 @@ impl VehicouleHost {
         self.activate_signed_plugin(
             &keys_chain,
             index_json.as_bytes(),
-            OffsetDateTime::now_utc(),
+            self.current_time(),
             &plugin_id,
             &wasm_bytes,
         )
@@ -630,8 +1098,445 @@ impl VehicouleHost {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.plugins.deactivate(&plugin_id);
             self.invalidate_plugin_state(&plugin_id);
+            let _ = self.store.set_installed_plugin_enabled(&plugin_id, false);
         }
         self.snapshots.invalidate_library_revision();
+    }
+
+    /// Returns persisted plugin, consent, catalog-source, and pending-update state completely
+    /// offline (zero network traffic).
+    pub fn plugin_catalog_state(&self) -> Result<FfiPluginCatalogState, FfiError> {
+        self.build_catalog_state()
+    }
+
+    /// Completes the first-run plugin consent flow (`docs/PLAN.md` §4).
+    ///
+    /// When `install_all` is `false` ("Not now"), zero network calls occur and only the consent
+    /// flag is persisted. When `install_all` is `true` ("Install all"), the signed catalog and
+    /// all listed plugins are fetched, verified, preflighted, persisted, and activated before
+    /// marking first-run complete.
+    pub fn complete_first_run(&self, install_all: bool) -> Result<FfiPluginCatalogState, FfiError> {
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !install_all {
+                self.store
+                    .set_plugin_consent(CONSENT_FIRST_RUN_COMPLETE, "true", now_unix_ms())?;
+                return self.build_catalog_state();
+            }
+
+            let (fetcher, effective_url, fetched, verified) =
+                self.fetch_and_verify_catalog_locked(true, &mut eligibility_changed)?;
+            let mut prepared_all = Vec::with_capacity(verified.payload().plugins.len());
+            for entry in &verified.payload().plugins {
+                let wasm_bytes = self.tokio.block_on(fetcher.fetch_wasm(
+                    &entry.url,
+                    entry.size,
+                    &self.catalog_cancel,
+                ))?;
+                let prepared =
+                    self.plugins
+                        .prepare_from_verified(&verified, &entry.id, &wasm_bytes)?;
+                prepared_all.push((prepared, wasm_bytes));
+            }
+
+            let keys_chain = [fetched.keys_json.as_bytes()];
+            for (prepared, wasm_bytes) in prepared_all {
+                self.persist_prepared_plugin_locked(
+                    prepared,
+                    &keys_chain,
+                    fetched.index_json.as_bytes(),
+                    &wasm_bytes,
+                    true,
+                    &mut eligibility_changed,
+                )?;
+            }
+
+            let now_ms = now_unix_ms();
+            if self
+                .store
+                .get_plugin_consent(CONSENT_CATALOG_URL)?
+                .is_none()
+            {
+                self.store
+                    .set_plugin_consent(CONSENT_CATALOG_URL, &effective_url, now_ms)?;
+            }
+            self.store
+                .set_plugin_consent(CONSENT_FIRST_RUN_COMPLETE, "true", now_ms)?;
+            self.build_catalog_state()
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
+        }
+        result
+    }
+
+    /// Configures an HTTPS catalog base URL (official or custom) or turns the catalog source
+    /// off (`None` / empty string). Clears stale pending updates if the catalog source changed.
+    pub fn set_catalog_source(
+        &self,
+        url: Option<String>,
+    ) -> Result<FfiPluginCatalogState, FfiError> {
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = self.store.get_plugin_consent(CONSENT_CATALOG_URL)?;
+        let next = match url.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => {
+                let (normalized, _) =
+                    validate_catalog_url(raw).map_err(|err| FfiError::InvalidArgument {
+                        detail: err.to_string(),
+                    })?;
+                Some(normalized)
+            }
+        };
+        if next != prev {
+            match &next {
+                Some(normalized) => {
+                    self.store.set_plugin_consent(
+                        CONSENT_CATALOG_URL,
+                        normalized,
+                        now_unix_ms(),
+                    )?;
+                }
+                None => {
+                    let _ = self.store.delete_plugin_consent(CONSENT_CATALOG_URL)?;
+                }
+            }
+            self.store.clear_pending_plugin_updates()?;
+        }
+        self.build_catalog_state()
+    }
+
+    /// Explicitly checks the configured signed catalog for available plugins and updates.
+    ///
+    /// Verifies Ed25519 signatures and monotonic trust state, immediately evicts any revoked or
+    /// delisted plugins, records non-revoked strictly newer semver versions for the same
+    /// `(repository, channel)` in `pending_updates` (never auto-updating), and returns the
+    /// verified catalog listing alongside updated local state.
+    pub fn check_catalog_updates(&self) -> Result<FfiCatalogCheckResult, FfiError> {
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (_fetcher, _effective_url, _fetched, verified) =
+                self.fetch_and_verify_catalog_locked(false, &mut eligibility_changed)?;
+            let installed = self.store.list_installed_plugins()?;
+            let installed_map: BTreeMap<String, InstalledPluginRecord> = installed
+                .into_iter()
+                .map(|r| (r.plugin_id.clone(), r))
+                .collect();
+
+            let now_ms = now_unix_ms();
+            let revision = verified.payload().revision;
+            let repo = &verified.payload().repository;
+            let channel = &verified.payload().channel;
+            let mut entries = Vec::with_capacity(verified.payload().plugins.len());
+            for entry in &verified.payload().plugins {
+                let installed_rec = installed_map.get(&entry.id);
+                let installed_version = installed_rec.map(|r| r.version.clone());
+                let same_source =
+                    installed_rec.is_some_and(|r| r.repository == *repo && r.channel == *channel);
+                let update_available = same_source
+                    && installed_version
+                        .as_deref()
+                        .is_some_and(|v| is_newer_version(&entry.version, v));
+                if update_available {
+                    self.store
+                        .upsert_pending_plugin_update(&PendingPluginUpdate {
+                            plugin_id: entry.id.clone(),
+                            available_version: entry.version.clone(),
+                            available_sha256: entry.sha256.clone(),
+                            index_revision: revision,
+                            detected_at_ms: now_ms,
+                        })?;
+                } else if installed_rec.is_some() {
+                    let _ = self.store.delete_pending_plugin_update(&entry.id)?;
+                }
+                entries.push(FfiCatalogEntry {
+                    id: entry.id.clone(),
+                    name: entry.name.clone(),
+                    version: entry.version.clone(),
+                    contract_version: entry.contract_version.clone(),
+                    universes: entry.universes.clone(),
+                    capabilities: entry.capabilities.clone(),
+                    installed_version,
+                    update_available,
+                });
+            }
+            entries.sort_by(|a, b| a.id.cmp(&b.id));
+            let state = self.build_catalog_state()?;
+            Ok(FfiCatalogCheckResult { entries, state })
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
+        }
+        result
+    }
+
+    /// Downloads, verifies, persists, and activates a single plugin from the configured catalog.
+    pub fn install_catalog_plugin(
+        &self,
+        plugin_id: String,
+    ) -> Result<FfiPluginActionResult, FfiError> {
+        validate_ffi_plugin_id(&plugin_id)?;
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (fetcher, _effective_url, fetched, verified) =
+                self.fetch_and_verify_catalog_locked(false, &mut eligibility_changed)?;
+            let entry = verified
+                .payload()
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .ok_or_else(|| FfiError::NotFound {
+                    detail: format!("plugin not found in catalog: {plugin_id}"),
+                })?
+                .clone();
+            let wasm_bytes = self.tokio.block_on(fetcher.fetch_wasm(
+                &entry.url,
+                entry.size,
+                &self.catalog_cancel,
+            ))?;
+            let prepared =
+                self.plugins
+                    .prepare_from_verified(&verified, &plugin_id, &wasm_bytes)?;
+            let keys_chain = [fetched.keys_json.as_bytes()];
+            self.persist_prepared_plugin_locked(
+                prepared,
+                &keys_chain,
+                fetched.index_json.as_bytes(),
+                &wasm_bytes,
+                true,
+                &mut eligibility_changed,
+            )?;
+            let state = self.build_catalog_state()?;
+            let plugin = state
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .cloned()
+                .ok_or(FfiError::NotInstalled { plugin_id })?;
+            Ok(FfiPluginActionResult { plugin, state })
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
+        }
+        result
+    }
+
+    /// Updates an already-installed plugin with explicit user consent, preserving its enabled
+    /// state and keeping the previous slot active if download, verification, or persistence fails.
+    pub fn update_plugin(&self, plugin_id: String) -> Result<FfiPluginActionResult, FfiError> {
+        validate_ffi_plugin_id(&plugin_id)?;
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let existing = self
+                .store
+                .get_installed_plugin(&plugin_id)?
+                .ok_or_else(|| FfiError::NotInstalled {
+                    plugin_id: plugin_id.clone(),
+                })?;
+            let (fetcher, _effective_url, fetched, verified) =
+                self.fetch_and_verify_catalog_locked(false, &mut eligibility_changed)?;
+            if verified.payload().repository != existing.repository
+                || verified.payload().channel != existing.channel
+            {
+                return Err(FfiError::PolicyDenied {
+                    detail: format!(
+                        "catalog source {}/{} does not match installed plugin {}/{}",
+                        verified.payload().repository,
+                        verified.payload().channel,
+                        existing.repository,
+                        existing.channel,
+                    ),
+                });
+            }
+            let entry = verified
+                .payload()
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .ok_or_else(|| FfiError::NotFound {
+                    detail: format!("plugin not found in catalog: {plugin_id}"),
+                })?
+                .clone();
+            match compare_semver(&entry.version, &existing.version) {
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal) => {}
+                Some(std::cmp::Ordering::Less) => {
+                    return Err(FfiError::PolicyDenied {
+                        detail: format!(
+                            "refusing to downgrade {plugin_id} from {} to {}",
+                            existing.version, entry.version
+                        ),
+                    });
+                }
+                None => {
+                    return Err(FfiError::InvalidArgument {
+                        detail: format!(
+                            "invalid semver version comparison: {} -> {}",
+                            existing.version, entry.version
+                        ),
+                    });
+                }
+            }
+            let wasm_bytes = self.tokio.block_on(fetcher.fetch_wasm(
+                &entry.url,
+                entry.size,
+                &self.catalog_cancel,
+            ))?;
+            let prepared =
+                self.plugins
+                    .prepare_from_verified(&verified, &plugin_id, &wasm_bytes)?;
+            let keys_chain = [fetched.keys_json.as_bytes()];
+            self.persist_prepared_plugin_locked(
+                prepared,
+                &keys_chain,
+                fetched.index_json.as_bytes(),
+                &wasm_bytes,
+                existing.enabled,
+                &mut eligibility_changed,
+            )?;
+            let state = self.build_catalog_state()?;
+            let plugin = state
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .cloned()
+                .ok_or(FfiError::NotInstalled { plugin_id })?;
+            Ok(FfiPluginActionResult { plugin, state })
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
+        }
+        result
+    }
+
+    /// Dismisses a pending update notification for `plugin_id` without modifying the installed
+    /// plugin or performing any network access.
+    pub fn dismiss_plugin_update(
+        &self,
+        plugin_id: String,
+    ) -> Result<FfiPluginCatalogState, FfiError> {
+        validate_ffi_plugin_id(&plugin_id)?;
+        let _operation = self
+            .plugin_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = self.store.delete_pending_plugin_update(&plugin_id)?;
+        self.build_catalog_state()
+    }
+
+    /// Enables or disables an installed plugin completely offline.
+    ///
+    /// Disabling immediately retires the plugin's grant and invalidates streams. Enabling
+    /// re-verifies the persisted signed catalog proof, latest monotonic `TrustState`, Wasm
+    /// digest, preflight, and manifest before activating.
+    pub fn set_plugin_enabled(
+        &self,
+        plugin_id: String,
+        enabled: bool,
+    ) -> Result<FfiPluginActionResult, FfiError> {
+        validate_ffi_plugin_id(&plugin_id)?;
+        let mut eligibility_changed = false;
+        let result = (|| {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let record = self
+                .store
+                .get_installed_plugin(&plugin_id)?
+                .ok_or_else(|| FfiError::NotInstalled {
+                    plugin_id: plugin_id.clone(),
+                })?;
+
+            if !enabled {
+                self.plugins.deactivate(&plugin_id);
+                self.invalidate_plugin_state(&plugin_id);
+                self.store.set_installed_plugin_enabled(&plugin_id, false)?;
+                eligibility_changed = true;
+            } else if !self.plugins.is_active(&plugin_id) {
+                let wasm_path = self.plugin_wasm_path(&record.sha256)?;
+                let wasm_bytes = std::fs::read(&wasm_path).map_err(|e| FfiError::Io {
+                    detail: format!("failed to read persisted plugin wasm: {e}"),
+                })?;
+                let keys_docs = decode_signed_keys(&record.signed_keys_json)?;
+                let key_slices: Vec<&[u8]> = keys_docs.iter().map(|s| s.as_bytes()).collect();
+                let mut evicted = Vec::new();
+                let outcome = self.plugins.reactivate_persisted(
+                    CATALOG_TRUST_ANCHOR.as_bytes(),
+                    &key_slices,
+                    record.signed_index_json.as_bytes(),
+                    &record.plugin_id,
+                    &record.version,
+                    &record.sha256,
+                    &wasm_bytes,
+                    &mut evicted,
+                );
+                for evicted_id in evicted.drain(..) {
+                    eligibility_changed = true;
+                    self.purge_evicted_plugin(&evicted_id);
+                }
+                match outcome? {
+                    ReactivationOutcome::Active { .. }
+                    | ReactivationOutcome::ActiveWithUpdate { .. } => {
+                        self.store.set_installed_plugin_enabled(&plugin_id, true)?;
+                        eligibility_changed = true;
+                    }
+                    ReactivationOutcome::Evicted { reason } => {
+                        self.purge_evicted_plugin(&plugin_id);
+                        eligibility_changed = true;
+                        return Err(FfiError::BadSignature { detail: reason });
+                    }
+                }
+            } else {
+                self.store.set_installed_plugin_enabled(&plugin_id, true)?;
+            }
+
+            let state = self.build_catalog_state()?;
+            let plugin = state
+                .plugins
+                .iter()
+                .find(|p| p.id == plugin_id)
+                .cloned()
+                .ok_or(FfiError::NotInstalled { plugin_id })?;
+            Ok(FfiPluginActionResult { plugin, state })
+        })();
+        if eligibility_changed {
+            self.snapshots.invalidate_library_revision();
+        }
+        result
+    }
+
+    /// Completely uninstalls a plugin: retires its live grant and playback streams, deletes its
+    /// SQLite record and pending updates, and removes its unreferenced `.wasm` file from disk.
+    pub fn uninstall_plugin(&self, plugin_id: String) -> Result<FfiPluginCatalogState, FfiError> {
+        validate_ffi_plugin_id(&plugin_id)?;
+        {
+            let _operation = self
+                .plugin_changes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.purge_evicted_plugin(&plugin_id);
+        }
+        self.snapshots.invalidate_library_revision();
+        self.build_catalog_state()
     }
 
     /// Opens a revocable Range stream through an active plugin's allowlisted `EgressClient`.
@@ -6369,6 +7274,423 @@ mod tests {
                     theme: FfiAppTheme::Graphite,
                     language: FfiAppLanguage::Fr,
                 }
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct LocalCatalogServer {
+        base_url: String,
+        request_count: Arc<std::sync::atomic::AtomicUsize>,
+        corrupt_wasm: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl LocalCatalogServer {
+        fn start(catalog_dir: PathBuf) -> Self {
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let request_count = Arc::new(AtomicUsize::new(0));
+            let corrupt_wasm = Arc::new(AtomicBool::new(false));
+            let count_bg = Arc::clone(&request_count);
+            let corrupt_bg = Arc::clone(&corrupt_wasm);
+            let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let thread = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let addr = listener.local_addr().unwrap();
+                    addr_tx.send(addr).unwrap();
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break,
+                            accepted = listener.accept() => {
+                                let Ok((mut sock, _)) = accepted else { break };
+                                let dir = catalog_dir.clone();
+                                let count = Arc::clone(&count_bg);
+                                let corrupt = Arc::clone(&corrupt_bg);
+                                tokio::spawn(async move {
+                                    let mut buf = vec![0u8; 4096];
+                                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                                    if n == 0 {
+                                        return;
+                                    }
+                                    count.fetch_add(1, Ordering::SeqCst);
+                                    let req = String::from_utf8_lossy(&buf[..n]);
+                                    let path = req
+                                        .lines()
+                                        .next()
+                                        .and_then(|line| line.split_whitespace().nth(1))
+                                        .unwrap_or("/");
+                                    let rel = path.trim_start_matches('/');
+                                    let file_path = dir.join(rel);
+                                    if let Ok(mut body) = std::fs::read(&file_path) {
+                                        if rel.ends_with(".wasm") && corrupt.load(Ordering::SeqCst) {
+                                            body[0] ^= 0xff;
+                                        }
+                                        let header = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            body.len()
+                                        );
+                                        let _ = sock.write_all(header.as_bytes()).await;
+                                        let _ = sock.write_all(&body).await;
+                                    } else {
+                                        let _ = sock
+                                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+
+            let addr = addr_rx.recv().unwrap();
+            Self {
+                base_url: format!("http://{addr}"),
+                request_count,
+                corrupt_wasm,
+                shutdown: Some(stop_tx),
+                thread: Some(thread),
+            }
+        }
+
+        fn fetcher(&self) -> CatalogFetcher {
+            let egress = vehicoule_egress::EgressClient::new_for_loopback_tests(
+                vehicoule_egress::HostAllowlist::parse(&["example.com"]).unwrap(),
+            );
+            CatalogFetcher::with_egress(self.base_url.clone(), egress)
+        }
+
+        fn requests(&self) -> usize {
+            self.request_count.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn set_corrupt_wasm(&self, corrupt: bool) {
+            self.corrupt_wasm
+                .store(corrupt, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn stop(&mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for LocalCatalogServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    fn real_catalog_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vehicoule-plugins/catalog")
+    }
+
+    fn configure_test_catalog(host: &VehicouleHost, fetcher: CatalogFetcher) {
+        *host.test_catalog_fetcher.lock().unwrap() = Some(fetcher);
+        let date = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
+        let time = time::Time::from_hms(12, 0, 0).unwrap();
+        *host.test_clock.lock().unwrap() = Some(OffsetDateTime::new_utc(date, time));
+    }
+
+    #[test]
+    fn first_run_not_now_makes_zero_network_calls_and_persists_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-m32-notnow-{}", Uuid::new_v4()));
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        let server = LocalCatalogServer::start(real_catalog_dir());
+
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            configure_test_catalog(&host, server.fetcher());
+
+            let initial = host.plugin_catalog_state().unwrap();
+            assert!(!initial.first_run_complete);
+            assert!(initial.plugins.is_empty());
+            assert_eq!(initial.pending_update_count, 0);
+            assert_eq!(initial.default_catalog_url, DEFAULT_CATALOG_URL);
+            assert_eq!(server.requests(), 0);
+
+            let after = host.complete_first_run(false).unwrap();
+            assert!(after.first_run_complete);
+            assert!(after.plugins.is_empty());
+            assert_eq!(server.requests(), 0, "Not now must make zero network calls");
+        }
+
+        {
+            let reopened = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            let state = reopened.plugin_catalog_state().unwrap();
+            assert!(state.first_run_complete);
+            assert!(state.plugins.is_empty());
+            assert_eq!(server.requests(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_install_all_persists_reactivates_offline_toggles_uninstalls_and_gcs_orphans() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-m32-install-{}", Uuid::new_v4()));
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        let mut server = LocalCatalogServer::start(real_catalog_dir());
+
+        // 1. First-run "Install all" installs, persists, and activates both real signed plugins.
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            configure_test_catalog(&host, server.fetcher());
+
+            let state = host.complete_first_run(true).unwrap();
+            assert!(state.first_run_complete);
+            assert_eq!(state.catalog_url.as_deref(), Some(DEFAULT_CATALOG_URL));
+            assert_eq!(state.plugins.len(), 2);
+            assert!(state.plugins.iter().all(|p| p.enabled && p.active));
+            assert_eq!(host.plugin_count(), 2);
+        }
+
+        // Stop the catalog server completely to prove zero-network offline reactivation.
+        server.stop();
+
+        // 2. Cold restart offline: both plugins reactivate automatically after re-verifying signatures & digests.
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            assert_eq!(host.plugin_count(), 2);
+            let state = host.plugin_catalog_state().unwrap();
+            assert!(state.first_run_complete);
+            assert_eq!(state.plugins.len(), 2);
+            assert!(state.plugins.iter().all(|p| p.enabled && p.active));
+
+            // Disable ytm offline.
+            let disabled = host
+                .set_plugin_enabled("org.vehicoule.ytm".into(), false)
+                .unwrap();
+            assert!(!disabled.plugin.enabled);
+            assert!(!disabled.plugin.active);
+            assert_eq!(host.plugin_count(), 1);
+        }
+
+        // 3. Restart offline: lrclib stays active, ytm stays installed & disabled.
+        let orphan_wasm = data
+            .join("plugins")
+            .join(format!("{}.wasm", "0".repeat(64)));
+        let orphan_tmp = data.join("plugins").join("stale.tmp");
+        std::fs::write(&orphan_wasm, b"orphan").unwrap();
+        std::fs::write(&orphan_tmp, b"tmp").unwrap();
+
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            assert_eq!(host.plugin_count(), 1);
+            assert!(!orphan_wasm.exists(), "startup GC must remove orphan .wasm");
+            assert!(!orphan_tmp.exists(), "startup GC must remove stale .tmp");
+
+            let state = host.plugin_catalog_state().unwrap();
+            let ytm = state
+                .plugins
+                .iter()
+                .find(|p| p.id == "org.vehicoule.ytm")
+                .unwrap();
+            assert!(!ytm.enabled && !ytm.active);
+
+            // Re-enable ytm offline (cryptographic reactivation).
+            let reenabled = host
+                .set_plugin_enabled("org.vehicoule.ytm".into(), true)
+                .unwrap();
+            assert!(reenabled.plugin.enabled && reenabled.plugin.active);
+            assert_eq!(host.plugin_count(), 2);
+
+            // Uninstall lrclib and verify its `.wasm` file is deleted from disk.
+            let lrclib_sha = host
+                .store
+                .get_installed_plugin("org.vehicoule.lrclib")
+                .unwrap()
+                .unwrap()
+                .sha256;
+            let lrclib_wasm_path = data.join("plugins").join(format!("{lrclib_sha}.wasm"));
+            assert!(lrclib_wasm_path.exists());
+
+            let after_uninstall = host
+                .uninstall_plugin("org.vehicoule.lrclib".into())
+                .unwrap();
+            assert_eq!(after_uninstall.plugins.len(), 1);
+            assert_eq!(host.plugin_count(), 1);
+            assert!(
+                !lrclib_wasm_path.exists(),
+                "uninstall must remove unreferenced .wasm"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_source_check_install_update_dismiss_and_offline_safety() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-m32-catalog-{}", Uuid::new_v4()));
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        let mut server = LocalCatalogServer::start(real_catalog_dir());
+
+        {
+            let host = VehicouleHost::open(
+                data.to_string_lossy().into_owned(),
+                cache.to_string_lossy().into_owned(),
+            )
+            .unwrap();
+            configure_test_catalog(&host, server.fetcher());
+
+            // Invalid catalog URLs are rejected with InvalidArgument.
+            for bad in [
+                "http://example.org/catalog",
+                "https://127.0.0.1/catalog",
+                "https://example.org/catalog?x=1",
+                "https://example.org/catalog#frag",
+            ] {
+                let err = host.set_catalog_source(Some(bad.into())).unwrap_err();
+                assert!(
+                    matches!(err, FfiError::InvalidArgument { .. }),
+                    "expected InvalidArgument for {bad}, got {err:?}"
+                );
+            }
+
+            // Valid HTTPS catalog URL normalizes trailing slash and resets on None.
+            let custom = host
+                .set_catalog_source(Some("https://plugins.example.org/catalog/".into()))
+                .unwrap();
+            assert_eq!(
+                custom.catalog_url.as_deref(),
+                Some("https://plugins.example.org/catalog")
+            );
+            let reset = host.set_catalog_source(None).unwrap();
+            assert_eq!(reset.catalog_url, None);
+
+            // Turning the catalog source off MUST fail closed in Rust with zero network calls.
+            let denied_check = host.check_catalog_updates().unwrap_err();
+            assert!(
+                matches!(denied_check, FfiError::PolicyDenied { .. }),
+                "expected PolicyDenied when catalog source is off, got {denied_check:?}"
+            );
+            let denied_install = host
+                .install_catalog_plugin("org.vehicoule.lrclib".into())
+                .unwrap_err();
+            assert!(
+                matches!(denied_install, FfiError::PolicyDenied { .. }),
+                "expected PolicyDenied for install when catalog source is off, got {denied_install:?}"
+            );
+            assert_eq!(
+                server.requests(),
+                0,
+                "disabled catalog source must make zero network calls"
+            );
+
+            // Opt into the official catalog source before checking/installing.
+            let enabled = host
+                .set_catalog_source(Some(DEFAULT_CATALOG_URL.into()))
+                .unwrap();
+            assert_eq!(enabled.catalog_url.as_deref(), Some(DEFAULT_CATALOG_URL));
+
+            // Check catalog before installing anything.
+            let check = host.check_catalog_updates().unwrap();
+            assert_eq!(check.entries.len(), 2);
+            assert_eq!(check.entries[0].id, "org.vehicoule.lrclib");
+            assert_eq!(check.entries[1].id, "org.vehicoule.ytm");
+            assert!(check.entries.iter().all(|e| e.installed_version.is_none()));
+
+            // Concurrent installs serialize cleanly via plugin_changes mutex.
+            let h1 = Arc::clone(&host);
+            let h2 = Arc::clone(&host);
+            let t1 = std::thread::spawn(move || {
+                h1.install_catalog_plugin("org.vehicoule.lrclib".into())
+            });
+            let t2 =
+                std::thread::spawn(move || h2.install_catalog_plugin("org.vehicoule.ytm".into()));
+            let r1 = t1.join().unwrap().unwrap();
+            let r2 = t2.join().unwrap().unwrap();
+            assert!(r1.plugin.active && r2.plugin.active);
+            assert_eq!(host.plugin_count(), 2);
+
+            // Pending update badge persists across reopen and clears cleanly on dismiss.
+            host.store
+                .upsert_pending_plugin_update(&PendingPluginUpdate {
+                    plugin_id: "org.vehicoule.lrclib".into(),
+                    available_version: "9.9.9".into(),
+                    available_sha256: "a".repeat(64),
+                    index_revision: 99,
+                    detected_at_ms: now_unix_ms(),
+                })
+                .unwrap();
+            let badged = host.plugin_catalog_state().unwrap();
+            assert_eq!(badged.pending_update_count, 1);
+            assert_eq!(
+                badged
+                    .plugins
+                    .iter()
+                    .find(|p| p.id == "org.vehicoule.lrclib")
+                    .unwrap()
+                    .update_available_version
+                    .as_deref(),
+                Some("9.9.9")
+            );
+
+            // Failed update (tampered wasm) returns BadSignature AND keeps existing slot active!
+            server.set_corrupt_wasm(true);
+            let update_err = host
+                .update_plugin("org.vehicoule.lrclib".into())
+                .unwrap_err();
+            assert!(
+                matches!(update_err, FfiError::BadSignature { .. }),
+                "tampered wasm update must fail with BadSignature, got {update_err:?}"
+            );
+            assert!(
+                host.plugins.is_active("org.vehicoule.lrclib"),
+                "failed update must preserve previously active slot"
+            );
+            server.set_corrupt_wasm(false);
+
+            // Dismissing pending update clears badge without network.
+            let dismissed = host
+                .dismiss_plugin_update("org.vehicoule.lrclib".into())
+                .unwrap();
+            assert_eq!(dismissed.pending_update_count, 0);
+
+            // Offline error when catalog server is stopped.
+            server.stop();
+            let offline_err = host.check_catalog_updates().unwrap_err();
+            assert!(
+                matches!(offline_err, FfiError::Offline { .. }),
+                "stopped catalog server must surface Offline, got {offline_err:?}"
             );
         }
 

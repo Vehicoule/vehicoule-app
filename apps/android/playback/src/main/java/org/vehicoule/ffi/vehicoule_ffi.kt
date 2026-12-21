@@ -845,7 +845,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_catalog_playlist(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_check_catalog_updates(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_collection_items(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_complete_first_run(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin(
     ): Int
@@ -856,6 +860,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_player_bridge(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_snapshot_observer(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_dismiss_plugin_update(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media(
     ): Int
@@ -882,6 +888,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_backup_json(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_folder_audio(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_catalog_plugin(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin(
     ): Int
@@ -995,6 +1003,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playhead_snapshot(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_plugin_catalog_state(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_plugin_count(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_queue_snapshot(
@@ -1027,9 +1037,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_app_settings(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_catalog_source(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_plugin_enabled(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_detail(
     ): Int
@@ -1046,6 +1060,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_touch_folder_document(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_track_folder(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_uninstall_plugin(
+    ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_update_plugin(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection(
     ): Int
@@ -1144,7 +1162,11 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_catalog_playlist(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`providerPlaylistId`: RustBuffer.ByValue,`locale`: RustBuffer.ByValue,`continuation`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_check_catalog_updates(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_collection_items(`ptr`: Long,`collectionId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_complete_first_run(`ptr`: Long,`installAll`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_deactivate_plugin(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1156,6 +1178,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_detach_snapshot_observer(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_dismiss_plugin_update(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_media(`ptr`: Long,`params`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_download_saved_track(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1181,6 +1205,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_backup_json(`ptr`: Long,`json`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_import_folder_audio(`ptr`: Long,`id`: RustBuffer.ByValue,`scan`: RustBuffer.ByValue,`document`: RustBuffer.ByValue,`stamp`: RustBuffer.ByValue,`digest`: RustBuffer.ByValue,`tags`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_catalog_plugin(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_signed_plugin(`ptr`: Long,`rootKeysChain`: RustBuffer.ByValue,`indexJson`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`wasmBytes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1294,6 +1320,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_playhead_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_plugin_catalog_state(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_plugin_count(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Int
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_queue_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -1326,10 +1354,14 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_app_settings(`ptr`: Long,`settings`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_catalog_source(`ptr`: Long,`url`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_liked(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`liked`: Byte,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_playback_override(`ptr`: Long,`mediaId`: RustBuffer.ByValue,`pluginId`: RustBuffer.ByValue,`providerItemId`: RustBuffer.ByValue,`nowMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_plugin_enabled(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`enabled`: Byte,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_detail(`ptr`: Long,`parentId`: RustBuffer.ByValue,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_shuffle_disc(`ptr`: Long,`parentId`: RustBuffer.ByValue,`disc`: Int,`excluded`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1345,6 +1377,10 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_touch_folder_document(`ptr`: Long,`id`: RustBuffer.ByValue,`scan`: RustBuffer.ByValue,`document`: RustBuffer.ByValue,`stamp`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_track_folder(`ptr`: Long,`uri`: RustBuffer.ByValue,`title`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_uninstall_plugin(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_update_plugin(`ptr`: Long,`pluginId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_upsert_collection(`ptr`: Long,`collection`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
@@ -1532,7 +1568,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_catalog_playlist() and 0xFFFF) != 46478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_check_catalog_updates() and 0xFFFF) != 54262) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_collection_items() and 0xFFFF) != 44798) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_complete_first_run() and 0xFFFF) != 34313) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_deactivate_plugin() and 0xFFFF) != 39434) {
@@ -1548,6 +1590,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_detach_snapshot_observer() and 0xFFFF) != 11305) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_dismiss_plugin_update() and 0xFFFF) != 27460) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_download_media() and 0xFFFF) != 19434) {
@@ -1587,6 +1632,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_import_folder_audio() and 0xFFFF) != 8303) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_catalog_plugin() and 0xFFFF) != 39371) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_install_signed_plugin() and 0xFFFF) != 53903) {
@@ -1757,6 +1805,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_playhead_snapshot() and 0xFFFF) != 40395) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_plugin_catalog_state() and 0xFFFF) != 34312) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_plugin_count() and 0xFFFF) != 21673) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1805,10 +1856,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_app_settings() and 0xFFFF) != 26469) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_catalog_source() and 0xFFFF) != 46419) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_liked() and 0xFFFF) != 53793) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_playback_override() and 0xFFFF) != 464) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_plugin_enabled() and 0xFFFF) != 45186) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_shuffle_detail() and 0xFFFF) != 39180) {
@@ -1833,6 +1890,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_track_folder() and 0xFFFF) != 43280) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_uninstall_plugin() and 0xFFFF) != 9917) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_update_plugin() and 0xFFFF) != 62691) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_upsert_collection() and 0xFFFF) != 28405) {
@@ -2793,7 +2856,27 @@ public interface VehicouleHostInterface {
     
     fun `catalogPlaylist`(`pluginId`: kotlin.String?, `providerPlaylistId`: kotlin.String, `locale`: kotlin.String?, `continuation`: kotlin.String?): FfiCatalogCollectionPage
     
+    /**
+     * Explicitly checks the configured signed catalog for available plugins and updates.
+     *
+     * Verifies Ed25519 signatures and monotonic trust state, immediately evicts any revoked or
+     * delisted plugins, records non-revoked strictly newer semver versions for the same
+     * `(repository, channel)` in `pending_updates` (never auto-updating), and returns the
+     * verified catalog listing alongside updated local state.
+     */
+    fun `checkCatalogUpdates`(): FfiCatalogCheckResult
+    
     fun `collectionItems`(`collectionId`: kotlin.String): List<FfiMediaItem>
+    
+    /**
+     * Completes the first-run plugin consent flow (`docs/PLAN.md` §4).
+     *
+     * When `install_all` is `false` ("Not now"), zero network calls occur and only the consent
+     * flag is persisted. When `install_all` is `true` ("Install all"), the signed catalog and
+     * all listed plugins are fetched, verified, preflighted, persisted, and activated before
+     * marking first-run complete.
+     */
+    fun `completeFirstRun`(`installAll`: kotlin.Boolean): FfiPluginCatalogState
     
     /**
      * Deactivates a plugin, immediately retires its grant (aborting all active streams),
@@ -2811,6 +2894,12 @@ public interface VehicouleHostInterface {
      * Detaches any active reactive snapshot observer.
      */
     fun `detachSnapshotObserver`()
+    
+    /**
+     * Dismisses a pending update notification for `plugin_id` without modifying the installed
+     * plugin or performing any network access.
+     */
+    fun `dismissPluginUpdate`(`pluginId`: kotlin.String): FfiPluginCatalogState
     
     /**
      * Starts or resumes a verifiable, cancellable offline download strictly through
@@ -2862,6 +2951,11 @@ public interface VehicouleHostInterface {
      * records folder-document provenance without emitting per-file UI notifications.
      */
     fun `importFolderAudio`(`id`: kotlin.String, `scan`: kotlin.String, `document`: kotlin.String, `stamp`: kotlin.String, `digest`: kotlin.String, `tags`: FfiAudioTags): kotlin.String
+    
+    /**
+     * Downloads, verifies, persists, and activates a single plugin from the configured catalog.
+     */
+    fun `installCatalogPlugin`(`pluginId`: kotlin.String): FfiPluginActionResult
     
     /**
      * Activates a plugin using the build-pinned catalog root and the current clock.
@@ -3059,6 +3153,12 @@ public interface VehicouleHostInterface {
     fun `playheadSnapshot`(): FfiPlayheadSnapshot
     
     /**
+     * Returns persisted plugin, consent, catalog-source, and pending-update state completely
+     * offline (zero network traffic).
+     */
+    fun `pluginCatalogState`(): FfiPluginCatalogState
+    
+    /**
      * Returns the number of currently active plugins.
      */
     fun `pluginCount`(): kotlin.UInt
@@ -3097,9 +3197,24 @@ public interface VehicouleHostInterface {
     
     fun `setAppSettings`(`settings`: FfiAppSettings): FfiAppSettings
     
+    /**
+     * Configures an HTTPS catalog base URL (official or custom) or turns the catalog source
+     * off (`None` / empty string). Clears stale pending updates if the catalog source changed.
+     */
+    fun `setCatalogSource`(`url`: kotlin.String?): FfiPluginCatalogState
+    
     fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
     
     fun `setPlaybackOverride`(`mediaId`: kotlin.String, `pluginId`: kotlin.String, `providerItemId`: kotlin.String, `nowMs`: kotlin.Long)
+    
+    /**
+     * Enables or disables an installed plugin completely offline.
+     *
+     * Disabling immediately retires the plugin's grant and invalidates streams. Enabling
+     * re-verifies the persisted signed catalog proof, latest monotonic `TrustState`, Wasm
+     * digest, preflight, and manifest before activating.
+     */
+    fun `setPluginEnabled`(`pluginId`: kotlin.String, `enabled`: kotlin.Boolean): FfiPluginActionResult
     
     /**
      * Sample one local Music track for a validated local album or artist, excluding `excluded`.
@@ -3135,6 +3250,18 @@ public interface VehicouleHostInterface {
      * Persists a tracked local folder URI idempotently and clears revoked/failed state on recovery.
      */
     fun `trackFolder`(`uri`: kotlin.String, `title`: kotlin.String): FfiLocalFolder
+    
+    /**
+     * Completely uninstalls a plugin: retires its live grant and playback streams, deletes its
+     * SQLite record and pending updates, and removes its unreferenced `.wasm` file from disk.
+     */
+    fun `uninstallPlugin`(`pluginId`: kotlin.String): FfiPluginCatalogState
+    
+    /**
+     * Updates an already-installed plugin with explicit user consent, preserving its enabled
+     * state and keeping the previous slot active if download, verification, or persistence fails.
+     */
+    fun `updatePlugin`(`pluginId`: kotlin.String): FfiPluginActionResult
     
     fun `upsertCollection`(`collection`: FfiCollection)
     
@@ -3507,6 +3634,28 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Explicitly checks the configured signed catalog for available plugins and updates.
+     *
+     * Verifies Ed25519 signatures and monotonic trust state, immediately evicts any revoked or
+     * delisted plugins, records non-revoked strictly newer semver versions for the same
+     * `(repository, channel)` in `pending_updates` (never auto-updating), and returns the
+     * verified catalog listing alongside updated local state.
+     */
+    @Throws(FfiException::class)override fun `checkCatalogUpdates`(): FfiCatalogCheckResult {
+            return FfiConverterTypeFfiCatalogCheckResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_check_catalog_updates(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `collectionItems`(`collectionId`: kotlin.String): List<FfiMediaItem> {
             return FfiConverterSequenceTypeFfiMediaItem.lift(
     callWithHandle {
@@ -3515,6 +3664,29 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`collectionId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Completes the first-run plugin consent flow (`docs/PLAN.md` §4).
+     *
+     * When `install_all` is `false` ("Not now"), zero network calls occur and only the consent
+     * flag is persisted. When `install_all` is `true` ("Install all"), the signed catalog and
+     * all listed plugins are fetched, verified, preflighted, persisted, and activated before
+     * marking first-run complete.
+     */
+    @Throws(FfiException::class)override fun `completeFirstRun`(`installAll`: kotlin.Boolean): FfiPluginCatalogState {
+            return FfiConverterTypeFfiPluginCatalogState.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_complete_first_run(
+        it,
+        
+        FfiConverterBoolean.lower(`installAll`),_status)
 }
     }
     )
@@ -3593,6 +3765,25 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Dismisses a pending update notification for `plugin_id` without modifying the installed
+     * plugin or performing any network access.
+     */
+    @Throws(FfiException::class)override fun `dismissPluginUpdate`(`pluginId`: kotlin.String): FfiPluginCatalogState {
+            return FfiConverterTypeFfiPluginCatalogState.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_dismiss_plugin_update(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -3818,6 +4009,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         FfiConverterString.lower(`stamp`),
         FfiConverterString.lower(`digest`),
         FfiConverterTypeFfiAudioTags.lower(`tags`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Downloads, verifies, persists, and activates a single plugin from the configured catalog.
+     */
+    @Throws(FfiException::class)override fun `installCatalogPlugin`(`pluginId`: kotlin.String): FfiPluginActionResult {
+            return FfiConverterTypeFfiPluginActionResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_install_catalog_plugin(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),_status)
 }
     }
     )
@@ -4765,6 +4974,24 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 
     
     /**
+     * Returns persisted plugin, consent, catalog-source, and pending-update state completely
+     * offline (zero network traffic).
+     */
+    @Throws(FfiException::class)override fun `pluginCatalogState`(): FfiPluginCatalogState {
+            return FfiConverterTypeFfiPluginCatalogState.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_plugin_catalog_state(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Returns the number of currently active plugins.
      */override fun `pluginCount`(): kotlin.UInt {
             return FfiConverterUInt.lift(
@@ -5009,6 +5236,25 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
+    /**
+     * Configures an HTTPS catalog base URL (official or custom) or turns the catalog source
+     * off (`None` / empty string). Clears stale pending updates if the catalog source changed.
+     */
+    @Throws(FfiException::class)override fun `setCatalogSource`(`url`: kotlin.String?): FfiPluginCatalogState {
+            return FfiConverterTypeFfiPluginCatalogState.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_catalog_source(
+        it,
+        
+        FfiConverterOptionalString.lower(`url`),_status)
+}
+    }
+    )
+    }
+    
+
+    
     @Throws(FfiException::class)override fun `setLiked`(`mediaId`: kotlin.String, `liked`: kotlin.Boolean, `nowMs`: kotlin.Long)
         = 
     callWithHandle {
@@ -5039,6 +5285,29 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
 }
     }
     
+    
+
+    
+    /**
+     * Enables or disables an installed plugin completely offline.
+     *
+     * Disabling immediately retires the plugin's grant and invalidates streams. Enabling
+     * re-verifies the persisted signed catalog proof, latest monotonic `TrustState`, Wasm
+     * digest, preflight, and manifest before activating.
+     */
+    @Throws(FfiException::class)override fun `setPluginEnabled`(`pluginId`: kotlin.String, `enabled`: kotlin.Boolean): FfiPluginActionResult {
+            return FfiConverterTypeFfiPluginActionResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_plugin_enabled(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterBoolean.lower(`enabled`),_status)
+}
+    }
+    )
+    }
     
 
     
@@ -5183,6 +5452,44 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterString.lower(`uri`),
         FfiConverterString.lower(`title`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Completely uninstalls a plugin: retires its live grant and playback streams, deletes its
+     * SQLite record and pending updates, and removes its unreferenced `.wasm` file from disk.
+     */
+    @Throws(FfiException::class)override fun `uninstallPlugin`(`pluginId`: kotlin.String): FfiPluginCatalogState {
+            return FfiConverterTypeFfiPluginCatalogState.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_uninstall_plugin(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Updates an already-installed plugin with explicit user consent, preserving its enabled
+     * state and keeping the previous slot active if download, verification, or persistence fails.
+     */
+    @Throws(FfiException::class)override fun `updatePlugin`(`pluginId`: kotlin.String): FfiPluginActionResult {
+            return FfiConverterTypeFfiPluginActionResult.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_update_plugin(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),_status)
 }
     }
     )
@@ -5542,6 +5849,47 @@ public object FfiConverterTypeFfiCachedArtwork: FfiConverterRustBuffer<FfiCached
 
 
 
+/**
+ * Combined verified catalog entries and updated local plugin state after a catalog check.
+ */
+data class FfiCatalogCheckResult (
+    var `entries`: List<FfiCatalogEntry>
+    , 
+    var `state`: FfiPluginCatalogState
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCatalogCheckResult: FfiConverterRustBuffer<FfiCatalogCheckResult> {
+    override fun read(buf: ByteBuffer): FfiCatalogCheckResult {
+        return FfiCatalogCheckResult(
+            FfiConverterSequenceTypeFfiCatalogEntry.read(buf),
+            FfiConverterTypeFfiPluginCatalogState.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCatalogCheckResult) = (
+            FfiConverterSequenceTypeFfiCatalogEntry.allocationSize(value.`entries`) +
+            FfiConverterTypeFfiPluginCatalogState.allocationSize(value.`state`)
+    )
+
+    override fun write(value: FfiCatalogCheckResult, buf: ByteBuffer) {
+            FfiConverterSequenceTypeFfiCatalogEntry.write(value.`entries`, buf)
+            FfiConverterTypeFfiPluginCatalogState.write(value.`state`, buf)
+    }
+}
+
+
+
 data class FfiCatalogCollectionPage (
     var `providerId`: kotlin.String
     , 
@@ -5610,6 +5958,77 @@ public object FfiConverterTypeFfiCatalogCollectionPage: FfiConverterRustBuffer<F
             FfiConverterSequenceTypeFfiMediaItem.write(value.`tracks`, buf)
             FfiConverterSequenceTypeFfiCatalogShelf.write(value.`shelves`, buf)
             FfiConverterOptionalString.write(value.`continuation`, buf)
+    }
+}
+
+
+
+/**
+ * Catalog entry verified from the signed catalog index (`M3.2`).
+ */
+data class FfiCatalogEntry (
+    var `id`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `version`: kotlin.String
+    , 
+    var `contractVersion`: kotlin.String
+    , 
+    var `universes`: List<kotlin.String>
+    , 
+    var `capabilities`: List<kotlin.String>
+    , 
+    var `installedVersion`: kotlin.String?
+    , 
+    var `updateAvailable`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiCatalogEntry: FfiConverterRustBuffer<FfiCatalogEntry> {
+    override fun read(buf: ByteBuffer): FfiCatalogEntry {
+        return FfiCatalogEntry(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiCatalogEntry) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`version`) +
+            FfiConverterString.allocationSize(value.`contractVersion`) +
+            FfiConverterSequenceString.allocationSize(value.`universes`) +
+            FfiConverterSequenceString.allocationSize(value.`capabilities`) +
+            FfiConverterOptionalString.allocationSize(value.`installedVersion`) +
+            FfiConverterBoolean.allocationSize(value.`updateAvailable`)
+    )
+
+    override fun write(value: FfiCatalogEntry, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`version`, buf)
+            FfiConverterString.write(value.`contractVersion`, buf)
+            FfiConverterSequenceString.write(value.`universes`, buf)
+            FfiConverterSequenceString.write(value.`capabilities`, buf)
+            FfiConverterOptionalString.write(value.`installedVersion`, buf)
+            FfiConverterBoolean.write(value.`updateAvailable`, buf)
     }
 }
 
@@ -7204,6 +7623,179 @@ public object FfiConverterTypeFfiPlaylistResult: FfiConverterRustBuffer<FfiPlayl
     override fun write(value: FfiPlaylistResult, buf: ByteBuffer) {
             FfiConverterBoolean.write(value.`stale`, buf)
             FfiConverterOptionalString.write(value.`id`, buf)
+    }
+}
+
+
+
+/**
+ * Combined affected plugin summary and updated local plugin state after an install/update/toggle.
+ */
+data class FfiPluginActionResult (
+    var `plugin`: FfiPluginInfo
+    , 
+    var `state`: FfiPluginCatalogState
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPluginActionResult: FfiConverterRustBuffer<FfiPluginActionResult> {
+    override fun read(buf: ByteBuffer): FfiPluginActionResult {
+        return FfiPluginActionResult(
+            FfiConverterTypeFfiPluginInfo.read(buf),
+            FfiConverterTypeFfiPluginCatalogState.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPluginActionResult) = (
+            FfiConverterTypeFfiPluginInfo.allocationSize(value.`plugin`) +
+            FfiConverterTypeFfiPluginCatalogState.allocationSize(value.`state`)
+    )
+
+    override fun write(value: FfiPluginActionResult, buf: ByteBuffer) {
+            FfiConverterTypeFfiPluginInfo.write(value.`plugin`, buf)
+            FfiConverterTypeFfiPluginCatalogState.write(value.`state`, buf)
+    }
+}
+
+
+
+/**
+ * Full local plugin + consent + pending-update state (readable completely offline).
+ */
+data class FfiPluginCatalogState (
+    var `firstRunComplete`: kotlin.Boolean
+    , 
+    var `catalogUrl`: kotlin.String?
+    , 
+    var `defaultCatalogUrl`: kotlin.String
+    , 
+    var `plugins`: List<FfiPluginInfo>
+    , 
+    var `pendingUpdateCount`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPluginCatalogState: FfiConverterRustBuffer<FfiPluginCatalogState> {
+    override fun read(buf: ByteBuffer): FfiPluginCatalogState {
+        return FfiPluginCatalogState(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceTypeFfiPluginInfo.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPluginCatalogState) = (
+            FfiConverterBoolean.allocationSize(value.`firstRunComplete`) +
+            FfiConverterOptionalString.allocationSize(value.`catalogUrl`) +
+            FfiConverterString.allocationSize(value.`defaultCatalogUrl`) +
+            FfiConverterSequenceTypeFfiPluginInfo.allocationSize(value.`plugins`) +
+            FfiConverterUInt.allocationSize(value.`pendingUpdateCount`)
+    )
+
+    override fun write(value: FfiPluginCatalogState, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`firstRunComplete`, buf)
+            FfiConverterOptionalString.write(value.`catalogUrl`, buf)
+            FfiConverterString.write(value.`defaultCatalogUrl`, buf)
+            FfiConverterSequenceTypeFfiPluginInfo.write(value.`plugins`, buf)
+            FfiConverterUInt.write(value.`pendingUpdateCount`, buf)
+    }
+}
+
+
+
+/**
+ * Persisted and live state for a single installed plugin (`M3.2`).
+ */
+data class FfiPluginInfo (
+    var `id`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    , 
+    var `version`: kotlin.String
+    , 
+    var `contractVersion`: kotlin.String
+    , 
+    var `universes`: List<kotlin.String>
+    , 
+    var `capabilities`: List<kotlin.String>
+    , 
+    var `enabled`: kotlin.Boolean
+    , 
+    var `active`: kotlin.Boolean
+    , 
+    var `updateAvailableVersion`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPluginInfo: FfiConverterRustBuffer<FfiPluginInfo> {
+    override fun read(buf: ByteBuffer): FfiPluginInfo {
+        return FfiPluginInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPluginInfo) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterString.allocationSize(value.`version`) +
+            FfiConverterString.allocationSize(value.`contractVersion`) +
+            FfiConverterSequenceString.allocationSize(value.`universes`) +
+            FfiConverterSequenceString.allocationSize(value.`capabilities`) +
+            FfiConverterBoolean.allocationSize(value.`enabled`) +
+            FfiConverterBoolean.allocationSize(value.`active`) +
+            FfiConverterOptionalString.allocationSize(value.`updateAvailableVersion`)
+    )
+
+    override fun write(value: FfiPluginInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterString.write(value.`version`, buf)
+            FfiConverterString.write(value.`contractVersion`, buf)
+            FfiConverterSequenceString.write(value.`universes`, buf)
+            FfiConverterSequenceString.write(value.`capabilities`, buf)
+            FfiConverterBoolean.write(value.`enabled`, buf)
+            FfiConverterBoolean.write(value.`active`, buf)
+            FfiConverterOptionalString.write(value.`updateAvailableVersion`, buf)
     }
 }
 
@@ -9579,6 +10171,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiCatalogEntry: FfiConverterRustBuffer<List<FfiCatalogEntry>> {
+    override fun read(buf: ByteBuffer): List<FfiCatalogEntry> {
+        val len = buf.getInt()
+        return List<FfiCatalogEntry>(len) {
+            FfiConverterTypeFfiCatalogEntry.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiCatalogEntry>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiCatalogEntry.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiCatalogEntry>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiCatalogEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeFfiCatalogItemRef: FfiConverterRustBuffer<List<FfiCatalogItemRef>> {
     override fun read(buf: ByteBuffer): List<FfiCatalogItemRef> {
         val len = buf.getInt()
@@ -9933,6 +10553,34 @@ public object FfiConverterSequenceTypeFfiOfflineEntry: FfiConverterRustBuffer<Li
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiOfflineEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiPluginInfo: FfiConverterRustBuffer<List<FfiPluginInfo>> {
+    override fun read(buf: ByteBuffer): List<FfiPluginInfo> {
+        val len = buf.getInt()
+        return List<FfiPluginInfo>(len) {
+            FfiConverterTypeFfiPluginInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiPluginInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiPluginInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiPluginInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiPluginInfo.write(it, buf)
         }
     }
 }

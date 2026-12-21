@@ -1,15 +1,25 @@
 //! Wasm plugin host built on `wasmi 2.0.4` (Extism ABI, strict preflight, fuel metering,
 //! TUF-lite signed catalog trust via `vehicoule-trust`, and revocable per-activation grants).
 
+pub mod catalog;
 pub mod kernel;
 pub mod preflight;
 pub mod runtime;
 pub mod trust;
 
+pub use catalog::{
+    CatalogFetcher, DEFAULT_CATALOG_URL, FetchedCatalog, validate_catalog_url,
+    validate_relative_artifact_url,
+};
 pub use kernel::{DenyAllTransport, EgressTransport, HttpTransport};
 pub use preflight::{Limits, preflight};
-pub use runtime::{CatalogVerification, PluginRuntime, PreparedPlugin, host_error_to_contract};
+pub use runtime::{
+    CatalogVerification, PersistedTrustStatus, PluginRuntime, PreparedPlugin, ReactivationOutcome,
+    compare_semver, decode_signed_keys, encode_signed_keys, host_error_to_contract,
+    is_newer_version,
+};
 pub use trust::TrustStateStore;
+pub use vehicoule_trust::VerifiedIndex;
 
 use thiserror::Error;
 use vehicoule_contract::ContractError;
@@ -1206,5 +1216,219 @@ mod tests {
             matches!(err, HostError::Revoked),
             "expected HostError::Revoked when grant retires mid-invoke, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn reactivate_persisted_verifies_offline_and_enforces_revocation_delisting_update_and_tamper() {
+        let fx = TestCatalogFixture::new();
+        let now = time::macros::datetime!(2030-01-05 12:00:00 UTC);
+        let trust_dir = std::env::temp_dir().join(format!(
+            "vehicoule-reactivate-trust-{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        // Rev 1: install lrclib into persistent TrustStateStore.
+        let index_rev1 = fx.sign_index(1, "2030-01-01T00:00:00Z", vec![fx.entry.clone()], vec![]);
+        {
+            let rt1 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            rt1.verify_and_activate(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                index_rev1.as_bytes(),
+                now,
+                &fx.entry.id,
+                &fx.wasm,
+            )
+            .expect("rev 1 activation");
+        }
+
+        // Fresh runtime (simulated offline restart): reactivates cleanly with Allowed status.
+        {
+            let rt2 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            let mut evicted = Vec::new();
+            let outcome = rt2
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &fx.wasm,
+                    &mut evicted,
+                )
+                .expect("offline reactivation");
+            assert!(matches!(outcome, ReactivationOutcome::Active { .. }));
+            assert!(rt2.is_active(&fx.entry.id));
+
+            // Tampered Wasm bytes are rejected before touching the slot.
+            let mut tampered = fx.wasm.clone();
+            tampered[0] ^= 0xff;
+            let err = rt2
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &tampered,
+                    &mut evicted,
+                )
+                .unwrap_err();
+            assert!(matches!(err, HostError::BadSignature(_)));
+        }
+
+        // Rev 2: catalog advertises a non-revoked newer version -> old version stays ActiveWithUpdate.
+        let mut newer_entry = fx.entry.clone();
+        newer_entry.version = "0.4.0".into();
+        newer_entry.url = "dist/org.vehicoule.lrclib-0.4.0.wasm".into();
+        newer_entry.sha256 = "a".repeat(64);
+        let index_rev2 =
+            fx.sign_index(2, "2030-01-02T00:00:00Z", vec![newer_entry.clone()], vec![]);
+        {
+            let rt3 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            rt3.verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                index_rev2.as_bytes(),
+                time::macros::datetime!(2030-01-06 12:00:00 UTC),
+            )
+            .expect("verify rev 2");
+        }
+        {
+            let rt4 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            let mut evicted = Vec::new();
+            let outcome = rt4
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &fx.wasm,
+                    &mut evicted,
+                )
+                .expect("reactivation with pending update");
+            assert!(matches!(
+                outcome,
+                ReactivationOutcome::ActiveWithUpdate {
+                    ref available_version,
+                    index_revision: 2,
+                    ..
+                } if available_version == "0.4.0"
+            ));
+            assert!(rt4.is_active(&fx.entry.id));
+        }
+
+        // Rev 3: catalog revokes old version -> offline reactivation returns Evicted and never activates.
+        let index_rev3 = fx.sign_index(
+            3,
+            "2030-01-03T00:00:00Z",
+            vec![newer_entry],
+            vec![vehicoule_trust::Revocation {
+                id: fx.entry.id.clone(),
+                versions: vec![fx.entry.version.clone()],
+                reason: "security fix".into(),
+                revoked_at: "2030-01-03T00:00:00Z".into(),
+            }],
+        );
+        {
+            let rt5 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            rt5.verify_catalog(
+                fx.keys_json.as_bytes(),
+                &[fx.keys_json.as_bytes()],
+                index_rev3.as_bytes(),
+                time::macros::datetime!(2030-01-07 12:00:00 UTC),
+            )
+            .expect("verify rev 3");
+        }
+        {
+            let rt6 = PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            let mut evicted = Vec::new();
+            let outcome = rt6
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &fx.wasm,
+                    &mut evicted,
+                )
+                .expect("revoked outcome");
+            assert!(matches!(outcome, ReactivationOutcome::Evicted { .. }));
+            assert!(!rt6.is_active(&fx.entry.id));
+        }
+
+        // Corrupt persisted TrustState file must fail CLOSED (Evicted), never open.
+        for entry in std::fs::read_dir(&trust_dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("json") {
+                std::fs::write(&path, b"{corrupt json").unwrap();
+            }
+        }
+        {
+            let rt_corrupt =
+                PluginRuntime::with_trust_dir(Limits::default(), Some(trust_dir.clone()));
+            let mut evicted = Vec::new();
+            let outcome = rt_corrupt
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &fx.wasm,
+                    &mut evicted,
+                )
+                .expect("corrupt trust state must return Evicted");
+            assert!(matches!(outcome, ReactivationOutcome::Evicted { .. }));
+            assert!(!rt_corrupt.is_active(&fx.entry.id));
+        }
+
+        // Missing persisted TrustState file with persistent trust_dir must also fail CLOSED.
+        let empty_trust_dir = std::env::temp_dir().join(format!(
+            "vehicoule-reactivate-empty-trust-{}",
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let rt_missing =
+                PluginRuntime::with_trust_dir(Limits::default(), Some(empty_trust_dir.clone()));
+            let mut evicted = Vec::new();
+            let outcome = rt_missing
+                .reactivate_persisted(
+                    fx.keys_json.as_bytes(),
+                    &[fx.keys_json.as_bytes()],
+                    index_rev1.as_bytes(),
+                    &fx.entry.id,
+                    &fx.entry.version,
+                    &fx.entry.sha256,
+                    &fx.wasm,
+                    &mut evicted,
+                )
+                .expect("missing trust state must return Evicted");
+            assert!(matches!(outcome, ReactivationOutcome::Evicted { .. }));
+            assert!(!rt_missing.is_active(&fx.entry.id));
+        }
+
+        let _ = std::fs::remove_dir_all(&empty_trust_dir);
+        let _ = std::fs::remove_dir_all(&trust_dir);
+    }
+
+    #[test]
+    fn semver_comparison_rejects_downgrades_and_malformed_versions() {
+        assert!(is_newer_version("0.4.0", "0.3.0"));
+        assert!(is_newer_version("0.10.0", "0.9.0"));
+        assert!(is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(is_newer_version("1.0.0-rc.2", "1.0.0-rc.1"));
+        assert!(!is_newer_version("0.3.0", "0.3.0"));
+        assert!(!is_newer_version("0.2.0", "0.3.0"));
+        assert!(!is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(!is_newer_version("not-a-semver", "0.3.0"));
+        assert!(!is_newer_version("0.4.0", "bad"));
     }
 }

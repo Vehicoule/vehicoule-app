@@ -172,6 +172,57 @@ pub struct PluginSummary {
     pub contract_version: String,
 }
 
+/// Persisted and live state for a single installed plugin (`M3.2`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub contract_version: String,
+    pub universes: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub enabled: bool,
+    pub active: bool,
+    pub update_available_version: Option<String>,
+}
+
+/// Catalog entry verified from the signed catalog index (`M3.2`).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCatalogEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub contract_version: String,
+    pub universes: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub installed_version: Option<String>,
+    pub update_available: bool,
+}
+
+/// Full local plugin + consent + pending-update state (readable completely offline).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPluginCatalogState {
+    pub first_run_complete: bool,
+    pub catalog_url: Option<String>,
+    pub default_catalog_url: String,
+    pub plugins: Vec<FfiPluginInfo>,
+    pub pending_update_count: u32,
+}
+
+/// Combined verified catalog entries and updated local plugin state after a catalog check.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiCatalogCheckResult {
+    pub entries: Vec<FfiCatalogEntry>,
+    pub state: FfiPluginCatalogState,
+}
+
+/// Combined affected plugin summary and updated local plugin state after an install/update/toggle.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPluginActionResult {
+    pub plugin: FfiPluginInfo,
+    pub state: FfiPluginCatalogState,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiUniverse {
     Music,
