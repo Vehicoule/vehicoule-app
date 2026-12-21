@@ -80,6 +80,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
   int? _queueRevision;
   QueueSnapshot? _queue;
   int _queueFetchSeq = 0;
+  (int, int)? _queueInFlightRev;
   bool _queueStale = false;
   ({PlaybackAction? action, PlaybackProblem problem})? _failure;
 
@@ -113,6 +114,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     _queueRevision = null;
     _queue = null;
     _queueFetchSeq++;
+    _queueInFlightRev = null;
     _queueStale = false;
     _start = null;
     _failure = null;
@@ -132,7 +134,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final qRev = _queueRevision;
     final lRev = _libraryRevision;
     if (qRev == null || lRev == null || _link == .lost) return;
+    if (_queueInFlightRev == (qRev, lRev) && !_queueStale) return;
     _queueStale = false;
+    _queueInFlightRev = (qRev, lRev);
     final seq = ++_queueFetchSeq;
     final reader = widget.readQueue ?? _api.queueSnapshot;
     unawaited(_runQueueFetch(seq, qRev, lRev, reader));
@@ -145,15 +149,24 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Future<QueueSnapshot?> Function(int, int) reader,
   ) async {
     QueueSnapshot? snap;
+    var failed = false;
     try {
       snap = await reader(qRev, lRev);
     } on PlatformException {
-      return;
+      failed = true;
     } catch (_) {
-      return;
+      failed = true;
     }
     if (!mounted || seq != _queueFetchSeq || _link == .lost) return;
-    if (snap == null || snap.problem != null) return;
+    _queueInFlightRev = null;
+    if (failed || snap == null) {
+      _queueStale = true;
+      return;
+    }
+    if (snap.problem != null) {
+      _queueStale = true;
+      return;
+    }
     if (_queueRevision != qRev || _libraryRevision != lRev) return;
     if (_queue == snap) return;
     setState(() => _queue = snap);
@@ -165,9 +178,11 @@ class _PlaybackShellState extends State<PlaybackShell> {
       _library.value = null;
       _queue = null;
       _queueFetchSeq++;
+      _queueInFlightRev = null;
       _queueStale = false;
     } else if (next == .idle) {
       _queueFetchSeq++;
+      _queueInFlightRev = null;
       _queueStale = true;
     }
     setState(() {
@@ -212,8 +227,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
       case QueueChanged(:final revision):
         if (_link == .lost) return;
         _snapshots++;
-        final changed = _queueRevision != revision;
-        _queueRevision = revision;
+        final changed = _queueRevision == null || revision > _queueRevision!;
+        if (changed) _queueRevision = revision;
         if (_player?.selected == true && (changed || _queue == null || _queueStale)) {
           _fetchQueue();
         }
@@ -227,7 +242,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _library.value = null;
           _libraryRevision = null;
         }
-        if (event.queueRevision case final qRev?) {
+        if (event.queueRevision case final qRev?
+            when _queueRevision == null || qRev >= _queueRevision!) {
           _queueRevision = qRev;
         }
         final prev = _player;
@@ -245,16 +261,18 @@ class _PlaybackShellState extends State<PlaybackShell> {
                 _queueRevision != prevQueueRev ||
                 _libraryRevision != prevLib ||
                 selectionChanged);
-        if (!event.selected && _queue != null) {
-          _queue = null;
+        final clearQueue = !event.selected && _queue != null;
+        if (clearQueue) {
           _queueFetchSeq++;
+          _queueInFlightRev = null;
         }
         if (shouldFetchQueue) _fetchQueue();
-        if (_failure == null && _start == null && prev == event) return;
+        if (!clearQueue && _failure == null && _start == null && prev == event) return;
         if (selectionChanged) _inputEpoch++;
         if (selectionChanged || prev?.seekable != event.seekable) _seekEpoch++;
         if (!event.selected || selectionChanged) _progress.value = null;
         setState(() {
+          if (clearQueue) _queue = null;
           if (event.selected || trackChanged || event.problem != null) {
             _start = null;
           }
@@ -361,6 +379,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
             !library &&
             _hasRealQueue &&
             _choices.length > 1 &&
+            _choices.length <= 500 &&
             _choices.any((t) => t.id == item.id)
         ? [for (final t in _choices) t.id]
         : null;
@@ -442,6 +461,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
         player.selected != displayed.selected) {
       return false;
     }
+    // Drop stale callbacks (e.g. an open row overflow menu after a background queue mutation)
+    // locally without sending a doomed command or flashing an error banner.
+    if (queueVersion != null && _queue?.version != queueVersion) return false;
+    if (entryId != null && _queue?.entries.any((e) => e.entryId == entryId) != true) return false;
     final snapshot = _snapshots;
     final sender = widget.sendQueue ?? _api.sendQueue;
     PlaybackProblem? problem;

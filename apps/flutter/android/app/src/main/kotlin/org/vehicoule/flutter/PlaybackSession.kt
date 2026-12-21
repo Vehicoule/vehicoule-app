@@ -37,6 +37,7 @@ import org.vehicoule.ffi.FfiPlayerError
 import org.vehicoule.ffi.FfiPlayheadSnapshot
 import org.vehicoule.ffi.FfiPlaylistAction
 import org.vehicoule.ffi.FfiPlaylistEdit
+import org.vehicoule.ffi.FfiQueueSnapshot
 import org.vehicoule.ffi.FfiRepeatMode
 import org.vehicoule.ffi.FfiSnapshotKind
 import org.vehicoule.ffi.SnapshotObserver
@@ -944,12 +945,13 @@ internal class PlaybackSession(
     }
 
     suspend fun sendQueue(command: QueueCommand): PlaybackProblem? {
-        if (!scope.isActive || !selected) return PlaybackProblem.DISCONNECTED
+        if (!scope.isActive) return PlaybackProblem.DISCONNECTED
         val controller = connection ?: return PlaybackProblem.DISCONNECTED
         val lease = currentLease.value
         if (lease == null || lease.owner !== controller || !isCurrent(lease)) {
             return PlaybackProblem.DISCONNECTED
         }
+        if (!selected) return PlaybackProblem.UNAVAILABLE
         return withContext(runtime.executor) { dispatchQueue(command, lease) }
     }
 
@@ -991,66 +993,54 @@ internal class PlaybackSession(
             if (currentId == null || command.selectedId != currentId || command.loadId != currentLoad) {
                 return PlaybackProblem.UNAVAILABLE
             }
+            fun loadFencedQueue(): Pair<FfiQueueSnapshot?, PlaybackProblem?> {
+                val expectedVersion = command.queueVersion ?: return null to PlaybackProblem.UNAVAILABLE
+                val queue = host.queueSnapshot()
+                if (!isCurrent(lease)) return null to PlaybackProblem.DISCONNECTED
+                if (queue.version.toNonNegativeLong() != expectedVersion) {
+                    return null to PlaybackProblem.UNAVAILABLE
+                }
+                return queue to null
+            }
+
             when (command.action) {
-                QueueAction.NEXT -> {
+                QueueAction.NEXT,
+                QueueAction.PREVIOUS,
+                QueueAction.TOGGLE_SHUFFLE,
+                QueueAction.CYCLE_REPEAT,
+                -> {
                     if (command.queueVersion != null || command.entryId != null || command.toIndex != null) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    host.playbackNext()
-                }
-                QueueAction.PREVIOUS -> {
-                    if (command.queueVersion != null || command.entryId != null || command.toIndex != null) {
-                        return PlaybackProblem.UNAVAILABLE
+                    when (command.action) {
+                        QueueAction.NEXT -> host.playbackNext()
+                        QueueAction.PREVIOUS -> host.playbackPrevious()
+                        QueueAction.TOGGLE_SHUFFLE -> host.playbackToggleShuffle()
+                        QueueAction.CYCLE_REPEAT -> host.playbackCycleRepeat()
                     }
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    host.playbackPrevious()
                 }
-                QueueAction.TOGGLE_SHUFFLE -> {
-                    if (command.queueVersion != null || command.entryId != null || command.toIndex != null) {
-                        return PlaybackProblem.UNAVAILABLE
-                    }
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    host.playbackToggleShuffle()
-                }
-                QueueAction.CYCLE_REPEAT -> {
-                    if (command.queueVersion != null || command.entryId != null || command.toIndex != null) {
-                        return PlaybackProblem.UNAVAILABLE
-                    }
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    host.playbackCycleRepeat()
-                }
-                QueueAction.JUMP_TO_ENTRY -> {
-                    val expectedVersion = command.queueVersion ?: return PlaybackProblem.UNAVAILABLE
+                QueueAction.JUMP_TO_ENTRY,
+                QueueAction.REMOVE_ENTRY,
+                -> {
                     val entryId = command.entryId?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
                     if (command.toIndex != null) return PlaybackProblem.UNAVAILABLE
-                    val queue = host.queueSnapshot()
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    if (queue.version.toNonNegativeLong() != expectedVersion) return PlaybackProblem.UNAVAILABLE
+                    val (queue, problem) = loadFencedQueue()
+                    if (problem != null || queue == null) return problem
                     if (queue.entries.none { it.entryId.toNonNegativeLong() == entryId }) {
                         return PlaybackProblem.UNAVAILABLE
                     }
-                    host.playbackJumpToEntry(entryId.toULong())
-                }
-                QueueAction.REMOVE_ENTRY -> {
-                    val expectedVersion = command.queueVersion ?: return PlaybackProblem.UNAVAILABLE
-                    val entryId = command.entryId?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
-                    if (command.toIndex != null) return PlaybackProblem.UNAVAILABLE
-                    val queue = host.queueSnapshot()
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    if (queue.version.toNonNegativeLong() != expectedVersion) return PlaybackProblem.UNAVAILABLE
-                    if (queue.entries.none { it.entryId.toNonNegativeLong() == entryId }) {
-                        return PlaybackProblem.UNAVAILABLE
+                    if (command.action == QueueAction.JUMP_TO_ENTRY) {
+                        host.playbackJumpToEntry(entryId.toULong())
+                    } else {
+                        host.playbackRemoveEntry(entryId.toULong())
                     }
-                    host.playbackRemoveEntry(entryId.toULong())
                 }
                 QueueAction.MOVE_ENTRY -> {
-                    val expectedVersion = command.queueVersion ?: return PlaybackProblem.UNAVAILABLE
                     val entryId = command.entryId?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
                     val toIndex = command.toIndex?.takeIf { it >= 0L } ?: return PlaybackProblem.UNAVAILABLE
-                    val queue = host.queueSnapshot()
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    if (queue.version.toNonNegativeLong() != expectedVersion) return PlaybackProblem.UNAVAILABLE
+                    val (queue, problem) = loadFencedQueue()
+                    if (problem != null || queue == null) return problem
                     if (toIndex >= queue.entries.size.toLong()) return PlaybackProblem.UNAVAILABLE
                     if (queue.entries.none { it.entryId.toNonNegativeLong() == entryId }) {
                         return PlaybackProblem.UNAVAILABLE
@@ -1058,11 +1048,9 @@ internal class PlaybackSession(
                     host.playbackMoveEntry(entryId.toULong(), toIndex.toULong())
                 }
                 QueueAction.CLEAR_QUEUE -> {
-                    val expectedVersion = command.queueVersion ?: return PlaybackProblem.UNAVAILABLE
                     if (command.entryId != null || command.toIndex != null) return PlaybackProblem.UNAVAILABLE
-                    val queue = host.queueSnapshot()
-                    if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
-                    if (queue.version.toNonNegativeLong() != expectedVersion) return PlaybackProblem.UNAVAILABLE
+                    val (_, problem) = loadFencedQueue()
+                    if (problem != null) return problem
                     host.playbackClearQueue()
                 }
             }

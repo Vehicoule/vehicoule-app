@@ -442,13 +442,15 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         : null;
     final queueEntries = widget.queue?.entries ?? const <QueueEntry>[];
     final queueCurrentIndex = resolvedQueue?.currentIndex ?? -1;
+    // Matches Rust coordinator semantics: Previous restarts track 0 at 0:00 (or wraps on repeat-all);
+    // Next advances when another slot follows or wraps on repeat-all even for a 1-track queue.
     final canPrevious = realQueue
         ? queueCurrentIndex >= 0 && queueEntries.isNotEmpty
         : remaining > 0;
     final canNext = realQueue
         ? queueCurrentIndex >= 0 &&
               (queueCurrentIndex + 1 < queueEntries.length ||
-                  (effectiveRepeat == PlaybackRepeatMode.all && queueEntries.length > 1))
+                  (effectiveRepeat == PlaybackRepeatMode.all && queueEntries.isNotEmpty))
         : remaining > 0;
     final transportChild = _controller.wrapSheetGesture(
       owner: .transport,
@@ -1372,12 +1374,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             onClearQueue: _usesRealQueue ? widget.onClearQueue : null,
           ),
         ),
-      if (m.showDetails)
+      if (gatedModeActions != null)
         Positioned(
           key: const ValueKey('mode-actions'),
           right: m.trailing + 14,
           top: f.actionTop,
-          child: gatedModeActions!(
+          child: gatedModeActions(
             f.controls * (1 - math.max(f.words, f.queueLift) / .45).clamp(0, 1),
             f.enabled && f.words <= 0 && f.queueLift <= 0,
           ),

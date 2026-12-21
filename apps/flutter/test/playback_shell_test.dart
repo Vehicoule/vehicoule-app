@@ -552,6 +552,12 @@ void main() {
       expect(fullCommands[1].mediaId, 'b');
       expect(fullCommands[1].queueIds, ['a', 'b']);
 
+      // Stale captured mutation callbacks (e.g. an open overflow menu while queue mutated)
+      // are dropped locally without IPC or an error banner.
+      final staleMove = player(t).moveEntry!(snap1.entries[2], 1)!;
+      final staleClear = player(t).onClearQueue!;
+      final countBeforeStale = queueCommands.length;
+
       // Library revision bump refreshes queue liked flags.
       nextReply = Completer<QueueSnapshot?>();
       events.add(
@@ -571,7 +577,7 @@ void main() {
       await t.pump();
       expect(queueRequests, [(0, 0), (1, 0), (1, 1)]);
       final snap2 = QueueSnapshot(
-        version: 2,
+        version: 3,
         currentIndex: 0,
         currentEntryId: 10,
         entries: [
@@ -588,6 +594,12 @@ void main() {
       expect(player(t).repeatMode, PlaybackRepeatMode.one);
       expect(player(t).shuffle, isFalse);
 
+      staleMove();
+      staleClear();
+      await t.pump();
+      expect(queueCommands, hasLength(countBeforeStale));
+      expect(player(t).message, isNull);
+
       // Reconnect marks queue stale and refetches on next Player/QueueChanged.
       nextReply = Completer<QueueSnapshot?>();
       events.add(Connection(ready: false));
@@ -595,6 +607,30 @@ void main() {
       events.add(QueueChanged(revision: 1));
       await t.pump();
       expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1)]);
+      // A duplicate Player for the same (1, 1) while in-flight does not start a second fetch.
+      events.add(
+        Player(
+          track: trackA,
+          choices: [trackA, trackB],
+          selected: true,
+          seekable: true,
+          playing: false,
+          loadId: 1,
+          libraryRevision: 1,
+          queueRevision: 1,
+          repeatMode: PlaybackRepeatMode.one,
+          shuffle: false,
+        ),
+      );
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1)]);
+      // A failed fetch marks queue stale so the next event retries.
+      nextReply.completeError(StateError('transient'));
+      await t.pump();
+      nextReply = Completer<QueueSnapshot?>();
+      events.add(QueueChanged(revision: 1));
+      await t.pump();
+      expect(queueRequests, [(0, 0), (1, 0), (1, 1), (1, 1), (1, 1)]);
       nextReply.complete(snap2);
       await t.pump();
 
