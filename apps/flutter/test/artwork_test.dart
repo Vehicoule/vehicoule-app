@@ -241,6 +241,23 @@ void main() {
       expect(source.calls, <String>['a', 'a']);
     });
 
+    test('epochFor stays strictly monotonic across evict then clear', () {
+      final store = ArtworkStore(_FakeSource((id) async => null));
+      addTearDown(store.dispose);
+
+      final e0 = store.epochFor('a');
+      store.evict('a');
+      final e1 = store.epochFor('a');
+      store.clear();
+      final e2 = store.epochFor('a');
+      store.evict('a');
+      final e3 = store.epochFor('a');
+
+      expect(e1, greaterThan(e0));
+      expect(e2, greaterThan(e1));
+      expect(e3, greaterThan(e2));
+    });
+
     test('evict invalidates an in-flight load without caching its result', () async {
       final pending = Completer<ArtworkPayload?>();
       var call = 0;

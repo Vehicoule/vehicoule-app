@@ -55,12 +55,13 @@ class ArtworkStore {
   final Map<String, _InFlight> _inFlight = <String, _InFlight>{};
   final Map<String, int> _mediaEpochs = <String, int>{};
   int _epoch = 0;
+  int _nextEpoch = 0;
   int _cachedBytes = 0;
   bool _disposed = false;
 
   /// Monotonic invalidation counter for [mediaId], bumped by [clear] and
   /// [evict] so framework [ImageCache] keys rotate when library artwork updates.
-  int epochFor(String mediaId) => _epoch + (_mediaEpochs[mediaId] ?? 0);
+  int epochFor(String mediaId) => _mediaEpochs[mediaId] ?? _epoch;
 
   /// Returns the cached or freshly loaded artwork for [mediaId].
   ///
@@ -134,7 +135,7 @@ class ArtworkStore {
   void evict(String mediaId) {
     final entry = _cache.remove(mediaId);
     if (entry != null) _cachedBytes -= entry.bytes;
-    _mediaEpochs[mediaId] = (_mediaEpochs[mediaId] ?? 0) + 1;
+    _mediaEpochs[mediaId] = ++_nextEpoch;
     _inFlight.remove(mediaId)?.cancel();
   }
 
@@ -142,7 +143,7 @@ class ArtworkStore {
   void clear() {
     _cache.clear();
     _mediaEpochs.clear();
-    _epoch++;
+    _epoch = ++_nextEpoch;
     _cachedBytes = 0;
     final pending = _inFlight.values.toList(growable: false);
     _inFlight.clear();
