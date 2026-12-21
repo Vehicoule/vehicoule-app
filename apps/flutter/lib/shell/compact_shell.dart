@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
@@ -12,10 +13,15 @@ import '../music/library_flow.dart';
 import '../music/media_card.dart';
 import '../music/media_row.dart';
 import '../music/track_actions.dart';
+import '../music_library.dart';
 import '../playback.g.dart';
 import '../plugins/first_run_sheet.dart';
 import '../plugins/plugins_controller.dart';
 import '../plugins/sources_plugins_page.dart';
+import '../search/pigeon_search_backend.dart';
+import '../search/search_controller.dart';
+import '../search/search_models.dart';
+import '../search/search_page.dart';
 import '../settings/settings_controller.dart';
 import '../settings/settings_page.dart';
 import '../strings.dart';
@@ -40,6 +46,7 @@ class CompactShell extends StatefulWidget {
     this.message,
     this.settings,
     this.pluginsController,
+    this.searchBackend,
     this.pendingPluginUpdates = 0,
     this.onOpenSources,
   });
@@ -54,6 +61,7 @@ class CompactShell extends StatefulWidget {
   final String? message;
   final AppSettingsController? settings;
   final PluginsController? pluginsController;
+  final SearchBackend? searchBackend;
   final int pendingPluginUpdates;
   final VoidCallback? onOpenSources;
 
@@ -79,6 +87,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   final _worldLibraryPointers = PagePointers();
   final _settingsPointers = PagePointers();
   final _sourcesPointers = PagePointers();
+  final _searchPointers = PagePointers();
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   final _downloads = GlobalKey<DownloadsFlowState>();
@@ -87,6 +96,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _visitedExplore = false;
   bool _settingsOpen = false;
   bool _sourcesOpen = false;
+  bool _searchOpen = false;
+  UnifiedSearchController? _searchController;
   bool _firstRunSheetShown = false;
   PluginsController? _observedPlugins;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
@@ -101,13 +112,39 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _reduced = false;
   double _fadeTarget = 1;
 
-  bool get _isHome => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 0;
-  bool get _isExplore => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 1;
-  bool get _isDownloads => !_settingsOpen && !_sourcesOpen && _tab == 2 && _downloadsOpen[_world];
+  bool get _isHome => !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 0;
+  bool get _isExplore =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 1;
+  bool get _isDownloads =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && _tab == 2 && _downloadsOpen[_world];
   bool get _isLibrary =>
-      !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 2 && !_downloadsOpen[0];
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      _world == 0 &&
+      _tab == 2 &&
+      !_downloadsOpen[0];
   bool get _isWorldLibrary =>
-      !_settingsOpen && !_sourcesOpen && _world != 0 && _tab == 2 && !_downloadsOpen[_world];
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      _world != 0 &&
+      _tab == 2 &&
+      !_downloadsOpen[_world];
+
+  SearchBackend? get _searchBackend => widget.searchBackend ?? SearchScope.maybeOf(context);
+
+  SearchUniverse get _currentSearchUniverse => switch (_world) {
+    1 => SearchUniverse.video,
+    2 => SearchUniverse.books,
+    _ => SearchUniverse.music,
+  };
+
+  void _disposeSearchController() {
+    _searchController?.dispose();
+    _searchController = null;
+    _searchOpen = false;
+  }
 
   @override
   void didUpdateWidget(CompactShell oldWidget) {
@@ -122,6 +159,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       _sourcesOpen = false;
       _syncHomeFade();
     }
+    if (_searchOpen && _searchBackend == null) {
+      _disposeSearchController();
+      _syncHomeFade();
+    }
   }
 
   @override
@@ -133,6 +174,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
     if (_sourcesOpen && _pluginsController == null) {
       _sourcesOpen = false;
+    }
+    if (_searchOpen && _searchBackend == null) {
+      _disposeSearchController();
     }
     final plugins = _pluginsController;
     if (!identical(plugins, _observedPlugins)) {
@@ -156,7 +200,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (plugins == null || !mounted) return;
     // Refresh badge + sources visibility when plugin state changes.
     if (mounted) setState(() {});
-    if (!_firstRunSheetShown && plugins.needsFirstRunPrompt && !_sourcesOpen && !_settingsOpen) {
+    if (!_firstRunSheetShown &&
+        plugins.needsFirstRunPrompt &&
+        !_sourcesOpen &&
+        !_settingsOpen &&
+        !_searchOpen) {
       _firstRunSheetShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !plugins.needsFirstRunPrompt) return;
@@ -178,6 +226,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (_reduced ||
         _settingsOpen ||
         _sourcesOpen ||
+        _searchOpen ||
         _isExplore ||
         _isLibrary ||
         _isWorldLibrary ||
@@ -193,6 +242,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void dispose() {
     _observedPlugins?.removeListener(_onPluginsChanged);
     _observedPlugins = null;
+    _disposeSearchController();
     _banner.dispose();
     _scroll.dispose();
     for (final controller in _worldLibraryScrolls) {
@@ -213,9 +263,58 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _worldLibraryPointers.cancel();
     _settingsPointers.cancel();
     _sourcesPointers.cancel();
+    _searchPointers.cancel();
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
     _downloads.currentState?.cancelPointers();
+  }
+
+  void _openSearch() {
+    final backend = _searchBackend;
+    if (backend == null || _searchOpen) return;
+    _cancelPagePointers();
+    _searchController?.dispose();
+    // Library tab scopes search to local FTS5 only; Home/Explore search unified
+    // across local library + active remote plugins + lyrics.
+    final unified = _tab != 2;
+    _searchController = UnifiedSearchController(
+      backend: backend,
+      universe: _currentSearchUniverse,
+      unified: unified,
+    );
+    setState(() => _searchOpen = true);
+    _syncHomeFade();
+  }
+
+  void _exitSearch() {
+    if (!_searchOpen) return;
+    _cancelPagePointers();
+    setState(_disposeSearchController);
+    _syncHomeFade();
+  }
+
+  void _playLocalSearchHit(SearchHitItem hit) {
+    if (hit.id.isEmpty) return;
+    for (final existing in widget.tracks) {
+      if (existing.id == hit.id) {
+        widget.play(existing)?.call();
+        return;
+      }
+    }
+    final track = Track(
+      id: hit.id,
+      title: hit.title,
+      artist: hit.artists,
+      liked: false,
+      artworkAsset: hit.artworkAsset,
+    );
+    final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
+    final reader = libraryScope?.notifier?.value;
+    if (libraryScope != null && reader != null) {
+      unawaited(libraryScope.command(reader, PlaybackAction.start, track));
+      return;
+    }
+    widget.play(track)?.call();
   }
 
   void _openSettings() {
@@ -284,6 +383,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   }
 
   void _navigate(int index) {
+    if (_searchOpen) {
+      _cancelPagePointers();
+      setState(() {
+        _disposeSearchController();
+        if (index != _tab) _selectTabState(index);
+      });
+      _syncHomeFade();
+      return;
+    }
     if (_sourcesOpen) {
       _cancelPagePointers();
       setState(() {
@@ -428,6 +536,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final showSettings = _settingsOpen && settingsController != null;
     final pluginsController = _pluginsController;
     final showSources = _sourcesOpen && pluginsController != null;
+    final searchController = _searchController;
+    final showSearch = _searchOpen && searchController != null;
+    final hasSearch = _searchBackend != null;
     final effectivePendingUpdates = _effectivePendingUpdates;
 
     Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
@@ -488,8 +599,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                 ),
               if (showSettings)
                 _Destination(
-                  visible: !showSources,
-                  interactive: !showSources,
+                  visible: !showSources && !showSearch,
+                  interactive: !showSources && !showSearch,
                   child: ColoredBox(
                     color: canvas,
                     child: _settingsPointers.listen(
@@ -507,8 +618,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                 ),
               if (showSources)
                 _Destination(
-                  visible: true,
-                  interactive: true,
+                  visible: !showSearch,
+                  interactive: !showSearch,
                   child: ColoredBox(
                     color: canvas,
                     child: _sourcesPointers.listen(
@@ -520,28 +631,47 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                     ),
                   ),
                 ),
-              _TopBarChromeOverlay(
-                bannerFlags: _banner.flags,
-                overrideSolid: activeSpec?.solid,
-                dark: dark,
-                header: header,
-              ),
-              Positioned(
-                top: top,
-                left: gutter,
-                right: gutter,
-                child: _headerPointers.listen(
-                  _headerRow(
-                    context,
-                    s,
-                    colors,
-                    extra,
-                    spec: activeSpec,
-                    showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
-                    hasSettings: settingsController != null,
+              if (showSearch)
+                _Destination(
+                  visible: true,
+                  interactive: true,
+                  child: ColoredBox(
+                    color: canvas,
+                    child: _searchPointers.listen(
+                      SearchPage(
+                        controller: searchController,
+                        topPadding: padding.top,
+                        onBack: _exitSearch,
+                        onPlayLocal: _playLocalSearchHit,
+                      ),
+                    ),
                   ),
                 ),
-              ),
+              if (!showSearch) ...[
+                _TopBarChromeOverlay(
+                  bannerFlags: _banner.flags,
+                  overrideSolid: activeSpec?.solid,
+                  dark: dark,
+                  header: header,
+                ),
+                Positioned(
+                  top: top,
+                  left: gutter,
+                  right: gutter,
+                  child: _headerPointers.listen(
+                    _headerRow(
+                      context,
+                      s,
+                      colors,
+                      extra,
+                      spec: activeSpec,
+                      showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+                      hasSettings: settingsController != null,
+                      hasSearch: hasSearch,
+                    ),
+                  ),
+                ),
+              ],
             ],
           );
         },
@@ -550,10 +680,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
     return PopScope(
-      canPop: _tab == 0 && !showSettings && !showSources,
+      canPop: _tab == 0 && !showSettings && !showSources && !showSearch,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (showSearch) {
+          _exitSearch();
+          return;
+        }
         if (showSources) {
           _exitSources();
           return;
@@ -585,7 +719,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   child: CustomPaint(painter: _HomeFadeScrimPainter(_homeCurve, canvas)),
                 ),
               ),
-              if (!showSettings && !showSources && _world != 0 && _tab != 2)
+              if (!showSettings && !showSources && !showSearch && _world != 0 && _tab != 2)
                 _EmptyUniverseNotice(
                   animation: _homeCurve,
                   label: s.noContent,
@@ -674,6 +808,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     required TopBarSpec? spec,
     required bool showUtilities,
     required bool hasSettings,
+    required bool hasSearch,
   }) {
     final chrome = shellChromeColors(colors);
     Widget capsule(Widget child) => TopBarCapsule(
@@ -698,10 +833,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
           mainAxisSize: MainAxisSize.min,
           children: [
             TopBarIconButton(
+              key: const ValueKey('shell-search'),
               tooltip: s.search,
               icon: Icons.search_rounded,
+              actionIdentity: 'shell-search',
               chrome: chrome,
-              onPressed: null,
+              onPressed: hasSearch ? _openSearch : null,
             ),
             if (pendingUpdates > 0)
               Stack(

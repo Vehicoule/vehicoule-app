@@ -1352,9 +1352,9 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_save_search_hit(`ptr`: Long,`hit`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_search_local(`ptr`: Long,`query`: RustBuffer.ByValue,`universe`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_search_local(`ptr`: Long,`query`: RustBuffer.ByValue,`universe`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
-    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_search_unified(`ptr`: Long,`query`: RustBuffer.ByValue,`universe`: RustBuffer.ByValue,`limit`: Int,`includeLyricsSearch`: Byte,uniffi_out_err: Pointer, 
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_search_unified(`ptr`: Long,`query`: RustBuffer.ByValue,`universe`: RustBuffer.ByValue,`kind`: RustBuffer.ByValue,`limit`: Int,`includeLyricsSearch`: Byte,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_set_app_settings(`ptr`: Long,`settings`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1854,10 +1854,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_save_search_hit() and 0xFFFF) != 25421) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_local() and 0xFFFF) != 23533) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_local() and 0xFFFF) != 29767) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_unified() and 0xFFFF) != 27962) {
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_search_unified() and 0xFFFF) != 56474) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_set_app_settings() and 0xFFFF) != 26469) {
@@ -3208,9 +3208,9 @@ public interface VehicouleHostInterface {
     
     fun `saveSearchHit`(`hit`: FfiRemoteSearchHit): FfiMediaItem
     
-    fun `searchLocal`(`query`: kotlin.String, `universe`: FfiUniverse?, `limit`: kotlin.UInt): List<FfiMediaItem>
+    fun `searchLocal`(`query`: kotlin.String, `universe`: FfiUniverse?, `kind`: FfiMediaKind?, `limit`: kotlin.UInt): List<FfiMediaItem>
     
-    fun `searchUnified`(`query`: kotlin.String, `universe`: FfiUniverse, `limit`: kotlin.UInt, `includeLyricsSearch`: kotlin.Boolean): FfiUnifiedSearchResults
+    fun `searchUnified`(`query`: kotlin.String, `universe`: FfiUniverse, `kind`: FfiMediaKind?, `limit`: kotlin.UInt, `includeLyricsSearch`: kotlin.Boolean): FfiUnifiedSearchResults
     
     fun `setAppSettings`(`settings`: FfiAppSettings): FfiAppSettings
     
@@ -5226,7 +5226,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `searchLocal`(`query`: kotlin.String, `universe`: FfiUniverse?, `limit`: kotlin.UInt): List<FfiMediaItem> {
+    @Throws(FfiException::class)override fun `searchLocal`(`query`: kotlin.String, `universe`: FfiUniverse?, `kind`: FfiMediaKind?, `limit`: kotlin.UInt): List<FfiMediaItem> {
             return FfiConverterSequenceTypeFfiMediaItem.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
@@ -5235,6 +5235,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterString.lower(`query`),
         FfiConverterOptionalTypeFfiUniverse.lower(`universe`),
+        FfiConverterOptionalTypeFfiMediaKind.lower(`kind`),
         FfiConverterUInt.lower(`limit`),_status)
 }
     }
@@ -5243,7 +5244,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
     
-    @Throws(FfiException::class)override fun `searchUnified`(`query`: kotlin.String, `universe`: FfiUniverse, `limit`: kotlin.UInt, `includeLyricsSearch`: kotlin.Boolean): FfiUnifiedSearchResults {
+    @Throws(FfiException::class)override fun `searchUnified`(`query`: kotlin.String, `universe`: FfiUniverse, `kind`: FfiMediaKind?, `limit`: kotlin.UInt, `includeLyricsSearch`: kotlin.Boolean): FfiUnifiedSearchResults {
             return FfiConverterTypeFfiUnifiedSearchResults.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
@@ -5252,6 +5253,7 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         
         FfiConverterString.lower(`query`),
         FfiConverterTypeFfiUniverse.lower(`universe`),
+        FfiConverterOptionalTypeFfiMediaKind.lower(`kind`),
         FfiConverterUInt.lower(`limit`),
         FfiConverterBoolean.lower(`includeLyricsSearch`),_status)
 }
@@ -6502,6 +6504,44 @@ public object FfiConverterTypeFfiDownloadRecord: FfiConverterRustBuffer<FfiDownl
 
 
 
+data class FfiFailedProvider (
+    var `pluginId`: kotlin.String
+    , 
+    var `name`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiFailedProvider: FfiConverterRustBuffer<FfiFailedProvider> {
+    override fun read(buf: ByteBuffer): FfiFailedProvider {
+        return FfiFailedProvider(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiFailedProvider) = (
+            FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`name`)
+    )
+
+    override fun write(value: FfiFailedProvider, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+    }
+}
+
+
+
 data class FfiHistoryEntryWithItem (
     var `entry`: FfiPlayHistoryEntry
     , 
@@ -6846,6 +6886,8 @@ public object FfiConverterTypeFfiLocalFolder: FfiConverterRustBuffer<FfiLocalFol
 data class FfiLyricMatch (
     var `pluginId`: kotlin.String
     , 
+    var `providerName`: kotlin.String
+    , 
     var `providerId`: kotlin.String
     , 
     var `title`: kotlin.String
@@ -6874,6 +6916,7 @@ public object FfiConverterTypeFfiLyricMatch: FfiConverterRustBuffer<FfiLyricMatc
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalULong.read(buf),
@@ -6882,6 +6925,7 @@ public object FfiConverterTypeFfiLyricMatch: FfiConverterRustBuffer<FfiLyricMatc
 
     override fun allocationSize(value: FfiLyricMatch) = (
             FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`providerName`) +
             FfiConverterString.allocationSize(value.`providerId`) +
             FfiConverterString.allocationSize(value.`title`) +
             FfiConverterSequenceString.allocationSize(value.`artists`) +
@@ -6891,6 +6935,7 @@ public object FfiConverterTypeFfiLyricMatch: FfiConverterRustBuffer<FfiLyricMatc
 
     override fun write(value: FfiLyricMatch, buf: ByteBuffer) {
             FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`providerName`, buf)
             FfiConverterString.write(value.`providerId`, buf)
             FfiConverterString.write(value.`title`, buf)
             FfiConverterSequenceString.write(value.`artists`, buf)
@@ -8007,6 +8052,8 @@ public object FfiConverterTypeFfiQueueSnapshot: FfiConverterRustBuffer<FfiQueueS
 data class FfiRemoteSearchHit (
     var `pluginId`: kotlin.String
     , 
+    var `providerName`: kotlin.String
+    , 
     var `providerId`: kotlin.String
     , 
     var `item`: FfiMediaItem
@@ -8030,6 +8077,7 @@ public object FfiConverterTypeFfiRemoteSearchHit: FfiConverterRustBuffer<FfiRemo
         return FfiRemoteSearchHit(
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterTypeFfiMediaItem.read(buf),
             FfiConverterOptionalString.read(buf),
         )
@@ -8037,6 +8085,7 @@ public object FfiConverterTypeFfiRemoteSearchHit: FfiConverterRustBuffer<FfiRemo
 
     override fun allocationSize(value: FfiRemoteSearchHit) = (
             FfiConverterString.allocationSize(value.`pluginId`) +
+            FfiConverterString.allocationSize(value.`providerName`) +
             FfiConverterString.allocationSize(value.`providerId`) +
             FfiConverterTypeFfiMediaItem.allocationSize(value.`item`) +
             FfiConverterOptionalString.allocationSize(value.`previewUrl`)
@@ -8044,6 +8093,7 @@ public object FfiConverterTypeFfiRemoteSearchHit: FfiConverterRustBuffer<FfiRemo
 
     override fun write(value: FfiRemoteSearchHit, buf: ByteBuffer) {
             FfiConverterString.write(value.`pluginId`, buf)
+            FfiConverterString.write(value.`providerName`, buf)
             FfiConverterString.write(value.`providerId`, buf)
             FfiConverterTypeFfiMediaItem.write(value.`item`, buf)
             FfiConverterOptionalString.write(value.`previewUrl`, buf)
@@ -8099,7 +8149,7 @@ data class FfiUnifiedSearchResults (
     , 
     var `lyricMatches`: List<FfiLyricMatch>
     , 
-    var `failedProviders`: List<kotlin.String>
+    var `failedProviders`: List<FfiFailedProvider>
     
 ){
     
@@ -8120,7 +8170,7 @@ public object FfiConverterTypeFfiUnifiedSearchResults: FfiConverterRustBuffer<Ff
             FfiConverterSequenceTypeFfiMediaItem.read(buf),
             FfiConverterSequenceTypeFfiRemoteSearchHit.read(buf),
             FfiConverterSequenceTypeFfiLyricMatch.read(buf),
-            FfiConverterSequenceString.read(buf),
+            FfiConverterSequenceTypeFfiFailedProvider.read(buf),
         )
     }
 
@@ -8129,7 +8179,7 @@ public object FfiConverterTypeFfiUnifiedSearchResults: FfiConverterRustBuffer<Ff
             FfiConverterSequenceTypeFfiMediaItem.allocationSize(value.`localItems`) +
             FfiConverterSequenceTypeFfiRemoteSearchHit.allocationSize(value.`remoteItems`) +
             FfiConverterSequenceTypeFfiLyricMatch.allocationSize(value.`lyricMatches`) +
-            FfiConverterSequenceString.allocationSize(value.`failedProviders`)
+            FfiConverterSequenceTypeFfiFailedProvider.allocationSize(value.`failedProviders`)
     )
 
     override fun write(value: FfiUnifiedSearchResults, buf: ByteBuffer) {
@@ -8137,7 +8187,7 @@ public object FfiConverterTypeFfiUnifiedSearchResults: FfiConverterRustBuffer<Ff
             FfiConverterSequenceTypeFfiMediaItem.write(value.`localItems`, buf)
             FfiConverterSequenceTypeFfiRemoteSearchHit.write(value.`remoteItems`, buf)
             FfiConverterSequenceTypeFfiLyricMatch.write(value.`lyricMatches`, buf)
-            FfiConverterSequenceString.write(value.`failedProviders`, buf)
+            FfiConverterSequenceTypeFfiFailedProvider.write(value.`failedProviders`, buf)
     }
 }
 
@@ -10170,6 +10220,38 @@ public object FfiConverterOptionalTypeFfiDownloadStatus: FfiConverterRustBuffer<
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiMediaKind: FfiConverterRustBuffer<FfiMediaKind?> {
+    override fun read(buf: ByteBuffer): FfiMediaKind? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiMediaKind.read(buf)
+    }
+
+    override fun allocationSize(value: FfiMediaKind?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiMediaKind.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiMediaKind?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiMediaKind.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeFfiPlayerError: FfiConverterRustBuffer<FfiPlayerError?> {
     override fun read(buf: ByteBuffer): FfiPlayerError? {
         if (buf.get().toInt() == 0) {
@@ -10420,6 +10502,34 @@ public object FfiConverterSequenceTypeFfiDownloadRecord: FfiConverterRustBuffer<
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiDownloadRecord.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiFailedProvider: FfiConverterRustBuffer<List<FfiFailedProvider>> {
+    override fun read(buf: ByteBuffer): List<FfiFailedProvider> {
+        val len = buf.getInt()
+        return List<FfiFailedProvider>(len) {
+            FfiConverterTypeFfiFailedProvider.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiFailedProvider>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiFailedProvider.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiFailedProvider>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiFailedProvider.write(it, buf)
         }
     }
 }

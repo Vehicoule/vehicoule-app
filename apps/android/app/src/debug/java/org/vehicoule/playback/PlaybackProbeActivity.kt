@@ -95,7 +95,7 @@ class PlaybackProbeActivity : ComponentActivity() {
                     plugin,
                     File(dir, "plugin.wasm").readBytes(),
                 )
-                val hits = host.searchUnified(query, FfiUniverse.MUSIC, 10u, false)
+                val hits = host.searchUnified(query, FfiUniverse.MUSIC, null, 10u, false)
                 val result = hits.remoteItems.firstOrNull {
                     it.pluginId == plugin && it.item.kind == FfiMediaKind.TRACK
                 }

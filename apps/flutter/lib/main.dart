@@ -12,6 +12,8 @@ import 'playback.g.dart';
 import 'playback_clock.dart';
 import 'player/player_sheet.dart';
 import 'plugins/plugins_controller.dart';
+import 'search/pigeon_search_backend.dart';
+import 'search/search_models.dart';
 import 'settings/settings_controller.dart';
 import 'strings.dart';
 import 'theme.dart';
@@ -42,6 +44,7 @@ Future<void> main() async {
       settingsWrite: android ? api.updateAppSettings : null,
       pluginApi: android ? PluginApi() : null,
       artworkApi: android ? ArtworkApi() : null,
+      searchApi: android ? SearchApi() : null,
       home: android
           ? PlaybackShell(
               events: playbackEvents(),
@@ -67,6 +70,8 @@ class VehicouleApp extends StatefulWidget {
     this.pluginApi,
     this.artworkStore,
     this.artworkApi,
+    this.searchBackend,
+    this.searchApi,
   });
 
   final Widget home;
@@ -78,6 +83,8 @@ class VehicouleApp extends StatefulWidget {
   final PluginApi? pluginApi;
   final ArtworkStore? artworkStore;
   final ArtworkApi? artworkApi;
+  final SearchBackend? searchBackend;
+  final SearchApi? searchApi;
 
   @override
   State<VehicouleApp> createState() => _VehicouleAppState();
@@ -90,6 +97,7 @@ class _VehicouleAppState extends State<VehicouleApp> {
   late bool _ownsPlugins;
   ArtworkStore? _artwork;
   late bool _ownsArtwork;
+  SearchBackend? _search;
 
   void _initController() {
     _ownsController = widget.settingsController == null;
@@ -130,12 +138,23 @@ class _VehicouleAppState extends State<VehicouleApp> {
     }
   }
 
+  void _initSearch() {
+    if (widget.searchBackend != null) {
+      _search = widget.searchBackend;
+    } else if (widget.searchApi != null) {
+      _search = PigeonSearchBackend(widget.searchApi!);
+    } else {
+      _search = null;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     _initController();
     _initPlugins();
     _initArtwork();
+    _initSearch();
   }
 
   @override
@@ -160,6 +179,10 @@ class _VehicouleAppState extends State<VehicouleApp> {
       if (_ownsArtwork) _artwork?.dispose();
       _initArtwork();
     }
+    if (widget.searchBackend != oldWidget.searchBackend ||
+        widget.searchApi != oldWidget.searchApi) {
+      _initSearch();
+    }
   }
 
   @override
@@ -178,6 +201,9 @@ class _VehicouleAppState extends State<VehicouleApp> {
     }
     if (_artwork != null) {
       scopedHome = ArtworkScope(key: ValueKey(_artwork), store: _artwork!, child: scopedHome);
+    }
+    if (_search != null) {
+      scopedHome = SearchScope(backend: _search!, child: scopedHome);
     }
     return ListenableBuilder(
       listenable: _settings,
