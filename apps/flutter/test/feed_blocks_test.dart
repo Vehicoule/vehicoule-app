@@ -83,6 +83,36 @@ BorderRadius _superellipseRadiusOf(WidgetTester tester, Finder materialFinder) {
   return (material.shape! as RoundedSuperellipseBorder).borderRadius.resolve(TextDirection.ltr);
 }
 
+List<PictureLayer> _directPictures(ContainerLayer layer) {
+  final pictures = <PictureLayer>[];
+  void walk(ContainerLayer node) {
+    for (var child = node.firstChild; child != null; child = child.nextSibling) {
+      if (child is PictureLayer) {
+        pictures.add(child);
+      } else if (child is ContainerLayer && child is! OffsetLayer) {
+        walk(child);
+      }
+    }
+  }
+
+  walk(layer);
+  return pictures;
+}
+
+bool _picturesChanged(List<PictureLayer>? before, List<PictureLayer>? after) {
+  if (before == null || after == null) return before != after;
+  if (before.length != after.length) return true;
+  for (var i = 0; i < before.length; i++) {
+    if (!identical(before[i], after[i])) return true;
+  }
+  return false;
+}
+
+List<PictureLayer>? _snapshotBoundary(RenderObject boundary) {
+  final layer = boundary.debugLayer;
+  return layer is ContainerLayer ? _directPictures(layer) : null;
+}
+
 void main() {
   for (final brightness in Brightness.values) {
     testWidgets('French headings, badges and rank changes at 200% in $brightness', (t) async {
@@ -224,16 +254,192 @@ void main() {
         ],
       );
 
-      expect(tester.binding.transientCallbackCount, greaterThan(0));
+      final eqBoundary = tester.renderObject(
+        find
+            .ancestor(
+              of: find.byKey(const ValueKey('playing-bars')),
+              matching: find.byType(RepaintBoundary),
+            )
+            .first,
+      );
+
+      // Zero VSYNC ticker callbacks — the shared clock uses Timer.periodic.
+      expect(tester.binding.transientCallbackCount, 0);
+
+      // While visible, pumping 40 ms advances the 33 ms timer and repaints.
+      var repaints = 0;
+      for (var i = 0; i < 5; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await tester.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) repaints++;
+      }
+      expect(repaints, greaterThan(0), reason: 'Equalizer should repaint while visible');
+      expect(tester.binding.transientCallbackCount, 0);
+
+      // Scrolled off-screen: no repaints, zero VSYNC callbacks, timer cancelled.
       controller.jumpTo(400);
       await tester.pump();
       await tester.pump();
       expect(tester.binding.transientCallbackCount, 0);
+      var offscreenRepaints = 0;
+      for (var i = 0; i < 3; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await tester.pump(const Duration(milliseconds: 100));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) offscreenRepaints++;
+      }
+      expect(offscreenRepaints, 0, reason: 'Off-screen equalizer must not repaint');
+      expect(tester.binding.transientCallbackCount, 0);
 
+      // Scrolled back on-screen: repainting resumes with zero VSYNC callbacks.
       controller.jumpTo(0);
       await tester.pump();
       await tester.pump();
-      expect(tester.binding.transientCallbackCount, greaterThan(0));
+      expect(tester.binding.transientCallbackCount, 0);
+      var resumedRepaints = 0;
+      for (var i = 0; i < 5; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await tester.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) resumedRepaints++;
+      }
+      expect(resumedRepaints, greaterThan(0), reason: 'Equalizer should resume repainting');
+      expect(tester.binding.transientCallbackCount, 0);
+    });
+
+    testWidgets('ActiveEqualizer respects TickerMode and shares phase across instances', (
+      tester,
+    ) async {
+      final tickerEnabled = ValueNotifier(true);
+      addTearDown(tickerEnabled.dispose);
+      await _mountFeed(
+        tester,
+        disableAnimations: false,
+        size: const Size(400, 500),
+        slivers: [
+          SliverToBoxAdapter(
+            child: ValueListenableBuilder<bool>(
+              valueListenable: tickerEnabled,
+              builder: (_, enabled, _) => TickerMode(
+                enabled: enabled,
+                child: const Column(
+                  children: [
+                    SizedBox(height: 60, child: ActiveEqualizer(card: true)),
+                    SizedBox(height: 60, child: ActiveEqualizer(card: true)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SliverToBoxAdapter(child: SizedBox(height: 1200)),
+        ],
+      );
+
+      final boundaries = find.byKey(const ValueKey('playing-bars')).evaluate().map((e) {
+        RenderObject? node = e.renderObject;
+        while (node != null && node is! RenderRepaintBoundary) {
+          node = node.parent;
+        }
+        return node!;
+      }).toList();
+      expect(boundaries, hasLength(2));
+
+      // Both visible: zero VSYNC callbacks, both repaint in sync.
+      expect(tester.binding.transientCallbackCount, 0);
+      var repaints0 = 0;
+      var repaints1 = 0;
+      for (var i = 0; i < 5; i++) {
+        final before0 = _snapshotBoundary(boundaries[0]);
+        final before1 = _snapshotBoundary(boundaries[1]);
+        await tester.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before0, _snapshotBoundary(boundaries[0]))) repaints0++;
+        if (_picturesChanged(before1, _snapshotBoundary(boundaries[1]))) repaints1++;
+      }
+      expect(repaints0, greaterThan(0));
+      expect(repaints1, greaterThan(0));
+      expect(repaints0, repaints1, reason: 'Both instances share the same phase clock');
+      expect(tester.binding.transientCallbackCount, 0);
+
+      // TickerMode disabled: repaints stop, timer cancelled.
+      tickerEnabled.value = false;
+      await tester.pump();
+      await tester.pump();
+      expect(tester.binding.transientCallbackCount, 0);
+      var mutedRepaints = 0;
+      for (var i = 0; i < 3; i++) {
+        final before0 = _snapshotBoundary(boundaries[0]);
+        final before1 = _snapshotBoundary(boundaries[1]);
+        await tester.pump(const Duration(milliseconds: 100));
+        if (_picturesChanged(before0, _snapshotBoundary(boundaries[0]))) mutedRepaints++;
+        if (_picturesChanged(before1, _snapshotBoundary(boundaries[1]))) mutedRepaints++;
+      }
+      expect(mutedRepaints, 0, reason: 'TickerMode.disabled must stop all repaints');
+      expect(tester.binding.transientCallbackCount, 0);
+
+      // Re-enable: repainting resumes.
+      tickerEnabled.value = true;
+      await tester.pump();
+      await tester.pump();
+      expect(tester.binding.transientCallbackCount, 0);
+      var resumedRepaints = 0;
+      for (var i = 0; i < 5; i++) {
+        final before0 = _snapshotBoundary(boundaries[0]);
+        await tester.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before0, _snapshotBoundary(boundaries[0]))) resumedRepaints++;
+      }
+      expect(resumedRepaints, greaterThan(0), reason: 'Re-enabling TickerMode resumes repaints');
+      expect(tester.binding.transientCallbackCount, 0);
+    });
+
+    testWidgets('ActiveEqualizer pauses shared clock while app is backgrounded and resumes', (
+      tester,
+    ) async {
+      try {
+        await _mountFeed(
+          tester,
+          disableAnimations: false,
+          size: const Size(400, 500),
+          slivers: const [
+            SliverToBoxAdapter(child: SizedBox(height: 60, child: ActiveEqualizer(card: true))),
+          ],
+        );
+        expect(ActiveEqualizer.subscriberCount, 1);
+        expect(ActiveEqualizer.clockRunning, isTrue);
+
+        final boundary = find.byKey(const ValueKey('playing-bars')).evaluate().map((e) {
+          RenderObject? node = e.renderObject;
+          while (node != null && node is! RenderRepaintBoundary) {
+            node = node.parent;
+          }
+          return node!;
+        }).single;
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump();
+        expect(ActiveEqualizer.subscriberCount, 1);
+        expect(ActiveEqualizer.clockRunning, isFalse);
+
+        var bgRepaints = 0;
+        for (var i = 0; i < 3; i++) {
+          final before = _snapshotBoundary(boundary);
+          await tester.pump(const Duration(milliseconds: 100));
+          if (_picturesChanged(before, _snapshotBoundary(boundary))) bgRepaints++;
+        }
+        expect(bgRepaints, 0, reason: 'Backgrounded app must not run the equalizer timer');
+
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+        expect(ActiveEqualizer.clockRunning, isTrue);
+
+        var resumedRepaints = 0;
+        for (var i = 0; i < 5; i++) {
+          final before = _snapshotBoundary(boundary);
+          await tester.pump(const Duration(milliseconds: 40));
+          if (_picturesChanged(before, _snapshotBoundary(boundary))) resumedRepaints++;
+        }
+        expect(resumedRepaints, greaterThan(0));
+        expect(tester.binding.transientCallbackCount, 0);
+      } finally {
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      }
     });
   });
 
@@ -918,7 +1124,30 @@ void main() {
         ],
       );
       final controller = controllerFor(t);
-      expect(t.binding.transientCallbackCount, greaterThan(0));
+
+      final eqBoundary = t.renderObject(
+        find
+            .ancestor(
+              of: find.byKey(const ValueKey('playing-bars')),
+              matching: find.byType(RepaintBoundary),
+            )
+            .first,
+      );
+
+      // Zero VSYNC callbacks — timer-based shared clock.
+      expect(t.binding.transientCallbackCount, 0);
+
+      // While the active card is visible, the equalizer repaints.
+      var visibleRepaints = 0;
+      for (var i = 0; i < 5; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await t.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) visibleRepaints++;
+      }
+      expect(visibleRepaints, greaterThan(0), reason: 'Equalizer animates while card is visible');
+      expect(t.binding.transientCallbackCount, 0);
+
+      // Scroll the active card off-screen horizontally: repaints stop.
       controller.jumpTo(controller.position.maxScrollExtent);
       await t.pumpAndSettle(
         const Duration(milliseconds: 50),
@@ -926,10 +1155,28 @@ void main() {
         const Duration(seconds: 2),
       );
       expect(t.binding.transientCallbackCount, 0);
+      var mutedRepaints = 0;
+      for (var i = 0; i < 3; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await t.pump(const Duration(milliseconds: 100));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) mutedRepaints++;
+      }
+      expect(mutedRepaints, 0, reason: 'Off-screen card equalizer must not repaint');
+      expect(t.binding.transientCallbackCount, 0);
+
+      // Scroll back: repainting resumes.
       controller.jumpTo(0);
       await t.pump();
       await t.pump(const Duration(milliseconds: 500));
-      expect(t.binding.transientCallbackCount, greaterThan(0));
+      expect(t.binding.transientCallbackCount, 0);
+      var resumedRepaints = 0;
+      for (var i = 0; i < 5; i++) {
+        final before = _snapshotBoundary(eqBoundary);
+        await t.pump(const Duration(milliseconds: 40));
+        if (_picturesChanged(before, _snapshotBoundary(eqBoundary))) resumedRepaints++;
+      }
+      expect(resumedRepaints, greaterThan(0), reason: 'Equalizer resumes when card is visible');
+      expect(t.binding.transientCallbackCount, 0);
     });
 
     testWidgets('RTL mirrors both ends, focuses peeks and snaps after fractional resize', (
