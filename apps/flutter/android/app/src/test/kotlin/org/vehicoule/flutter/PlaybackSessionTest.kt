@@ -39,6 +39,7 @@ import org.vehicoule.ffi.FfiAccentSeed
 import org.vehicoule.ffi.FfiDownloadStatus
 import org.vehicoule.ffi.FfiException
 import org.vehicoule.ffi.FfiLocalFolder
+import org.vehicoule.ffi.FfiLyrics
 import org.vehicoule.ffi.FfiMediaItem
 import org.vehicoule.ffi.FfiMediaKind
 import org.vehicoule.ffi.FfiListeningEntry
@@ -4807,6 +4808,140 @@ class PlaybackSessionTest {
         }
     }
 
+    @Test
+    fun fetchLyricsMapsStatesAndFencesActiveTrack() = runBlocking {
+        withTimeout(2_000) {
+            val dispatcher = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            withMainDispatcher(dispatcher) {
+                val owner = FakeLifecycleOwner()
+                owner.registry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+                val runtime = FakePlaybackRuntime(dispatcher)
+                runtime.snapshot = snapshotOf(
+                    currentItem = mediaItem("a"),
+                    loadId = 5uL,
+                    state = FfiPlaybackState.PLAYING,
+                    toggleWillPause = true,
+                    seekable = true,
+                )
+                val messenger = FakeBinaryMessenger()
+                val bridge = PlaybackBridge(runtime, this, owner.lifecycle, tick = { awaitCancellation() })
+                bridge.attach(messenger)
+                try {
+                    messenger.invokeEventChannel("listen")
+                    assertEquals(Connection(false), messenger.events.receive())
+                    messenger.events.receive() as Player
+                    val conn = runtime.connections.receive()
+                    runtime.playbackGeneration = Any()
+                    conn.connect()
+                    assertEquals(Connection(true), messenger.events.receive())
+
+                    // Blank mediaId returns UNAVAILABLE without calling host.
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.UNAVAILABLE),
+                        messenger.fetchLyrics("   "),
+                    )
+                    assertTrue(runtime.lyricsCalls.isEmpty())
+
+                    // Stale mediaId (not currently playing track) returns null without calling host.
+                    assertNull(messenger.fetchLyrics("b"))
+                    assertTrue(runtime.lyricsCalls.isEmpty())
+
+                    // Synced + plain text response maps to TEXT.
+                    runtime.fetchLyricsHandler = { _, _ ->
+                        FfiLyrics(
+                            pluginId = "p",
+                            providerId = "prov",
+                            trackName = "a",
+                            artistName = "Artist",
+                            albumName = null,
+                            durationMs = 60_000uL,
+                            instrumental = false,
+                            plainLyrics = "Line one\nLine two",
+                            syncedLyrics = "[00:01.00]Line one\n[00:05.00]Line two",
+                            hasWordSync = false,
+                        )
+                    }
+                    assertEquals(
+                        LyricsResult(
+                            status = LyricsStatus.TEXT,
+                            plain = "Line one\nLine two",
+                            synced = "[00:01.00]Line one\n[00:05.00]Line two",
+                        ),
+                        messenger.fetchLyrics("a"),
+                    )
+                    assertEquals(listOf("a" to null), runtime.lyricsCalls)
+
+                    // Instrumental response maps to INSTRUMENTAL.
+                    runtime.fetchLyricsHandler = { _, _ ->
+                        FfiLyrics(
+                            pluginId = "p",
+                            providerId = "prov",
+                            trackName = "a",
+                            artistName = "Artist",
+                            albumName = null,
+                            durationMs = 60_000uL,
+                            instrumental = true,
+                            plainLyrics = "ignored",
+                            syncedLyrics = null,
+                            hasWordSync = null,
+                        )
+                    }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.INSTRUMENTAL),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // Blank plain + synced maps to UNAVAILABLE.
+                    runtime.fetchLyricsHandler = { _, _ ->
+                        FfiLyrics(
+                            pluginId = "p",
+                            providerId = "prov",
+                            trackName = "a",
+                            artistName = "Artist",
+                            albumName = null,
+                            durationMs = null,
+                            instrumental = false,
+                            plainLyrics = "   ",
+                            syncedLyrics = "",
+                            hasWordSync = null,
+                        )
+                    }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.UNAVAILABLE),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // FfiException.Offline -> OFFLINE.
+                    runtime.fetchLyricsHandler = { _, _ -> throw FfiException.Offline("offline") }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.OFFLINE),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // FfiException.NoActiveProvider -> UNAVAILABLE.
+                    runtime.fetchLyricsHandler = { _, _ -> throw FfiException.NoActiveProvider() }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.UNAVAILABLE),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // FfiException.UpstreamTimeout -> FAILED.
+                    runtime.fetchLyricsHandler = { _, _ -> throw FfiException.UpstreamTimeout("timeout") }
+                    assertEquals(
+                        LyricsResult(status = LyricsStatus.FAILED),
+                        messenger.fetchLyrics("a"),
+                    )
+
+                    // Detached / cancelled event stream returns null.
+                    messenger.invokeEventChannel("cancel")
+                    assertNull(messenger.fetchLyrics("a"))
+                } finally {
+                    bridge.detach(messenger)
+                }
+            }
+        }
+    }
+
     private class FakeLifecycleOwner : LifecycleOwner {
         val registry: LifecycleRegistry = LifecycleRegistry.createUnsafe(this)
 
@@ -5018,6 +5153,11 @@ class PlaybackSessionTest {
             "dev.flutter.pigeon.vehicoule.PlaybackApi.sendQueue",
             listOf(command),
         ) as PlaybackProblem?
+
+        suspend fun fetchLyrics(mediaId: String): LyricsResult? = call(
+            "dev.flutter.pigeon.vehicoule.PlaybackApi.fetchLyrics",
+            listOf(mediaId),
+        ) as LyricsResult?
 
         private suspend fun call(channel: String, args: List<Any?>): Any? {
             val handler = requireNotNull(handlers[channel]) { "No handler for $channel" }
@@ -5233,6 +5373,10 @@ class PlaybackSessionTest {
         val seekCalls = mutableListOf<SeekCall>()
         val likeCalls = mutableListOf<LikeCall>()
         val queueActionLog = mutableListOf<String>()
+        val lyricsCalls: MutableList<Pair<String, String?>> = Collections.synchronizedList(mutableListOf())
+        @Volatile var fetchLyricsHandler: (String, String?) -> FfiLyrics = { _, _ ->
+            throw FfiException.NoActiveProvider()
+        }
         @Volatile var queue: FfiQueueSnapshot = FfiQueueSnapshot(emptyList(), null, null, false, 0uL)
 
         override val host: VehicouleHostInterface = object : VehicouleHostInterface by unsupportedHostProxy() {
@@ -5355,6 +5499,11 @@ class PlaybackSessionTest {
             override fun setLiked(mediaId: String, liked: Boolean, nowMs: Long) {
                 likeCalls += LikeCall(mediaId, liked, nowMs)
                 setLikedHandler(mediaId, liked, nowMs)
+            }
+
+            override fun fetchLyrics(mediaId: String, pluginId: String?): FfiLyrics {
+                lyricsCalls += mediaId to pluginId
+                return fetchLyricsHandler(mediaId, pluginId)
             }
         }
 

@@ -228,6 +228,8 @@ internal class PlaybackBridge(
         return session.sendQueue(command)
     }
 
+    override suspend fun fetchLyrics(mediaId: String): LyricsResult? = active?.fetchLyrics(mediaId)
+
     fun detach(messenger: BinaryMessenger) {
         subscription?.cancel()
         subscription = null

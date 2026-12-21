@@ -325,6 +325,15 @@ class OfflinePage {
   PlaybackProblem? problem;
 }
 
+enum LyricsStatus { text, instrumental, unavailable, offline, failed }
+
+class LyricsResult {
+  LyricsResult(this.status, this.plain, this.synced);
+  LyricsStatus status;
+  String? plain;
+  String? synced;
+}
+
 @HostApi()
 abstract class PlaybackApi {
   @async
@@ -401,6 +410,9 @@ abstract class PlaybackApi {
 
   @async
   PlaybackProblem? sendQueue(QueueCommand command);
+
+  @async
+  LyricsResult? fetchLyrics(String mediaId);
 }
 
 @EventChannelApi()

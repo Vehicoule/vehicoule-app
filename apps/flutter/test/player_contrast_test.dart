@@ -39,6 +39,7 @@ void main() {
             play: (_) => () {},
             favorite: (_) => () {},
             progress: progress,
+            lyrics: testSyncedLyrics(durationMs: 60000),
             onToggle: () {},
             onLike: () {},
           ),

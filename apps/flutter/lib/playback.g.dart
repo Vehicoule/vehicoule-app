@@ -122,6 +122,8 @@ enum OfflineStatus { queued, downloading, completed, failed, cancelled }
 
 enum OfflineAction { cancel, retry, remove }
 
+enum LyricsStatus { text, instrumental, unavailable, offline, failed }
+
 enum AudioImportResult { imported, cancelled, invalidAudio, failed }
 
 enum FolderResult { completed, cancelled, revoked, failed }
@@ -1636,6 +1638,56 @@ class OfflinePage {
   }
 }
 
+class LyricsResult {
+  LyricsResult({required this.status, this.plain, this.synced});
+
+  LyricsStatus status;
+
+  String? plain;
+
+  String? synced;
+
+  List<Object?> _toList() {
+    return <Object?>[status, plain, synced];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static LyricsResult decode(Object result) {
+    result as List<Object?>;
+    return LyricsResult(
+      status: result[0]! as LyricsStatus,
+      plain: result[1] as String?,
+      synced: result[2] as String?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! LyricsResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(status, other.status) &&
+        _deepEquals(plain, other.plain) &&
+        _deepEquals(synced, other.synced);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'LyricsResult(status: $status, plain: $plain, synced: $synced)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -1670,80 +1722,86 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is OfflineAction) {
       buffer.putUint8(137);
       writeValue(buffer, value.index);
-    } else if (value is AudioImportResult) {
+    } else if (value is LyricsStatus) {
       buffer.putUint8(138);
       writeValue(buffer, value.index);
-    } else if (value is FolderResult) {
+    } else if (value is AudioImportResult) {
       buffer.putUint8(139);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is FolderResult) {
       buffer.putUint8(140);
-      writeValue(buffer, value.encode());
-    } else if (value is QueueChanged) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(141);
       writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+    } else if (value is QueueChanged) {
       buffer.putUint8(142);
       writeValue(buffer, value.encode());
-    } else if (value is Track) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(143);
       writeValue(buffer, value.encode());
-    } else if (value is QueueEntry) {
+    } else if (value is Track) {
       buffer.putUint8(144);
       writeValue(buffer, value.encode());
-    } else if (value is QueueSnapshot) {
+    } else if (value is QueueEntry) {
       buffer.putUint8(145);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is QueueSnapshot) {
       buffer.putUint8(146);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Player) {
       buffer.putUint8(147);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is Position) {
       buffer.putUint8(148);
       writeValue(buffer, value.encode());
-    } else if (value is QueueCommand) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(149);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is QueueCommand) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is MusicPage) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPlaylist) {
+    } else if (value is DirectoryPage) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistDirectory) {
+    } else if (value is MusicPlaylist) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistPage) {
+    } else if (value is PlaylistDirectory) {
       buffer.putUint8(156);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistEdit) {
+    } else if (value is PlaylistPage) {
       buffer.putUint8(157);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistResult) {
+    } else if (value is PlaylistEdit) {
       buffer.putUint8(158);
       writeValue(buffer, value.encode());
-    } else if (value is LocalFolder) {
+    } else if (value is PlaylistResult) {
       buffer.putUint8(159);
       writeValue(buffer, value.encode());
-    } else if (value is FolderPage) {
+    } else if (value is LocalFolder) {
       buffer.putUint8(160);
       writeValue(buffer, value.encode());
-    } else if (value is OfflineEntry) {
+    } else if (value is FolderPage) {
       buffer.putUint8(161);
       writeValue(buffer, value.encode());
-    } else if (value is OfflinePage) {
+    } else if (value is OfflineEntry) {
       buffer.putUint8(162);
+      writeValue(buffer, value.encode());
+    } else if (value is OfflinePage) {
+      buffer.putUint8(163);
+      writeValue(buffer, value.encode());
+    } else if (value is LyricsResult) {
+      buffer.putUint8(164);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -1782,56 +1840,61 @@ class _PigeonCodec extends StandardMessageCodec {
         return value == null ? null : OfflineAction.values[value];
       case 138:
         final value = readValue(buffer) as int?;
-        return value == null ? null : AudioImportResult.values[value];
+        return value == null ? null : LyricsStatus.values[value];
       case 139:
         final value = readValue(buffer) as int?;
-        return value == null ? null : FolderResult.values[value];
+        return value == null ? null : AudioImportResult.values[value];
       case 140:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : FolderResult.values[value];
       case 141:
-        return QueueChanged.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 142:
-        return ListeningInfo.decode(readValue(buffer)!);
+        return QueueChanged.decode(readValue(buffer)!);
       case 143:
-        return Track.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 144:
-        return QueueEntry.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 145:
-        return QueueSnapshot.decode(readValue(buffer)!);
+        return QueueEntry.decode(readValue(buffer)!);
       case 146:
-        return Player.decode(readValue(buffer)!);
+        return QueueSnapshot.decode(readValue(buffer)!);
       case 147:
-        return Position.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 148:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 149:
-        return QueueCommand.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 150:
-        return MusicOverview.decode(readValue(buffer)!);
+        return QueueCommand.decode(readValue(buffer)!);
       case 151:
-        return MusicPage.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 152:
-        return MusicDestination.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 153:
-        return DirectoryPage.decode(readValue(buffer)!);
+        return MusicDestination.decode(readValue(buffer)!);
       case 154:
-        return MusicPlaylist.decode(readValue(buffer)!);
+        return DirectoryPage.decode(readValue(buffer)!);
       case 155:
-        return PlaylistDirectory.decode(readValue(buffer)!);
+        return MusicPlaylist.decode(readValue(buffer)!);
       case 156:
-        return PlaylistPage.decode(readValue(buffer)!);
+        return PlaylistDirectory.decode(readValue(buffer)!);
       case 157:
-        return PlaylistEdit.decode(readValue(buffer)!);
+        return PlaylistPage.decode(readValue(buffer)!);
       case 158:
-        return PlaylistResult.decode(readValue(buffer)!);
+        return PlaylistEdit.decode(readValue(buffer)!);
       case 159:
-        return LocalFolder.decode(readValue(buffer)!);
+        return PlaylistResult.decode(readValue(buffer)!);
       case 160:
-        return FolderPage.decode(readValue(buffer)!);
+        return LocalFolder.decode(readValue(buffer)!);
       case 161:
-        return OfflineEntry.decode(readValue(buffer)!);
+        return FolderPage.decode(readValue(buffer)!);
       case 162:
+        return OfflineEntry.decode(readValue(buffer)!);
+      case 163:
         return OfflinePage.decode(readValue(buffer)!);
+      case 164:
+        return LyricsResult.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -2345,6 +2408,24 @@ class PlaybackApi {
       isNullValid: true,
     );
     return pigeonVar_replyValue as PlaybackProblem?;
+  }
+
+  Future<LyricsResult?> fetchLyrics(String mediaId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.PlaybackApi.fetchLyrics$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mediaId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as LyricsResult?;
   }
 }
 

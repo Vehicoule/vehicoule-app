@@ -19,6 +19,7 @@ void main() {
   late StreamController<PlaybackEvent> events;
   late List<PlaybackCommand> calls;
   late ValueNotifier<bool> reduced;
+  var currentDurationMs = 60000;
 
   void select(
     int? index, {
@@ -27,6 +28,7 @@ void main() {
     int durationMs = 60000,
     List<Track>? choices,
   }) {
+    currentDurationMs = durationMs;
     final track = index == null ? null : tracks[index];
     events.add(
       Player(
@@ -93,6 +95,7 @@ void main() {
             calls.add(command);
             return null;
           },
+          readLyrics: (_) async => testSyncedLyrics(french: french, durationMs: currentDurationMs),
         ),
       ),
     );

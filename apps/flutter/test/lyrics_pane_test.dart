@@ -52,7 +52,7 @@ _mountLyrics(
   final seeks = <PlaybackSeek>[];
 
   Widget buildView() => SyncedLyricsView(
-    lines: lines,
+    lyrics: testSyncedLyrics(lines: lines, durationMs: _durationMs),
     seekEpoch: 0,
     progress: progress,
     clock: clock,

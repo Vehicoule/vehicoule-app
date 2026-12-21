@@ -91,6 +91,12 @@ final class Strings {
   String get repeatOne => _fr ? 'Répéter le titre' : 'Repeat one';
   String get lyrics => _fr ? 'Paroles' : 'Lyrics';
   String get closeLyrics => _fr ? 'Fermer les paroles' : 'Close lyrics';
+  String get loadingLyrics => _fr ? 'Chargement des paroles…' : 'Loading lyrics…';
+  String get lyricsInstrumental => 'Instrumental';
+  String get lyricsOffline =>
+      _fr ? 'Paroles indisponibles hors connexion' : 'Lyrics unavailable offline';
+  String get lyricsUnavailable => _fr ? 'Aucune parole disponible' : 'No lyrics available';
+  String get lyricsFailed => _fr ? 'Impossible de charger les paroles' : 'Could not load lyrics';
 
   String get back => _fr ? 'Retour' : 'Back';
   String get all => _fr ? 'Tout' : 'All';
@@ -263,26 +269,4 @@ final class Strings {
     final prefix = _fr ? 'Sorties' : 'New';
     return '$prefix ${_regionPhrase(code, label: label)}';
   }
-
-  List<String> get previewLyrics => _fr
-      ? const [
-          'Quand la nuit descend',
-          'Les lumières du port',
-          'Dessinent sur la mer',
-          'Une ville à l’envers',
-          'On remonte le quai',
-          'Sans regarder l’heure',
-          'Au bout de la jetée',
-          'Il reste un peu de jour',
-        ]
-      : const [
-          'When the evening falls',
-          'All the harbour lights',
-          'Draw across the water',
-          'An upside-down town',
-          'We walk up the quay',
-          'Losing track of time',
-          'At the end of the pier',
-          'A little daylight stays',
-        ];
 }

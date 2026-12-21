@@ -61,6 +61,7 @@ void main() {
                     }),
                 favorite: (_) => () {},
                 progress: fake.progress,
+                lyrics: testSyncedLyrics(),
                 onToggle: () => setState(() {
                   fake.toggles++;
                   fake.playing = !fake.playing;

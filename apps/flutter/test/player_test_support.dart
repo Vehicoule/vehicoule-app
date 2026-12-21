@@ -64,3 +64,40 @@ List<Track> sheetTracks({int count = 10}) => [
   for (final a in _catalog.take(count))
     Track(id: a.$1, title: a.$2, artist: 'Artist', liked: false),
 ];
+
+/// Formats evenly-spaced LRC synced lyrics for widget tests exercising
+/// [PlayerSheet] and [SyncedLyricsView] with real LRC timestamps.
+LyricsResult testSyncedLyrics({List<String>? lines, bool french = false, int durationMs = 45000}) {
+  final source =
+      lines ??
+      (french
+          ? const [
+              'Quand la nuit descend',
+              'Les lumières du port',
+              'Dessinent sur la mer',
+              'Une ville à l’envers',
+              'On remonte le quai',
+              'Sans regarder l’heure',
+              'Au bout de la jetée',
+              'Il reste un peu de jour',
+            ]
+          : const [
+              'When the evening falls',
+              'All the harbour lights',
+              'Draw across the water',
+              'An upside-down town',
+              'We walk up the quay',
+              'Losing track of time',
+              'At the end of the pier',
+              'A little daylight stays',
+            ]);
+  final buffer = StringBuffer();
+  for (var i = 0; i < source.length; i++) {
+    final ms = ((i * durationMs) / source.length).ceil();
+    final minutes = (ms ~/ 60000).toString().padLeft(2, '0');
+    final seconds = ((ms % 60000) ~/ 1000).toString().padLeft(2, '0');
+    final millis = (ms % 1000).toString().padLeft(3, '0');
+    buffer.writeln('[$minutes:$seconds.$millis]${source[i]}');
+  }
+  return LyricsResult(status: LyricsStatus.text, synced: buffer.toString());
+}

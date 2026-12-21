@@ -59,6 +59,7 @@ void main() {
                       toggles++;
                     },
                     onLike: () {},
+                    lyrics: testSyncedLyrics(french: fr),
                   ),
                 ),
               ),
