@@ -25,7 +25,7 @@ class AudioImportTest {
         withTimeout(5_000) {
             val root = Files.createTempDirectory("audio").toFile().canonicalFile
             try {
-                val tags = FfiAudioTags("Title", "Artist", 123uL, "Live", "Band", 2u, 3u)
+                val tags = FfiAudioTags("Title", "Artist", 123uL, "Live", "Band", 2u, 3u, null)
                 val bytes = byteArrayOf(1, 2, 3)
                 val ids = mutableListOf<String>()
                 suspend fun copy(limit: Long = 3, valid: Boolean = true, fail: Boolean = false) =

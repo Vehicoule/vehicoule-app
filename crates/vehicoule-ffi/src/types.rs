@@ -468,6 +468,15 @@ pub struct FfiAudioTags {
     pub album_artist: Option<String>,
     pub disc_number: Option<u32>,
     pub track_number: Option<u32>,
+    pub embedded_art: Option<Vec<u8>>,
+}
+
+/// Raw artwork bytes plus their OkLab accent seed, returned to the UI without
+/// leaking file paths or source URLs (`M3.3`).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiArtworkBytes {
+    pub bytes: Vec<u8>,
+    pub accent: FfiAccentSeed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

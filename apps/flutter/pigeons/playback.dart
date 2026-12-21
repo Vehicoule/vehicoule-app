@@ -580,3 +580,18 @@ abstract class PluginApi {
   @async
   PluginStateResult uninstallPlugin(String pluginId);
 }
+
+class ArtworkBytes {
+  ArtworkBytes(this.bytes, this.accentR, this.accentG, this.accentB, this.accentIsFallback);
+  Uint8List bytes;
+  int accentR;
+  int accentG;
+  int accentB;
+  bool accentIsFallback;
+}
+
+@HostApi()
+abstract class ArtworkApi {
+  @async
+  ArtworkBytes? artworkBytes(String mediaId);
+}

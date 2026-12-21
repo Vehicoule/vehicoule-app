@@ -819,6 +819,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_app_settings(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_media(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge(
@@ -1075,6 +1077,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open_desktop(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_play(
@@ -1132,9 +1136,13 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open_desktop(`dataDir`: RustBuffer.ByValue,`cacheDir`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_add_to_collection(`ptr`: Long,`collectionId`: RustBuffer.ByValue,`mediaId`: RustBuffer.ByValue,`addedAtMs`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_app_settings(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_bytes_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1529,6 +1537,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_app_settings() and 0xFFFF) != 26788) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_media() and 0xFFFF) != 47312) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media() and 0xFFFF) != 11643) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1911,6 +1922,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open() and 0xFFFF) != 20947) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_constructor_vehicoulehost_open_desktop() and 0xFFFF) != 7556) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_platformplayerbridge_on_load() and 0xFFFF) != 16202) {
@@ -2816,6 +2830,16 @@ public interface VehicouleHostInterface {
     fun `appSettings`(): FfiAppSettings
     
     /**
+     * Returns the raw artwork bytes + OkLab accent for a library item, without
+     * leaking file paths or source URLs across the FFI boundary (`M3.3`).
+     *
+     * Embedded/local artwork is read directly from the disk LRU cache. Plugin-attributed
+     * artwork is resolved through the plugin's egress grant. Missing items, uninstalled
+     * plugins, and cache misses all resolve to `Ok(None)`.
+     */
+    fun `artworkBytesForMedia`(`mediaId`: kotlin.String): FfiArtworkBytes?
+    
+    /**
      * Resolves the library item's artwork through the Rust cache and active plugin, if any.
      */
     fun `artworkForMedia`(`mediaId`: kotlin.String): FfiCachedArtwork?
@@ -3420,6 +3444,29 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_app_settings(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns the raw artwork bytes + OkLab accent for a library item, without
+     * leaking file paths or source URLs across the FFI boundary (`M3.3`).
+     *
+     * Embedded/local artwork is read directly from the disk LRU cache. Plugin-attributed
+     * artwork is resolved through the plugin's egress grant. Missing items, uninstalled
+     * plugins, and cache misses all resolve to `Ok(None)`.
+     */
+    @Throws(FfiException::class)override fun `artworkBytesForMedia`(`mediaId`: kotlin.String): FfiArtworkBytes? {
+            return FfiConverterOptionalTypeFfiArtworkBytes.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_bytes_for_media(
+        it,
+        
+        FfiConverterString.lower(`mediaId`),_status)
 }
     }
     )
@@ -5566,6 +5613,26 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
     
 
         
+    /**
+     * Opens `library.db` and initializes the hardened libmpv backend for Desktop.
+     *
+     * libmpv owns transport and stream delivery on this host. The platform bridge and its
+     * stream tokens apply to hosts created with `open` or `new`.
+     */
+    @Throws(FfiException::class) fun `openDesktop`(`dataDir`: kotlin.String, `cacheDir`: kotlin.String): VehicouleHost {
+            return FfiConverterTypeVehicouleHost.lift(
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_constructor_vehicoulehost_open_desktop(
+    
+        
+        FfiConverterString.lower(`dataDir`),
+        FfiConverterString.lower(`cacheDir`),_status)
+}
+    )
+    }
+    
+
+        
     }
     
 }
@@ -5685,6 +5752,48 @@ public object FfiConverterTypeFfiAppSettings: FfiConverterRustBuffer<FfiAppSetti
 
 
 
+/**
+ * Raw artwork bytes plus their OkLab accent seed, returned to the UI without
+ * leaking file paths or source URLs (`M3.3`).
+ */
+data class FfiArtworkBytes (
+    var `bytes`: kotlin.ByteArray
+    , 
+    var `accent`: FfiAccentSeed
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiArtworkBytes: FfiConverterRustBuffer<FfiArtworkBytes> {
+    override fun read(buf: ByteBuffer): FfiArtworkBytes {
+        return FfiArtworkBytes(
+            FfiConverterByteArray.read(buf),
+            FfiConverterTypeFfiAccentSeed.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiArtworkBytes) = (
+            FfiConverterByteArray.allocationSize(value.`bytes`) +
+            FfiConverterTypeFfiAccentSeed.allocationSize(value.`accent`)
+    )
+
+    override fun write(value: FfiArtworkBytes, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`bytes`, buf)
+            FfiConverterTypeFfiAccentSeed.write(value.`accent`, buf)
+    }
+}
+
+
+
 data class FfiAudioTags (
     var `title`: kotlin.String
     , 
@@ -5699,6 +5808,8 @@ data class FfiAudioTags (
     var `discNumber`: kotlin.UInt?
     , 
     var `trackNumber`: kotlin.UInt?
+    , 
+    var `embeddedArt`: kotlin.ByteArray?
     
 ){
     
@@ -5722,6 +5833,7 @@ public object FfiConverterTypeFfiAudioTags: FfiConverterRustBuffer<FfiAudioTags>
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
         )
     }
 
@@ -5732,7 +5844,8 @@ public object FfiConverterTypeFfiAudioTags: FfiConverterRustBuffer<FfiAudioTags>
             FfiConverterOptionalString.allocationSize(value.`album`) +
             FfiConverterOptionalString.allocationSize(value.`albumArtist`) +
             FfiConverterOptionalUInt.allocationSize(value.`discNumber`) +
-            FfiConverterOptionalUInt.allocationSize(value.`trackNumber`)
+            FfiConverterOptionalUInt.allocationSize(value.`trackNumber`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`embeddedArt`)
     )
 
     override fun write(value: FfiAudioTags, buf: ByteBuffer) {
@@ -5743,6 +5856,7 @@ public object FfiConverterTypeFfiAudioTags: FfiConverterRustBuffer<FfiAudioTags>
             FfiConverterOptionalString.write(value.`albumArtist`, buf)
             FfiConverterOptionalUInt.write(value.`discNumber`, buf)
             FfiConverterOptionalUInt.write(value.`trackNumber`, buf)
+            FfiConverterOptionalByteArray.write(value.`embeddedArt`, buf)
     }
 }
 
@@ -9785,6 +9899,38 @@ public object FfiConverterOptionalByteArray: FfiConverterRustBuffer<kotlin.ByteA
         } else {
             buf.put(1)
             FfiConverterByteArray.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiArtworkBytes: FfiConverterRustBuffer<FfiArtworkBytes?> {
+    override fun read(buf: ByteBuffer): FfiArtworkBytes? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiArtworkBytes.read(buf)
+    }
+
+    override fun allocationSize(value: FfiArtworkBytes?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiArtworkBytes.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiArtworkBytes?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiArtworkBytes.write(value, buf)
         }
     }
 }

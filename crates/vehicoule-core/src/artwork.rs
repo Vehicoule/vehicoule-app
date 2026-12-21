@@ -20,6 +20,10 @@ use crate::palette::decode_and_extract_accent;
 
 /// Default maximum artwork response size (5 MiB).
 pub const DEFAULT_MAX_ARTWORK_BYTES: usize = 5 * 1024 * 1024;
+/// URL prefix marking artwork bytes embedded in a local audio file (`M3.3`).
+pub const EMBEDDED_ART_URL_PREFIX: &str = "embedded:";
+/// Maximum accepted embedded artwork payload (4 MiB).
+pub const MAX_EMBEDDED_ART_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Result returned from [`ArtworkCache::get_or_fetch`].
@@ -373,6 +377,32 @@ impl ArtworkCache {
         self.commit_staged_artwork(key, bytes_len, staged, None)
     }
 
+    /// Stores embedded audio artwork bytes under a content-addressed `embedded:` URL.
+    /// Returns `None` for empty, oversize, or undecodable payloads (fail-soft: the audio
+    /// import must never be rejected because of bad embedded art).
+    pub fn store_embedded(&self, body: &[u8]) -> Option<String> {
+        if body.is_empty() || body.len() > MAX_EMBEDDED_ART_BYTES {
+            return None;
+        }
+        let url = format!(
+            "{EMBEDDED_ART_URL_PREFIX}{}",
+            hex::encode(Sha256::digest(body))
+        );
+        self.store_bytes(&url, body).ok().map(|_| url)
+    }
+
+    /// Reads cached artwork bytes plus their OkLab accent for any cached `url_or_key`
+    /// (embedded, local, or remote). Returns `None` on cache miss, unreadable file, or a
+    /// payload exceeding the response cap.
+    pub fn read_bytes(&self, url_or_key: &str) -> Option<(Vec<u8>, AccentSeed)> {
+        let hit = self.get_cached(url_or_key)?;
+        let bytes = std::fs::read(&hit.path).ok()?;
+        if bytes.len() > self.max_response_bytes {
+            return None;
+        }
+        Some((bytes, hit.accent))
+    }
+
     /// Publishes an image atomically. Clear any old derived accent before replacing its image.
     fn commit_staged_artwork(
         &self,
@@ -680,6 +710,13 @@ mod tests {
         buf.into_inner()
     }
 
+    fn jpeg_bytes(rgb: [u8; 3]) -> Vec<u8> {
+        let img = RgbImage::from_pixel(32, 32, Rgb(rgb));
+        let mut buf = Cursor::new(Vec::new());
+        img.write_to(&mut buf, ImageFormat::Jpeg).unwrap();
+        buf.into_inner()
+    }
+
     async fn serve_bytes_once(body: Vec<u8>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -857,6 +894,64 @@ mod tests {
         assert_eq!(cache.total_bytes(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_embedded_accepts_valid_images_rejects_empty_oversize_and_corrupt() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("vehicoule-art-embedded-{}", unique_tmp_nonce())),
+        );
+        let cache = ArtworkCache::new(&dir.0, 16 * 1024 * 1024).unwrap();
+
+        // Valid PNG is stored under a content-addressed `embedded:` URL.
+        let png = png_bytes([200, 40, 60]);
+        let url = cache.store_embedded(&png).expect("valid PNG must store");
+        assert!(url.starts_with(EMBEDDED_ART_URL_PREFIX));
+        assert_eq!(
+            url,
+            format!(
+                "{EMBEDDED_ART_URL_PREFIX}{}",
+                hex::encode(Sha256::digest(&png))
+            )
+        );
+
+        // Valid JPEG is also accepted.
+        let jpeg = jpeg_bytes([40, 180, 90]);
+        let jpeg_url = cache.store_embedded(&jpeg).expect("valid JPEG must store");
+        assert!(jpeg_url.starts_with(EMBEDDED_ART_URL_PREFIX));
+        let (jpeg_read, jpeg_accent) = cache.read_bytes(&jpeg_url).expect("JPEG read_bytes");
+        assert_eq!(jpeg_read, jpeg);
+        assert!(!jpeg_accent.is_fallback);
+
+        // Same bytes produce the same URL (content-addressed, idempotent).
+        let url2 = cache.store_embedded(&png).expect("re-store must succeed");
+        assert_eq!(url, url2);
+
+        // read_bytes returns the stored payload + accent.
+        let (bytes, accent) = cache.read_bytes(&url).expect("read_bytes must hit");
+        assert_eq!(bytes, png);
+        assert!(!accent.is_fallback);
+
+        // Empty payload is rejected.
+        assert!(cache.store_embedded(&[]).is_none());
+
+        // Oversize payload (> 4 MiB) is rejected.
+        let oversize = vec![0xABu8; MAX_EMBEDDED_ART_BYTES + 1];
+        assert!(cache.store_embedded(&oversize).is_none());
+
+        // Corrupt (non-image) bytes are rejected by decode validation.
+        assert!(cache.store_embedded(b"not-an-image").is_none());
+
+        // read_bytes on an unknown key returns None.
+        assert!(cache.read_bytes("embedded:deadbeef").is_none());
+        assert!(cache.read_bytes("https://unknown.example/x.png").is_none());
     }
 
     #[test]

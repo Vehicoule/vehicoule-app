@@ -39,7 +39,7 @@ import org.vehicoule.ffi.FfiLocalFolder
 import kotlin.coroutines.ContinuationInterceptor
 
 class FolderImportTest {
-    private val sampleTags = FfiAudioTags("Track", "Artist", 180_000uL, "Album", "Album Artist", 1u, 2u)
+    private val sampleTags = FfiAudioTags("Track", "Artist", 180_000uL, "Album", "Album Artist", 1u, 2u, null)
 
     private class FakeFolderStore(
         private val importDir: File,

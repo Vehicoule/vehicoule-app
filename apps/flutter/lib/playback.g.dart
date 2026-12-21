@@ -2181,6 +2181,70 @@ class PluginActionResult {
   }
 }
 
+class ArtworkBytes {
+  ArtworkBytes({
+    required this.bytes,
+    required this.accentR,
+    required this.accentG,
+    required this.accentB,
+    required this.accentIsFallback,
+  });
+
+  Uint8List bytes;
+
+  int accentR;
+
+  int accentG;
+
+  int accentB;
+
+  bool accentIsFallback;
+
+  List<Object?> _toList() {
+    return <Object?>[bytes, accentR, accentG, accentB, accentIsFallback];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static ArtworkBytes decode(Object result) {
+    result as List<Object?>;
+    return ArtworkBytes(
+      bytes: result[0]! as Uint8List,
+      accentR: result[1]! as int,
+      accentG: result[2]! as int,
+      accentB: result[3]! as int,
+      accentIsFallback: result[4]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! ArtworkBytes || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(bytes, other.bytes) &&
+        _deepEquals(accentR, other.accentR) &&
+        _deepEquals(accentG, other.accentG) &&
+        _deepEquals(accentB, other.accentB) &&
+        _deepEquals(accentIsFallback, other.accentIsFallback);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'ArtworkBytes(bytes: $bytes, accentR: $accentR, accentG: $accentG, accentB: $accentB, accentIsFallback: $accentIsFallback)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -2329,6 +2393,9 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is PluginActionResult) {
       buffer.putUint8(175);
       writeValue(buffer, value.encode());
+    } else if (value is ArtworkBytes) {
+      buffer.putUint8(176);
+      writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
     }
@@ -2446,6 +2513,8 @@ class _PigeonCodec extends StandardMessageCodec {
         return CatalogCheckResult.decode(readValue(buffer)!);
       case 175:
         return PluginActionResult.decode(readValue(buffer)!);
+      case 176:
+        return ArtworkBytes.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -3301,5 +3370,39 @@ class PluginApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as PluginStateResult;
+  }
+}
+
+class ArtworkApi {
+  /// Constructor for [ArtworkApi]. The [binaryMessenger] named argument is
+  /// available for dependency injection. If it is left null, the default
+  /// BinaryMessenger will be used which routes to the host platform.
+  ArtworkApi({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
+    : pigeonVar_binaryMessenger = binaryMessenger,
+      pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty
+          ? '.$messageChannelSuffix'
+          : '';
+
+  final BinaryMessenger? pigeonVar_binaryMessenger;
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  final String pigeonVar_messageChannelSuffix;
+
+  Future<ArtworkBytes?> artworkBytes(String mediaId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.ArtworkApi.artworkBytes$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mediaId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: true,
+    );
+    return pigeonVar_replyValue as ArtworkBytes?;
   }
 }

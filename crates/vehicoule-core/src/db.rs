@@ -4248,6 +4248,19 @@ fn ingest_file_tx(
     }
 
     upsert_media_item_conn(tx, &item)?;
+
+    // First-writer-wins album cover backfill: a track import carrying embedded artwork
+    // seeds its linked album's cover only when the album has none yet (`M3.3`).
+    if item.kind == MediaKind::Track
+        && let (Some(artwork_url), Some(album_id)) = (&item.artwork_url, &item.album_id)
+    {
+        tx.execute(
+            "UPDATE media_items SET artwork_url = ?1, updated_at_ms = ?2
+             WHERE id = ?3 AND kind = 'album' AND artwork_url IS NULL",
+            params![artwork_url, item.updated_at_ms, album_id],
+        )?;
+    }
+
     let now_ms = item.updated_at_ms;
     attach_provider_ref_conn(
         tx,
@@ -5900,6 +5913,49 @@ mod tests {
             Some("local-artwork:///music/one.wav")
         );
         assert_eq!(reingested.title, "Track One (Remaster)");
+    }
+
+    #[test]
+    fn album_cover_backfill_is_first_writer_wins_and_survives_reimport_without_art() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let music = Universe::Music;
+
+        // First track import carries embedded artwork; the linked album gets the cover.
+        let mut first = sample_track("One", "Band", music, MediaKind::Track);
+        first.artwork_url = Some("embedded:aaa".into());
+        let one = store
+            .ingest_audio_import("/one", Some("Band"), first)
+            .unwrap();
+        let album_id = MediaId(one.album_id.clone().unwrap());
+        let album = store.get_media_item(&album_id).unwrap().unwrap();
+        assert_eq!(album.artwork_url.as_deref(), Some("embedded:aaa"));
+
+        // Second track on the same album with different art must NOT overwrite (first-writer-wins).
+        let mut second = sample_track("Two", "Band", music, MediaKind::Track);
+        second.artwork_url = Some("embedded:bbb".into());
+        let two = store
+            .ingest_audio_import("/two", Some("Band"), second)
+            .unwrap();
+        assert_eq!(two.album_id, one.album_id);
+        let album = store.get_media_item(&album_id).unwrap().unwrap();
+        assert_eq!(album.artwork_url.as_deref(), Some("embedded:aaa"));
+
+        // Re-import of the first track WITHOUT art preserves the existing album cover.
+        let mut sparse = sample_track("One", "Band", music, MediaKind::Track);
+        sparse.artwork_url = None;
+        let again = store
+            .ingest_audio_import("/one", Some("Band"), sparse)
+            .unwrap();
+        assert_eq!(again.id, one.id);
+        let album = store.get_media_item(&album_id).unwrap().unwrap();
+        assert_eq!(album.artwork_url.as_deref(), Some("embedded:aaa"));
+
+        // A track with art but no album link does not crash and changes nothing.
+        let mut solo = sample_track("Solo", "Guest", music, MediaKind::Track);
+        solo.album = None;
+        solo.artwork_url = Some("embedded:ccc".into());
+        let solo_saved = store.ingest_audio_import("/solo", None, solo).unwrap();
+        assert!(solo_saved.album_id.is_none());
     }
 
     #[test]

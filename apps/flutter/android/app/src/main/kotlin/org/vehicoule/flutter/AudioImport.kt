@@ -17,6 +17,19 @@ internal fun audioOrdinal(raw: String?): UInt? =
 internal fun fallbackAudioTitle(displayName: String?): String =
     displayName?.substringBeforeLast('.')?.trim()?.take(512)?.ifBlank { null } ?: "Audio"
 
+// Embedded artwork is fail-soft: unreadable, empty, or oversize payloads become null
+// and never reject the audio import (`M3.3`).
+private const val MAX_EMBEDDED_ART_BYTES = 4 * 1024 * 1024
+
+private fun embeddedPicture(reader: MediaMetadataRetriever): ByteArray? =
+    try {
+        reader.embeddedPicture?.takeIf { it.isNotEmpty() && it.size <= MAX_EMBEDDED_ART_BYTES }
+    } catch (_: RuntimeException) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
+    }
+
 internal fun audioTags(file: File, fallback: String): FfiAudioTags? {
     val reader = MediaMetadataRetriever()
     try {
@@ -27,13 +40,14 @@ internal fun audioTags(file: File, fallback: String): FfiAudioTags? {
         val duration = field(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toULongOrNull() ?: return null
         if (duration == 0uL) return null
         return FfiAudioTags(
-            field(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: fallback,
-            field(MediaMetadataRetriever.METADATA_KEY_ARTIST),
-            duration,
-            field(MediaMetadataRetriever.METADATA_KEY_ALBUM),
-            field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
-            audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)),
-            audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)),
+            title = field(MediaMetadataRetriever.METADATA_KEY_TITLE) ?: fallback,
+            artist = field(MediaMetadataRetriever.METADATA_KEY_ARTIST),
+            durationMs = duration,
+            album = field(MediaMetadataRetriever.METADATA_KEY_ALBUM),
+            albumArtist = field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
+            discNumber = audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_DISC_NUMBER)),
+            trackNumber = audioOrdinal(field(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)),
+            embeddedArt = embeddedPicture(reader),
         )
     } catch (_: RuntimeException) {
         return null
