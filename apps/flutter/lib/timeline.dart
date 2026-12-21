@@ -4,11 +4,14 @@ import 'dart:ui' show lerpDouble;
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/gestures.dart'
     show DeviceGestureSettings, PointerCancelEvent, computeHitSlop;
+import 'package:flutter/rendering.dart'
+    show BoxHitTestResult, LayerHandle, PipelineOwner, RenderProxyBox, TransformLayer;
 import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'playback.g.dart';
 import 'playback_clock.dart';
+import 'player/sheet_layout.dart';
 import 'strings.dart';
 import 'ui/press.dart';
 
@@ -23,6 +26,7 @@ class PlaybackTimeline extends StatefulWidget {
     required this.transfer,
     required this.labels,
     required this.origin,
+    this.motion,
   });
 
   // Refining the duration of a known load must not interrupt scrubbing.
@@ -43,6 +47,12 @@ class PlaybackTimeline extends StatefulWidget {
   final double transfer;
   final double labels;
   final double origin;
+  // Optional per-frame motion values. When provided, the slide/scale transform
+  // and label opacity are driven from this listenable without rebuilding the
+  // PlaybackTimeline, SliderTheme, Slider, or label subtree on each frame.
+  // The transfer/labels/origin doubles remain as the initial values and as a
+  // backwards-compatible fallback for callers that do not supply motion.
+  final ValueListenable<({double transfer, double labels, double origin})>? motion;
 
   @override
   State<PlaybackTimeline> createState() => _PlaybackTimelineState();
@@ -73,6 +83,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
   )..addListener(_markTrackNeedsPaint);
   late final _trackShape = _PlaybackTrackShape(this);
 
+  // Drives label opacity via FadeTransition's RenderAnimatedOpacity directly,
+  // avoiding label subtree rebuilds on each open_close frame.
+  final _labelOpacity = FrameOpacity(1.0);
+
   final _wavePath = Path();
   final _fill = Paint();
   final _stroke = Paint()
@@ -98,6 +112,34 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
   Widget? _cachedSlider;
   Object? _labelsCacheKey;
   Widget? _cachedLabels;
+  Object? _sliderKeyInteraction;
+  ValueKey<Object>? _sliderKeyCache;
+
+  ValueKey<Object> get _sliderKey {
+    final interaction = widget._interaction;
+    if (_sliderKeyInteraction != interaction || _sliderKeyCache == null) {
+      _sliderKeyInteraction = interaction;
+      _sliderKeyCache = ValueKey(interaction);
+    }
+    return _sliderKeyCache!;
+  }
+
+  double get _currentTransfer {
+    final motion = widget.motion;
+    return motion != null ? motion.value.transfer : widget.transfer;
+  }
+
+  void _syncLabelOpacity() {
+    final motion = widget.motion;
+    _labelOpacity.value = motion != null
+        ? motion.value.labels.clamp(0.0, 1.0)
+        : widget.labels.clamp(0.0, 1.0);
+  }
+
+  void _onMotion() {
+    _syncLabelOpacity();
+    _markTrackNeedsPaint();
+  }
 
   int get duration => widget.sample?.durationMs ?? 0;
   bool get dragging => _preview.value != null;
@@ -157,6 +199,8 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
     super.initState();
     widget.clock.addListener(_onClock);
     widget.progress?.addListener(_onProgress);
+    widget.motion?.addListener(_onMotion);
+    _syncLabelOpacity();
   }
 
   @override
@@ -183,6 +227,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
       oldWidget.clock.removeListener(_onClock);
       widget.clock.addListener(_onClock);
     }
+    if (oldWidget.motion != widget.motion) {
+      oldWidget.motion?.removeListener(_onMotion);
+      widget.motion?.addListener(_onMotion);
+    }
     if (oldWidget._interaction != widget._interaction) {
       _track = null;
       _pointers.clear();
@@ -197,6 +245,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
     }
     _elapsed.value = _displayedSeconds();
     _syncAnimations();
+    _syncLabelOpacity();
     if (oldWidget.transfer != widget.transfer ||
         oldWidget.sample?.advancing != widget.sample?.advancing) {
       _markTrackNeedsPaint();
@@ -207,6 +256,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
   void dispose() {
     widget.clock.removeListener(_onClock);
     widget.progress?.removeListener(_onProgress);
+    widget.motion?.removeListener(_onMotion);
     _waveAnim
       ..removeListener(_markTrackNeedsPaint)
       ..dispose();
@@ -365,7 +415,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
             child: ValueListenableBuilder<int>(
               valueListenable: _sliderTick,
               builder: (context, _, _) => Slider(
-                key: ValueKey(widget._interaction),
+                key: _sliderKey,
                 focusNode: _focus,
                 label: progressLabel,
                 value: (_preview.value ?? widget.clock.value).clamp(0.0, 1.0),
@@ -387,12 +437,10 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
     required TextDirection direction,
     required TextScaler textScaler,
     required bool reduced,
-    required double labelAlpha,
   }) {
     final key = (
       duration,
       dragging,
-      labelAlpha,
       reduced,
       direction,
       textScaler,
@@ -404,41 +452,38 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
     if (_labelsCacheKey == key && _cachedLabels != null) return _cachedLabels!;
     _labelsCacheKey = key;
     final elapsedStyle = dragging
-        ? style.copyWith(
-            fontWeight: FontWeight.w700,
-            color: c.primary.withValues(alpha: labelAlpha),
-          )
-        : style.copyWith(color: (style.color ?? c.onSurface).withValues(alpha: labelAlpha));
-    return _cachedLabels = Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
-      child: RepaintBoundary(
-        child: Stack(
-          clipBehavior: Clip.none,
-          children: [
-            // Positioned.fill supplies tight constraints to Align, forming a hard
-            // relayout boundary so elapsed second updates never relayout ancestors.
-            Positioned.fill(
-              child: Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: AnimatedScale(
-                  alignment: AlignmentDirectional.centerStart.resolve(direction),
-                  duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
-                  scale: dragging && textScaler.scale(13) < 19 ? 1.28 : 1,
-                  child: DefaultTextStyle.merge(style: elapsedStyle, child: _elapsedLabel),
+        ? style.copyWith(fontWeight: FontWeight.w700, color: c.primary)
+        : style.copyWith(color: style.color ?? c.onSurface);
+    return _cachedLabels = FadeTransition(
+      opacity: _labelOpacity,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        child: RepaintBoundary(
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              // Positioned.fill supplies tight constraints to Align, forming a hard
+              // relayout boundary so elapsed second updates never relayout ancestors.
+              Positioned.fill(
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: AnimatedScale(
+                    alignment: AlignmentDirectional.centerStart.resolve(direction),
+                    duration: reduced ? Duration.zero : const Duration(milliseconds: 160),
+                    scale: dragging && textScaler.scale(13) < 19 ? 1.28 : 1,
+                    child: DefaultTextStyle.merge(style: elapsedStyle, child: _elapsedLabel),
+                  ),
                 ),
               ),
-            ),
-            SizedBox(
-              width: double.infinity,
-              child: Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: Text(
-                  stamp(duration),
-                  style: style.copyWith(color: c.onSurfaceVariant.withValues(alpha: labelAlpha)),
+              SizedBox(
+                width: double.infinity,
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: Text(stamp(duration), style: style.copyWith(color: c.onSurfaceVariant)),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -454,29 +499,29 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
       fontFeatures: const [FontFeature.tabularFigures()],
     );
     _gestureSettings = MediaQuery.maybeGestureSettingsOf(context);
-    final labelAlpha = widget.labels.clamp(0.0, 1.0);
+    final slider = _buildSlider(
+      c: c,
+      inactive: inactive,
+      baseSliderTheme: SliderTheme.of(context),
+      progressLabel: Strings.of(context).progress,
+    );
+    final motion = widget.motion;
+    final Widget sliderLayer = motion != null
+        ? _TimelineMotionTransform(motion: motion, child: slider)
+        : Transform.translate(
+            offset: Offset(widget.origin * (1 - widget.transfer), 0),
+            child: Transform.scale(scaleX: widget.transfer.clamp(.001, 1.0), child: slider),
+          );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Transform.translate(
-          offset: Offset(widget.origin * (1 - widget.transfer), 0),
-          child: Transform.scale(
-            scaleX: widget.transfer.clamp(.001, 1.0),
-            child: _buildSlider(
-              c: c,
-              inactive: inactive,
-              baseSliderTheme: SliderTheme.of(context),
-              progressLabel: Strings.of(context).progress,
-            ),
-          ),
-        ),
+        sliderLayer,
         _buildLabels(
           c: c,
           style: style,
           direction: Directionality.of(context),
           textScaler: MediaQuery.textScalerOf(context),
           reduced: reduced,
-          labelAlpha: labelAlpha,
         ),
       ],
     );
@@ -523,7 +568,7 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     // Active bar stays 5.8 dp whether playing (wavy) or paused (flat) against
     // a slimmer 4.0 dp inactive bar; both swell tactually while scrubbing
     // (10.0 dp active, 8.2 dp inactive) and spring back on release.
-    final transfer = timeline.widget.transfer;
+    final transfer = timeline._currentTransfer;
     final amount = timeline._amount;
     final level = timeline._level * transfer;
     final wave = timeline._wave;
@@ -667,5 +712,117 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
       m0 = m1;
     }
     context.canvas.drawPath(path, paint);
+  }
+}
+
+/// Applies the sheet open/close slide and horizontal scale to the timeline
+/// slider at paint time without rebuilding widgets or calling `setState`.
+class _TimelineMotionTransform extends SingleChildRenderObjectWidget {
+  const _TimelineMotionTransform({required this.motion, required super.child});
+
+  final ValueListenable<({double transfer, double labels, double origin})> motion;
+
+  @override
+  _RenderTimelineMotionTransform createRenderObject(BuildContext context) =>
+      _RenderTimelineMotionTransform(motion);
+
+  @override
+  void updateRenderObject(BuildContext context, _RenderTimelineMotionTransform renderObject) {
+    renderObject.motion = motion;
+  }
+}
+
+class _RenderTimelineMotionTransform extends RenderProxyBox {
+  _RenderTimelineMotionTransform(this._motion) {
+    _syncFromMotion();
+  }
+
+  ValueListenable<({double transfer, double labels, double origin})> _motion;
+  final _transformLayer = LayerHandle<TransformLayer>();
+  double _dx = 0;
+  double _sx = 1;
+
+  set motion(ValueListenable<({double transfer, double labels, double origin})> next) {
+    if (identical(_motion, next)) return;
+    if (attached) _motion.removeListener(_onMotion);
+    _motion = next;
+    if (attached) _motion.addListener(_onMotion);
+    _onMotion();
+  }
+
+  bool _syncFromMotion() {
+    final m = _motion.value;
+    final dx = m.origin * (1 - m.transfer);
+    final sx = m.transfer.clamp(.001, 1.0);
+    if (dx == _dx && sx == _sx) return false;
+    _dx = dx;
+    _sx = sx;
+    return true;
+  }
+
+  void _onMotion() {
+    if (_syncFromMotion()) markNeedsPaint();
+  }
+
+  @override
+  void attach(PipelineOwner owner) {
+    super.attach(owner);
+    _motion.addListener(_onMotion);
+    _syncFromMotion();
+  }
+
+  @override
+  void detach() {
+    _motion.removeListener(_onMotion);
+    _transformLayer.layer = null;
+    super.detach();
+  }
+
+  @override
+  void dispose() {
+    _transformLayer.layer = null;
+    super.dispose();
+  }
+
+  Matrix4? get _effectiveTransform {
+    if (_dx == 0 && _sx == 1) return null;
+    return Matrix4.diagonal3Values(_sx, 1, 1)
+      ..setTranslationRaw(_dx + size.width * 0.5 * (1 - _sx), 0, 0);
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    final transform = _effectiveTransform;
+    if (transform == null) return super.hitTestChildren(result, position: position);
+    return result.addWithPaintTransform(
+      transform: transform,
+      position: position,
+      hitTest: (BoxHitTestResult result, Offset position) =>
+          super.hitTestChildren(result, position: position),
+    );
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final effective = _effectiveTransform;
+    if (effective != null) transform.multiply(effective);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (child == null) return;
+    final transform = _effectiveTransform;
+    if (transform == null) {
+      _transformLayer.layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    _transformLayer.layer = context.pushTransform(
+      needsCompositing,
+      offset,
+      transform,
+      super.paint,
+      oldLayer: _transformLayer.layer,
+    );
   }
 }

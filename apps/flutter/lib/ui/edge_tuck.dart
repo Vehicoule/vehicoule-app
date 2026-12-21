@@ -208,6 +208,7 @@ class RenderEdgeTuck extends RenderProxyBox {
   final _childLayer = LayerHandle<OffsetLayer>();
   RenderAbstractViewport? _viewport;
   EdgeGeometry? _painted;
+  EdgeGeometry? _pendingGeometry;
   double _origin = 0, _height = 0;
   bool _hasOrigin = false, _semantic = false, _focusAllowed = false, _pending = false;
   bool _compositing = false, _childDirty = true;
@@ -307,6 +308,7 @@ class RenderEdgeTuck extends RenderProxyBox {
     _viewport = null;
     _hasOrigin = false;
     _painted = null;
+    _pendingGeometry = null;
     _compositing = false;
     _clearLayers();
     super.detach();
@@ -320,8 +322,28 @@ class RenderEdgeTuck extends RenderProxyBox {
 
   @override
   void performLayout() {
+    final oldSize = hasSize ? size : null;
+    final oldPainted = _painted;
     super.performLayout();
+    // Horizontal-only width resizes (e.g. WeightedCardCarousel flings) keep the
+    // item's vertical origin unchanged; preserve _hasOrigin and skip the
+    // post-frame localToGlobal walk when stably interior.
+    if (oldSize != null &&
+        oldSize.width != size.width &&
+        oldSize.height == size.height &&
+        _hasOrigin &&
+        oldPainted != null &&
+        oldPainted.interior &&
+        _semantic &&
+        _focusAllowed &&
+        !_compositing) {
+      _childDirty = true;
+      _pendingGeometry = null;
+      _painted = _resolve(_origin - _metrics.scrollPixels, _height);
+      return;
+    }
     _painted = null;
+    _pendingGeometry = null;
     _hasOrigin = false;
     _childDirty = true;
     _syncAfterLayout();
@@ -345,9 +367,26 @@ class RenderEdgeTuck extends RenderProxyBox {
     return _resolve(y, height);
   }
 
+  /// Measures using the cached scroll origin when valid, avoiding the
+  /// `localToGlobal` ancestor walk on the scroll hot path. Falls back to a
+  /// full measure when the origin is stale (after layout, detach, or a
+  /// viewport height change).
+  EdgeGeometry? _measureCached() {
+    final viewport = _viewport;
+    if (_hasOrigin && viewport != null && viewport.attached && hasSize) {
+      if (viewport case final RenderBox box when !box.hasSize) return null;
+      if (viewport.paintBounds.height == _height) {
+        final y = _origin - _metrics.scrollPixels;
+        if (y.isFinite) return _resolve(y, _height);
+      }
+    }
+    return _measure(cacheOrigin: true);
+  }
+
   void _layoutChanged() {
     // Extent estimates change as slivers materialize. A retained interior
     // needs a new origin for prediction, but its pixels are still valid.
+    _pendingGeometry = null;
     final previous = _painted;
     final current = _measure(cacheOrigin: true);
     if (current != null &&
@@ -365,6 +404,7 @@ class RenderEdgeTuck extends RenderProxyBox {
 
   void _invalidate() {
     _painted = null;
+    _pendingGeometry = null;
     markNeedsPaint();
     markNeedsSemanticsUpdate();
     _syncAfterLayout();
@@ -411,6 +451,7 @@ class RenderEdgeTuck extends RenderProxyBox {
       _syncAfterLayout();
     }
     if (old.visible != next.visible || (next.visible && !old.paintsLike(next))) {
+      _pendingGeometry = next;
       _markNeedsEdgePaint();
     }
   }
@@ -429,7 +470,7 @@ class RenderEdgeTuck extends RenderProxyBox {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _pending = false;
       if (!attached) return;
-      final g = _measure(cacheOrigin: true);
+      final g = _measureCached();
       final visible = g?.visible ?? false;
       final wants = _painted != null && _wantsChildLayer(g);
       _setCompositing(wants);
@@ -507,7 +548,8 @@ class RenderEdgeTuck extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
-    final g = _painted = _measure(cacheOrigin: true);
+    final g = _painted = _pendingGeometry ?? _measureCached();
+    _pendingGeometry = null;
     final visible = g?.visible ?? false;
     _setSemantic(visible);
     if (visible != _focusAllowed || _wantsChildLayer(g) != _compositing) {

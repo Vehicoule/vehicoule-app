@@ -52,14 +52,17 @@ class Cover extends StatelessWidget {
   /// continuous [ClipRSuperellipse].
   final double? radius;
 
+  static final _thumbnailCache = Expando<Map<(String, int), ImageProvider>>('cover_thumbnails');
+
   static ImageProvider thumbnail(BuildContext context, String asset, double size) {
     final px = (size * MediaQuery.devicePixelRatioOf(context)).ceil();
     final quantized = math.max(32, ((px + 31) ~/ 32) * 32);
-    return ResizeImage.resizeIfNeeded(
+    final bundle = DefaultAssetBundle.of(context);
+    final byAsset = _thumbnailCache[bundle] ??= <(String, int), ImageProvider>{};
+    return byAsset.putIfAbsent((
+      asset,
       quantized,
-      null,
-      AssetImage(asset, bundle: DefaultAssetBundle.of(context)),
-    );
+    ), () => ResizeImage.resizeIfNeeded(quantized, null, AssetImage(asset, bundle: bundle)));
   }
 
   @override
@@ -98,6 +101,10 @@ class CoverBackdrop extends StatelessWidget {
   final bool banner;
   final double decodeWidth;
 
+  static const _cardScrim = BoxDecoration(gradient: cardPhotoScrim);
+  static const _bannerScrim = BoxDecoration(gradient: bannerPhotoScrim);
+  static const _bannerGlow = BoxDecoration(gradient: bannerPhotoGlow);
+
   @override
   Widget build(BuildContext context) => Stack(
     fit: StackFit.expand,
@@ -111,8 +118,8 @@ class CoverBackdrop extends StatelessWidget {
               gaplessPlayback: true,
               excludeFromSemantics: true,
             ),
-      DecoratedBox(decoration: BoxDecoration(gradient: banner ? bannerPhotoScrim : cardPhotoScrim)),
-      if (banner) const DecoratedBox(decoration: BoxDecoration(gradient: bannerPhotoGlow)),
+      DecoratedBox(decoration: banner ? _bannerScrim : _cardScrim),
+      if (banner) const DecoratedBox(decoration: _bannerGlow),
     ],
   );
 }

@@ -21,29 +21,44 @@ sealed class MediaRow extends StatelessWidget {
   Key? get materialKey => null;
   Widget content(BuildContext context, RoundedSuperellipseBorder shape, BorderRadius thumbnail);
 
+  // Only 12 (first, last, column) combinations exist across both subclasses.
+  // Cache the resolved geometry so fling materialization does not re-allocate
+  // BorderRadius + RoundedSuperellipseBorder per row build.
+  static final _shapeCache = <(bool, bool, int?), RoundedSuperellipseBorder>{};
+  static final _tuckCache = <int?, BorderRadius>{};
+  static final _thumbCache = <(bool, bool, int?, double), BorderRadius>{};
+
   @override
   Widget build(BuildContext context) {
     const outer = Radius.circular(AppRadius.card);
     const inner = Radius.circular(AppRadius.groupInner);
     final left = column != 1;
     final right = column != 0;
-    final shape = g2Border(
-      BorderRadius.only(
-        topLeft: first && left ? outer : inner,
-        topRight: first && right ? outer : inner,
-        bottomLeft: last && left ? outer : inner,
-        bottomRight: last && right ? outer : inner,
+    final shape = _shapeCache.putIfAbsent(
+      (first, last, column),
+      () => g2Border(
+        BorderRadius.only(
+          topLeft: first && left ? outer : inner,
+          topRight: first && right ? outer : inner,
+          bottomLeft: last && left ? outer : inner,
+          bottomRight: last && right ? outer : inner,
+        ),
       ),
     );
-    final tuck = BorderRadius.horizontal(left: left ? outer : inner, right: right ? outer : inner);
-    const tight = Radius.circular(AppRadius.thumbInner);
-    final wide = Radius.circular(AppRadius.concentric(AppRadius.card, inset));
-    final thumb = BorderRadius.only(
-      topLeft: first && left ? wide : tight,
-      bottomLeft: last && left ? wide : tight,
-      topRight: tight,
-      bottomRight: tight,
+    final tuck = _tuckCache.putIfAbsent(
+      column,
+      () => BorderRadius.horizontal(left: left ? outer : inner, right: right ? outer : inner),
     );
+    final thumb = _thumbCache.putIfAbsent((first, last, column, inset), () {
+      const tight = Radius.circular(AppRadius.thumbInner);
+      final wide = Radius.circular(AppRadius.concentric(AppRadius.card, inset));
+      return BorderRadius.only(
+        topLeft: first && left ? wide : tight,
+        bottomLeft: last && left ? wide : tight,
+        topRight: tight,
+        bottomRight: tight,
+      );
+    });
     return EdgeActions(
       kind: EdgeKind.row,
       first: first,

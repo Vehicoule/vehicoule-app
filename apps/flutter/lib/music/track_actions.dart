@@ -157,6 +157,7 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
 
   late final Ticker _ticker = createTicker(_onTick);
   final _phase = ValueNotifier<double>(0);
+  late final _painter = _Bars(_phase);
   ScrollNotificationObserverState? _scroll;
   Listenable? _layout;
   double _header = 0;
@@ -333,7 +334,7 @@ class _ActiveEqualizerState extends State<ActiveEqualizer> with SingleTickerProv
       child: CustomPaint(
         key: const ValueKey('playing-bars'),
         size: const Size.square(22),
-        painter: _Bars(_phase),
+        painter: _painter,
       ),
     ),
   );

@@ -328,11 +328,24 @@ class _ProgressRingState extends State<_ProgressRing> {
   double _lastPainted = 0;
   double _perimeterPx = 0;
 
+  void _addClockListener(ValueListenable<double> clock) {
+    if (clock is PlaybackClock) {
+      clock.addCoarseListener(_onTick);
+    } else {
+      clock.addListener(_onTick);
+    }
+  }
+
+  void _removeClockListener(ValueListenable<double> clock) {
+    // PlaybackClock.removeListener handles both continuous and coarse registrations.
+    clock.removeListener(_onTick);
+  }
+
   @override
   void initState() {
     super.initState();
     widget.progress.addListener(_onSample);
-    widget.clock.addListener(_onTick);
+    _addClockListener(widget.clock);
   }
 
   @override
@@ -343,8 +356,8 @@ class _ProgressRingState extends State<_ProgressRing> {
       widget.progress.addListener(_onSample);
     }
     if (oldWidget.clock != widget.clock) {
-      oldWidget.clock.removeListener(_onTick);
-      widget.clock.addListener(_onTick);
+      _removeClockListener(oldWidget.clock);
+      _addClockListener(widget.clock);
     }
     _percent = _percentage;
   }
@@ -352,7 +365,7 @@ class _ProgressRingState extends State<_ProgressRing> {
   @override
   void dispose() {
     widget.progress.removeListener(_onSample);
-    widget.clock.removeListener(_onTick);
+    _removeClockListener(widget.clock);
     _repaint.dispose();
     super.dispose();
   }
@@ -408,18 +421,20 @@ class _Track extends CustomPainter {
     this.outerRadius,
     this.opacity,
     this.progress,
-    this.active,
-    this.inactive,
+    Color active,
+    Color inactive,
     this.pixelRatio,
     this.onPainted,
     Listenable repaint,
-  ) : super(repaint: repaint);
+  ) : _activeColor = active.withValues(alpha: active.a * opacity),
+      _inactiveColor = inactive.withValues(alpha: inactive.a * opacity),
+      super(repaint: repaint);
 
   final double outerRadius;
   final double opacity;
   final ValueListenable<double> progress;
-  final Color active;
-  final Color inactive;
+  final Color _activeColor;
+  final Color _inactiveColor;
   final double pixelRatio;
   final void Function(double, double) onPainted;
 
@@ -497,25 +512,23 @@ class _Track extends CustomPainter {
     final metric = outline.metric;
     final length = metric.length;
     final stroke = _stroke / scale;
-    final activeColor = active.withValues(alpha: active.a * opacity);
-    final inactiveColor = inactive.withValues(alpha: inactive.a * opacity);
     final pen = _pen..strokeWidth = stroke;
     if (value <= 0 || value >= 1) {
-      canvas.drawPath(outline.path, pen..color = value <= 0 ? inactiveColor : activeColor);
+      canvas.drawPath(outline.path, pen..color = value <= 0 ? _inactiveColor : _activeColor);
       return;
     }
     final end = length * value;
     final gap = math.min((_stroke + 3) / scale, end);
     final remaining = length - end - 2 * gap;
     if (remaining > 0) {
-      pen.color = inactiveColor.withValues(
-        alpha: inactiveColor.a * (remaining / stroke).clamp(0.0, 1.0),
+      pen.color = _inactiveColor.withValues(
+        alpha: _inactiveColor.a * (remaining / stroke).clamp(0.0, 1.0),
       );
       canvas.drawPath(metric.extractPath(end + gap, length - gap), pen);
     }
     pen
       ..strokeWidth = math.min(stroke, end)
-      ..color = activeColor;
+      ..color = _activeColor;
     canvas.drawPath(metric.extractPath(0, end), pen);
   }
 
@@ -525,6 +538,6 @@ class _Track extends CustomPainter {
       outerRadius != old.outerRadius ||
       opacity != old.opacity ||
       progress != old.progress ||
-      active != old.active ||
-      inactive != old.inactive;
+      _activeColor != old._activeColor ||
+      _inactiveColor != old._inactiveColor;
 }

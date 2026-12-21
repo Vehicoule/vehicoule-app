@@ -1607,7 +1607,7 @@ void main() {
 
         expect(tester.takeException(), isNull);
         expect(tester.layers.whereType<ClipPathLayer>(), isEmpty);
-        expect(find.byType(SliverList), findsOneWidget);
+        expect(find.byType(SliverVariedExtentList), findsOneWidget);
 
         final tiles = find.descendant(
           of: find.byType(MediaTiles),

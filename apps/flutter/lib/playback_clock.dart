@@ -39,6 +39,20 @@ final class PlaybackSeek {
 enum _Phase { anchored, coasted, stalled }
 
 /// Shared visual playback clock for [PlayButton] and [PlaybackTimeline].
+///
+/// Listeners register as either continuous (VSYNC-rate, for [PlaybackTimeline])
+/// via [addListener] or coarse (interval-capped, for [_ProgressRing]) via
+/// [addCoarseListener]. When only coarse listeners are attached, the clock
+/// stops its VSYNC ticker and advances on a [Timer.periodic] at
+/// [_coarseInterval], eliminating continuous per-vsync UI isolate wakeups.
+/// The stopped ticker still tracks [TickerMode] mute state via its
+/// [TickerProvider], and the coarse timer callback checks [Ticker.muted]
+/// before every advance so zero frames fire while muted.
+///
+/// The coarse timer derives elapsed time from its fire count, which is exact
+/// under the fake async clock in widget tests. Switching between ticker and
+/// timer cadences mid-flight rebases the interpolation onto the current
+/// playhead so the time base change is seamless.
 class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   PlaybackClock({
     required TickerProvider vsync,
@@ -59,6 +73,12 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   static const _seekThresholdMs = 550.0;
   static const _seekConfirmWindowMs = 500.0;
   static const _seekTimeout = Duration(milliseconds: 900);
+  // Coarse cadence for interval-capped listeners (e.g. _ProgressRing). At
+  // 50 ms this is 3-6x fewer UI isolate wakeups than 60-120 Hz VSYNC while
+  // still exceeding the ring's ~0.75 physical pixel repaint threshold on
+  // tracks as short as 45 s.
+  static const _coarseInterval = Duration(milliseconds: 50);
+  static const _coarseIntervalMs = 50;
 
   ValueListenable<Position?> _progress;
   bool _active;
@@ -66,6 +86,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   String? _trackId;
 
   late final Ticker _ticker;
+  Timer? _coarseTimer;
+  int _coarseTicks = 0;
   Duration _lastFrame = Duration.zero;
   bool _freshSample = false;
   Duration _start = Duration.zero;
@@ -82,6 +104,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   PlaybackSeek? _unconfirmed;
   ({int targetMs, bool advancing, Timer timeout})? _pending;
 
+  final _continuousListeners = <VoidCallback, int>{};
+  final _coarseListeners = <VoidCallback, int>{};
+  int _continuousCount = 0;
   bool _notifyScheduled = false;
   bool _disposed = false;
 
@@ -91,6 +116,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   double get positionMs => _playheadMs;
   bool get hasPendingSeek => _pending != null;
   bool get _canAdvance => !_reduced && _active;
+  bool get _isAdvancing => _ticker.isActive || _coarseTimer != null;
 
   Position? get _sample => (_progress.value?.durationMs ?? 0) > 0 ? _progress.value : null;
 
@@ -100,16 +126,111 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   @override
   void addListener(VoidCallback listener) {
     final resume = !hasListeners;
+    _continuousListeners[listener] = (_continuousListeners[listener] ?? 0) + 1;
+    _continuousCount++;
     super.addListener(listener);
     if (resume && _canAdvance && _phase != _Phase.stalled && (_sample?.advancing ?? false)) {
       _coast();
+    } else {
+      _syncCadence();
+    }
+  }
+
+  /// Registers [listener] for interval-capped notifications. When no
+  /// continuous listener is attached, the clock advances on a coarse timer
+  /// instead of a continuous VSYNC ticker.
+  void addCoarseListener(VoidCallback listener) {
+    final resume = !hasListeners;
+    _coarseListeners[listener] = (_coarseListeners[listener] ?? 0) + 1;
+    super.addListener(listener);
+    if (resume && _canAdvance && _phase != _Phase.stalled && (_sample?.advancing ?? false)) {
+      _coast();
+    } else {
+      _syncCadence();
     }
   }
 
   @override
   void removeListener(VoidCallback listener) {
+    final coarseCount = _coarseListeners[listener];
+    if (coarseCount != null) {
+      if (coarseCount <= 1) {
+        _coarseListeners.remove(listener);
+      } else {
+        _coarseListeners[listener] = coarseCount - 1;
+      }
+    } else {
+      final continuousCount = _continuousListeners[listener];
+      if (continuousCount != null) {
+        if (continuousCount <= 1) {
+          _continuousListeners.remove(listener);
+        } else {
+          _continuousListeners[listener] = continuousCount - 1;
+        }
+        _continuousCount--;
+      }
+    }
     super.removeListener(listener);
-    if (!_disposed && !hasListeners) _ticker.stop();
+    if (_disposed) return;
+    if (!hasListeners) {
+      _stopAdvancing();
+    } else {
+      _syncCadence();
+    }
+  }
+
+  /// Switches between the continuous VSYNC ticker and the coarse timer when
+  /// the listener mix changes mid-flight. Rebases the interpolation onto the
+  /// current playhead so the time base switch is seamless.
+  void _syncCadence() {
+    if (_disposed || !_isAdvancing) return;
+    final wantContinuous = _continuousCount > 0;
+    if (wantContinuous && _coarseTimer != null) {
+      _coarseTimer?.cancel();
+      _coarseTimer = null;
+      _coarseTicks = 0;
+      _rebaseInterpolation();
+      _ticker.start();
+    } else if (!wantContinuous && _ticker.isActive) {
+      _ticker.stop();
+      _rebaseInterpolation();
+      _coarseTicks = 0;
+      _coarseTimer = Timer.periodic(_coarseInterval, (_) => _onCoarseTimer());
+    }
+  }
+
+  /// Resets the interpolation time base to the current playhead, used when
+  /// switching between ticker and coarse-timer cadences mid-flight.
+  void _rebaseInterpolation() {
+    _lastFrame = Duration.zero;
+    _start = Duration.zero;
+    _fromMs = _playheadMs;
+    _targetMs = _playheadMs;
+    _freshSample = false;
+  }
+
+  void _startAdvancing() {
+    if (_continuousCount > 0) {
+      _ticker.start();
+    } else {
+      _coarseTicks = 0;
+      _coarseTimer = Timer.periodic(_coarseInterval, (_) => _onCoarseTimer());
+    }
+  }
+
+  void _stopAdvancing() {
+    _ticker.stop();
+    _coarseTimer?.cancel();
+    _coarseTimer = null;
+    _coarseTicks = 0;
+  }
+
+  void _onCoarseTimer() {
+    // The stopped ticker still tracks TickerMode mute state via its provider.
+    // Never advance while muted, matching the VSYNC ticker's behavior.
+    if (_disposed || _ticker.muted) return;
+    _coarseTicks++;
+    _advance(Duration(milliseconds: _coarseTicks * _coarseIntervalMs));
   }
 
   void cancelPendingSeek() {
@@ -153,7 +274,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
   void _follow(Position? sample, {bool stopTicker = true}) {
     final advancing = _canAdvance && sample != null && sample.advancing;
-    if (stopTicker || !advancing) _ticker.stop();
+    if (stopTicker || !advancing) _stopAdvancing();
     _anchor(sample);
     if (advancing) _coast();
   }
@@ -162,11 +283,11 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (!hasListeners) return;
     _fromMs = _playheadMs;
     _targetMs = targetMs ?? _playheadMs;
-    if (_playheadMs >= _durationMs) return _ticker.stop();
-    _freshSample = _ticker.isActive && !hasPendingSeek;
-    if (!_ticker.isActive) {
+    if (_playheadMs >= _durationMs) return _stopAdvancing();
+    _freshSample = _isAdvancing && !hasPendingSeek;
+    if (!_isAdvancing) {
       _lastFrame = Duration.zero;
-      _ticker.start();
+      _startAdvancing();
     }
     _start = _lastFrame;
   }
@@ -190,7 +311,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (_canAdvance && (_sample?.advancing ?? false)) {
       _coast();
     } else {
-      _ticker.stop();
+      _stopAdvancing();
     }
   }
 
@@ -219,14 +340,14 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (progressChanged || trackChanged) return _reset(_sample);
     if (enteringReduced) {
       if (_pending case final p?) {
-        _ticker.stop();
+        _stopAdvancing();
         return _commit(p.targetMs.toDouble());
       }
       return _follow(_sample);
     }
     if (wasPlayable == _canAdvance) return;
     if (!_canAdvance) {
-      _ticker.stop();
+      _stopAdvancing();
       if (_sample case final s? when _sameLoad(s)) return;
       _reset(_sample);
     } else if (_pending == null) {
@@ -268,18 +389,18 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     if (advancing && !hasListeners) return _anchor(sample);
     if (advancing && pos == _lastSampleMs) {
       if (_phase == _Phase.stalled) return _commit(_playheadMs, sample.durationMs);
-      if (!confirming && _ticker.isActive) return _commit(_playheadMs, sample.durationMs);
+      if (!confirming && _isAdvancing) return _commit(_playheadMs, sample.durationMs);
     }
 
     final error = pos - _playheadMs;
     final snap = advancing
-        ? (!_ticker.isActive && _phase == _Phase.anchored) ||
+        ? (!_isAdvancing && _phase == _Phase.anchored) ||
               (!confirming && pos < _lastSampleMs) ||
               error > _seekThresholdMs ||
               error <= -_coastMs
         : _reduced || settlingSeek || pos < _lastSampleMs || pos > _playheadMs;
 
-    if (!advancing) _ticker.stop();
+    if (!advancing) _stopAdvancing();
     if (snap) {
       _anchor(sample);
     } else {
@@ -291,6 +412,10 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }
 
   void _tick(Duration elapsed) {
+    _advance(elapsed);
+  }
+
+  void _advance(Duration elapsed) {
     final gap = elapsed - _lastFrame;
     _lastFrame = elapsed;
     // Samples can arrive while frames are muted. Do not count the gap again
@@ -302,7 +427,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
       _coast();
     }
     _freshSample = false;
-    if (_durationMs <= 0) return _ticker.stop();
+    if (_durationMs <= 0) return _stopAdvancing();
     final horizonMs = hasPendingSeek ? _seekTimeout.inMilliseconds.toDouble() : _coastMs;
     final rawAgeMs = (elapsed - _start).inMicroseconds / 1000;
     final ageMs = rawAgeMs.clamp(0.0, horizonMs);
@@ -316,7 +441,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
       if (!hasPendingSeek && rawAgeMs >= horizonMs && ms < _durationMs) {
         _phase = _Phase.stalled;
       }
-      _ticker.stop();
+      _stopAdvancing();
     }
   }
 
@@ -325,6 +450,8 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     _disposed = true;
     _cancelSeek();
     _progress.removeListener(_onSample);
+    _coarseTimer?.cancel();
+    _coarseTimer = null;
     _ticker.dispose();
     super.dispose();
   }

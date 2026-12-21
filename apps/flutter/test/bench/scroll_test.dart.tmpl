@@ -268,8 +268,12 @@ void main() {
       };
       binding.reportData = reportData;
 
+      // Resolve once outside the timed body. A finder here walks the entire
+      // tree during the scroll-stop frame's mid-frame microtasks.
+      late Element phaseSheet;
       void expectContinuity() {
-        final player = sheet();
+        if (!phaseSheet.mounted) phaseSheet = tester.element(find.byType(PlayerSheet));
+        final player = phaseSheet.widget as PlayerSheet;
         final sample = player.progress.value;
         expect(player.current?.id, track.id, reason: 'Track changed');
         expect(player.playing, isTrue, reason: 'Playback stopped');
@@ -278,7 +282,8 @@ void main() {
 
       Future<void> measure(String phase, bool active, Future<void> Function() body) async {
         final initial = position();
-        final id = sheet().current?.id;
+        phaseSheet = tester.element(find.byType(PlayerSheet));
+        final id = (phaseSheet.widget as PlayerSheet).current?.id;
         expect(id, isNotNull);
         expect(initial?.loadId, isNotNull);
         expect(sheet().playing, active);

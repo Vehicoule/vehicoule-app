@@ -111,9 +111,15 @@ class MediaRows extends _TrackCollection {
   @override
   Widget build(BuildContext context) {
     final gutter = FeedScope.of(context).gutter;
+    final text = Theme.of(context).textTheme;
+    final titleHeight = measureText(context, 'Ag', text.titleMedium!, maxLines: 1).height;
+    final subtitleHeight = measureText(context, 'Ag', text.bodyMedium!, maxLines: 1).height;
+    final rowHeight = math.max(68.0, (titleHeight + subtitleHeight + 24.0).ceilToDouble());
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, math.max(0.0, bottom - AppSpace.groupGap)),
-      sliver: SliverList.builder(
+      sliver: SliverFixedExtentList.builder(
+        itemExtent: rowHeight + AppSpace.groupGap,
+        addAutomaticKeepAlives: false,
         itemCount: tracks.length,
         itemBuilder: (_, i) {
           final track = tracks[i];
@@ -197,6 +203,7 @@ class MediaColumns extends _TrackCollection {
         scrollDirection: Axis.horizontal,
         physics: StepSnapPhysics(step: columnWidth + gap),
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
         addRepaintBoundaries: false,
         itemCount: columnCount,
         itemExtentBuilder: (index, _) {
@@ -257,6 +264,7 @@ class MediaShelf extends MediaCollection {
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
         itemCount: items.length,
         itemExtentBuilder: (index, _) {
           if (index >= items.length) return null;
@@ -299,6 +307,7 @@ class MediaGrid extends MediaCollection {
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
           mainAxisSpacing: 16,
@@ -428,6 +437,7 @@ class MediaChipRail extends MediaCollection {
         key: listKey,
         scrollDirection: Axis.horizontal,
         padding: EdgeInsets.symmetric(horizontal: gutter),
+        addAutomaticKeepAlives: false,
         itemCount: items.length,
         itemBuilder: (_, index) {
           final item = items[index];
@@ -523,6 +533,7 @@ class MediaIconGrid extends MediaCollection {
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
       sliver: SliverGrid.builder(
+        addAutomaticKeepAlives: false,
         gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
           crossAxisCount: columns,
           mainAxisSpacing: spacing,
@@ -564,8 +575,13 @@ class MediaTiles extends MediaCollection {
 
     return SliverPadding(
       padding: EdgeInsets.fromLTRB(gutter, top, gutter, 0),
-      sliver: SliverList.builder(
+      sliver: SliverVariedExtentList.builder(
+        addAutomaticKeepAlives: false,
         itemCount: rowCount,
+        itemExtentBuilder: (index, _) {
+          if (index >= rowCount) return null;
+          return index == rowCount - 1 ? tileMinHeight : tileMinHeight + AppSpace.groupGap;
+        },
         itemBuilder: (_, rowIndex) {
           final start = rowIndex * columns;
           final isFirst = rowIndex == 0;

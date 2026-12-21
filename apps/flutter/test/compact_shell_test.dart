@@ -894,7 +894,7 @@ void main() {
       final indicator = find.byKey(const ValueKey('universe-indicator'));
 
       // Home list rows keep RepaintBoundary isolation so interior scroll skips repaints.
-      final list = tester.widget<SliverList>(find.byType(SliverList).first);
+      final list = tester.widget<SliverFixedExtentList>(find.byType(SliverFixedExtentList).first);
       expect((list.delegate as SliverChildBuilderDelegate).addRepaintBoundaries, isTrue);
 
       // At midpoint between Music and Video (24 px drag), neither label should be visible.

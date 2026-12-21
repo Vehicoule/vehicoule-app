@@ -95,6 +95,14 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   // changes need to rebuild the slider and its accessibility actions.
   final _timeline = ValueNotifier<(int?, int, bool)?>(null);
 
+  // Per-frame motion values (transfer, labels, origin) for the timeline.
+  // Mutated on each open_close frame instead of rebuilding PlaybackTimeline.
+  final _timelineMotion = ValueNotifier<({double transfer, double labels, double origin})>((
+    transfer: 0.0,
+    labels: 0.0,
+    origin: 0.0,
+  ));
+
   void _syncTimeline() {
     final sample = widget.progress.value;
     _timeline.value = sample == null ? null : (sample.loadId, sample.durationMs, sample.advancing);
@@ -121,6 +129,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
   void dispose() {
     widget.progress.removeListener(_syncTimeline);
     _timeline.dispose();
+    _timelineMotion.dispose();
     _queueScroll.dispose();
     _controller.dispose();
     _clock.dispose();
@@ -508,6 +517,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     // Share one SheetFrame evaluation per animation frame across outer and inner builders.
     Object? cachedFrameKey;
     SheetFrame? cachedFrame;
+    SheetFrame? cachedArtRadiusFrame;
+    BorderRadius? cachedArtRadius;
     SheetFrame currentFrame() {
       final motion = math.min(_controller.motion.value, _controller.maxDetent.toDouble());
       final entrance = _controller.entrance.value;
@@ -525,6 +536,16 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         dragging: dragging,
         target: target,
       );
+    }
+
+    BorderRadius artRadiusFor(SheetFrame f) {
+      if (identical(cachedArtRadiusFrame, f) && cachedArtRadius != null) {
+        return cachedArtRadius!;
+      }
+      cachedArtRadiusFrame = f;
+      return cachedArtRadius = f.frame
+          .subtract(BorderRadius.circular(6 * (1 - f.spread)))
+          .resolve(TextDirection.ltr);
     }
 
     // Per-build memoized slots avoid rebuilding unchanged controls across 120 Hz frames.
@@ -569,39 +590,92 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       );
     }
 
+    // Decouple the favorite button's background alpha from the button subtree.
+    // The ExpressiveIconButton is built once per interaction generation with a
+    // transparent background; a FrameOpacity-driven FadeTransition paints the
+    // G2 squircle backdrop behind it, and an outer PressSpring morphs the
+    // backdrop radius in sync with the button's internal press spring.
+    final favoriteBgOpacity = FrameOpacity(0);
     Object? cachedFavoriteKey;
     Widget? cachedFavorite;
     Widget favoriteChild(double bgAlpha) {
-      final key = (bgAlpha, _controller.interactionGeneration);
-      if (cachedFavoriteKey == key && cachedFavorite != null) return cachedFavorite!;
+      final key = _controller.interactionGeneration;
+      if (cachedFavoriteKey == key && cachedFavorite != null) {
+        favoriteBgOpacity.value = bgAlpha;
+        return cachedFavorite!;
+      }
       cachedFavoriteKey = key;
+      favoriteBgOpacity.value = bgAlpha;
+      const size = 48.0;
+      const pressedRadius = 11.0;
+      const maxRadius = size / 2;
+      final button = ExpressiveIconButton(
+        tooltip: track.liked ? s.removeFavorite : s.addFavorite,
+        selected: track.liked,
+        itemScope: track.id,
+        actionIdentity: (_selection, track.liked, _controller.interactionGeneration),
+        onPressed: onLike,
+        background: Colors.transparent,
+        foreground: colors.primary,
+        icon: const Icon(Icons.favorite_border_rounded),
+        selectedIcon: const Icon(Icons.favorite_rounded),
+      );
       return cachedFavorite = _controller.wrapSheetGesture(
         owner: .favorite,
-        child: ExpressiveIconButton(
-          tooltip: track.liked ? s.removeFavorite : s.addFavorite,
-          selected: track.liked,
-          itemScope: track.id,
-          actionIdentity: (_selection, track.liked, _controller.interactionGeneration),
-          onPressed: onLike,
-          background: colors.surface.withValues(alpha: bgAlpha),
-          foreground: colors.primary,
-          icon: const Icon(Icons.favorite_border_rounded),
-          selectedIcon: const Icon(Icons.favorite_rounded),
+        child: TweenAnimationBuilder<double>(
+          key: ValueKey(track.id),
+          tween: Tween(end: track.liked ? 15.0 : 24.0),
+          duration: reduced ? Duration.zero : AppMotion.short,
+          curve: AppMotion.shapeCurve,
+          child: button,
+          builder: (context, rest, child) => PressSpring(
+            weights: [onLike == null ? 0 : 1],
+            identities: [(track.id, _selection, track.liked, _controller.interactionGeneration)],
+            childBuilder: (_, _) => child!,
+            builder: (_, press, scope, buttonChild) {
+              final lo = math.min(rest, pressedRadius);
+              final hi = math.max(rest, pressedRadius);
+              final pad = (hi - lo) * .15;
+              final raw = rest + (pressedRadius - rest) * press;
+              final radius = raw
+                  .clamp(math.max(0.0, lo - pad), math.min(maxRadius, hi + pad))
+                  .toDouble();
+              return Stack(
+                alignment: Alignment.center,
+                children: [
+                  FadeTransition(
+                    opacity: favoriteBgOpacity,
+                    child: DecoratedBox(
+                      decoration: ShapeDecoration(
+                        color: colors.surface,
+                        shape: g2Border(BorderRadius.circular(radius)),
+                      ),
+                      child: const SizedBox.square(dimension: size),
+                    ),
+                  ),
+                  scope.trackPointer(0, enabled: onLike != null, child: buttonChild!),
+                ],
+              );
+            },
+          ),
         ),
       );
     }
 
     // Split opacity from interactive gating so 120 Hz fades do not rebuild
     // ExcludeSemantics, ExcludeFocus/Focus, or IgnorePointer/AbsorbPointer.
+    // A single FrameOpacity drives the FadeTransition's RenderAnimatedOpacity
+    // directly; the FadeTransition widget is built once per inner change and
+    // returned as the same cached instance on every frame.
     Widget Function(double opacity, bool interactive) memoizedGate(
       Widget child, {
       bool absorb = false,
     }) {
       bool? lastInteractive;
       Widget? cachedInner;
-      double? lastOpacity;
-      Widget? lastOuterInner;
+      final proxy = FrameOpacity(0);
       Widget? cachedOuter;
+      Widget? cachedOuterInner;
       return (double opacity, bool interactive) {
         final Widget inner;
         if (lastInteractive == interactive && cachedInner != null) {
@@ -618,19 +692,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             ),
           );
         }
-        if (lastOpacity == opacity && identical(lastOuterInner, inner) && cachedOuter != null) {
-          return cachedOuter!;
+        if (cachedOuter == null || !identical(cachedOuterInner, inner)) {
+          cachedOuterInner = inner;
+          cachedOuter = FadeTransition(opacity: proxy, child: inner);
         }
-        lastOpacity = opacity;
-        lastOuterInner = inner;
-        return cachedOuter = FadeTransition(
-          opacity: opacity >= .999
-              ? kAlwaysCompleteAnimation
-              : opacity <= 0
-              ? kAlwaysDismissedAnimation
-              : AlwaysStoppedAnimation(opacity),
-          child: inner,
-        );
+        proxy.value = opacity;
+        return cachedOuter!;
       };
     }
 
@@ -659,22 +726,25 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       ),
     );
 
-    double? cachedHandleAlpha;
+    final handleOpacity = FrameOpacity(0);
     Widget? cachedHandle;
     Widget sheetHandle(double alpha) {
-      if (cachedHandleAlpha == alpha && cachedHandle != null) return cachedHandle!;
-      cachedHandleAlpha = alpha;
-      return cachedHandle = IgnorePointer(
-        child: Container(
-          key: const ValueKey('sheet-handle'),
-          width: 36,
-          height: 4,
-          decoration: ShapeDecoration(
-            color: Colors.white.withValues(alpha: alpha),
-            shape: g2Border(BorderRadius.circular(2)),
+      cachedHandle ??= IgnorePointer(
+        child: FadeTransition(
+          opacity: handleOpacity,
+          child: Container(
+            key: const ValueKey('sheet-handle'),
+            width: 36,
+            height: 4,
+            decoration: ShapeDecoration(
+              color: Colors.white,
+              shape: g2Border(BorderRadius.circular(2)),
+            ),
           ),
         ),
       );
+      handleOpacity.value = alpha;
+      return cachedHandle!;
     }
 
     Object? cachedPlayKey;
@@ -709,7 +779,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       ),
     );
 
-    Object? cachedTimelineKey;
     Widget? cachedTimeline;
     final timelineGestureChild = _controller.wrapSheetGesture(
       owner: .timeline,
@@ -723,9 +792,8 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           final origin = transfer < 1.0
               ? f.playX - (m.width + f.controlLeft - 14 - m.trailing) / 2
               : 0.0;
-          final key = (transfer, labels, origin);
-          if (cachedTimelineKey == key && cachedTimeline != null) return cachedTimeline!;
-          cachedTimelineKey = key;
+          _timelineMotion.value = (transfer: transfer, labels: labels, origin: origin);
+          if (cachedTimeline != null) return cachedTimeline!;
           return cachedTimeline = ValueListenableBuilder<(int?, int, bool)?>(
             valueListenable: _timeline,
             builder: (_, _, _) => PlaybackTimeline(
@@ -738,6 +806,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
               transfer: transfer,
               labels: labels,
               origin: origin,
+              motion: _timelineMotion,
             ),
           );
         },
@@ -758,8 +827,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     Widget? cachedLyricsBtn;
     Object? cachedLyricsInnerKey;
     Widget? cachedLyricsInner;
-    Object? cachedLyricsGateKey;
+    final lyricsGateProxy = FrameOpacity(0);
     Widget? cachedLyricsGate;
+    Widget? cachedLyricsGateInner;
     Widget gatedLyricsToggle({
       required bool open,
       required double flight,
@@ -800,17 +870,12 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           ),
         );
       }
-      final gateKey = (opacity, inner);
-      if (cachedLyricsGateKey == gateKey && cachedLyricsGate != null) return cachedLyricsGate!;
-      cachedLyricsGateKey = gateKey;
-      return cachedLyricsGate = FadeTransition(
-        opacity: opacity >= .999
-            ? kAlwaysCompleteAnimation
-            : opacity <= 0
-            ? kAlwaysDismissedAnimation
-            : AlwaysStoppedAnimation(opacity),
-        child: inner,
-      );
+      if (cachedLyricsGate == null || !identical(cachedLyricsGateInner, inner)) {
+        cachedLyricsGateInner = inner;
+        cachedLyricsGate = FadeTransition(opacity: lyricsGateProxy, child: inner);
+      }
+      lyricsGateProxy.value = opacity;
+      return cachedLyricsGate!;
     }
 
     return Material(
@@ -820,9 +885,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
         child: host,
         builder: (_, home) {
           final f = currentFrame();
-          final artRadius = f.frame
-              .subtract(BorderRadius.circular(6 * (1 - f.spread)))
-              .resolve(TextDirection.ltr);
+          final artRadius = artRadiusFor(f);
 
           _controller.syncInteractionFrame();
           _sheetOwnsBack = _controller.isOpen;
@@ -903,42 +966,45 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     );
   }
 
-  List<Widget> _backdropLayers(SheetMetrics m, SheetFrame f, Color canvas, Widget backdropHost) => [
-    Positioned(
-      left: 0,
-      right: 0,
-      top: 0,
-      height: f.backdropHeight.clamp(0.0, m.height),
-      child: ClipRect(
-        child: OverflowBox(
-          alignment: Alignment.topCenter,
-          minHeight: m.height,
-          maxHeight: m.height,
-          child: backdropHost,
-        ),
-      ),
-    ),
-    if (f.p > 0) ...[
+  List<Widget> _backdropLayers(SheetMetrics m, SheetFrame f, Color canvas, Widget backdropHost) {
+    final backdropH = f.backdropHeight.clamp(0.0, m.height);
+    return [
       Positioned(
         left: 0,
         right: 0,
         top: 0,
-        height: f.backdropHeight.clamp(0.0, m.height),
-        child: IgnorePointer(
-          child: ColoredBox(color: Colors.black.withValues(alpha: .78 * f.phase(0, .88))),
+        height: backdropH,
+        child: ClipRect(
+          child: OverflowBox(
+            alignment: Alignment.topCenter,
+            minHeight: m.height,
+            maxHeight: m.height,
+            child: backdropHost,
+          ),
         ),
       ),
-      Positioned(
-        top: m.split ? f.top : f.bottom - 36,
-        bottom: 0,
-        left: 0,
-        right: 0,
-        child: IgnorePointer(
-          child: ColoredBox(color: canvas.withValues(alpha: f.phase(.01, .16))),
+      if (f.p > 0) ...[
+        Positioned(
+          left: 0,
+          right: 0,
+          top: 0,
+          height: backdropH,
+          child: IgnorePointer(
+            child: ColoredBox(color: Colors.black.withValues(alpha: .78 * f.phase(0, .88))),
+          ),
         ),
-      ),
-    ],
-  ];
+        Positioned(
+          top: m.split ? f.top : f.bottom - 36,
+          bottom: 0,
+          left: 0,
+          right: 0,
+          child: IgnorePointer(
+            child: ColoredBox(color: canvas.withValues(alpha: f.phase(.01, .16))),
+          ),
+        ),
+      ],
+    ];
+  }
 
   List<Widget> _surfaceLayers(
     SheetFrame f, {
@@ -947,76 +1013,79 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     required Widget coverChild,
     required Widget unblurredCover,
     required Widget metadataChild,
-  }) => [
-    if (f.p < .27)
-      Positioned(
-        key: const ValueKey('sheet-surface'),
-        left: f.left,
-        top: f.top,
-        width: f.right - f.left,
-        height: f.bottom - f.top,
-        child: DecoratedBox(
-          decoration: ShapeDecoration(
-            shape: g2Border(f.frame, side: playerEdge(colors, 1 - f.spread)),
-            color: colors.surfaceContainer.withValues(alpha: 1 - f.phase(.24, .27)),
+  }) {
+    final edgeFade = f.phase(0, .05);
+    return [
+      if (f.p < .27)
+        Positioned(
+          key: const ValueKey('sheet-surface'),
+          left: f.left,
+          top: f.top,
+          width: f.right - f.left,
+          height: f.bottom - f.top,
+          child: DecoratedBox(
+            decoration: ShapeDecoration(
+              shape: g2Border(f.frame, side: playerEdge(colors, 1 - f.spread)),
+              color: colors.surfaceContainer.withValues(alpha: 1 - f.phase(.24, .27)),
+            ),
+          ),
+        ),
+      Positioned.fromRect(
+        key: const ValueKey('sheet-artwork'),
+        rect: f.art,
+        child: ClipRSuperellipse(
+          borderRadius: artRadius,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              f.words > .02
+                  ? ImageFiltered(
+                      enabled: true,
+                      imageFilter: ImageFilter.blur(
+                        sigmaX: 12 * f.words,
+                        sigmaY: 12 * f.words,
+                        tileMode: TileMode.clamp,
+                      ),
+                      child: coverChild,
+                    )
+                  : unblurredCover,
+              if (f.p > 0)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [
+                        Colors.black.withValues(alpha: .56 * f.phase(.46, 1) + f.words * .18),
+                        Colors.black.withValues(
+                          alpha:
+                              .59 * f.phase(0, .045) * (1 - f.phase(.26, .65)) +
+                              .57 * f.q +
+                              f.words * .17,
+                        ),
+                        Colors.black.withValues(
+                          alpha: (.65 + .06 * f.q + .03 * f.words) * edgeFade,
+                        ),
+                        Colors.black.withValues(alpha: .78 * edgeFade),
+                      ],
+                      stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),
-    Positioned.fromRect(
-      key: const ValueKey('sheet-artwork'),
-      rect: f.art,
-      child: ClipRSuperellipse(
-        borderRadius: artRadius,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            f.words > .02
-                ? ImageFiltered(
-                    enabled: true,
-                    imageFilter: ImageFilter.blur(
-                      sigmaX: 12 * f.words,
-                      sigmaY: 12 * f.words,
-                      tileMode: TileMode.clamp,
-                    ),
-                    child: coverChild,
-                  )
-                : unblurredCover,
-            if (f.p > 0)
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: .56 * f.phase(.46, 1) + f.words * .18),
-                      Colors.black.withValues(
-                        alpha:
-                            .59 * f.phase(0, .045) * (1 - f.phase(.26, .65)) +
-                            .57 * f.q +
-                            f.words * .17,
-                      ),
-                      Colors.black.withValues(
-                        alpha: (.65 + .06 * f.q + .03 * f.words) * f.phase(0, .05),
-                      ),
-                      Colors.black.withValues(alpha: .78 * f.phase(0, .05)),
-                    ],
-                    stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
-                  ),
-                ),
-              ),
-          ],
-        ),
+      Positioned(
+        key: const ValueKey('sheet-metadata'),
+        left: f.titleX,
+        top: f.titleY - 92,
+        width: f.titleWidth,
+        height: 184,
+        child: metadataChild,
       ),
-    ),
-    Positioned(
-      key: const ValueKey('sheet-metadata'),
-      left: f.titleX,
-      top: f.titleY - 92,
-      width: f.titleWidth,
-      height: 184,
-      child: metadataChild,
-    ),
-  ];
+    ];
+  }
 
   List<Widget> _dragLayers(
     SheetMetrics m,

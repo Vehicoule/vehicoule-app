@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/scheduler.dart' show Ticker, TickerCallback, TickerProvider;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/play_button.dart';
@@ -501,4 +502,138 @@ void main() {
       await t.pumpAndSettle();
     },
   );
+
+  group('coarse listener cadence', () {
+    testWidgets('coarse-only listeners advance on a timer with zero VSYNC tickers', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+      void coarseListener() {}
+      clock.addCoarseListener(coarseListener);
+      addTearDown(() => clock.removeListener(coarseListener));
+
+      // No VSYNC ticker should be scheduled — the coarse timer drives updates.
+      await t.pump();
+      expect(t.binding.transientCallbackCount, 0);
+
+      // The clock still advances via the 50 ms coarse timer.
+      final before = clock.positionMs;
+      await t.pump(const Duration(milliseconds: 120));
+      expect(clock.positionMs, greaterThan(before));
+      expect(t.binding.transientCallbackCount, 0);
+
+      // Adding a continuous listener switches to the VSYNC ticker.
+      void continuousListener() {}
+      clock.addListener(continuousListener);
+      addTearDown(() => clock.removeListener(continuousListener));
+      await t.pump();
+      expect(t.binding.transientCallbackCount, greaterThan(0));
+
+      // Removing the continuous listener switches back to the coarse timer.
+      clock.removeListener(continuousListener);
+      await t.pump();
+      expect(t.binding.transientCallbackCount, 0);
+      final beforeCoarse = clock.positionMs;
+      await t.pump(const Duration(milliseconds: 120));
+      expect(clock.positionMs, greaterThan(beforeCoarse));
+    });
+
+    testWidgets('coarse timer advances position at the expected cadence', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+      void coarseListener() {}
+      clock.addCoarseListener(coarseListener);
+      addTearDown(() => clock.removeListener(coarseListener));
+      await t.pump();
+
+      final start = clock.positionMs;
+      // 200 ms = 4 coarse timer fires at 50 ms each.
+      await t.pump(const Duration(milliseconds: 200));
+      final elapsed = clock.positionMs - start;
+      // Allow ±1 timer interval of tolerance for pump alignment.
+      expect(elapsed, inInclusiveRange(150, 250));
+      expect(t.binding.transientCallbackCount, 0);
+    });
+
+    testWidgets('coarse timer stops on pause and stall', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+      void coarseListener() {}
+      clock.addCoarseListener(coarseListener);
+      addTearDown(() => clock.removeListener(coarseListener));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      final advancing = clock.positionMs;
+      expect(advancing, greaterThan(15000));
+
+      // Pause stops the coarse timer.
+      clock.update(active: false);
+      await t.pump();
+      final paused = clock.positionMs;
+      await t.pump(const Duration(milliseconds: 200));
+      expect(clock.positionMs, closeTo(paused, 0.01));
+      expect(t.binding.transientCallbackCount, 0);
+    });
+
+    testWidgets('coarse timer seeks snap immediately and confirm correctly', (t) async {
+      final (:progress, :clock) = createPlaybackClock(pos(15000), active: true);
+      void coarseListener() {}
+      clock.addCoarseListener(coarseListener);
+      addTearDown(() => clock.removeListener(coarseListener));
+      await t.pump();
+
+      // Seek snaps immediately even in coarse mode.
+      PlaybackSeek(clock, 30000).admit();
+      expect(clock.positionMs, closeTo(30000, 0.01));
+      expect(clock.hasPendingSeek, isTrue);
+
+      // Host confirms the seek.
+      progress.value = pos(30050);
+      await t.pump();
+      expect(clock.hasPendingSeek, isFalse);
+      expect(clock.positionMs, closeTo(30050, 60));
+    });
+
+    testWidgets('coarse timer never advances while the ticker is muted', (t) async {
+      final progress = ValueNotifier<Position?>(pos(15000));
+      final vsync = _MuteControlVSync();
+      final clock = PlaybackClock(vsync: vsync, progress: progress, active: true);
+      addTearDown(() {
+        clock.dispose();
+        progress.dispose();
+      });
+      void coarseListener() {}
+      clock.addCoarseListener(coarseListener);
+      addTearDown(() => clock.removeListener(coarseListener));
+      await t.pump();
+
+      // Unmuted: the coarse timer advances the clock.
+      final before = clock.positionMs;
+      await t.pump(const Duration(milliseconds: 120));
+      expect(clock.positionMs, greaterThan(before));
+
+      // Muted: the coarse timer must not advance, matching VSYNC ticker behavior.
+      vsync.setMuted(true);
+      final mutedAt = clock.positionMs;
+      await t.pump(const Duration(milliseconds: 200));
+      expect(clock.positionMs, closeTo(mutedAt, 0.01));
+
+      // Unmuted again: advancing resumes.
+      vsync.setMuted(false);
+      await t.pump(const Duration(milliseconds: 120));
+      expect(clock.positionMs, greaterThan(mutedAt));
+    });
+  });
+}
+
+/// A [TickerProvider] whose ticker's [Ticker.muted] can be toggled by tests,
+/// simulating [TickerMode] changes for the coarse-timer mute safety check.
+class _MuteControlVSync implements TickerProvider {
+  Ticker? _ticker;
+
+  @override
+  Ticker createTicker(TickerCallback onTick) {
+    _ticker = Ticker(onTick);
+    return _ticker!;
+  }
+
+  void setMuted(bool muted) {
+    _ticker?.muted = muted;
+  }
 }

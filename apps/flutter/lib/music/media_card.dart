@@ -357,9 +357,7 @@ class MediaCard extends StatelessWidget {
               ),
             )
           else
-            RepaintBoundary(
-              child: CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
-            ),
+            CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: size),
           if (item.active) ActiveEqualizer(card: true),
           if (badge != null && badge.isNotEmpty) _badge(context, badge),
           Padding(
