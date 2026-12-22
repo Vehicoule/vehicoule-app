@@ -432,6 +432,55 @@ enum class PluginProblem(val raw: Int) {
   }
 }
 
+enum class HostSearchProblem(val raw: Int) {
+  DISCONNECTED(0),
+  OFFLINE(1),
+  TIMEOUT(2),
+  REVOKED(3),
+  NO_PROVIDER(4),
+  STORAGE(5),
+  FAILED(6);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): HostSearchProblem? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
+enum class HostSearchKind(val raw: Int) {
+  ALL(0),
+  TRACKS(1),
+  ALBUMS(2),
+  ARTISTS(3),
+  PLAYLISTS(4),
+  LYRICS(5);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): HostSearchKind? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
+enum class HostSearchUniverse(val raw: Int) {
+  MUSIC(0),
+  VIDEO(1),
+  BOOKS(2);
+
+  companion object {
+    private val pigeonValues = values()
+
+    fun ofRaw(raw: Int): HostSearchUniverse? {
+      return pigeonValues.getOrNull(raw)
+    }
+  }
+}
+
 /**
  * Generated class from Pigeon that represents data sent in messages.
  * This class should not be extended by any user class outside of the generated file.
@@ -2177,6 +2226,250 @@ data class ArtworkBytes (
     return "ArtworkBytes(bytes=${bytes.contentToString()}, accentR=$accentR, accentG=$accentG, accentB=$accentB, accentIsFallback=$accentIsFallback)"
   }
 }
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class HostSearchHit (
+  val id: String,
+  val providerId: String,
+  val pluginId: String,
+  val providerName: String,
+  val kind: HostSearchKind,
+  val title: String,
+  val subtitle: String? = null,
+  val artists: String,
+  val album: String? = null,
+  val durationMs: Long? = null,
+  val artworkAsset: String? = null,
+  val explicit: Boolean,
+  val isLocal: Boolean
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): HostSearchHit {
+      val id = pigeonVar_list[0] as String
+      val providerId = pigeonVar_list[1] as String
+      val pluginId = pigeonVar_list[2] as String
+      val providerName = pigeonVar_list[3] as String
+      val kind = pigeonVar_list[4] as HostSearchKind
+      val title = pigeonVar_list[5] as String
+      val subtitle = pigeonVar_list[6] as String?
+      val artists = pigeonVar_list[7] as String
+      val album = pigeonVar_list[8] as String?
+      val durationMs = pigeonVar_list[9] as Long?
+      val artworkAsset = pigeonVar_list[10] as String?
+      val explicit = pigeonVar_list[11] as Boolean
+      val isLocal = pigeonVar_list[12] as Boolean
+      return HostSearchHit(id, providerId, pluginId, providerName, kind, title, subtitle, artists, album, durationMs, artworkAsset, explicit, isLocal)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      id,
+      providerId,
+      pluginId,
+      providerName,
+      kind,
+      title,
+      subtitle,
+      artists,
+      album,
+      durationMs,
+      artworkAsset,
+      explicit,
+      isLocal,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as HostSearchHit
+    return PlaybackPigeonUtils.deepEquals(this.id, other.id) && PlaybackPigeonUtils.deepEquals(this.providerId, other.providerId) && PlaybackPigeonUtils.deepEquals(this.pluginId, other.pluginId) && PlaybackPigeonUtils.deepEquals(this.providerName, other.providerName) && PlaybackPigeonUtils.deepEquals(this.kind, other.kind) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.subtitle, other.subtitle) && PlaybackPigeonUtils.deepEquals(this.artists, other.artists) && PlaybackPigeonUtils.deepEquals(this.album, other.album) && PlaybackPigeonUtils.deepEquals(this.durationMs, other.durationMs) && PlaybackPigeonUtils.deepEquals(this.artworkAsset, other.artworkAsset) && PlaybackPigeonUtils.deepEquals(this.explicit, other.explicit) && PlaybackPigeonUtils.deepEquals(this.isLocal, other.isLocal)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.id)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.providerId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.pluginId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.providerName)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.kind)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.title)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.subtitle)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.artists)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.album)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.durationMs)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.artworkAsset)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.explicit)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.isLocal)
+    return result
+  }
+  override fun toString(): String {
+    return "HostSearchHit(id=$id, providerId=$providerId, pluginId=$pluginId, providerName=$providerName, kind=$kind, title=$title, subtitle=$subtitle, artists=$artists, album=$album, durationMs=$durationMs, artworkAsset=$artworkAsset, explicit=$explicit, isLocal=$isLocal)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class HostLyricMatch (
+  val pluginId: String,
+  val providerName: String,
+  val providerId: String,
+  val title: String,
+  val artists: String,
+  val album: String? = null,
+  val durationMs: Long? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): HostLyricMatch {
+      val pluginId = pigeonVar_list[0] as String
+      val providerName = pigeonVar_list[1] as String
+      val providerId = pigeonVar_list[2] as String
+      val title = pigeonVar_list[3] as String
+      val artists = pigeonVar_list[4] as String
+      val album = pigeonVar_list[5] as String?
+      val durationMs = pigeonVar_list[6] as Long?
+      return HostLyricMatch(pluginId, providerName, providerId, title, artists, album, durationMs)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      pluginId,
+      providerName,
+      providerId,
+      title,
+      artists,
+      album,
+      durationMs,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as HostLyricMatch
+    return PlaybackPigeonUtils.deepEquals(this.pluginId, other.pluginId) && PlaybackPigeonUtils.deepEquals(this.providerName, other.providerName) && PlaybackPigeonUtils.deepEquals(this.providerId, other.providerId) && PlaybackPigeonUtils.deepEquals(this.title, other.title) && PlaybackPigeonUtils.deepEquals(this.artists, other.artists) && PlaybackPigeonUtils.deepEquals(this.album, other.album) && PlaybackPigeonUtils.deepEquals(this.durationMs, other.durationMs)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.pluginId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.providerName)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.providerId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.title)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.artists)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.album)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.durationMs)
+    return result
+  }
+  override fun toString(): String {
+    return "HostLyricMatch(pluginId=$pluginId, providerName=$providerName, providerId=$providerId, title=$title, artists=$artists, album=$album, durationMs=$durationMs)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class HostSearchResults (
+  val query: String,
+  val localHits: List<HostSearchHit>,
+  val remoteHits: List<HostSearchHit>,
+  val lyricMatches: List<HostLyricMatch>,
+  val failedProviders: List<String>,
+  val problem: HostSearchProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): HostSearchResults {
+      val query = pigeonVar_list[0] as String
+      val localHits = pigeonVar_list[1] as List<HostSearchHit>
+      val remoteHits = pigeonVar_list[2] as List<HostSearchHit>
+      val lyricMatches = pigeonVar_list[3] as List<HostLyricMatch>
+      val failedProviders = pigeonVar_list[4] as List<String>
+      val problem = pigeonVar_list[5] as HostSearchProblem?
+      return HostSearchResults(query, localHits, remoteHits, lyricMatches, failedProviders, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      query,
+      localHits,
+      remoteHits,
+      lyricMatches,
+      failedProviders,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as HostSearchResults
+    return PlaybackPigeonUtils.deepEquals(this.query, other.query) && PlaybackPigeonUtils.deepEquals(this.localHits, other.localHits) && PlaybackPigeonUtils.deepEquals(this.remoteHits, other.remoteHits) && PlaybackPigeonUtils.deepEquals(this.lyricMatches, other.lyricMatches) && PlaybackPigeonUtils.deepEquals(this.failedProviders, other.failedProviders) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.query)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.localHits)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.remoteHits)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.lyricMatches)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.failedProviders)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "HostSearchResults(query=$query, localHits=$localHits, remoteHits=$remoteHits, lyricMatches=$lyricMatches, failedProviders=$failedProviders, problem=$problem)"
+  }
+}
+
+/** Generated class from Pigeon that represents data sent in messages. */
+data class HostSaveHitResult (
+  val savedId: String? = null,
+  val problem: HostSearchProblem? = null
+)
+ {
+  companion object {
+    fun fromList(pigeonVar_list: List<Any?>): HostSaveHitResult {
+      val savedId = pigeonVar_list[0] as String?
+      val problem = pigeonVar_list[1] as HostSearchProblem?
+      return HostSaveHitResult(savedId, problem)
+    }
+  }
+  fun toList(): List<Any?> {
+    return listOf(
+      savedId,
+      problem,
+    )
+  }
+  override fun equals(other: Any?): Boolean {
+    if (other == null || other.javaClass != javaClass) {
+      return false
+    }
+    if (this === other) {
+      return true
+    }
+    val other = other as HostSaveHitResult
+    return PlaybackPigeonUtils.deepEquals(this.savedId, other.savedId) && PlaybackPigeonUtils.deepEquals(this.problem, other.problem)
+  }
+
+  override fun hashCode(): Int {
+    var result = javaClass.hashCode()
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.savedId)
+    result = 31 * result + PlaybackPigeonUtils.deepHash(this.problem)
+    return result
+  }
+  override fun toString(): String {
+    return "HostSaveHitResult(savedId=$savedId, problem=$problem)"
+  }
+}
 private open class PlaybackPigeonCodec : StandardMessageCodec() {
   override fun readValueOfType(type: Byte, buffer: ByteBuffer): Any? {
     return when (type) {
@@ -2256,168 +2549,203 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         }
       }
       144.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          Connection.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          HostSearchProblem.ofRaw(it.toInt())
         }
       }
       145.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          QueueChanged.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          HostSearchKind.ofRaw(it.toInt())
         }
       }
       146.toByte() -> {
-        (readValue(buffer) as? List<Any?>)?.let {
-          ListeningInfo.fromList(it)
+        (readValue(buffer) as Long?)?.let {
+          HostSearchUniverse.ofRaw(it.toInt())
         }
       }
       147.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Track.fromList(it)
+          Connection.fromList(it)
         }
       }
       148.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueEntry.fromList(it)
+          QueueChanged.fromList(it)
         }
       }
       149.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueSnapshot.fromList(it)
+          ListeningInfo.fromList(it)
         }
       }
       150.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Player.fromList(it)
+          Track.fromList(it)
         }
       }
       151.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          Position.fromList(it)
+          QueueEntry.fromList(it)
         }
       }
       152.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaybackCommand.fromList(it)
+          QueueSnapshot.fromList(it)
         }
       }
       153.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          QueueCommand.fromList(it)
+          Player.fromList(it)
         }
       }
       154.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicOverview.fromList(it)
+          Position.fromList(it)
         }
       }
       155.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPage.fromList(it)
+          PlaybackCommand.fromList(it)
         }
       }
       156.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicDestination.fromList(it)
+          QueueCommand.fromList(it)
         }
       }
       157.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          DirectoryPage.fromList(it)
+          MusicOverview.fromList(it)
         }
       }
       158.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          MusicPlaylist.fromList(it)
+          MusicPage.fromList(it)
         }
       }
       159.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistDirectory.fromList(it)
+          MusicDestination.fromList(it)
         }
       }
       160.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistPage.fromList(it)
+          DirectoryPage.fromList(it)
         }
       }
       161.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistEdit.fromList(it)
+          MusicPlaylist.fromList(it)
         }
       }
       162.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PlaylistResult.fromList(it)
+          PlaylistDirectory.fromList(it)
         }
       }
       163.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          LocalFolder.fromList(it)
+          PlaylistPage.fromList(it)
         }
       }
       164.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          FolderPage.fromList(it)
+          PlaylistEdit.fromList(it)
         }
       }
       165.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          OfflineEntry.fromList(it)
+          PlaylistResult.fromList(it)
         }
       }
       166.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          OfflinePage.fromList(it)
+          LocalFolder.fromList(it)
         }
       }
       167.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          LyricsResult.fromList(it)
+          FolderPage.fromList(it)
         }
       }
       168.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          AppSettings.fromList(it)
+          OfflineEntry.fromList(it)
         }
       }
       169.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          AppSettingsResult.fromList(it)
+          OfflinePage.fromList(it)
         }
       }
       170.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PluginInfo.fromList(it)
+          LyricsResult.fromList(it)
         }
       }
       171.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          CatalogEntry.fromList(it)
+          AppSettings.fromList(it)
         }
       }
       172.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PluginCatalogState.fromList(it)
+          AppSettingsResult.fromList(it)
         }
       }
       173.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PluginStateResult.fromList(it)
+          PluginInfo.fromList(it)
         }
       }
       174.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          CatalogCheckResult.fromList(it)
+          CatalogEntry.fromList(it)
         }
       }
       175.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
-          PluginActionResult.fromList(it)
+          PluginCatalogState.fromList(it)
         }
       }
       176.toByte() -> {
         (readValue(buffer) as? List<Any?>)?.let {
+          PluginStateResult.fromList(it)
+        }
+      }
+      177.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          CatalogCheckResult.fromList(it)
+        }
+      }
+      178.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          PluginActionResult.fromList(it)
+        }
+      }
+      179.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
           ArtworkBytes.fromList(it)
+        }
+      }
+      180.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          HostSearchHit.fromList(it)
+        }
+      }
+      181.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          HostLyricMatch.fromList(it)
+        }
+      }
+      182.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          HostSearchResults.fromList(it)
+        }
+      }
+      183.toByte() -> {
+        (readValue(buffer) as? List<Any?>)?.let {
+          HostSaveHitResult.fromList(it)
         }
       }
       else -> super.readValueOfType(type, buffer)
@@ -2485,136 +2813,164 @@ private open class PlaybackPigeonCodec : StandardMessageCodec() {
         stream.write(143)
         writeValue(stream, value.raw.toLong())
       }
-      is Connection -> {
+      is HostSearchProblem -> {
         stream.write(144)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is QueueChanged -> {
+      is HostSearchKind -> {
         stream.write(145)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is ListeningInfo -> {
+      is HostSearchUniverse -> {
         stream.write(146)
-        writeValue(stream, value.toList())
+        writeValue(stream, value.raw.toLong())
       }
-      is Track -> {
+      is Connection -> {
         stream.write(147)
         writeValue(stream, value.toList())
       }
-      is QueueEntry -> {
+      is QueueChanged -> {
         stream.write(148)
         writeValue(stream, value.toList())
       }
-      is QueueSnapshot -> {
+      is ListeningInfo -> {
         stream.write(149)
         writeValue(stream, value.toList())
       }
-      is Player -> {
+      is Track -> {
         stream.write(150)
         writeValue(stream, value.toList())
       }
-      is Position -> {
+      is QueueEntry -> {
         stream.write(151)
         writeValue(stream, value.toList())
       }
-      is PlaybackCommand -> {
+      is QueueSnapshot -> {
         stream.write(152)
         writeValue(stream, value.toList())
       }
-      is QueueCommand -> {
+      is Player -> {
         stream.write(153)
         writeValue(stream, value.toList())
       }
-      is MusicOverview -> {
+      is Position -> {
         stream.write(154)
         writeValue(stream, value.toList())
       }
-      is MusicPage -> {
+      is PlaybackCommand -> {
         stream.write(155)
         writeValue(stream, value.toList())
       }
-      is MusicDestination -> {
+      is QueueCommand -> {
         stream.write(156)
         writeValue(stream, value.toList())
       }
-      is DirectoryPage -> {
+      is MusicOverview -> {
         stream.write(157)
         writeValue(stream, value.toList())
       }
-      is MusicPlaylist -> {
+      is MusicPage -> {
         stream.write(158)
         writeValue(stream, value.toList())
       }
-      is PlaylistDirectory -> {
+      is MusicDestination -> {
         stream.write(159)
         writeValue(stream, value.toList())
       }
-      is PlaylistPage -> {
+      is DirectoryPage -> {
         stream.write(160)
         writeValue(stream, value.toList())
       }
-      is PlaylistEdit -> {
+      is MusicPlaylist -> {
         stream.write(161)
         writeValue(stream, value.toList())
       }
-      is PlaylistResult -> {
+      is PlaylistDirectory -> {
         stream.write(162)
         writeValue(stream, value.toList())
       }
-      is LocalFolder -> {
+      is PlaylistPage -> {
         stream.write(163)
         writeValue(stream, value.toList())
       }
-      is FolderPage -> {
+      is PlaylistEdit -> {
         stream.write(164)
         writeValue(stream, value.toList())
       }
-      is OfflineEntry -> {
+      is PlaylistResult -> {
         stream.write(165)
         writeValue(stream, value.toList())
       }
-      is OfflinePage -> {
+      is LocalFolder -> {
         stream.write(166)
         writeValue(stream, value.toList())
       }
-      is LyricsResult -> {
+      is FolderPage -> {
         stream.write(167)
         writeValue(stream, value.toList())
       }
-      is AppSettings -> {
+      is OfflineEntry -> {
         stream.write(168)
         writeValue(stream, value.toList())
       }
-      is AppSettingsResult -> {
+      is OfflinePage -> {
         stream.write(169)
         writeValue(stream, value.toList())
       }
-      is PluginInfo -> {
+      is LyricsResult -> {
         stream.write(170)
         writeValue(stream, value.toList())
       }
-      is CatalogEntry -> {
+      is AppSettings -> {
         stream.write(171)
         writeValue(stream, value.toList())
       }
-      is PluginCatalogState -> {
+      is AppSettingsResult -> {
         stream.write(172)
         writeValue(stream, value.toList())
       }
-      is PluginStateResult -> {
+      is PluginInfo -> {
         stream.write(173)
         writeValue(stream, value.toList())
       }
-      is CatalogCheckResult -> {
+      is CatalogEntry -> {
         stream.write(174)
         writeValue(stream, value.toList())
       }
-      is PluginActionResult -> {
+      is PluginCatalogState -> {
         stream.write(175)
         writeValue(stream, value.toList())
       }
-      is ArtworkBytes -> {
+      is PluginStateResult -> {
         stream.write(176)
+        writeValue(stream, value.toList())
+      }
+      is CatalogCheckResult -> {
+        stream.write(177)
+        writeValue(stream, value.toList())
+      }
+      is PluginActionResult -> {
+        stream.write(178)
+        writeValue(stream, value.toList())
+      }
+      is ArtworkBytes -> {
+        stream.write(179)
+        writeValue(stream, value.toList())
+      }
+      is HostSearchHit -> {
+        stream.write(180)
+        writeValue(stream, value.toList())
+      }
+      is HostLyricMatch -> {
+        stream.write(181)
+        writeValue(stream, value.toList())
+      }
+      is HostSearchResults -> {
+        stream.write(182)
+        writeValue(stream, value.toList())
+      }
+      is HostSaveHitResult -> {
+        stream.write(183)
         writeValue(stream, value.toList())
       }
       else -> super.writeValue(stream, value)
@@ -3555,6 +3911,105 @@ interface ArtworkApi {
             CoroutineScope(Dispatchers.Main).launch {
               val wrapped: List<Any?> = try {
                 listOf(api.artworkBytes(mediaIdArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+    }
+  }
+}
+/** Generated interface from Pigeon that represents a handler of messages from Flutter. */
+interface SearchApi {
+  suspend fun searchUnified(query: String, universe: HostSearchUniverse, kind: HostSearchKind, includeLyrics: Boolean): HostSearchResults
+  suspend fun searchLocal(query: String, universe: HostSearchUniverse, kind: HostSearchKind): HostSearchResults
+  suspend fun cancelSearch(): HostSearchProblem?
+  suspend fun saveSearchHit(pluginId: String, providerId: String): HostSaveHitResult
+
+  companion object {
+    /** The codec used by SearchApi. */
+    val codec: MessageCodec<Any?> by lazy {
+      PlaybackPigeonCodec()
+    }
+    /** Sets up an instance of `SearchApi` to handle messages through the `binaryMessenger`. */
+    @JvmOverloads
+    fun setUp(binaryMessenger: BinaryMessenger, api: SearchApi?, messageChannelSuffix: String = "") {
+      val separatedMessageChannelSuffix = if (messageChannelSuffix.isNotEmpty()) ".$messageChannelSuffix" else ""
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.SearchApi.searchUnified$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val queryArg = args[0] as String
+            val universeArg = args[1] as HostSearchUniverse
+            val kindArg = args[2] as HostSearchKind
+            val includeLyricsArg = args[3] as Boolean
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.searchUnified(queryArg, universeArg, kindArg, includeLyricsArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.SearchApi.searchLocal$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val queryArg = args[0] as String
+            val universeArg = args[1] as HostSearchUniverse
+            val kindArg = args[2] as HostSearchKind
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.searchLocal(queryArg, universeArg, kindArg))
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.SearchApi.cancelSearch$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { _, reply ->
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.cancelSearch())
+              } catch (exception: Throwable) {
+                PlaybackPigeonUtils.wrapError(exception)
+              }
+              reply.reply(wrapped)
+            }
+          }
+        } else {
+          channel.setMessageHandler(null)
+        }
+      }
+      run {
+        val channel = BasicMessageChannel<Any?>(binaryMessenger, "dev.flutter.pigeon.vehicoule.SearchApi.saveSearchHit$separatedMessageChannelSuffix", codec)
+        if (api != null) {
+          channel.setMessageHandler { message, reply ->
+            val args = message as List<Any?>
+            val pluginIdArg = args[0] as String
+            val providerIdArg = args[1] as String
+            CoroutineScope(Dispatchers.Main).launch {
+              val wrapped: List<Any?> = try {
+                listOf(api.saveSearchHit(pluginIdArg, providerIdArg))
               } catch (exception: Throwable) {
                 PlaybackPigeonUtils.wrapError(exception)
               }

@@ -4,10 +4,11 @@
 //! also provides `resolve-stream`, ingested tracks immediately receive both
 //! `RefRole::Catalog` and `RefRole::Playback` references.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use vehicoule_contract::{
     CatalogAlbumInput, CatalogAlbumOutput, CatalogArtistInput, CatalogArtistOutput,
@@ -26,9 +27,26 @@ use crate::snapshots::{HomeCatalogShelf, HomeSnapshot, SnapshotHub};
 #[derive(Debug, Clone)]
 pub struct RemoteSearchHit {
     pub plugin_id: String,
+    pub provider_name: String,
     pub provider_id: String,
     pub item: MediaItem,
     pub preview_url: Option<String>,
+}
+
+/// A remote provider that failed during a unified search, with its display name for UI
+/// attribution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedProvider {
+    pub plugin_id: String,
+    pub name: String,
+}
+
+/// A lyric-search match from a remote provider, carrying provider attribution.
+#[derive(Debug, Clone)]
+pub struct LyricMatch {
+    pub plugin_id: String,
+    pub provider_name: String,
+    pub candidate: TrackCandidate,
 }
 
 /// Combined results from local FTS5 and active remote search / lyrics-search plugins.
@@ -37,8 +55,8 @@ pub struct UnifiedSearchResults {
     pub query: String,
     pub local_items: Vec<MediaItem>,
     pub remote_items: Vec<RemoteSearchHit>,
-    pub lyric_matches: Vec<(String, TrackCandidate)>,
-    pub failed_providers: Vec<String>,
+    pub lyric_matches: Vec<LyricMatch>,
+    pub failed_providers: Vec<FailedProvider>,
 }
 
 /// High-level catalog & search facade backed by [`LibraryStore`] and [`ProviderGateway`].
@@ -55,10 +73,14 @@ impl CatalogService {
 
     /// Runs a unified search concurrently across local FTS5, active `search` plugins, and
     /// (optionally) `lyrics-search` plugins, merging results in deterministic provider order.
+    /// When `kind` is `Some(k)`, the hint is forwarded to remote plugins via `SearchInput.kind`,
+    /// applied to the local FTS5 query, and enforced as a defense-in-depth post-filter on both
+    /// local and remote results (plugins may ignore the hint).
     pub async fn search_unified(
         &self,
         query: &str,
         universe: Universe,
+        kind: Option<MediaKind>,
         limit: usize,
         include_lyrics_search: bool,
         cancel: CallCancel,
@@ -68,11 +90,26 @@ impl CatalogService {
         }
         let store_for_fts = self.store.clone();
         let fts_query = query.to_string();
-        let local_task = tokio::task::spawn_blocking(move || {
-            store_for_fts.search_fts(&fts_query, Some(universe), limit)
-        });
+        let cancel_for_fts = cancel.clone();
+        let mut local_task = Some(tokio::task::spawn_blocking(move || {
+            if cancel_for_fts.is_cancelled() {
+                return Ok(Vec::new());
+            }
+            store_for_fts.search_fts(&fts_query, Some(universe), kind, limit)
+        }));
 
         let providers = self.gateway.active_providers();
+        let provider_names: HashMap<String, String> = providers
+            .iter()
+            .map(|p| {
+                let name = if p.name.trim().is_empty() {
+                    p.id.clone()
+                } else {
+                    p.name.clone()
+                };
+                (p.id.clone(), name)
+            })
+            .collect();
         let search_providers: Vec<String> = providers
             .iter()
             .filter(|p| p.supports_universe(universe) && p.has_capability("search"))
@@ -99,7 +136,7 @@ impl CatalogService {
             let input = SearchInput {
                 query: query.to_string(),
                 universe: Some(universe.as_str().to_string()),
-                kind: None,
+                kind: kind.map(|k| k.as_str().to_string()),
                 limit,
                 locale: None,
             };
@@ -132,13 +169,30 @@ impl CatalogService {
             (0..search_providers.len()).map(|_| None).collect();
         let mut lyric_results: Vec<Option<Result<Vec<TrackCandidate>, CoreError>>> =
             (0..lyric_providers.len()).map(|_| None).collect();
+        let mut local_result: Option<Result<Vec<MediaItem>, CoreError>> = None;
+
+        async fn drain_local_on_abort(
+            local_task: Option<tokio::task::JoinHandle<Result<Vec<MediaItem>, CoreError>>>,
+        ) {
+            if let Some(handle) = local_task {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(50), handle).await;
+            }
+        }
 
         loop {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     tasks.abort_all();
+                    drain_local_on_abort(local_task.take()).await;
                     return Err(CoreError::Egress(EgressError::Cancelled));
+                }
+                res = async { local_task.as_mut().expect("checked").await }, if local_task.is_some() => {
+                    local_task = None;
+                    let items = res.map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))?;
+                    local_result = Some(items);
+                    continue;
                 }
                 res = tasks.join_next() => res,
             };
@@ -153,6 +207,7 @@ impl CatalogService {
                     ) = &res
                     {
                         tasks.abort_all();
+                        drain_local_on_abort(local_task.take()).await;
                         return Err(err.clone());
                     }
                     search_results[idx] = Some(res);
@@ -164,6 +219,7 @@ impl CatalogService {
                     ) = &res
                     {
                         tasks.abort_all();
+                        drain_local_on_abort(local_task.take()).await;
                         return Err(err.clone());
                     }
                     lyric_results[idx] = Some(res);
@@ -173,48 +229,70 @@ impl CatalogService {
         }
 
         if cancel.is_cancelled() {
+            drain_local_on_abort(local_task.take()).await;
             return Err(EgressError::Cancelled.into());
         }
 
-        let local_items = local_task
-            .await
-            .map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))??;
+        let local_items = match local_result {
+            Some(res) => res?,
+            None => local_task
+                .take()
+                .expect("local task still pending")
+                .await
+                .map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))??,
+        };
         let local_ids: HashSet<MediaId> = local_items.iter().map(|item| item.id.clone()).collect();
         let now_ms = now_epoch_ms();
 
-        let mut failed_providers = Vec::new();
+        let provider_name = |plugin_id: &str| -> String {
+            provider_names
+                .get(plugin_id)
+                .cloned()
+                .unwrap_or_else(|| plugin_id.to_string())
+        };
+
+        let mut failed_providers: Vec<FailedProvider> = Vec::new();
         let mut raw_hits = Vec::new();
         let mut seen_refs = HashSet::new();
         for (idx, plugin_id) in search_providers.iter().enumerate() {
             match search_results[idx].take() {
                 Some(Ok(items)) => {
                     for item in items {
-                        if let Some(kind) = MediaKind::parse(&item.kind)
-                            && kind.universe() == universe
+                        if let Some(item_kind) = MediaKind::parse(&item.kind)
+                            && item_kind.universe() == universe
                             && seen_refs.insert((plugin_id.clone(), item.provider_id.clone()))
                         {
-                            raw_hits.push((plugin_id.clone(), kind, item));
+                            raw_hits.push((plugin_id.clone(), item_kind, item));
                         }
                     }
                 }
-                Some(Err(_)) | None => failed_providers.push(plugin_id.clone()),
+                Some(Err(_)) | None => failed_providers.push(FailedProvider {
+                    plugin_id: plugin_id.clone(),
+                    name: provider_name(plugin_id),
+                }),
             }
         }
 
         let store_for_dedup = self.store.clone();
+        let provider_names_for_dedup = provider_names.clone();
         let remote_items =
             tokio::task::spawn_blocking(move || -> Result<Vec<RemoteSearchHit>, CoreError> {
                 let mut hits = Vec::with_capacity(raw_hits.len());
-                for (plugin_id, kind, item) in raw_hits {
+                for (plugin_id, item_kind, item) in raw_hits {
                     if store_for_dedup
                         .find_by_provider_ref(&plugin_id, RefRole::Catalog, &item.provider_id)?
                         .is_some_and(|existing| local_ids.contains(&existing.id))
                     {
                         continue;
                     }
-                    let media_item = search_media_item(&plugin_id, kind, &item, now_ms);
+                    let media_item = search_media_item(&plugin_id, item_kind, &item, now_ms);
+                    let name = provider_names_for_dedup
+                        .get(&plugin_id)
+                        .cloned()
+                        .unwrap_or_else(|| plugin_id.clone());
                     hits.push(RemoteSearchHit {
                         plugin_id,
+                        provider_name: name,
                         provider_id: item.provider_id,
                         item: media_item,
                         preview_url: None,
@@ -230,16 +308,39 @@ impl CatalogService {
             match lyric_results[idx].take() {
                 Some(Ok(candidates)) => {
                     for cand in candidates {
-                        lyric_matches.push((plugin_id.clone(), cand));
+                        lyric_matches.push(LyricMatch {
+                            plugin_id: plugin_id.clone(),
+                            provider_name: provider_name(plugin_id),
+                            candidate: cand,
+                        });
                     }
                 }
                 Some(Err(_)) | None => {
-                    if !failed_providers.contains(plugin_id) {
-                        failed_providers.push(plugin_id.clone());
+                    if !failed_providers.iter().any(|f| f.plugin_id == *plugin_id) {
+                        failed_providers.push(FailedProvider {
+                            plugin_id: plugin_id.clone(),
+                            name: provider_name(plugin_id),
+                        });
                     }
                 }
             }
         }
+
+        // Defense-in-depth: plugins may ignore the `kind` hint, so filter any mismatched
+        // results post-hoc before returning.
+        let (local_items, remote_items) = match kind {
+            Some(k) => (
+                local_items
+                    .into_iter()
+                    .filter(|item| item.kind == k)
+                    .collect(),
+                remote_items
+                    .into_iter()
+                    .filter(|hit| hit.item.kind == k)
+                    .collect(),
+            ),
+            None => (local_items, remote_items),
+        };
 
         if cancel.is_cancelled() {
             return Err(EgressError::Cancelled.into());
@@ -645,6 +746,7 @@ impl CatalogService {
     pub fn save_search_hit(&self, hit: RemoteSearchHit) -> Result<MediaItem, CoreError> {
         let RemoteSearchHit {
             plugin_id,
+            provider_name: _,
             provider_id,
             mut item,
             preview_url,
@@ -1038,7 +1140,7 @@ mod tests {
             (Universe::Music, MediaKind::Track),
         ] {
             let hits = catalog
-                .search_unified("Bohemian", universe, 10, false, CallCancel::new())
+                .search_unified("Bohemian", universe, None, 10, false, CallCancel::new())
                 .await
                 .unwrap()
                 .remote_items;
@@ -1067,7 +1169,7 @@ mod tests {
         assert_eq!(book.kind, MediaKind::Comic);
         assert!(
             store
-                .search_fts("Bohemian", Some(Universe::Music), 10)
+                .search_fts("Bohemian", Some(Universe::Music), None, 10)
                 .unwrap()
                 .is_empty()
         );
@@ -1164,7 +1266,14 @@ mod tests {
         let catalog = CatalogService::new(store, gateway);
 
         let res = catalog
-            .search_unified("Bohemian", Universe::Music, 10, true, CallCancel::new())
+            .search_unified(
+                "Bohemian",
+                Universe::Music,
+                None,
+                10,
+                true,
+                CallCancel::new(),
+            )
             .await
             .unwrap();
         assert_eq!(res.local_items.len(), 1);
@@ -1172,10 +1281,17 @@ mod tests {
         // Duplicate SearchItem returned by provider must be deduplicated into 1 remote item.
         assert_eq!(res.remote_items.len(), 1);
         assert_eq!(res.lyric_matches.len(), 1);
-        assert_eq!(res.lyric_matches[0].0, "org.vehicoule.lrclib");
+        assert_eq!(res.lyric_matches[0].plugin_id, "org.vehicoule.lrclib");
 
         let repeated = catalog
-            .search_unified("Bohemian", Universe::Music, 10, false, CallCancel::new())
+            .search_unified(
+                "Bohemian",
+                Universe::Music,
+                None,
+                10,
+                false,
+                CallCancel::new(),
+            )
             .await
             .unwrap();
         assert_eq!(repeated.local_items.len(), 1);
@@ -1185,7 +1301,14 @@ mod tests {
             .save_search_hit(repeated.remote_items.into_iter().next().unwrap())
             .unwrap();
         let after_save = catalog
-            .search_unified("Bohemian", Universe::Music, 10, false, CallCancel::new())
+            .search_unified(
+                "Bohemian",
+                Universe::Music,
+                None,
+                10,
+                false,
+                CallCancel::new(),
+            )
             .await
             .unwrap();
         assert!(
@@ -1273,12 +1396,18 @@ mod tests {
         let catalog = CatalogService::new(store, gateway);
 
         let res = catalog
-            .search_unified("Queen", Universe::Music, 10, false, CallCancel::new())
+            .search_unified("Queen", Universe::Music, None, 10, false, CallCancel::new())
             .await
             .unwrap();
         assert_eq!(res.remote_items.len(), 1);
         assert_eq!(res.remote_items[0].item.title, "Bohemian Rhapsody");
-        assert_eq!(res.failed_providers, ["org.vehicoule.broken"]);
+        assert_eq!(
+            res.failed_providers,
+            [FailedProvider {
+                plugin_id: "org.vehicoule.broken".into(),
+                name: "Broken".into(),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -1375,6 +1504,7 @@ mod tests {
                     catalog
                         .save_search_hit(RemoteSearchHit {
                             plugin_id: "org.vehicoule.ytm".into(),
+                            provider_name: "YTM".into(),
                             provider_id: si.provider_id.clone(),
                             item: search_media_item(
                                 "org.vehicoule.ytm",
@@ -1443,7 +1573,7 @@ mod tests {
         assert_eq!(prog[0].1.position_ms, 95_000);
         assert_eq!(
             root_store
-                .search_fts("Instant Crush", Some(Universe::Music), 10)
+                .search_fts("Instant Crush", Some(Universe::Music), None, 10)
                 .unwrap()
                 .len(),
             1
@@ -1777,7 +1907,7 @@ mod tests {
 
         let search_res = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            svc.search_unified("query", Universe::Music, 10, false, CallCancel::new()),
+            svc.search_unified("query", Universe::Music, None, 10, false, CallCancel::new()),
         )
         .await
         .expect("search_unified must query providers concurrently")
@@ -1820,5 +1950,517 @@ mod tests {
             lyrics.synced_lyrics.as_deref(),
             Some("[00:01.00] Hello lyrics")
         );
+    }
+
+    /// Gateway that captures the `SearchInput` it receives and returns configurable items,
+    /// used to verify kind threading and defense-in-depth filtering.
+    struct KindCaptureGateway {
+        providers: Vec<ProviderDescriptor>,
+        captured_inputs: Arc<tokio::sync::Mutex<Vec<(String, SearchInput)>>>,
+        /// Items to return per plugin; may include kinds that ignore the hint.
+        items_per_plugin: std::collections::HashMap<String, Vec<SearchItem>>,
+        failing: Vec<String>,
+    }
+
+    impl ProviderGateway for KindCaptureGateway {
+        fn active_providers(&self) -> Vec<ProviderDescriptor> {
+            self.providers.clone()
+        }
+
+        fn search<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: SearchInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+            let pid = plugin_id.to_string();
+            let captured = Arc::clone(&self.captured_inputs);
+            let items = self.items_per_plugin.get(&pid).cloned().unwrap_or_default();
+            let should_fail = self.failing.iter().any(|id| id == &pid);
+            Box::pin(async move {
+                captured.lock().await.push((pid.clone(), input.clone()));
+                if should_fail {
+                    return Err(CoreError::Io("simulated outage".into()));
+                }
+                Ok(SearchOutput {
+                    query: input.query,
+                    items,
+                })
+            })
+        }
+
+        fn catalog_home<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: CatalogHomeInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_album<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: CatalogAlbumInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_artist<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: CatalogArtistInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn catalog_playlist<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: CatalogPlaylistInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn candidates<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: CandidatesInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: ResolveInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn lyrics<'a>(
+            &'a self,
+            _plugin_id: &'a str,
+            _input: LyricsInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+            Box::pin(async { Err(CoreError::NoActiveProvider) })
+        }
+
+        fn lyrics_search<'a>(
+            &'a self,
+            plugin_id: &'a str,
+            input: LyricsSearchInput,
+            _cancel: CallCancel,
+        ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+            let pid = plugin_id.to_string();
+            Box::pin(async move {
+                Ok(LyricsSearchOutput {
+                    query: input.lyric_query,
+                    candidates: vec![TrackCandidate {
+                        provider_id: format!("lrc-{pid}"),
+                        title: "Bohemian Rhapsody".into(),
+                        artists: vec!["Queen".into()],
+                        album: Some("A Night at the Opera".into()),
+                        duration_ms: Some(355_000),
+                        isrc: None,
+                        artwork_url: None,
+                        edition_hints: vehicoule_contract::EditionHints::default(),
+                    }],
+                })
+            })
+        }
+
+        fn egress_for(&self, _plugin_id: &str) -> Option<(EgressClient, GrantToken)> {
+            None
+        }
+    }
+
+    fn make_search_item(provider_id: &str, kind: &str, title: &str) -> SearchItem {
+        SearchItem {
+            provider_id: provider_id.into(),
+            kind: kind.into(),
+            title: title.into(),
+            artists: vec!["Artist".into()],
+            album: None,
+            duration_ms: Some(180_000),
+            isrc: None,
+            artwork_url: None,
+            edition_hints: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn search_unified_threads_kind_to_plugins_and_filters_defense_in_depth() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        // Local items: one track and one album with the same title.
+        for kind in [MediaKind::Track, MediaKind::Album] {
+            store
+                .upsert_media_item(&MediaItem {
+                    id: MediaId::new(),
+                    universe: Universe::Music,
+                    kind,
+                    title: "Neon Horizon".into(),
+                    subtitle: None,
+                    artists: vec!["Synthwave".into()],
+                    album: None,
+                    album_id: None,
+                    track_number: None,
+                    disc_number: None,
+                    duration_ms: Some(200_000),
+                    isrc: None,
+                    artwork_url: None,
+                    artwork_plugin_id: None,
+                    explicit: false,
+                    liked: false,
+                    liked_at_ms: None,
+                    created_at_ms: 1_000,
+                    updated_at_ms: 1_000,
+                })
+                .unwrap();
+        }
+
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut items_per_plugin = std::collections::HashMap::new();
+        // Plugin ignores the kind hint and returns both a track and an album.
+        items_per_plugin.insert(
+            "org.vehicoule.ytm".to_string(),
+            vec![
+                make_search_item("ytm-track-1", "track", "Neon Horizon"),
+                make_search_item("ytm-album-1", "album", "Neon Horizon"),
+            ],
+        );
+        let gateway = Arc::new(KindCaptureGateway {
+            providers: vec![ProviderDescriptor {
+                id: "org.vehicoule.ytm".into(),
+                name: "YouTube Music".into(),
+                version: "0.4.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["search".into()],
+            }],
+            captured_inputs: Arc::clone(&captured),
+            items_per_plugin,
+            failing: Vec::new(),
+        });
+        let catalog = CatalogService::new(store, gateway);
+
+        // Search with kind=Track: plugin receives the hint, defense-in-depth filters the album.
+        let res = catalog
+            .search_unified(
+                "Neon",
+                Universe::Music,
+                Some(MediaKind::Track),
+                10,
+                false,
+                CallCancel::new(),
+            )
+            .await
+            .unwrap();
+
+        // The plugin received kind="track" in SearchInput.
+        {
+            let inputs = captured.lock().await;
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].1.kind.as_deref(), Some("track"));
+        }
+
+        // Defense-in-depth: only the track survives, the album is filtered out.
+        assert_eq!(res.local_items.len(), 1);
+        assert_eq!(res.local_items[0].kind, MediaKind::Track);
+        assert_eq!(res.remote_items.len(), 1);
+        assert_eq!(res.remote_items[0].item.kind, MediaKind::Track);
+        assert_eq!(res.remote_items[0].provider_name, "YouTube Music");
+
+        // Search with kind=Album: only the album survives.
+        let res_album = catalog
+            .search_unified(
+                "Neon",
+                Universe::Music,
+                Some(MediaKind::Album),
+                10,
+                false,
+                CallCancel::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_album.local_items.len(), 1);
+        assert_eq!(res_album.local_items[0].kind, MediaKind::Album);
+        assert_eq!(res_album.remote_items.len(), 1);
+        assert_eq!(res_album.remote_items[0].item.kind, MediaKind::Album);
+
+        // Search with no kind: everything passes through.
+        let res_all = catalog
+            .search_unified("Neon", Universe::Music, None, 10, false, CallCancel::new())
+            .await
+            .unwrap();
+        assert_eq!(res_all.local_items.len(), 2);
+        assert_eq!(res_all.remote_items.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn search_unified_populates_provider_name_and_failed_provider_names() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut items_per_plugin = std::collections::HashMap::new();
+        items_per_plugin.insert(
+            "org.vehicoule.healthy".to_string(),
+            vec![make_search_item("h-1", "track", "Healthy Hit")],
+        );
+        let gateway = Arc::new(KindCaptureGateway {
+            providers: vec![
+                ProviderDescriptor {
+                    id: "org.vehicoule.healthy".into(),
+                    name: "Healthy Provider".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into(), "lyrics-search".into()],
+                },
+                ProviderDescriptor {
+                    id: "org.vehicoule.broken".into(),
+                    name: "Broken Provider".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into()],
+                },
+                // Empty name falls back to plugin_id.
+                ProviderDescriptor {
+                    id: "org.vehicoule.noname".into(),
+                    name: "".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into()],
+                },
+            ],
+            captured_inputs: Arc::clone(&captured),
+            items_per_plugin,
+            failing: vec!["org.vehicoule.broken".into()],
+        });
+        let catalog = CatalogService::new(store, gateway);
+
+        let res = catalog
+            .search_unified("Hit", Universe::Music, None, 10, true, CallCancel::new())
+            .await
+            .unwrap();
+
+        // Remote hits carry the display name.
+        assert_eq!(res.remote_items.len(), 1);
+        assert_eq!(res.remote_items[0].provider_name, "Healthy Provider");
+        assert_eq!(res.remote_items[0].plugin_id, "org.vehicoule.healthy");
+
+        // Lyric matches carry the display name too.
+        assert_eq!(res.lyric_matches.len(), 1);
+        assert_eq!(res.lyric_matches[0].provider_name, "Healthy Provider");
+        assert_eq!(res.lyric_matches[0].plugin_id, "org.vehicoule.healthy");
+
+        // Failed providers carry both plugin_id and display name.
+        assert_eq!(
+            res.failed_providers,
+            [FailedProvider {
+                plugin_id: "org.vehicoule.broken".into(),
+                name: "Broken Provider".into(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn search_unified_provider_name_falls_back_to_plugin_id_when_empty() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let mut items_per_plugin = std::collections::HashMap::new();
+        items_per_plugin.insert(
+            "org.vehicoule.noname".to_string(),
+            vec![make_search_item("nn-1", "track", "No Name Hit")],
+        );
+        let gateway = Arc::new(KindCaptureGateway {
+            providers: vec![ProviderDescriptor {
+                id: "org.vehicoule.noname".into(),
+                name: "   ".into(),
+                version: "1.0.0".into(),
+                universes: vec![Universe::Music],
+                capabilities: vec!["search".into()],
+            }],
+            captured_inputs: Arc::clone(&captured),
+            items_per_plugin,
+            failing: Vec::new(),
+        });
+        let catalog = CatalogService::new(store, gateway);
+
+        let res = catalog
+            .search_unified(
+                "No Name",
+                Universe::Music,
+                None,
+                10,
+                false,
+                CallCancel::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.remote_items.len(), 1);
+        assert_eq!(res.remote_items[0].provider_name, "org.vehicoule.noname");
+    }
+
+    #[tokio::test]
+    async fn search_unified_cancel_replace_cancels_previous_in_flight_search() {
+        use tokio::sync::Notify;
+
+        struct SlowGateway {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl ProviderGateway for SlowGateway {
+            fn active_providers(&self) -> Vec<ProviderDescriptor> {
+                vec![ProviderDescriptor {
+                    id: "org.vehicoule.slow".into(),
+                    name: "Slow".into(),
+                    version: "1.0.0".into(),
+                    universes: vec![Universe::Music],
+                    capabilities: vec!["search".into()],
+                }]
+            }
+
+            fn search<'a>(
+                &'a self,
+                _plugin_id: &'a str,
+                input: SearchInput,
+                cancel: CallCancel,
+            ) -> BoxFuture<'a, Result<SearchOutput, CoreError>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    tokio::select! {
+                        _ = release.notified() => {
+                            Ok(SearchOutput { query: input.query, items: vec![] })
+                        }
+                        _ = cancel.cancelled() => {
+                            Err(CoreError::Egress(EgressError::Cancelled))
+                        }
+                    }
+                })
+            }
+
+            fn catalog_home<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogHomeInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogHomeOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn catalog_album<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogAlbumInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogAlbumOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn catalog_artist<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogArtistInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogArtistOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn catalog_playlist<'a>(
+                &'a self,
+                _: &'a str,
+                _: CatalogPlaylistInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CatalogPlaylistOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn candidates<'a>(
+                &'a self,
+                _: &'a str,
+                _: CandidatesInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<CandidatesOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn resolve<'a>(
+                &'a self,
+                _: &'a str,
+                _: ResolveInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<ResolveOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn lyrics<'a>(
+                &'a self,
+                _: &'a str,
+                _: LyricsInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<LyricsOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn lyrics_search<'a>(
+                &'a self,
+                _: &'a str,
+                _: LyricsSearchInput,
+                _: CallCancel,
+            ) -> BoxFuture<'a, Result<LyricsSearchOutput, CoreError>> {
+                Box::pin(async { Err(CoreError::NoActiveProvider) })
+            }
+            fn egress_for(&self, _: &str) -> Option<(EgressClient, GrantToken)> {
+                None
+            }
+        }
+
+        let store = LibraryStore::open_in_memory().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let catalog = CatalogService::new(
+            store,
+            Arc::new(SlowGateway {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+            }),
+        );
+
+        let cancel_first = CallCancel::new();
+        let first = {
+            let catalog = catalog.clone();
+            let cancel = cancel_first.clone();
+            tokio::spawn(async move {
+                catalog
+                    .search_unified("first", Universe::Music, None, 10, false, cancel)
+                    .await
+            })
+        };
+
+        // Wait until the first search is in-flight inside the plugin.
+        started.notified().await;
+
+        // Cancel-replace: cancelling the first token must surface Cancelled.
+        cancel_first.cancel();
+        let first_res = first.await.unwrap();
+        assert!(matches!(
+            first_res,
+            Err(CoreError::Egress(EgressError::Cancelled))
+        ));
+
+        // A second search with a fresh token completes normally.
+        release.notify_one();
+        let second = catalog
+            .search_unified(
+                "second",
+                Universe::Music,
+                None,
+                10,
+                false,
+                CallCancel::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.query, "second");
     }
 }

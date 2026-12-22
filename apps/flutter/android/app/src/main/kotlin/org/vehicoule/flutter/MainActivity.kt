@@ -354,6 +354,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var bridge: PlaybackBridge? = null
     private var pluginBridge: PluginBridge? = null
     private var artworkBridge: ArtworkBridge? = null
+    private var searchBridge: SearchBridge? = null
 
     override suspend fun pickAudio(): AudioImportResult {
         val outcome = picker.pick(
@@ -433,6 +434,10 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         artworkBridge = ArtworkBridge(runtime).also {
             it.attach(messenger)
         }
+        searchBridge?.detach(messenger)
+        searchBridge = SearchBridge(runtime).also {
+            it.attach(messenger)
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -447,6 +452,8 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         pluginBridge = null
         artworkBridge?.detach(messenger)
         artworkBridge = null
+        searchBridge?.detach(messenger)
+        searchBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

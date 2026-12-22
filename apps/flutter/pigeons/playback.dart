@@ -595,3 +595,102 @@ abstract class ArtworkApi {
   @async
   ArtworkBytes? artworkBytes(String mediaId);
 }
+
+enum HostSearchProblem { disconnected, offline, timeout, revoked, noProvider, storage, failed }
+
+enum HostSearchKind { all, tracks, albums, artists, playlists, lyrics }
+
+enum HostSearchUniverse { music, video, books }
+
+class HostSearchHit {
+  HostSearchHit(
+    this.id,
+    this.providerId,
+    this.pluginId,
+    this.providerName,
+    this.kind,
+    this.title,
+    this.subtitle,
+    this.artists,
+    this.album,
+    this.durationMs,
+    this.artworkAsset,
+    this.explicit,
+    this.isLocal,
+  );
+  String id;
+  String providerId;
+  String pluginId;
+  String providerName;
+  HostSearchKind kind;
+  String title;
+  String? subtitle;
+  String artists;
+  String? album;
+  int? durationMs;
+  String? artworkAsset;
+  bool explicit;
+  bool isLocal;
+}
+
+class HostLyricMatch {
+  HostLyricMatch(
+    this.pluginId,
+    this.providerName,
+    this.providerId,
+    this.title,
+    this.artists,
+    this.album,
+    this.durationMs,
+  );
+  String pluginId;
+  String providerName;
+  String providerId;
+  String title;
+  String artists;
+  String? album;
+  int? durationMs;
+}
+
+class HostSearchResults {
+  HostSearchResults(
+    this.query,
+    this.localHits,
+    this.remoteHits,
+    this.lyricMatches,
+    this.failedProviders,
+    this.problem,
+  );
+  String query;
+  List<HostSearchHit> localHits;
+  List<HostSearchHit> remoteHits;
+  List<HostLyricMatch> lyricMatches;
+  List<String> failedProviders;
+  HostSearchProblem? problem;
+}
+
+class HostSaveHitResult {
+  HostSaveHitResult(this.savedId, this.problem);
+  String? savedId;
+  HostSearchProblem? problem;
+}
+
+@HostApi()
+abstract class SearchApi {
+  @async
+  HostSearchResults searchUnified(
+    String query,
+    HostSearchUniverse universe,
+    HostSearchKind kind,
+    bool includeLyrics,
+  );
+
+  @async
+  HostSearchResults searchLocal(String query, HostSearchUniverse universe, HostSearchKind kind);
+
+  @async
+  HostSearchProblem? cancelSearch();
+
+  @async
+  HostSaveHitResult saveSearchHit(String pluginId, String providerId);
+}

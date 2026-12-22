@@ -3272,52 +3272,40 @@ impl LibraryStore {
     }
 
     /// Searches local library items using SQLite FTS5 prefix matching (safely sanitized).
+    /// When `kind` is `Some(k)`, only items of that exact `MediaKind` are returned.
     pub fn search_fts(
         &self,
         raw_query: &str,
         universe: Option<Universe>,
+        kind: Option<MediaKind>,
         limit: usize,
     ) -> Result<Vec<MediaItem>, CoreError> {
         let Some(fts_query) = sanitize_fts_query(raw_query) else {
             return Ok(Vec::new());
         };
         let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items_fts f
+             INNER JOIN media_items m ON m.rowid = f.rowid
+             WHERE media_items_fts MATCH ?1
+               AND (?2 IS NULL OR m.universe = ?2)
+               AND (?3 IS NULL OR m.kind = ?3)
+             ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
+             LIMIT ?4",
+        )?;
+        let universe_param = universe.map(Universe::as_str);
+        let kind_param = kind.map(MediaKind::as_str);
+        let rows = stmt.query_map(
+            params![fts_query, universe_param, kind_param, limit as i64],
+            row_to_media_item,
+        )?;
         let mut out = Vec::new();
-        if let Some(u) = universe {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                        m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                        m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                        m.created_at_ms, m.updated_at_ms
-                 FROM media_items_fts f
-                 INNER JOIN media_items m ON m.rowid = f.rowid
-                 WHERE media_items_fts MATCH ?1 AND m.universe = ?2
-                 ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(
-                params![fts_query, u.as_str(), limit as i64],
-                row_to_media_item,
-            )?;
-            for row in rows {
-                out.push(row?);
-            }
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                        m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                        m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                        m.created_at_ms, m.updated_at_ms
-                 FROM media_items_fts f
-                 INNER JOIN media_items m ON m.rowid = f.rowid
-                 WHERE media_items_fts MATCH ?1
-                 ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![fts_query, limit as i64], row_to_media_item)?;
-            for row in rows {
-                out.push(row?);
-            }
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }
@@ -5092,7 +5080,7 @@ mod tests {
             .execute("UPDATE media_items SET kind = 'track'", [])
             .unwrap();
         assert!(matches!(
-            store.search_fts("Legacy", Some(Universe::Books), 1),
+            store.search_fts("Legacy", Some(Universe::Books), None, 1),
             Err(CoreError::Storage(_))
         ));
         assert!(matches!(
@@ -5236,19 +5224,19 @@ mod tests {
 
         // FTS5 search with punctuation sanitization & universe scoping.
         let hits = store
-            .search_fts("Daft: (Instant)!", Some(Universe::Music), 10)
+            .search_fts("Daft: (Instant)!", Some(Universe::Music), None, 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, song.id);
         assert!(
             store
-                .search_fts("Spirited", Some(Universe::Music), 10)
+                .search_fts("Spirited", Some(Universe::Music), None, 10)
                 .unwrap()
                 .is_empty()
         );
         assert_eq!(
             store
-                .search_fts("Spirited", Some(Universe::Video), 10)
+                .search_fts("Spirited", Some(Universe::Video), None, 10)
                 .unwrap()
                 .len(),
             1
@@ -5304,7 +5292,7 @@ mod tests {
         );
         assert_eq!(
             restored
-                .search_fts("Frank Herbert", Some(Universe::Books), 10)
+                .search_fts("Frank Herbert", Some(Universe::Books), None, 10)
                 .unwrap()
                 .len(),
             1
@@ -5380,7 +5368,7 @@ mod tests {
             .expect("item persisted across reopen");
         assert_eq!(loaded.title, "Veridis Quo");
         let hits = reopened
-            .search_fts("Veridis", Some(Universe::Music), 10)
+            .search_fts("Veridis", Some(Universe::Music), None, 10)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, song.id);
@@ -5630,14 +5618,14 @@ mod tests {
         store.upsert_media_item(&song).unwrap();
         assert!(
             store
-                .search_fts("Digital", Some(Universe::Music), 10)
+                .search_fts("Digital", Some(Universe::Music), None, 10)
                 .unwrap()
                 .is_empty(),
             "old title token should be removed by FTS5 UPDATE trigger"
         );
         assert_eq!(
             store
-                .search_fts("Harder", Some(Universe::Music), 10)
+                .search_fts("Harder", Some(Universe::Music), None, 10)
                 .unwrap()
                 .len(),
             1
@@ -5719,7 +5707,7 @@ mod tests {
         assert!(store.get_download("dl-cascade").unwrap().is_none());
         assert!(
             store
-                .search_fts("Harder", Some(Universe::Music), 10)
+                .search_fts("Harder", Some(Universe::Music), None, 10)
                 .unwrap()
                 .is_empty(),
             "FTS5 DELETE trigger should remove deleted item"
@@ -10899,5 +10887,72 @@ mod tests {
 
         drop(migrated);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_fts_filters_by_kind() {
+        let store = LibraryStore::open_in_memory().unwrap();
+        for (title, kind) in [
+            ("Neon Horizon", MediaKind::Track),
+            ("Neon Horizon", MediaKind::Album),
+            ("Neon Horizon", MediaKind::Artist),
+            ("Neon Horizon", MediaKind::Playlist),
+        ] {
+            let item = MediaItem {
+                id: MediaId::new(),
+                universe: Universe::Music,
+                kind,
+                title: title.into(),
+                subtitle: None,
+                artists: vec!["Synthwave".into()],
+                album: None,
+                album_id: None,
+                track_number: None,
+                disc_number: None,
+                duration_ms: Some(200_000),
+                isrc: None,
+                artwork_url: None,
+                artwork_plugin_id: None,
+                explicit: false,
+                liked: false,
+                liked_at_ms: None,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            };
+            store.upsert_media_item(&item).unwrap();
+        }
+
+        // No kind filter: all four kinds match.
+        let all = store
+            .search_fts("Neon", Some(Universe::Music), None, 10)
+            .unwrap();
+        assert_eq!(all.len(), 4);
+
+        // Kind filter: only the requested kind is returned.
+        for kind in [
+            MediaKind::Track,
+            MediaKind::Album,
+            MediaKind::Artist,
+            MediaKind::Playlist,
+        ] {
+            let filtered = store
+                .search_fts("Neon", Some(Universe::Music), Some(kind), 10)
+                .unwrap();
+            assert_eq!(filtered.len(), 1, "kind={kind:?}");
+            assert_eq!(filtered[0].kind, kind);
+        }
+
+        // Kind filter without universe also works.
+        let tracks_only = store
+            .search_fts("Neon", None, Some(MediaKind::Track), 10)
+            .unwrap();
+        assert_eq!(tracks_only.len(), 1);
+        assert_eq!(tracks_only[0].kind, MediaKind::Track);
+
+        // A kind that has no matching items returns empty.
+        let no_movies = store
+            .search_fts("Neon", Some(Universe::Music), Some(MediaKind::Movie), 10)
+            .unwrap();
+        assert!(no_movies.is_empty());
     }
 }
