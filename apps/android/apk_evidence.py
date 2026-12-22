@@ -168,7 +168,7 @@ def check_variant(variant, badge, entries):
         "compose-debug": ("org.vehicoule", True, True, "compose"),
         "flutter-debug": ("org.vehicoule.flutter", True, True, "kernel"),
         "flutter-profile": ("org.vehicoule.flutter", True, True, "aot"),
-        "flutter-release": ("org.vehicoule.flutter", False, False, "aot"),
+        "flutter-release": ("org.vehicoule.flutter", False, True, "aot"),
         "benchmark-profile": ("org.vehicoule.flutter.scrolltest", True, True, "aot"),
     }[variant]
     lines = badge.splitlines()
