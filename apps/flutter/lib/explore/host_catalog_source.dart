@@ -3,6 +3,15 @@ import 'explore_model.dart';
 import 'explore_repository.dart';
 import 'host_catalog_gateway.dart';
 
+/// Opaque remote reference for a browsable catalog collection (album, playlist,
+/// or artist) supplied by a remote provider plugin.
+typedef HostCollectionRef = ({
+  String pluginId,
+  String providerId,
+  HostCatalogItemKind kind,
+  String providerName,
+});
+
 /// [ExploreCatalogSource] backed by a remote [HostExploreGateway].
 ///
 /// Shelves fetched from active provider plugins are mapped into the shared
@@ -21,6 +30,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
   List<HostCatalogShelf> _shelves = const [];
   final Map<String, ({String pluginId, String providerId})> _trackRefs = {};
+  final Map<String, ({String pluginId, String providerId})> _detailTrackRefs = {};
+  final Map<String, HostCollectionRef> _collectionRefs = {};
 
   /// The most recent gateway error, or `null` after a successful [load].
   Object? lastError;
@@ -30,13 +41,31 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   bool _loaded = false;
 
   /// Returns the exact `(pluginId, providerId)` for a remote catalog track
-  /// produced by [build], or `null` if [trackId] is not a remote track from
-  /// this source. Avoids fragile delimiter splitting when IDs contain `:`.
-  ({String pluginId, String providerId})? remoteRefForTrack(String trackId) => _trackRefs[trackId];
+  /// produced by [build] or loaded via a remote detail page, or `null` if
+  /// [trackId] is not a remote track from this source. Avoids fragile delimiter
+  /// splitting when IDs contain `:`.
+  ({String pluginId, String providerId})? remoteRefForTrack(String trackId) =>
+      _trackRefs[trackId] ?? _detailTrackRefs[trackId];
+
+  /// Returns the exact remote collection reference for an album, playlist, or
+  /// artist card produced by [build], or `null` if [id] is not a remote
+  /// collection.
+  HostCollectionRef? remoteRefForCollection(String id) => _collectionRefs[id];
+
+  /// Registers tracks returned by a remote [HostCatalogDetail] load so tapping
+  /// any track inside an album, playlist, or artist detail page resolves its
+  /// exact `(pluginId, providerId)` without fragile delimiter splitting.
+  void registerDetailTracks(HostCatalogDetail detail) {
+    for (final item in detail.tracks) {
+      final trackId = '${item.pluginId}:${item.providerId}';
+      _detailTrackRefs[trackId] = (pluginId: item.pluginId, providerId: item.providerId);
+    }
+  }
 
   /// Fetches home catalog shelves from the gateway and caches them.
   /// Errors are captured in [lastError] rather than thrown.
   Future<void> load() async {
+    _detailTrackRefs.clear();
     try {
       _shelves = await _gateway.loadCatalogHome();
       lastError = null;
@@ -62,6 +91,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   @override
   ExploreCatalog build(List<Track> tracks) {
     _trackRefs.clear();
+    _collectionRefs.clear();
     if (_shelves.isEmpty) {
       return ExploreCatalog(
         tracks: const [],
@@ -80,7 +110,11 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     final allTracks = <Track>[];
     final primaryByTrackId = <String, String>{};
     final discoverCards = <ExploreCurrent>[];
-    final newAlbums = <ExploreAlbum>[];
+    final firstShelfAlbums = <ExploreAlbum>[];
+    final collectionAlbums = <ExploreAlbum>[];
+    final seenCollectionAlbumIds = <String>{};
+    final topTrackEntries = <ExploreChartEntry>[];
+    final seenTopTrackIds = <String>{};
     final regions = <ExploreRegion>{};
 
     for (final (shelfIndex, shelf) in _shelves.indexed) {
@@ -93,46 +127,131 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       final seenArtists = <String>{};
 
       for (final (itemIndex, item) in shelf.items.indexed) {
-        final trackId = '${item.pluginId}:${item.providerId}';
-        _trackRefs[trackId] = (pluginId: item.pluginId, providerId: item.providerId);
-        final track = Track(
-          id: trackId,
-          title: item.title,
-          artist: item.subtitle ?? item.providerName,
-          liked: false,
-          artworkAsset: item.artworkAsset,
-        );
-        shelfTracks.add(track);
-        allTracks.add(track);
-        primaryByTrackId[trackId] = categoryId;
-
+        final itemId = '${item.pluginId}:${item.providerId}';
         final artistName = item.subtitle ?? item.providerName;
-        if (seenArtists.add(artistName)) {
-          shelfArtists.add(
-            ExploreArtist(
-              id: '${item.pluginId}:artist:$artistName',
-              name: artistName,
-              followed: false,
-              tracks: [track],
-              artworkAsset: item.artworkAsset,
-              providerName: item.providerName,
-            ),
+
+        if (item.kind == HostCatalogItemKind.track) {
+          _trackRefs[itemId] = (pluginId: item.pluginId, providerId: item.providerId);
+          final track = Track(
+            id: itemId,
+            title: item.title,
+            artist: artistName,
+            liked: false,
+            artworkAsset: item.artworkAsset,
           );
+          shelfTracks.add(track);
+          allTracks.add(track);
+          primaryByTrackId[itemId] = categoryId;
+          if (seenTopTrackIds.add(itemId)) {
+            topTrackEntries.add(
+              ExploreChartEntry(
+                rank: topTrackEntries.length + 1,
+                delta: 0,
+                track: track,
+                categoryId: categoryId,
+              ),
+            );
+          }
+
+          if (seenArtists.add(artistName)) {
+            shelfArtists.add(
+              ExploreArtist(
+                id: '${item.pluginId}:artist:$artistName',
+                name: artistName,
+                followed: false,
+                tracks: [track],
+                artworkAsset: item.artworkAsset,
+                providerName: item.providerName,
+              ),
+            );
+          }
+
+          final trackCard = ExploreAlbum(
+            id: itemId,
+            title: item.title,
+            artist: artistName,
+            kind: ExploreAlbumKind.album,
+            categoryId: categoryId,
+            tracks: [track],
+            artworkAsset: item.artworkAsset,
+            providerName: item.providerName,
+          );
+          shelfAlbums.add(trackCard);
+
+          if (shelfIndex == 0 && discoverCards.length < 6) {
+            discoverCards.add(
+              ExploreCurrent.fromAlbum(
+                trackCard,
+                badge: ExploreBadge.values[itemIndex % ExploreBadge.values.length],
+                cardId: 'host-discover-$itemIndex',
+                providerName: item.providerName,
+              ),
+            );
+          }
+          if (shelfIndex == 0) {
+            firstShelfAlbums.add(trackCard);
+          }
+          continue;
         }
 
+        _collectionRefs[itemId] = (
+          pluginId: item.pluginId,
+          providerId: item.providerId,
+          kind: item.kind,
+          providerName: item.providerName,
+        );
+
+        if (item.kind == HostCatalogItemKind.artist) {
+          if (seenArtists.add(item.title)) {
+            shelfArtists.add(
+              ExploreArtist(
+                id: itemId,
+                name: item.title,
+                followed: false,
+                tracks: const [],
+                artworkAsset: item.artworkAsset,
+                providerName: item.providerName,
+              ),
+            );
+          }
+          if (shelfIndex == 0 && discoverCards.length < 6) {
+            final artistCard = ExploreAlbum(
+              id: itemId,
+              title: item.title,
+              artist: artistName,
+              kind: ExploreAlbumKind.album,
+              categoryId: categoryId,
+              tracks: const [],
+              artworkAsset: item.artworkAsset,
+              providerName: item.providerName,
+            );
+            discoverCards.add(
+              ExploreCurrent.fromAlbum(
+                artistCard,
+                badge: ExploreBadge.values[itemIndex % ExploreBadge.values.length],
+                cardId: 'host-discover-$itemIndex',
+                providerName: item.providerName,
+              ),
+            );
+          }
+          continue;
+        }
+
+        // Album or playlist: keep tracks empty until detail is fetched on open.
         final album = ExploreAlbum(
-          id: '${item.pluginId}:${item.providerId}',
+          id: itemId,
           title: item.title,
           artist: artistName,
           kind: ExploreAlbumKind.album,
           categoryId: categoryId,
-          tracks: [track],
+          tracks: const [],
           artworkAsset: item.artworkAsset,
           providerName: item.providerName,
         );
         shelfAlbums.add(album);
-
-        // The first shelf feeds the discover carousel and new-releases rail.
+        if (seenCollectionAlbumIds.add(itemId)) {
+          collectionAlbums.add(album);
+        }
         if (shelfIndex == 0 && discoverCards.length < 6) {
           discoverCards.add(
             ExploreCurrent.fromAlbum(
@@ -144,11 +263,11 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
           );
         }
         if (shelfIndex == 0) {
-          newAlbums.add(album);
+          firstShelfAlbums.add(album);
         }
       }
 
-      if (shelfTracks.isEmpty) continue;
+      if (shelfTracks.isEmpty && shelfAlbums.isEmpty && shelfArtists.isEmpty) continue;
 
       categories.add(
         ExploreCategory(
@@ -171,6 +290,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     }
 
     final regionList = regions.isEmpty ? [ExploreRegion.world] : regions.toList();
+    final newAlbums = collectionAlbums.isNotEmpty ? collectionAlbums : firstShelfAlbums;
     return ExploreCatalog(
       tracks: allTracks,
       categories: categories,
@@ -178,8 +298,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       discoverCarousel: discoverCards,
       newAlbums: newAlbums,
       newSingles: const [],
-      topTracks: {for (final r in regionList) r: const []},
-      topAlbums: {for (final r in regionList) r: const []},
+      topTracks: {for (final r in regionList) r: topTrackEntries},
+      topAlbums: {for (final r in regionList) r: collectionAlbums},
       regions: regionList,
     );
   }

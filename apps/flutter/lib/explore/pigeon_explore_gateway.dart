@@ -3,6 +3,13 @@ import 'package:flutter/widgets.dart';
 import '../playback.g.dart';
 import 'host_catalog_gateway.dart';
 
+HostCatalogItemKind _mapKind(HostCatalogKind kind) => switch (kind) {
+  HostCatalogKind.track => HostCatalogItemKind.track,
+  HostCatalogKind.album => HostCatalogItemKind.album,
+  HostCatalogKind.artist => HostCatalogItemKind.artist,
+  HostCatalogKind.playlist => HostCatalogItemKind.playlist,
+};
+
 /// Pigeon-backed [HostExploreGateway] bridging Explore catalog browsing and
 /// detail loads to [CatalogApi].
 ///
@@ -35,6 +42,7 @@ final class PigeonExploreGateway implements HostExploreGateway {
                 providerId: item.providerId,
                 providerName: shelf.providerName,
                 title: item.title,
+                kind: _mapKind(item.kind),
                 subtitle: item.subtitle,
                 artworkAsset: item.artworkAsset,
                 explicit: item.explicit,

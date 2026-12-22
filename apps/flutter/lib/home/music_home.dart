@@ -16,6 +16,7 @@ import '../ui/tokens.dart';
 import 'attributed_shelves.dart';
 import 'banner_progress.dart';
 import 'home_models.dart';
+import 'home_strings.dart';
 
 class MusicHome extends StatelessWidget {
   const MusicHome({
@@ -33,6 +34,11 @@ class MusicHome extends StatelessWidget {
     this.remoteShelves = const [],
     this.onShelfItemTap,
     this.onManageSources,
+    this.refreshing = false,
+    this.hasCatalogSource = false,
+    this.refreshFailed = false,
+    this.onRetryRefresh,
+    this.pullToRefresh = false,
   });
 
   final ScrollController scroll;
@@ -49,6 +55,11 @@ class MusicHome extends StatelessWidget {
   final List<AttributedHomeShelf> remoteShelves;
   final ValueChanged<HomeShelfItem>? onShelfItemTap;
   final VoidCallback? onManageSources;
+  final bool refreshing;
+  final bool hasCatalogSource;
+  final bool refreshFailed;
+  final VoidCallback? onRetryRefresh;
+  final bool pullToRefresh;
 
   bool get featured => tracks.length >= 5;
 
@@ -155,6 +166,13 @@ class MusicHome extends StatelessWidget {
               if (seenArtists.add(track.artist)) track,
           ]
         : const <Track>[];
+    final isEmpty = tracks.isEmpty && remoteShelves.isEmpty;
+    final showEmptyState =
+        isEmpty &&
+        (refreshing ||
+            (refreshFailed && onRetryRefresh != null) ||
+            onManageSources != null ||
+            (hasCatalogSource && onRetryRefresh != null));
     final endsWithRows = remoteShelves.isEmpty && (!featured || offRadar.isNotEmpty);
 
     return Feed(
@@ -162,10 +180,11 @@ class MusicHome extends StatelessWidget {
       header: header,
       top: featured ? 0 : header,
       // Grouped rows already include the final inter-row gap.
-      bottom: tracks.isEmpty && remoteShelves.isEmpty
+      bottom: isEmpty && !showEmptyState
           ? 0
-          : AppSpace.feedBottom - (endsWithRows ? AppSpace.groupGap : 0),
+          : AppSpace.feedBottom - (endsWithRows && !isEmpty ? AppSpace.groupGap : 0),
       onOffset: progress.update,
+      physics: pullToRefresh ? const AlwaysScrollableScrollPhysics() : null,
       slivers: [
         if (featured) ...[
           SliverToBoxAdapter(
@@ -224,7 +243,112 @@ class MusicHome extends StatelessWidget {
               ),
             ),
           ),
+        if (showEmptyState)
+          _HomeEmptyStateSliver(
+            refreshing: refreshing,
+            hasCatalogSource: hasCatalogSource,
+            refreshFailed: refreshFailed,
+            onRetryRefresh: onRetryRefresh,
+            onManageSources: onManageSources,
+          ),
       ],
+    );
+  }
+}
+
+class _HomeEmptyStateSliver extends StatelessWidget {
+  const _HomeEmptyStateSliver({
+    required this.refreshing,
+    required this.hasCatalogSource,
+    required this.refreshFailed,
+    this.onRetryRefresh,
+    this.onManageSources,
+  });
+
+  final bool refreshing;
+  final bool hasCatalogSource;
+  final bool refreshFailed;
+  final VoidCallback? onRetryRefresh;
+  final VoidCallback? onManageSources;
+
+  @override
+  Widget build(BuildContext context) {
+    final hs = HomeStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final gutter = FeedScope.of(context).gutter;
+
+    if (refreshing) {
+      return SliverPadding(
+        padding: EdgeInsets.fromLTRB(gutter + 6, 48, gutter + 6, 48),
+        sliver: SliverToBoxAdapter(
+          child: Center(
+            key: const ValueKey('home-loading-state'),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(height: 16),
+                Text(
+                  hs.loading,
+                  textAlign: TextAlign.center,
+                  style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    final message = refreshFailed
+        ? hs.refreshFailed
+        : hasCatalogSource
+        ? hs.pullToRefresh
+        : hs.offlineEmptyHint;
+
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter + 6, 40, gutter + 6, 40),
+      sliver: SliverToBoxAdapter(
+        child: Center(
+          key: ValueKey(refreshFailed ? 'home-error-state' : 'home-empty-state'),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 400),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: text.bodyLarge?.copyWith(color: colors.onSurfaceVariant),
+                ),
+                const SizedBox(height: 20),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 12,
+                  runSpacing: 12,
+                  children: [
+                    if (onRetryRefresh != null && (refreshFailed || hasCatalogSource))
+                      HomeActionPill(
+                        key: const ValueKey('home-empty-refresh'),
+                        label: refreshFailed ? hs.retry : hs.refresh,
+                        icon: Icons.refresh_rounded,
+                        onTap: onRetryRefresh!,
+                      ),
+                    if (onManageSources != null)
+                      HomeActionPill(
+                        key: const ValueKey('home-empty-manage-sources'),
+                        label: hs.manageSources,
+                        onTap: onManageSources!,
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

@@ -142,17 +142,29 @@ class ExploreFlowState extends State<ExploreFlow> {
   bool _pruneSolidsScheduled = false;
   late bool _wasActive;
   int _hostLoadSeq = 0;
+  bool _hostLoading = false;
+  final Map<String, _RemoteDetailState> _remoteDetails = {};
+  final Map<String, int> _remoteDetailSeq = {};
+
+  HostExploreCatalogSource? get _hostSource => widget.catalogSource is HostExploreCatalogSource
+      ? widget.catalogSource! as HostExploreCatalogSource
+      : null;
 
   void _maybeLoadHostCatalog({bool force = false}) {
-    final source = widget.catalogSource;
-    if (source is! HostExploreCatalogSource) return;
+    final source = _hostSource;
+    if (source == null) return;
     if (!force && source.isLoaded) return;
     final seq = ++_hostLoadSeq;
+    _hostLoading = true;
+    if (force && mounted) {
+      setState(() {});
+    }
     unawaited(
       source.load().then((_) {
         if (!mounted || seq != _hostLoadSeq || !identical(widget.catalogSource, source)) return;
         _repository.invalidate();
         setState(() {
+          _hostLoading = false;
           _syncCatalogAndFavorites(frozen: false);
           _observePlayback();
           _setHubDisplayed(_isHubDisplayed);
@@ -163,9 +175,97 @@ class ExploreFlowState extends State<ExploreFlow> {
 
   void _retryHostCatalog() => _maybeLoadHostCatalog(force: true);
 
+  void _loadRemoteDetail(String id, HostCollectionRef ref, {bool force = false}) {
+    final source = _hostSource;
+    if (source == null) return;
+    final existing = _remoteDetails[id];
+    if (!force && existing != null && (existing.loading || existing.detail != null)) return;
+    final seq = (_remoteDetailSeq[id] ?? 0) + 1;
+    _remoteDetailSeq[id] = seq;
+    setState(() {
+      _remoteDetails[id] = const _RemoteDetailState(loading: true);
+    });
+    final gateway = widget.hostGateway;
+    final Future<HostCatalogDetail?> future = switch (ref.kind) {
+      HostCatalogItemKind.album =>
+        gateway != null
+            ? gateway.loadCatalogAlbum(ref.pluginId, ref.providerId)
+            : source.loadAlbum(ref.pluginId, ref.providerId),
+      HostCatalogItemKind.playlist =>
+        gateway != null
+            ? gateway.loadCatalogPlaylist(ref.pluginId, ref.providerId)
+            : source.loadPlaylist(ref.pluginId, ref.providerId),
+      HostCatalogItemKind.artist =>
+        gateway != null
+            ? gateway.loadCatalogArtist(ref.pluginId, ref.providerId)
+            : source.loadArtist(ref.pluginId, ref.providerId),
+      HostCatalogItemKind.track => Future<HostCatalogDetail?>.value(null),
+    };
+    unawaited(
+      future
+          .then((detail) {
+            if (!mounted ||
+                _remoteDetailSeq[id] != seq ||
+                !identical(widget.catalogSource, source)) {
+              return;
+            }
+            if (detail != null) {
+              source.registerDetailTracks(detail);
+              setState(() {
+                _remoteDetails[id] = _RemoteDetailState(detail: detail);
+              });
+            } else {
+              setState(() {
+                _remoteDetails[id] = const _RemoteDetailState(failed: true);
+              });
+            }
+          })
+          .catchError((Object _) {
+            if (!mounted ||
+                _remoteDetailSeq[id] != seq ||
+                !identical(widget.catalogSource, source)) {
+              return;
+            }
+            setState(() {
+              _remoteDetails[id] = const _RemoteDetailState(failed: true);
+            });
+          }),
+    );
+  }
+
+  static List<Track> _tracksFromDetail(HostCatalogDetail detail) => [
+    for (final item in detail.tracks)
+      Track(
+        id: '${item.pluginId}:${item.providerId}',
+        title: item.title,
+        artist: item.subtitle ?? item.providerName,
+        liked: false,
+        artworkAsset: item.artworkAsset ?? detail.artworkAsset,
+      ),
+  ];
+
+  List<Track> _tracksForAlbumRoute(ExploreView view, String albumId) {
+    final detail = _remoteDetails[albumId]?.detail;
+    if (detail != null) return _tracksFromDetail(detail);
+    return _resolveAlbum(view, albumId)?.tracks ?? const <Track>[];
+  }
+
+  List<Track> _tracksForArtistRoute(ExploreView view, String artistId) {
+    final detail = _remoteDetails[artistId]?.detail;
+    if (detail != null) return _tracksFromDetail(detail);
+    return _resolveArtist(view, artistId)?.tracks ?? const <Track>[];
+  }
+
   ExploreRegion get _effectiveRegion => _catalog.resolveRegion(_region);
   bool get _canPop => _routes.length > 1;
-  bool get _isHubDisplayed => widget.isActive() && !_canPop && _catalog.tracks.isNotEmpty;
+  bool get _catalogHasContent =>
+      _catalog.tracks.isNotEmpty ||
+      _catalog.newAlbums.isNotEmpty ||
+      _catalog.discoverCarousel.isNotEmpty ||
+      _catalog.categories.any(
+        (c) => c.tracks.isNotEmpty || c.albums.isNotEmpty || c.artists.isNotEmpty,
+      );
+  bool get _isHubDisplayed => widget.isActive() && !_canPop && _catalogHasContent;
 
   static int _trackDisc(Track track) {
     final raw = track.discNumber;
@@ -195,17 +295,6 @@ class ExploreFlowState extends State<ExploreFlow> {
     return selected;
   }
 
-  List<Track> _albumPool(ExploreAlbum? album, _ExploreRoute entry) {
-    if (album == null) return const <Track>[];
-    final discs = _albumDiscs(album.tracks);
-    final selected = _effectiveSelectedDisc(entry, discs);
-    if (selected == null) return album.tracks;
-    return [
-      for (final track in album.tracks)
-        if (_trackDisc(track) == selected) track,
-    ];
-  }
-
   void _pruneRouteSelectedDiscs() {
     if (_routeSelectedDiscs.isEmpty) return;
     final active = _routes.toSet();
@@ -218,9 +307,9 @@ class ExploreFlowState extends State<ExploreFlow> {
     final view = _catalog.forRegion(_effectiveRegion);
     _routeSelectedDiscs.removeWhere((route, selected) {
       if (!active.contains(route) || route.destination.$1 != _RouteKind.album) return true;
-      final album = _resolveAlbum(view, route.destination.$2!);
-      if (album == null) return true;
-      return !_albumDiscs(album.tracks).contains(selected);
+      final tracks = _tracksForAlbumRoute(view, route.destination.$2!);
+      if (tracks.isEmpty) return true;
+      return !_albumDiscs(tracks).contains(selected);
     });
   }
 
@@ -310,6 +399,9 @@ class ExploreFlowState extends State<ExploreFlow> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.catalogSource != widget.catalogSource) {
       _hostLoadSeq++;
+      _hostLoading = false;
+      _remoteDetails.clear();
+      _remoteDetailSeq.clear();
       _repository = CachedExploreRepository(source: widget.catalogSource);
       _maybeLoadHostCatalog();
     }
@@ -428,14 +520,23 @@ class ExploreFlowState extends State<ExploreFlow> {
       _RouteKind.album => () {
         final albumId = entry.destination.$2!;
         final album = _resolveAlbum(view, albumId);
-        final discs = album != null ? _albumDiscs(album.tracks) : const <int>[];
+        final remoteDetail = _remoteDetails[albumId]?.detail;
+        final tracks = _tracksForAlbumRoute(view, albumId);
+        final discs = _albumDiscs(tracks);
         final selectedDisc = _effectiveSelectedDisc(entry, discs);
-        final pool = _albumPool(album, entry);
-        final artworkAsset = album != null ? album.artworkAsset : entry.fallback?.artworkAsset;
+        final pool = selectedDisc == null
+            ? tracks
+            : [
+                for (final track in tracks)
+                  if (_trackDisc(track) == selectedDisc) track,
+              ];
+        final artworkAsset =
+            remoteDetail?.artworkAsset ??
+            (album != null ? album.artworkAsset : entry.fallback?.artworkAsset);
         return _playableTopBar(
           guard,
           s,
-          scope: ('album', albumId, region, selectedDisc, album != null),
+          scope: ('album', albumId, region, selectedDisc, album != null || remoteDetail != null),
           pool: pool,
           solid: artworkAsset != null ? _solidFor(entry) : null,
         );
@@ -443,11 +544,13 @@ class ExploreFlowState extends State<ExploreFlow> {
       _RouteKind.artist => () {
         final artistId = entry.destination.$2!;
         final artist = _resolveArtist(view, artistId);
+        final remoteDetail = _remoteDetails[artistId]?.detail;
+        final tracks = _tracksForArtistRoute(view, artistId);
         return _playableTopBar(
           guard,
           s,
-          scope: ('artist', artistId, region, artist != null),
-          pool: artist?.tracks ?? const <Track>[],
+          scope: ('artist', artistId, region, artist != null || remoteDetail != null),
+          pool: tracks,
         );
       }(),
     };
@@ -581,18 +684,45 @@ class ExploreFlowState extends State<ExploreFlow> {
     }
 
     void openCategory(String id) => open((_RouteKind.category, id));
-    void openAlbum(String id) {
-      if (!guard.valid()) return;
-      final album = _resolveAlbum(view, id);
-      if (album == null) return;
-      _open((_RouteKind.album, id), scroll, fallback: _albumDestination(s, album));
-    }
+    final hostSource = _hostSource;
 
     void openArtist(String id) {
       if (!guard.valid()) return;
       final artist = _resolveArtist(view, id);
-      if (artist == null) return;
-      _open((_RouteKind.artist, id), scroll, fallback: _artistDestination(artist));
+      final remoteRef = hostSource?.remoteRefForCollection(id);
+      if (artist == null && remoteRef == null) return;
+      final fallback = artist != null
+          ? _artistDestination(artist)
+          : MusicDestination(id: id, title: s.destinationArtist, artist: true, liked: false);
+      _open((_RouteKind.artist, id), scroll, fallback: fallback);
+      if (remoteRef != null) {
+        _loadRemoteDetail(id, remoteRef);
+      }
+    }
+
+    void openAlbum(String id) {
+      if (!guard.valid()) return;
+      final remoteRef = hostSource?.remoteRefForCollection(id);
+      if (remoteRef != null && remoteRef.kind == HostCatalogItemKind.artist) {
+        openArtist(id);
+        return;
+      }
+      final album = _resolveAlbum(view, id);
+      if (hostSource != null && remoteRef == null && hostSource.remoteRefForTrack(id) != null) {
+        final lead = album?.leadTrack;
+        if (lead != null) {
+          guard.playback(widget.play(lead))?.call();
+          return;
+        }
+      }
+      if (album == null && remoteRef == null) return;
+      final fallback = album != null
+          ? _albumDestination(s, album)
+          : MusicDestination(id: id, title: s.kindAlbum, artist: false, liked: false);
+      _open((_RouteKind.album, id), scroll, fallback: fallback);
+      if (remoteRef != null) {
+        _loadRemoteDetail(id, remoteRef);
+      }
     }
 
     void changeRegion(ExploreRegion next) {
@@ -621,9 +751,6 @@ class ExploreFlowState extends State<ExploreFlow> {
             favorite: (_) => null,
           )
         : actions;
-    final hostSource = widget.catalogSource is HostExploreCatalogSource
-        ? widget.catalogSource! as HostExploreCatalogSource
-        : null;
     return switch (entry.destination) {
       (_RouteKind.hub, _) => ExploreHub.actions(
         key: _hub,
@@ -640,6 +767,7 @@ class ExploreFlowState extends State<ExploreFlow> {
         region: region,
         onRegionChanged: changeRegion,
         onOpenSources: widget.onOpenSources,
+        loading: hostSource != null && (_hostLoading || !hostSource.isLoaded),
         failed: hostSource != null && hostSource.lastError != null,
         onRetry: hostSource != null ? _retryHostCatalog : null,
       ),
@@ -696,17 +824,32 @@ class ExploreFlowState extends State<ExploreFlow> {
       ),
       (_RouteKind.album, final albumId) => () {
         final album = _resolveAlbum(view, albumId!);
-        final unavailable = album == null;
-        final discs = unavailable ? const <int>[] : _albumDiscs(album.tracks);
+        final remoteRef = hostSource?.remoteRefForCollection(albumId);
+        final remoteState = remoteRef != null ? _remoteDetails[albumId] : null;
+        final remoteDetail = remoteState?.detail;
+        final tracks = _tracksForAlbumRoute(view, albumId);
+        final loading = remoteState?.loading ?? false;
+        final failed = remoteRef != null ? (remoteState?.failed ?? false) : album == null;
+        final unavailable = !loading && failed && tracks.isEmpty;
+        final discs = unavailable ? const <int>[] : _albumDiscs(tracks);
         final selectedDisc = unavailable ? null : _effectiveSelectedDisc(entry, discs);
-        final destination = !unavailable
+        final destination = remoteDetail != null
+            ? MusicDestination(
+                id: albumId,
+                title: remoteDetail.title,
+                artist: false,
+                liked: false,
+                subtitle: remoteDetail.subtitle ?? album?.artist,
+                artworkAsset: remoteDetail.artworkAsset ?? album?.artworkAsset,
+              )
+            : album != null
             ? _albumDestination(s, album)
             : (entry.fallback ??
                   MusicDestination(id: albumId, title: s.kindAlbum, artist: false, liked: false));
         return DestinationDetail(
           key: PageStorageKey(('music', 'explore', 'album', albumId)),
           destination: destination,
-          tracks: album?.tracks ?? const <Track>[],
+          tracks: tracks,
           discs: unavailable ? null : discs,
           selectedDisc: selectedDisc,
           onDiscChanged: unavailable
@@ -729,15 +872,32 @@ class ExploreFlowState extends State<ExploreFlow> {
           topBarSolid: destination.artworkAsset != null ? _solidFor(entry) : null,
           onFavorite: null,
           onLoadMore: null,
-          loading: false,
-          failed: unavailable,
-          onRetry: null,
+          loading: loading,
+          failed: failed,
+          onRetry: remoteRef != null
+              ? () => _loadRemoteDetail(albumId, remoteRef, force: true)
+              : null,
         );
       }(),
       (_RouteKind.artist, final artistId) => () {
         final artist = _resolveArtist(view, artistId!);
-        final unavailable = artist == null;
-        final destination = !unavailable
+        final remoteRef = hostSource?.remoteRefForCollection(artistId);
+        final remoteState = remoteRef != null ? _remoteDetails[artistId] : null;
+        final remoteDetail = remoteState?.detail;
+        final tracks = _tracksForArtistRoute(view, artistId);
+        final loading = remoteState?.loading ?? false;
+        final failed = remoteRef != null ? (remoteState?.failed ?? false) : artist == null;
+        final unavailable = !loading && failed && tracks.isEmpty;
+        final destination = remoteDetail != null
+            ? MusicDestination(
+                id: artistId,
+                title: remoteDetail.title,
+                artist: true,
+                liked: false,
+                subtitle: remoteDetail.subtitle,
+                artworkAsset: remoteDetail.artworkAsset ?? artist?.artworkAsset,
+              )
+            : artist != null
             ? _artistDestination(artist)
             : (entry.fallback ??
                   MusicDestination(
@@ -749,19 +909,29 @@ class ExploreFlowState extends State<ExploreFlow> {
         return DestinationDetail(
           key: PageStorageKey(('music', 'explore', 'artist', artistId)),
           destination: destination,
-          tracks: artist?.tracks ?? const <Track>[],
+          tracks: tracks,
           actions: actionsFor(unavailable: unavailable),
           header: widget.header,
           scroll: scroll,
           onFavorite: null,
           onLoadMore: null,
-          loading: false,
-          failed: unavailable,
-          onRetry: null,
+          loading: loading,
+          failed: failed,
+          onRetry: remoteRef != null
+              ? () => _loadRemoteDetail(artistId, remoteRef, force: true)
+              : null,
         );
       }(),
     };
   }
+}
+
+final class _RemoteDetailState {
+  const _RemoteDetailState({this.loading = false, this.failed = false, this.detail});
+
+  final bool loading;
+  final bool failed;
+  final HostCatalogDetail? detail;
 }
 
 /// Bind at render time so even a deferred action factory keeps its original generation.

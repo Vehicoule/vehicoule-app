@@ -31,6 +31,9 @@ final class ExploreStrings {
   /// Call-to-action pill opening the Sources & Plugins settings page.
   String get openSources => _fr ? 'Ouvrir Sources & Plugins' : 'Open Sources & Plugins';
 
+  /// Loading copy shown while a remote catalog plugin is fetching shelves.
+  String get loading => _fr ? 'Chargement du catalogue…' : 'Loading catalog…';
+
   /// Error copy shown when a remote catalog plugin load fails.
   String get loadFailed =>
       _fr ? 'Impossible de charger le catalogue en ligne.' : 'Could not load online catalog.';

@@ -44,20 +44,25 @@ class ProviderBadge extends StatelessWidget {
 /// One search result row: artwork, title, subtitle, optional explicit tag,
 /// provider badge, and a >= 48 dp Save/Saved button for remote hits.
 ///
-/// Local rows are tappable to play; remote rows expose a transient Save
-/// action that flips to Saved once the hit enters the library.
+/// Local track rows are tappable to play; remote track rows save-and-play on
+/// tap while remote albums/artists/playlists open detail, alongside the
+/// independent Save/Saved action button.
 class SearchHitTile extends StatelessWidget {
   const SearchHitTile({
     super.key,
     required this.hit,
     required this.controller,
     this.onPlayLocal,
+    this.onPlayRemote,
+    this.onOpenRemote,
     this.onHitSaved,
   });
 
   final SearchHitItem hit;
   final UnifiedSearchController controller;
   final ValueChanged<SearchHitItem>? onPlayLocal;
+  final ValueChanged<SearchHitItem>? onPlayRemote;
+  final ValueChanged<SearchHitItem>? onOpenRemote;
   final ValueChanged<String>? onHitSaved;
 
   static String _formatDuration(int ms) {
@@ -72,7 +77,15 @@ class SearchHitTile extends StatelessWidget {
     final s = SearchStrings.of(context);
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
-    final canPlay = hit.isLocal && hit.kind == SearchKind.tracks && onPlayLocal != null;
+    final VoidCallback? onTap = switch ((hit.isLocal, hit.kind)) {
+      (true, SearchKind.tracks) when onPlayLocal != null => () => onPlayLocal!(hit),
+      (false, SearchKind.tracks) when onPlayRemote != null => () => onPlayRemote!(hit),
+      (false, SearchKind.albums || SearchKind.artists || SearchKind.playlists)
+          when onOpenRemote != null =>
+        () => onOpenRemote!(hit),
+      _ => null,
+    };
+    final tappable = onTap != null;
 
     final subtitleParts = [
       if (hit.artists.isNotEmpty) hit.artists,
@@ -156,7 +169,7 @@ class SearchHitTile extends StatelessWidget {
       color: colors.surface,
       shape: g2Border(BorderRadius.circular(AppRadius.card)),
       child: InkWell(
-        onTap: canPlay ? () => onPlayLocal!(hit) : null,
+        onTap: onTap,
         borderRadius: BorderRadius.circular(AppRadius.card),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -168,7 +181,7 @@ class SearchHitTile extends StatelessWidget {
     return RepaintBoundary(
       child: Semantics(
         container: true,
-        button: canPlay,
+        button: tappable,
         label: hit.isLocal ? '${hit.title}, $subtitle' : null,
         child: tile,
       ),

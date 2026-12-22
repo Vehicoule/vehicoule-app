@@ -73,6 +73,7 @@ class GenrePage extends StatelessWidget {
             key: ValueKey(('genre-featured-scope', categoryId, region)),
             carouselKey: ValueKey(('genre-featured', categoryId, region)),
             scope: (id) => ('category-highlight', categoryId, region, id),
+            onOpenCurrent: onOpenAlbum == null ? null : (item) => onOpenAlbum!(item.albumId),
           ),
         if (tracks.isNotEmpty) ...[
           MediaCollection.heading(
@@ -86,7 +87,7 @@ class GenrePage extends StatelessWidget {
             listKey: ValueKey(('category-essential', categoryId, region)),
             scope: ('category-essential', categoryId, region),
           ),
-        ] else
+        ] else if (albums.isEmpty && artists.isEmpty && highlights.isEmpty)
           MediaCollection.empty(message: s.exploreEmpty),
         if (artists.isNotEmpty) ...[
           MediaCollection.heading(title: s.artists, top: AppSpace.sectionGap),

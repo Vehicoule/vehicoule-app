@@ -30,12 +30,12 @@ import org.vehicoule.ffi.VehicouleHostInterface
 //
 // Security invariant: raw remote URLs (artwork_url, stream URLs) and local file
 // paths NEVER cross Pigeon into Dart. Persisted items emit opaque `media:<id>`
-// refs via `artworkRefFor`, while transient remote shelf items emit `null`
-// artwork and are held in a bounded host-side LRU cache keyed by opaque
-// `(pluginId, providerId)` so `ingestCatalogTrack` persists them via Rust
-// without ever exposing raw URLs to Dart.
+// refs via `artworkRefFor`, while transient remote shelf items and detail
+// headers emit opaque `media:remote:<token>` refs registered in
+// `RemoteArtworkRegistry` and fetched strictly through Rust plugin egress.
 internal class CatalogBridge(
     private val runtime: PlaybackRuntime,
+    private val remoteArtwork: RemoteArtworkRegistry = RemoteArtworkRegistry(),
 ) : CatalogApi {
     private data class CatalogItemKey(val pluginId: String, val providerId: String)
 
@@ -299,9 +299,11 @@ internal class CatalogBridge(
                     }
                 }
                 if (!committed) return@withContext errorDetail(HostCatalogProblem.DISCONNECTED)
-                // Never forward raw page.artworkUrl across Pigeon; reuse the first
-                // persisted track's opaque `media:<id>` artwork reference when available.
-                val headerArtwork = mappedTracks.firstNotNullOfOrNull { it.artworkAsset }
+                // Register raw page.artworkUrl behind an opaque `media:remote:<token>`
+                // ref so raw URLs never cross Pigeon; fall back to the first track's
+                // opaque `media:<id>` artwork reference when the page omits a cover.
+                val headerArtwork = remoteArtwork.register(pluginId, page.artworkUrl)
+                    ?: mappedTracks.firstNotNullOfOrNull { it.artworkAsset }
                 HostCatalogDetailResult(
                     pluginId = pluginId,
                     providerId = page.providerId.ifBlank { providerId },
@@ -680,9 +682,9 @@ internal class CatalogBridge(
                 kind = kind,
                 title = ref.title,
                 subtitle = ref.subtitle,
-                // Security invariant: transient remote refs have no persisted local
-                // mediaId yet, so never emit raw artworkUrl across Pigeon.
-                artworkAsset = null,
+                // Security invariant: register raw artworkUrl behind an opaque
+                // `media:remote:<token>` ref so raw URLs never cross Pigeon.
+                artworkAsset = remoteArtwork.register(pluginId, ref.artworkUrl),
                 explicit = ref.explicit == true,
             )
         }

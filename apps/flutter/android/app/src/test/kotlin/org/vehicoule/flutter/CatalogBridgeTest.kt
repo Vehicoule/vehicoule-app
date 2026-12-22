@@ -343,8 +343,10 @@ class CatalogBridgeTest {
             assertEquals("Bandcamp", snap.shelves.single().providerName)
             assertEquals(1, snap.shelves.single().items.size)
             assertEquals("prov-1", snap.shelves.single().items.single().providerId)
-            // Transient shelf items must NEVER emit raw URLs.
-            assertNull(snap.shelves.single().items.single().artworkAsset)
+            // Transient shelf items must NEVER emit raw URLs; they emit opaque media:remote:<hex> refs.
+            val shelfArt = snap.shelves.single().items.single().artworkAsset
+            assertTrue("expected opaque remote ref, got $shelfArt", shelfArt?.startsWith("media:remote:") == true)
+            assertTrue("raw URL leaked: $shelfArt", shelfArt?.contains("cdn.example") != true)
             assertEquals(0, executor.dispatches)
             assertTrue(io.dispatches > 0)
 
@@ -372,7 +374,8 @@ class CatalogBridgeTest {
         val io = RecordingDispatcher(current)
         val runtime = FakeCatalogRuntime(executor, io)
         val messenger = noopMessenger()
-        val bridge = CatalogBridge(runtime)
+        val remoteArtwork = RemoteArtworkRegistry()
+        val bridge = CatalogBridge(runtime, remoteArtwork)
 
         runtime.plugins = listOf(
             pluginInfo("plug-z", "Zeta"),
@@ -407,7 +410,13 @@ class CatalogBridgeTest {
             assertNull(res.problem)
             assertEquals(1, res.shelves.size)
             assertEquals("Zeta", res.shelves.single().providerName)
-            assertNull(res.shelves.single().items.single().artworkAsset)
+            val artRef = res.shelves.single().items.single().artworkAsset
+            assertTrue("expected opaque remote ref, got $artRef", artRef?.startsWith("media:remote:") == true)
+            val token = artRef!!.removePrefix("media:")
+            assertEquals(
+                RemoteArtworkTarget(pluginId = "plug-z", url = "https://z.example/a.jpg"),
+                remoteArtwork.resolve(token),
+            )
             bridge.detach(messenger)
         }
     }
@@ -443,7 +452,8 @@ class CatalogBridgeTest {
         val io = RecordingDispatcher(current)
         val runtime = FakeCatalogRuntime(executor, io)
         val messenger = noopMessenger()
-        val bridge = CatalogBridge(runtime)
+        val remoteArtwork = RemoteArtworkRegistry()
+        val bridge = CatalogBridge(runtime, remoteArtwork)
 
         runtime.plugins = listOf(pluginInfo("plug-a", "Source A"))
         val savedTrack = sampleItem("track-42", "Detail Track", "https://cdn.example/track42.jpg")
@@ -467,8 +477,14 @@ class CatalogBridgeTest {
             val detail = bridge.catalogDetail("plug-a", "alb-1", HostCatalogKind.ALBUM, "fr")
             assertNull(detail.problem)
             assertEquals("Source A", detail.providerName)
-            // Must emit opaque media: ref, never the raw album URL.
-            assertEquals("media:track-42", detail.artworkAsset)
+            // Must emit opaque media:remote:<hex> ref for page header artwork, never the raw URL.
+            val headerRef = detail.artworkAsset
+            assertTrue("expected opaque remote header ref, got $headerRef", headerRef?.startsWith("media:remote:") == true)
+            assertTrue("raw URL leaked: $headerRef", headerRef?.contains("cdn.example") != true)
+            assertEquals(
+                RemoteArtworkTarget(pluginId = "plug-a", url = "https://cdn.example/raw-album.jpg"),
+                remoteArtwork.resolve(headerRef!!.removePrefix("media:")),
+            )
             assertEquals("media:track-42", detail.tracks.single().artworkAsset)
 
             // Detail track resolves directly from SQLite without re-saving.

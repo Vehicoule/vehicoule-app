@@ -112,11 +112,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _firstRunSheetShown = false;
   PluginsController? _observedPlugins;
   HomeController? _observedHome;
+  String? _autoRefreshedCatalogKey;
+  String _lastCatalogKey = '';
   ExploreCatalogSource? _exploreSource;
   (bool, HostExploreGateway?, String)? _exploreSourceKey;
   Object? _explorePlayKey;
   VoidCallback? Function(Track)? _cachedExplorePlay;
   final Set<(String, String)> _ingestingTracks = {};
+  final Set<String> _playingRemoteSearchHits = {};
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
@@ -207,12 +210,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (!identical(home, _observedHome)) {
       _observedHome?.removeListener(_onHomeChanged);
       _observedHome = home;
+      _autoRefreshedCatalogKey = null;
       home?.addListener(_onHomeChanged);
-      if (home != null && home.snapshot == null) {
-        // Offline local snapshot read only; never triggers remote plugin refreshes.
+      if (home != null && !home.loaded) {
+        // Offline local snapshot read only; auto-refresh waits for load completion
+        // and only runs when an active catalog plugin exists and shelves are empty.
         unawaited(home.load());
       }
     }
+    _maybeAutoRefreshHome();
     _syncHomeFade();
     // Check immediately in case the controller hydrated before the shell mounted.
     if (plugins != null && !_firstRunSheetShown && plugins.needsFirstRunPrompt) {
@@ -224,13 +230,49 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
   }
 
+  static String _activeCatalogKey(PluginsController? plugins) {
+    if (plugins == null) return '';
+    final ids = [
+      for (final p in plugins.plugins)
+        if (p.active && p.capabilities.contains('catalog')) p.id,
+    ]..sort();
+    return ids.join(',');
+  }
+
+  void _maybeAutoRefreshHome() {
+    final home = _observedHome;
+    if (home == null || !mounted) return;
+    final catalogKey = _activeCatalogKey(_observedPlugins);
+    if (catalogKey != _lastCatalogKey) {
+      _lastCatalogKey = catalogKey;
+      if (catalogKey.isEmpty) {
+        _autoRefreshedCatalogKey = null;
+        if (home.loaded && home.shelves.isNotEmpty) {
+          unawaited(home.load());
+        }
+        return;
+      }
+    }
+    if (catalogKey.isEmpty) return;
+    if (home.loaded &&
+        home.shelves.isEmpty &&
+        !home.refreshing &&
+        _autoRefreshedCatalogKey != catalogKey) {
+      _autoRefreshedCatalogKey = catalogKey;
+      unawaited(home.refresh());
+    }
+  }
+
   void _onHomeChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _maybeAutoRefreshHome();
+    setState(() {});
   }
 
   void _onPluginsChanged() {
     final plugins = _observedPlugins;
     if (plugins == null || !mounted) return;
+    _maybeAutoRefreshHome();
     // Refresh badge + sources visibility when plugin state changes.
     if (mounted) setState(() {});
     if (!_firstRunSheetShown &&
@@ -445,6 +487,23 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _syncHomeFade();
   }
 
+  Future<void> _playTrackViaHost(Track track) async {
+    final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
+    final playCatalog = libraryScope?.playCatalogTrack;
+    if (playCatalog != null) {
+      final problem = await playCatalog(track);
+      if (!mounted || problem == null || problem.isEmpty) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
+      return;
+    }
+    final reader = libraryScope?.notifier?.value;
+    if (libraryScope != null && reader != null) {
+      await libraryScope.command(reader, PlaybackAction.start, track);
+      return;
+    }
+    widget.play(track)?.call();
+  }
+
   void _playLocalSearchHit(SearchHitItem hit) {
     if (!mounted || hit.id.isEmpty || hit.kind != SearchKind.tracks) return;
     for (final existing in widget.tracks) {
@@ -460,13 +519,66 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       liked: false,
       artworkAsset: hit.artworkAsset,
     );
-    final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
-    final reader = libraryScope?.notifier?.value;
-    if (libraryScope != null && reader != null) {
-      unawaited(libraryScope.command(reader, PlaybackAction.start, track));
-      return;
+    unawaited(_playTrackViaHost(track));
+  }
+
+  Future<void> _playRemoteSearchHit(SearchHitItem hit) async {
+    final controller = _searchController;
+    if (!mounted || controller == null || hit.isLocal || hit.kind != SearchKind.tracks) return;
+    if (!_playingRemoteSearchHits.add(hit.hitKey)) return;
+    try {
+      var savedId = controller.savedIdFor(hit);
+      if (savedId == null) {
+        await controller.saveHit(hit);
+        savedId = controller.savedIdFor(hit);
+        if (savedId != null) {
+          widget.onSearchHitSaved?.call(savedId);
+        }
+      }
+      if (!mounted || savedId == null) return;
+      await _playTrackViaHost(
+        Track(
+          id: savedId,
+          title: hit.title,
+          artist: hit.artists,
+          liked: false,
+          artworkAsset: hit.artworkAsset,
+        ),
+      );
+    } finally {
+      _playingRemoteSearchHits.remove(hit.hitKey);
     }
-    widget.play(track)?.call();
+  }
+
+  void _openRemoteSearchHit(SearchHitItem hit) {
+    final gateway = HomeGatewayScope.readMaybe(context);
+    if (!mounted || gateway == null || hit.isLocal) return;
+    final HomeItemKind? kind = switch (hit.kind) {
+      SearchKind.albums => HomeItemKind.album,
+      SearchKind.artists => HomeItemKind.artist,
+      SearchKind.playlists => HomeItemKind.playlist,
+      _ => null,
+    };
+    if (kind == null) return;
+    final subtitle = hit.artists.isNotEmpty
+        ? hit.artists
+        : (hit.album.isNotEmpty ? hit.album : null);
+    Navigator.of(context).push<void>(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, _, _) => ShelfDetailPage(
+          gateway: gateway,
+          pluginId: hit.pluginId,
+          providerId: hit.providerId,
+          kind: kind,
+          title: hit.title,
+          subtitle: subtitle,
+          artworkAsset: hit.artworkAsset,
+          providerName: hit.providerName,
+        ),
+      ),
+    );
   }
 
   void _openSettings() {
@@ -658,6 +770,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final remoteShelves = homeController?.shelves ?? const <AttributedHomeShelf>[];
     final openSourcesCallback =
         widget.onOpenSources ?? (pluginsController != null ? _openSources : null);
+    final hasCatalogSource = _activeCatalogKey(pluginsController).isNotEmpty;
+    final homeRefreshing =
+        homeController?.refreshing == true ||
+        (homeController != null && !homeController.loaded && hasCatalogSource);
+    final homeRefreshFailed = homeController?.problem != null;
 
     final homeKey = (
       header,
@@ -674,6 +791,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       widget.favorite,
       homeController,
       homeController?.snapshot,
+      homeRefreshing,
+      homeRefreshFailed,
+      hasCatalogSource,
       homeGateway,
       openSourcesCallback != null,
     );
@@ -693,6 +813,13 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         remoteShelves: remoteShelves,
         onShelfItemTap: homeGateway != null ? _handleHomeShelfItemTap : null,
         onManageSources: openSourcesCallback,
+        refreshing: homeRefreshing,
+        hasCatalogSource: hasCatalogSource,
+        refreshFailed: homeRefreshFailed,
+        onRetryRefresh: homeController != null
+            ? () => unawaited(_refreshHome(homeController))
+            : null,
+        pullToRefresh: homeController != null,
       );
       if (homeController != null) {
         homeWidget = RefreshIndicator(
@@ -814,6 +941,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         topPadding: padding.top,
                         onBack: _exitSearch,
                         onPlayLocal: _playLocalSearchHit,
+                        onPlayRemote: _playRemoteSearchHit,
+                        onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
                         onHitSaved: widget.onSearchHitSaved,
                       ),
                     ),

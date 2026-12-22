@@ -821,6 +821,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_media(
     ): Int
+    external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_plugin_url(
+    ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media(
     ): Int
     external fun uniffi_vehicoule_ffi_checksum_method_vehicoulehost_attach_player_bridge(
@@ -1139,6 +1141,8 @@ internal object UniffiLib {
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_app_settings(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_bytes_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_bytes_for_plugin_url(`ptr`: Long,`pluginId`: RustBuffer.ByValue,`url`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_for_media(`ptr`: Long,`mediaId`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -1534,6 +1538,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_media() and 0xFFFF) != 47312) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_bytes_for_plugin_url() and 0xFFFF) != 48941) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_vehicoule_ffi_checksum_method_vehicoulehost_artwork_for_media() and 0xFFFF) != 11643) {
@@ -2833,6 +2840,16 @@ public interface VehicouleHostInterface {
     fun `artworkBytesForMedia`(`mediaId`: kotlin.String): FfiArtworkBytes?
     
     /**
+     * Returns raw artwork bytes + OkLab accent for a transient plugin-attributed
+     * artwork URL (e.g. Explore/Home shelf cards or remote search hits before the
+     * item is persisted into SQLite), strictly through `plugin_id`'s allowlisted
+     * `EgressClient` + revocable `GrantToken` and bounded disk LRU cache.
+     *
+     * Empty inputs and uninstalled/disabled plugins resolve to `Ok(None)`.
+     */
+    fun `artworkBytesForPluginUrl`(`pluginId`: kotlin.String, `url`: kotlin.String): FfiArtworkBytes?
+    
+    /**
      * Resolves the library item's artwork through the Rust cache and active plugin, if any.
      */
     fun `artworkForMedia`(`mediaId`: kotlin.String): FfiCachedArtwork?
@@ -3460,6 +3477,30 @@ open class VehicouleHost: Disposable, AutoCloseable, VehicouleHostInterface
         it,
         
         FfiConverterString.lower(`mediaId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Returns raw artwork bytes + OkLab accent for a transient plugin-attributed
+     * artwork URL (e.g. Explore/Home shelf cards or remote search hits before the
+     * item is persisted into SQLite), strictly through `plugin_id`'s allowlisted
+     * `EgressClient` + revocable `GrantToken` and bounded disk LRU cache.
+     *
+     * Empty inputs and uninstalled/disabled plugins resolve to `Ok(None)`.
+     */
+    @Throws(FfiException::class)override fun `artworkBytesForPluginUrl`(`pluginId`: kotlin.String, `url`: kotlin.String): FfiArtworkBytes? {
+            return FfiConverterOptionalTypeFfiArtworkBytes.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_vehicoule_ffi_fn_method_vehicoulehost_artwork_bytes_for_plugin_url(
+        it,
+        
+        FfiConverterString.lower(`pluginId`),
+        FfiConverterString.lower(`url`),_status)
 }
     }
     )

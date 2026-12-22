@@ -23,6 +23,8 @@ class SearchPage extends StatefulWidget {
     required this.controller,
     required this.onBack,
     this.onPlayLocal,
+    this.onPlayRemote,
+    this.onOpenRemote,
     this.onHitSaved,
     this.topPadding = 0,
   });
@@ -30,6 +32,8 @@ class SearchPage extends StatefulWidget {
   final UnifiedSearchController controller;
   final VoidCallback onBack;
   final ValueChanged<SearchHitItem>? onPlayLocal;
+  final ValueChanged<SearchHitItem>? onPlayRemote;
+  final ValueChanged<SearchHitItem>? onOpenRemote;
   final ValueChanged<String>? onHitSaved;
   final double topPadding;
 
@@ -210,6 +214,8 @@ class _SearchPageState extends State<SearchPage> {
                             itemBuilder: (context, index) => SearchHitTile(
                               hit: remoteHits[index],
                               controller: controller,
+                              onPlayRemote: widget.onPlayRemote,
+                              onOpenRemote: widget.onOpenRemote,
                               onHitSaved: widget.onHitSaved,
                             ),
                           ),

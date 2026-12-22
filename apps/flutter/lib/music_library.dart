@@ -276,11 +276,17 @@ class MusicLibraryScope extends InheritedNotifier<MusicLibrary> {
   const MusicLibraryScope({
     super.key,
     required this.command,
+    this.playCatalogTrack,
     required super.notifier,
     required super.child,
   });
 
   final Future<bool> Function(MusicReader, PlaybackAction, Track) command;
+
+  /// Starts playback of any persisted music track in SQLite (liked or unliked,
+  /// local or saved from search/catalog) via `fromCatalog: true`, returning a
+  /// localized error message on failure or `null` on success.
+  final Future<String?> Function(Track)? playCatalogTrack;
 
   static MusicLibraryScope? scopeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MusicLibraryScope>();
