@@ -200,11 +200,24 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           ),
         ),
         const SliverToBoxAdapter(child: SizedBox(height: 8)),
-        SliverList(
-          delegate: SliverChildBuilderDelegate(
-            (_, index) => _TrackRow(item: detail.tracks[index], gutter: gutter, onTap: _playTrack),
-            childCount: detail.tracks.length,
-            addAutomaticKeepAlives: false,
+        SliverPadding(
+          padding: EdgeInsets.symmetric(horizontal: gutter),
+          sliver: SliverList(
+            delegate: SliverChildBuilderDelegate(
+              (_, index) => Padding(
+                padding: EdgeInsets.only(
+                  bottom: index == detail.tracks.length - 1 ? 0 : AppSpace.groupGap,
+                ),
+                child: _TrackRow(
+                  item: detail.tracks[index],
+                  first: index == 0,
+                  last: index == detail.tracks.length - 1,
+                  onTap: _playTrack,
+                ),
+              ),
+              childCount: detail.tracks.length,
+              addAutomaticKeepAlives: false,
+            ),
           ),
         ),
         const SliverToBoxAdapter(child: SizedBox(height: AppSpace.feedBottom)),
@@ -222,6 +235,7 @@ class _DetailHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hs = HomeStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
     final gutter = compactGutter(MediaQuery.sizeOf(context).width);
     final provider = providerName;
@@ -229,23 +243,30 @@ class _DetailHeader extends StatelessWidget {
       padding: EdgeInsets.symmetric(horizontal: gutter, vertical: 8),
       child: Row(
         children: [
-          IconButton(
-            key: const ValueKey('shelf-detail-back'),
-            onPressed: () => Navigator.maybePop(context),
-            icon: const Icon(Icons.arrow_back_rounded),
-            tooltip: hs.back,
+          Material(
+            color: colors.surface,
+            shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
+            child: IconButton(
+              key: const ValueKey('shelf-detail-back'),
+              onPressed: () => Navigator.maybePop(context),
+              icon: const Icon(Icons.arrow_back_rounded),
+              tooltip: hs.back,
+            ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                ellipsizedText(title, text.titleLarge, maxLines: 2),
-                if (provider != null && provider.isNotEmpty) ...[
-                  const SizedBox(height: 2),
-                  ellipsizedText(hs.providerAttribution(provider), text.bodyMedium, maxLines: 1),
-                ],
+                if (provider != null && provider.isNotEmpty)
+                  ellipsizedText(
+                    hs.providerAttribution(provider),
+                    text.labelMedium?.copyWith(color: colors.onSurfaceVariant),
+                    maxLines: 1,
+                  )
+                else
+                  ellipsizedText(title, text.titleLarge, maxLines: 1),
               ],
             ),
           ),
@@ -293,26 +314,38 @@ class _DetailHero extends StatelessWidget {
 }
 
 class _TrackRow extends StatelessWidget {
-  const _TrackRow({required this.item, required this.gutter, required this.onTap});
+  const _TrackRow({
+    required this.item,
+    required this.first,
+    required this.last,
+    required this.onTap,
+  });
 
   final HomeShelfItem item;
-  final double gutter;
+  final bool first;
+  final bool last;
   final ValueChanged<HomeShelfItem> onTap;
 
   @override
   Widget build(BuildContext context) {
     final hs = HomeStrings.of(context);
-    final text = Theme.of(context).textTheme;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final text = theme.textTheme;
     final subtitle = item.subtitle;
     final hasSubtitle = subtitle != null && subtitle.isNotEmpty;
-    final shape = g2Border(BorderRadius.circular(AppRadius.groupInner));
+    const outer = Radius.circular(AppRadius.card);
+    const inner = Radius.circular(AppRadius.groupInner);
+    final shape = g2Border(
+      BorderRadius.vertical(top: first ? outer : inner, bottom: last ? outer : inner),
+    );
     return Semantics(
       button: true,
       label: hs.playTrack(item.title),
       onTap: () => onTap(item),
       excludeSemantics: true,
       child: Material(
-        type: MaterialType.transparency,
+        color: colors.surface,
         shape: shape,
         child: PressGuard(
           identity: (item.pluginId, item.providerId),
@@ -321,9 +354,9 @@ class _TrackRow extends StatelessWidget {
             customBorder: shape,
             onTap: () => onTap(item),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
+              constraints: const BoxConstraints(minHeight: 56),
               child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: gutter, vertical: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
                 child: Row(
                   children: [
                     Cover(asset: item.artworkAsset, size: 48, radius: AppRadius.thumbInner),

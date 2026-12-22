@@ -22,6 +22,8 @@ class SettingsPage extends StatelessWidget {
     required this.header,
     required this.controller,
     this.pendingPluginUpdates = 0,
+    this.installedPluginCount = 0,
+    this.activePluginCount = 0,
     this.onOpenSources,
   });
 
@@ -29,7 +31,18 @@ class SettingsPage extends StatelessWidget {
   final double header;
   final AppSettingsController controller;
   final int pendingPluginUpdates;
+  final int installedPluginCount;
+  final int activePluginCount;
   final VoidCallback? onOpenSources;
+
+  String sourcesSubtitle(SettingsStrings s) {
+    if (pendingPluginUpdates > 0) return s.sourcesSubtitleUpdates(pendingPluginUpdates);
+    if (activePluginCount > 0) return s.sourcesSubtitleActive(activePluginCount);
+    if (installedPluginCount > 0) {
+      return s.sourcesSubtitleInstalledInactive(installedPluginCount);
+    }
+    return s.sourcesSubtitleDefault;
+  }
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -153,12 +166,8 @@ class SettingsPage extends StatelessWidget {
                 item: MediaCardItem(
                   key: const ValueKey('settings-sources-plugins'),
                   title: s.sourcesTitle,
-                  subtitle: pendingPluginUpdates > 0
-                      ? s.sourcesSubtitleUpdates(pendingPluginUpdates)
-                      : s.sourcesSubtitleNone,
-                  semanticLabel: pendingPluginUpdates > 0
-                      ? '${s.sourcesTitle}, ${s.sourcesSubtitleUpdates(pendingPluginUpdates)}'
-                      : '${s.sourcesTitle}, ${s.sourcesSubtitleNone}',
+                  subtitle: sourcesSubtitle(s),
+                  semanticLabel: '${s.sourcesTitle}, ${sourcesSubtitle(s)}',
                   icon: Icons.extension_rounded,
                   pressIdentity: 'settings-sources-plugins',
                   onTap: onOpenSources,

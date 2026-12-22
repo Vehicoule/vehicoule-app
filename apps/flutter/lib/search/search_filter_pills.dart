@@ -38,10 +38,11 @@ class SearchFilterPills extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final kinds = unified ? _unifiedKinds : _localKinds;
+    final gutter = compactGutter(MediaQuery.sizeOf(context).width);
     return SingleChildScrollView(
       key: const ValueKey('search-filter-pills'),
       scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.symmetric(horizontal: 14),
+      padding: EdgeInsets.symmetric(horizontal: gutter),
       child: Row(
         children: [
           for (var i = 0; i < kinds.length; i++) ...[

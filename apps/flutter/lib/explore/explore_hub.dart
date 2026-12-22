@@ -66,11 +66,17 @@ String? exploreCommonProvider(Iterable<String?> providerNames) {
   return common;
 }
 
-/// Section heading with an optional provider attribution badge, matching the
-/// layout behavior of [SliverFeedHeading] (stacks trailing content at large
-/// text scales or narrow widths). Reads [FeedScope] during build so it must
-/// be instantiated inside the [Feed] subtree. When no badge is needed, falls
-/// back to [MediaCollection.heading] so existing layouts are unchanged.
+/// Section heading with an optional provider attribution caption, matching
+/// the layout behavior of [SliverFeedHeading] (stacks trailing content at
+/// large text scales or narrow widths). Reads [FeedScope] during build so it
+/// must be instantiated inside the [Feed] subtree. When no badge is needed,
+/// falls back to [MediaCollection.heading] so existing layouts are unchanged.
+///
+/// The provider attribution never shares the primary row with the headline:
+/// the title keeps the full row breathing room just like M2
+/// [MediaCollection.heading], and the quiet [ExploreProviderBadge] renders
+/// directly below the title with a 4 dp gap, so the headline never
+/// truncates at 1.0x or 2.0x text scale on 360 dp widths.
 class ExploreSectionHeading extends StatelessWidget {
   const ExploreSectionHeading({
     super.key,
@@ -135,34 +141,52 @@ class ExploreSectionHeading extends StatelessWidget {
               child: Text(
                 title,
                 style: Theme.of(context).textTheme.headlineSmall,
-                maxLines: stack ? 2 : 1,
-                overflow: TextOverflow.ellipsis,
+                // Zero truncation: the headline wraps to as many lines as the
+                // active text scale requires instead of ellipsizing, so long
+                // EN/FR titles stay fully readable at 1.0x and 2.0x on 360 dp.
+                maxLines: null,
               ),
             );
-            final trailingRow = Row(
+            // Quiet provider attribution tucked directly below the title so
+            // it never squeezes the headline out of the primary row.
+            final badge = Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: ExploreProviderBadge(providerName: providerName!),
+            );
+            final hasActions = trailing != null || onAction != null;
+            final actionsRow = Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                ExploreProviderBadge(providerName: providerName!),
-                if (trailing case final trailingWidget?) ...[
-                  const SizedBox(width: 8),
-                  trailingWidget,
+                ?trailing,
+                if (onAction != null) ...[
+                  if (trailing != null) const SizedBox(width: 8),
+                  actionButton(),
                 ],
-                if (onAction != null) ...[const SizedBox(width: 4), actionButton()],
               ],
             );
             if (stack) {
               return Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
-                children: [heading, const SizedBox(height: 10), trailingRow],
+                children: [
+                  heading,
+                  badge,
+                  if (hasActions) ...[const SizedBox(height: 10), actionsRow],
+                ],
               );
             }
-            return Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Expanded(child: heading),
-                const SizedBox(width: 12),
-                trailingRow,
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(child: heading),
+                    if (hasActions) ...[const SizedBox(width: 12), actionsRow],
+                  ],
+                ),
+                badge,
               ],
             );
           },

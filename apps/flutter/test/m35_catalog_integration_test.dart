@@ -6,8 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/explore/pigeon_explore_gateway.dart';
 import 'package:vehicoule/home/attributed_shelves.dart';
 import 'package:vehicoule/home/pigeon_home_gateway.dart';
-import 'package:vehicoule/home/shelf_detail_page.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music/destination_detail.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player/pigeon_player_actions_gateway.dart';
 import 'package:vehicoule/player/player_actions.dart';
@@ -481,10 +481,10 @@ void main() {
       expect(commands.single.mediaId, 'saved-tr-7');
       expect(commands.single.fromCatalog, isTrue);
 
-      // Tap remote album -> opens ShelfDetailPage and loads catalogDetail.
+      // Tap remote album -> opens in-shell DestinationDetail and loads catalogDetail.
       await tester.tap(find.byKey(const ValueKey('shelf-card-fresh-1')));
       await tester.pumpAndSettle();
-      expect(find.byType(ShelfDetailPage), findsOneWidget);
+      expect(find.byType(DestinationDetail), findsOneWidget);
       expect(catalogApi.catalogDetailCalls, 1);
       expect(find.text('Night Drive'), findsWidgets);
     });

@@ -128,6 +128,7 @@ class FavoriteButton extends StatelessWidget {
       size: size,
       iconSize: iconSize,
       background: background,
+      disabledBackground: background == Colors.transparent ? Colors.transparent : null,
       foreground: track.liked
           ? (selectedForeground ?? colors.primary)
           : (foreground ?? colors.onSurfaceVariant),

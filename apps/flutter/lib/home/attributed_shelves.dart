@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
@@ -34,33 +36,51 @@ class AttributedShelfSection extends StatelessWidget {
     final feed = FeedScope.maybeOf(context);
     final width = feed?.width ?? MediaQuery.sizeOf(context).width;
     final gutter = feed?.gutter ?? compactGutter(width);
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    final stackBadge = scale > 1.3 || width < 320;
     final items = shelf.items;
     final subtitle = shelf.subtitle;
     final itemSize = width < 340 ? 116.0 : 132.0;
     final listHeight = (itemSize + 8 + _captionHeight(context, items)).ceilToDouble();
+
+    final titleWidget = Semantics(
+      header: true,
+      child: ellipsizedText(shelf.title, text.headlineSmall, maxLines: 2),
+    );
+    final badgeWidget = ProviderBadge(provider: shelf.providerName);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Padding(
-          padding: EdgeInsets.symmetric(horizontal: gutter),
-          child: Row(
-            children: [
-              Expanded(child: ellipsizedText(shelf.title, text.titleLarge, maxLines: 2)),
-              const SizedBox(width: 8),
-              Flexible(child: ProviderBadge(provider: shelf.providerName)),
-            ],
-          ),
+          padding: EdgeInsets.fromLTRB(gutter + 6, 0, gutter, 0),
+          child: stackBadge
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [titleWidget, const SizedBox(height: 6), badgeWidget],
+                )
+              : Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(child: titleWidget),
+                    const SizedBox(width: 12),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: math.max(96.0, width * 0.38)),
+                      child: badgeWidget,
+                    ),
+                  ],
+                ),
         ),
         if (subtitle != null && subtitle.isNotEmpty) ...[
           const SizedBox(height: 2),
           Padding(
-            padding: EdgeInsets.symmetric(horizontal: gutter),
+            padding: EdgeInsets.symmetric(horizontal: gutter + 6),
             child: ellipsizedText(subtitle, text.bodyMedium, maxLines: 2),
           ),
         ],
-        const SizedBox(height: 12),
+        const SizedBox(height: AppSpace.headingBottom),
         if (items.isEmpty)
           Padding(
             padding: EdgeInsets.symmetric(horizontal: gutter),
@@ -189,8 +209,12 @@ class ProviderBadge extends StatelessWidget {
           shape: g2Border(BorderRadius.circular(AppRadius.badge)),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-          child: ellipsizedText(provider, theme.textTheme.labelSmall, maxLines: 1),
+          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+          child: ellipsizedText(
+            provider,
+            theme.textTheme.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+            maxLines: 1,
+          ),
         ),
       ),
     );
