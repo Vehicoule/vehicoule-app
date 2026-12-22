@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
@@ -14,6 +16,8 @@ import 'explore_model.dart';
 import 'explore_repository.dart';
 import 'genre_page.dart';
 import 'genre_ranker.dart';
+import 'host_catalog_gateway.dart';
+import 'host_catalog_source.dart';
 import 'moods_genres_page.dart';
 import 'releases_page.dart';
 
@@ -85,6 +89,8 @@ class ExploreFlow extends StatefulWidget {
     required this.playing,
     required this.play,
     required this.favorite,
+    this.hostGateway,
+    this.onOpenSources,
   });
 
   final Widget Function(Widget navigator, TopBarSpec? bar) builder;
@@ -98,6 +104,17 @@ class ExploreFlow extends StatefulWidget {
   final Object? playbackIdentity;
   final bool playing;
   final VoidCallback? Function(Track) play, favorite;
+
+  /// Optional gateway to a remote host catalog plugin. When provided alongside
+  /// [catalogSource], the gateway is used for detail loads (album, artist,
+  /// playlist). Does not replace [catalogSource]; use
+  /// `resolveExploreCatalogSource` to construct the effective source.
+  final HostExploreGateway? hostGateway;
+
+  /// Optional callback to open the Sources & Plugins settings page. Forwarded
+  /// to [ExploreHub] to render the offline/no-plugins empty state with a
+  /// call-to-action pill when the catalog is empty.
+  final VoidCallback? onOpenSources;
 
   @override
   State<ExploreFlow> createState() => ExploreFlowState();
@@ -124,6 +141,27 @@ class ExploreFlowState extends State<ExploreFlow> {
   bool _displayed = false;
   bool _pruneSolidsScheduled = false;
   late bool _wasActive;
+  int _hostLoadSeq = 0;
+
+  void _maybeLoadHostCatalog({bool force = false}) {
+    final source = widget.catalogSource;
+    if (source is! HostExploreCatalogSource) return;
+    if (!force && source.isLoaded) return;
+    final seq = ++_hostLoadSeq;
+    unawaited(
+      source.load().then((_) {
+        if (!mounted || seq != _hostLoadSeq || !identical(widget.catalogSource, source)) return;
+        _repository.invalidate();
+        setState(() {
+          _syncCatalogAndFavorites(frozen: false);
+          _observePlayback();
+          _setHubDisplayed(_isHubDisplayed);
+        });
+      }),
+    );
+  }
+
+  void _retryHostCatalog() => _maybeLoadHostCatalog(force: true);
 
   ExploreRegion get _effectiveRegion => _catalog.resolveRegion(_region);
   bool get _canPop => _routes.length > 1;
@@ -254,6 +292,7 @@ class ExploreFlowState extends State<ExploreFlow> {
     _observePlayback();
     _ranker.commitPending();
     _setHubDisplayed(_isHubDisplayed);
+    _maybeLoadHostCatalog();
   }
 
   @override
@@ -270,7 +309,9 @@ class ExploreFlowState extends State<ExploreFlow> {
   void didUpdateWidget(covariant ExploreFlow oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.catalogSource != widget.catalogSource) {
+      _hostLoadSeq++;
       _repository = CachedExploreRepository(source: widget.catalogSource);
+      _maybeLoadHostCatalog();
     }
 
     final wasDisplayed = _displayed;
@@ -580,6 +621,9 @@ class ExploreFlowState extends State<ExploreFlow> {
             favorite: (_) => null,
           )
         : actions;
+    final hostSource = widget.catalogSource is HostExploreCatalogSource
+        ? widget.catalogSource! as HostExploreCatalogSource
+        : null;
     return switch (entry.destination) {
       (_RouteKind.hub, _) => ExploreHub.actions(
         key: _hub,
@@ -595,6 +639,9 @@ class ExploreFlowState extends State<ExploreFlow> {
         onOpenAlbum: openAlbum,
         region: region,
         onRegionChanged: changeRegion,
+        onOpenSources: widget.onOpenSources,
+        failed: hostSource != null && hostSource.lastError != null,
+        onRetry: hostSource != null ? _retryHostCatalog : null,
       ),
       (_RouteKind.moodsGenres, _) => MoodsGenresPage(
         scroll: scroll,

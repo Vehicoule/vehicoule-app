@@ -7,9 +7,16 @@ import 'package:material_ui/material_ui.dart';
 import 'artwork/artwork_scope.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
+import 'explore/host_catalog_gateway.dart';
+import 'explore/pigeon_explore_gateway.dart';
+import 'home/home_controller.dart';
+import 'home/home_models.dart';
+import 'home/pigeon_home_gateway.dart';
 import 'music_library.dart';
 import 'playback.g.dart';
 import 'playback_clock.dart';
+import 'player/pigeon_player_actions_gateway.dart';
+import 'player/player_actions.dart';
 import 'player/player_sheet.dart';
 import 'plugins/plugins_controller.dart';
 import 'search/pigeon_search_backend.dart';
@@ -52,6 +59,7 @@ Future<void> main() async {
               sendQueue: api.sendQueue,
               readQueue: api.queueSnapshot,
               readLyrics: api.fetchLyrics,
+              catalogApi: CatalogApi(),
             )
           : const Scaffold(body: Center(child: Text('Vehicoule'))),
     ),
@@ -231,6 +239,11 @@ class PlaybackShell extends StatefulWidget {
     this.sendQueue,
     this.readQueue,
     this.readLyrics,
+    this.catalogApi,
+    this.homeController,
+    this.homeGateway,
+    this.exploreGateway,
+    this.playerActionsController,
   });
 
   final Stream<PlaybackEvent> events;
@@ -238,6 +251,11 @@ class PlaybackShell extends StatefulWidget {
   final Future<PlaybackProblem?> Function(QueueCommand)? sendQueue;
   final Future<QueueSnapshot?> Function(int queueRevision, int libraryRevision)? readQueue;
   final Future<LyricsResult?> Function(String mediaId)? readLyrics;
+  final CatalogApi? catalogApi;
+  final HomeController? homeController;
+  final HomeCatalogGateway? homeGateway;
+  final HostExploreGateway? exploreGateway;
+  final PlayerActionsController? playerActionsController;
 
   @override
   State<PlaybackShell> createState() => _PlaybackShellState();
@@ -272,6 +290,13 @@ class _PlaybackShellState extends State<PlaybackShell> {
   int _lyricsFetchSeq = 0;
   ({PlaybackAction? action, PlaybackProblem problem})? _failure;
 
+  HomeCatalogGateway? _homeGateway;
+  HomeController? _homeController;
+  bool _ownsHomeController = false;
+  HostExploreGateway? _exploreGateway;
+  PlayerActionsController? _playerActions;
+  bool _ownsPlayerActions = false;
+
   bool get _hasRealQueue => _queueRevision != null;
 
   bool _canCommand(Player player, {bool library = false}) {
@@ -280,15 +305,89 @@ class _PlaybackShellState extends State<PlaybackShell> {
     return library || player.track != null || _choices.isNotEmpty;
   }
 
+  String? _readLocaleTag() =>
+      mounted ? Localizations.maybeLocaleOf(context)?.toLanguageTag() : null;
+
+  String _formatCatalogProblem(HostCatalogProblem problem) {
+    if (!mounted) return '';
+    final s = Strings.of(context);
+    return switch (problem) {
+      HostCatalogProblem.offline => s.offline,
+      HostCatalogProblem.disconnected => s.disconnected,
+      HostCatalogProblem.unavailable => s.unavailable,
+      HostCatalogProblem.timeout || HostCatalogProblem.failed => s.failed,
+    };
+  }
+
+  void _initCatalog() {
+    final api = widget.catalogApi;
+    _homeGateway =
+        widget.homeGateway ??
+        (api != null
+            ? PigeonHomeGateway(
+                api,
+                locale: _readLocaleTag,
+                onPlayIngestedTrack: _playCatalogTrack,
+                formatProblem: _formatCatalogProblem,
+              )
+            : null);
+    if (widget.homeController != null) {
+      _ownsHomeController = false;
+      _homeController = widget.homeController;
+    } else if (_homeGateway != null) {
+      _ownsHomeController = true;
+      _homeController = HomeController(gateway: _homeGateway!);
+    } else {
+      _ownsHomeController = false;
+      _homeController = null;
+    }
+    _exploreGateway =
+        widget.exploreGateway ??
+        (api != null ? PigeonExploreGateway(api, locale: _readLocaleTag) : null);
+    if (widget.playerActionsController != null) {
+      _ownsPlayerActions = false;
+      _playerActions = widget.playerActionsController;
+    } else if (api != null) {
+      _ownsPlayerActions = true;
+      _playerActions = PlayerActionsController(
+        gateway: PigeonPlayerActionsGateway(
+          playbackApi: _api,
+          catalogApi: api,
+          libraryRevision: () => _libraryRevision,
+          currentMediaId: () => _player?.track?.id,
+        ),
+      );
+    } else {
+      _ownsPlayerActions = false;
+      _playerActions = null;
+    }
+  }
+
+  void _disposeOwnedCatalog() {
+    if (_ownsHomeController) _homeController?.dispose();
+    if (_ownsPlayerActions) _playerActions?.dispose();
+    _ownsHomeController = false;
+    _ownsPlayerActions = false;
+  }
+
   @override
   void initState() {
     super.initState();
+    _initCatalog();
     _subscribe();
   }
 
   @override
   void didUpdateWidget(PlaybackShell oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.catalogApi != oldWidget.catalogApi ||
+        widget.homeController != oldWidget.homeController ||
+        widget.homeGateway != oldWidget.homeGateway ||
+        widget.exploreGateway != oldWidget.exploreGateway ||
+        widget.playerActionsController != oldWidget.playerActionsController) {
+      _disposeOwnedCatalog();
+      _initCatalog();
+    }
     if (widget.events == oldWidget.events) return;
     _subscription.cancel();
     _library.value = null;
@@ -488,6 +587,10 @@ class _PlaybackShellState extends State<PlaybackShell> {
         if (_player?.selected == true && (changed || _queue == null || _queueStale)) {
           _fetchQueue();
         }
+      case HomeChanged(:final version):
+        if (_link == .lost) return;
+        final home = _homeController;
+        if (home != null) unawaited(home.onHomeChanged(version));
       case Player():
         final prevLib = _libraryRevision;
         final prevQueueRev = _queueRevision;
@@ -500,6 +603,8 @@ class _PlaybackShellState extends State<PlaybackShell> {
         }
         if (prevLib != null && _libraryRevision != prevLib) {
           ArtworkScope.maybeOf(context)?.clear();
+          final actions = _playerActions;
+          if (actions != null) unawaited(actions.refreshDownload());
         }
         if (event.queueRevision case final qRev?
             when _queueRevision == null || qRev >= _queueRevision!) {
@@ -548,6 +653,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
 
   @override
   void dispose() {
+    _disposeOwnedCatalog();
     _subscription.cancel();
     _library.dispose();
     _progress.dispose();
@@ -572,6 +678,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     required bool targeted,
     required bool library,
     required bool fromQueue,
+    bool fromCatalog = false,
     PlaybackSeek? seek,
   }) {
     // Events can replace the selection before Flutter rebuilds the controls.
@@ -579,10 +686,12 @@ class _PlaybackShellState extends State<PlaybackShell> {
     if (!mounted ||
         session != _session ||
         player == null ||
-        !_canCommand(player, library: library)) {
+        !_canCommand(player, library: library || fromCatalog)) {
       return false;
     }
-    if (fromQueue) {
+    if (fromCatalog) {
+      if (action != .start) return false;
+    } else if (fromQueue) {
       if (action != .favorite || !displayed.selected) return false;
       if (_queue?.entries.any((e) => e.track.id == item.id) != true) return false;
     } else if (targeted && !library && !_choices.contains(item)) {
@@ -608,6 +717,26 @@ class _PlaybackShellState extends State<PlaybackShell> {
     };
   }
 
+  Future<String?> _playCatalogTrack(Track track) async {
+    final player = _player;
+    if (!mounted || player == null || _link == .lost) {
+      return mounted ? Strings.of(context).disconnected : null;
+    }
+    final isSameSelected = player.selected && player.track?.id == track.id;
+    final ok = isSameSelected
+        ? await _send(_session, .toggle, player)
+        : await _send(_session, .start, player, target: track, fromCatalog: true);
+    if (ok || !mounted) return null;
+    final strings = Strings.of(context);
+    return switch (_failure?.problem) {
+      PlaybackProblem.disconnected => strings.disconnected,
+      PlaybackProblem.offline => strings.offline,
+      PlaybackProblem.unavailable => strings.unavailable,
+      PlaybackProblem.storage => strings.storage,
+      PlaybackProblem.failed || null => strings.failed,
+    };
+  }
+
   Future<bool> _send(
     int session,
     PlaybackAction action,
@@ -615,6 +744,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     Track? target,
     bool library = false,
     bool fromQueue = false,
+    bool fromCatalog = false,
     PlaybackSeek? seek,
   }) async {
     final item = target ?? displayed.track;
@@ -627,6 +757,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           targeted: target != null,
           library: library,
           fromQueue: fromQueue,
+          fromCatalog: fromCatalog,
           seek: seek,
         )) {
       return false;
@@ -640,6 +771,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final queueIds =
         action == .start &&
             !library &&
+            !fromCatalog &&
             _hasRealQueue &&
             _choices.length > 1 &&
             _choices.length <= 500 &&
@@ -680,6 +812,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           localOrigin: library ? item.localOrigin : null,
           downloadId: library ? item.downloadId : null,
           fromQueue: fromQueue ? true : null,
+          fromCatalog: fromCatalog ? true : null,
           queueIds: queueIds,
         ),
       );
@@ -810,6 +943,68 @@ class _PlaybackShellState extends State<PlaybackShell> {
       .unavailable => strings.unavailable,
       .failed => strings.failed,
     };
+    Widget sheet = PlayerSheet(
+      tracks: choices.isNotEmpty ? choices : [?track],
+      current: selected ? track : null,
+      loadId: selected ? player?.loadId : null,
+      inputEpoch: inputEpoch,
+      playing: player?.playing == true,
+      message: message,
+      play: (item) =>
+          toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
+      favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
+      progress: _progress,
+      onToggle: toggle,
+      onLike: selected ? bind(.favorite) : null,
+      seekEpoch: seekEpoch,
+      onSeek: canCommand && selected && player.seekable
+          ? (seek) {
+              if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
+            }
+          : null,
+      queue: queue,
+      repeatMode: _hasRealQueue ? (player?.repeatMode ?? PlaybackRepeatMode.off) : null,
+      shuffle: _hasRealQueue ? (player?.shuffle ?? false) : null,
+      onNext: bindQueue(.next),
+      onPrevious: bindQueue(.previous),
+      onToggleShuffle: bindQueue(.toggleShuffle),
+      onCycleRepeat: bindQueue(.cycleRepeat),
+      jumpToEntry: queue == null
+          ? null
+          : (entry) => bindQueue(.jumpToEntry, queueVersion: queue.version, entryId: entry.entryId),
+      removeEntry: queue == null
+          ? null
+          : (entry) => bindQueue(.removeEntry, queueVersion: queue.version, entryId: entry.entryId),
+      moveEntry: queue == null
+          ? null
+          : (entry, toIndex) => bindQueue(
+              .moveEntry,
+              queueVersion: queue.version,
+              entryId: entry.entryId,
+              toIndex: toIndex,
+            ),
+      onClearQueue: queue == null ? null : bindQueue(.clearQueue, queueVersion: queue.version),
+      favoriteQueueEntry: queue == null || !canCommand || !selected
+          ? null
+          : (entry) => () {
+              if (inputEpoch != _inputEpoch) return;
+              _send(session, .favorite, player, target: entry.track, fromQueue: true);
+            },
+      lyrics: selected && _lyricsTrackId == track?.id ? _lyrics : null,
+      lyricsLoading: selected && _lyricsTrackId == track?.id && _lyricsLoading,
+      onRequestLyrics: selected && _link != .lost ? _requestLyrics : null,
+      onRetryLyrics: selected && _link != .lost ? () => _requestLyrics(force: true) : null,
+      actionsController: _playerActions,
+    );
+    if (_exploreGateway case final gateway?) {
+      sheet = ExploreGatewayScope(gateway: gateway, child: sheet);
+    }
+    if (_homeGateway case final gateway?) {
+      sheet = HomeGatewayScope(gateway: gateway, child: sheet);
+    }
+    if (_homeController case final controller?) {
+      sheet = HomeScope(controller: controller, child: sheet);
+    }
     return MusicLibraryScope(
       notifier: _library,
       command: (reader, action, item) async {
@@ -824,60 +1019,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
         }
         return _send(session, action, player, target: item, library: true);
       },
-      child: PlayerSheet(
-        tracks: choices.isNotEmpty ? choices : [?track],
-        current: selected ? track : null,
-        loadId: selected ? player?.loadId : null,
-        inputEpoch: inputEpoch,
-        playing: player?.playing == true,
-        message: message,
-        play: (item) =>
-            toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
-        favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
-        progress: _progress,
-        onToggle: toggle,
-        onLike: selected ? bind(.favorite) : null,
-        seekEpoch: seekEpoch,
-        onSeek: canCommand && selected && player.seekable
-            ? (seek) {
-                if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
-              }
-            : null,
-        queue: queue,
-        repeatMode: _hasRealQueue ? (player?.repeatMode ?? PlaybackRepeatMode.off) : null,
-        shuffle: _hasRealQueue ? (player?.shuffle ?? false) : null,
-        onNext: bindQueue(.next),
-        onPrevious: bindQueue(.previous),
-        onToggleShuffle: bindQueue(.toggleShuffle),
-        onCycleRepeat: bindQueue(.cycleRepeat),
-        jumpToEntry: queue == null
-            ? null
-            : (entry) =>
-                  bindQueue(.jumpToEntry, queueVersion: queue.version, entryId: entry.entryId),
-        removeEntry: queue == null
-            ? null
-            : (entry) =>
-                  bindQueue(.removeEntry, queueVersion: queue.version, entryId: entry.entryId),
-        moveEntry: queue == null
-            ? null
-            : (entry, toIndex) => bindQueue(
-                .moveEntry,
-                queueVersion: queue.version,
-                entryId: entry.entryId,
-                toIndex: toIndex,
-              ),
-        onClearQueue: queue == null ? null : bindQueue(.clearQueue, queueVersion: queue.version),
-        favoriteQueueEntry: queue == null || !canCommand || !selected
-            ? null
-            : (entry) => () {
-                if (inputEpoch != _inputEpoch) return;
-                _send(session, .favorite, player, target: entry.track, fromQueue: true);
-              },
-        lyrics: selected && _lyricsTrackId == track?.id ? _lyrics : null,
-        lyricsLoading: selected && _lyricsTrackId == track?.id && _lyricsLoading,
-        onRequestLyrics: selected && _link != .lost ? _requestLyrics : null,
-        onRetryLyrics: selected && _link != .lost ? () => _requestLyrics(force: true) : null,
-      ),
+      child: sheet,
     );
   }
 }

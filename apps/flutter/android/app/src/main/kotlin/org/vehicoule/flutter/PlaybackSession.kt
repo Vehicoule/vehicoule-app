@@ -203,14 +203,18 @@ private fun FfiRepeatMode.toPigeon() = when (this) {
     FfiRepeatMode.ONE -> PlaybackRepeatMode.ONE
 }
 
+private fun FfiMediaItem.isMusicTrack() =
+    universe == FfiUniverse.MUSIC && kind == FfiMediaKind.TRACK
+
 private fun FfiMediaItem.isLikedTrack() =
-    liked && universe == FfiUniverse.MUSIC && kind == FfiMediaKind.TRACK
+    liked && isMusicTrack()
 
 internal class PlaybackChanges : SnapshotObserver {
     val player = MutableStateFlow(0L)
     val library = MutableStateFlow(0L)
     val paused = MutableStateFlow(0L)
     val queue = MutableStateFlow(0L)
+    val home = MutableStateFlow(0L to 0L)
 
     override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
         when (kind) {
@@ -218,7 +222,7 @@ internal class PlaybackChanges : SnapshotObserver {
             FfiSnapshotKind.LIBRARY -> library.update { it + 1 }
             FfiSnapshotKind.PAUSED_PLAYHEAD -> paused.update { it + 1 }
             FfiSnapshotKind.QUEUE -> queue.update { it + 1 }
-            else -> Unit
+            FfiSnapshotKind.HOME -> home.update { (seq, _) -> (seq + 1) to version.toNonNegativeLong() }
         }
     }
 }
@@ -364,6 +368,11 @@ internal class PlaybackSession(
                 emit(QueueChanged(revision))
             }
         }
+        val homeJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            changes.home.drop(1).collect { (_, version) ->
+                emit(HomeChanged(version))
+            }
+        }
         try {
             changes.observeSnapshots(
                 readPlayer = { withContext(runtime.io) { runtime.host.playerSnapshot() } },
@@ -421,6 +430,7 @@ internal class PlaybackSession(
             )
         } finally {
             queueJob.cancel()
+            homeJob.cancel()
             disconnect(connection, notify = false)
         }
     }
@@ -1124,6 +1134,7 @@ internal class PlaybackSession(
                 local != null,
                 download != null,
                 command.fromQueue == true,
+                command.fromCatalog == true,
             ).count { it }
             if (origins > 1) return PlaybackProblem.UNAVAILABLE
             val heard = command.fromListening == true && host.heardTrack(id)
@@ -1177,9 +1188,17 @@ internal class PlaybackSession(
             } else {
                 false
             }
+            val catalogMember = if (command.fromCatalog == true) {
+                val ok = id.isNotBlank() && host.getMediaItem(id)?.isMusicTrack() == true
+                if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
+                if (!ok) return PlaybackProblem.UNAVAILABLE
+                true
+            } else {
+                false
+            }
             when (command.action) {
                 PlaybackAction.START -> {
-                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember &&
+                    if (id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember && !catalogMember &&
                         (command.fromLikedTracks != true || host.getMediaItem(id)?.isLikedTrack() != true)
                     ) {
                         return PlaybackProblem.UNAVAILABLE
@@ -1202,6 +1221,7 @@ internal class PlaybackSession(
                                 playlist != null -> host.musicPlaylistMember(playlist, candidate)
                                 local != null -> host.localTrackMember(localFolderId, candidate)
                                 download != null -> host.offlineMember(download, candidate)
+                                command.fromCatalog == true -> host.getMediaItem(candidate)?.isMusicTrack() == true
                                 command.fromLikedTracks == true -> host.getMediaItem(candidate)?.isLikedTrack() == true
                                 else -> candidate in runtime.preview || candidate in importedIds
                             }
@@ -1232,11 +1252,11 @@ internal class PlaybackSession(
                     val item = host.getMediaItem(id) ?: return PlaybackProblem.UNAVAILABLE
                     if (!isCurrent(lease)) return PlaybackProblem.DISCONNECTED
                     // Liked tracks offers undo only for a removal this command performed.
-                    if ((command.fromLikedTracks == true || heard || member || playlistMember || localMember || downloadMember || queueMember) && item.liked != command.liked) {
+                    if ((command.fromLikedTracks == true || heard || member || playlistMember || localMember || downloadMember || queueMember || catalogMember) && item.liked != command.liked) {
                         return PlaybackProblem.UNAVAILABLE
                     }
                     val undo = command.fromLikedTracks == true && id == removedId && !command.liked
-                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember && !queueMember &&
+                    if (id != command.selectedId && id !in runtime.preview && id !in importedIds && !heard && !member && !playlistMember && !localMember && !downloadMember && !queueMember && !catalogMember &&
                         (command.fromLikedTracks != true || !item.isLikedTrack()) && !undo
                     ) return PlaybackProblem.UNAVAILABLE
                     if (item.liked == command.liked) {

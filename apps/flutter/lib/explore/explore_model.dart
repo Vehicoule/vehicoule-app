@@ -77,6 +77,7 @@ final class ExploreAlbum {
     required this.categoryId,
     required List<Track> tracks,
     this.artworkAsset,
+    this.providerName,
   }) : tracks = List.unmodifiable(tracks);
 
   final String id;
@@ -86,6 +87,12 @@ final class ExploreAlbum {
   final String categoryId;
   final List<Track> tracks;
   final String? artworkAsset;
+
+  /// Display name of the remote provider plugin that supplied this album,
+  /// or `null` for local/debug content. Rendered as a monochrome attribution
+  /// badge per docs/PLAN.md §2 ("Catalog shelves keep their provider attribution").
+  final String? providerName;
+
   Track? get leadTrack => tracks.firstOrNull;
 }
 
@@ -96,6 +103,7 @@ final class ExploreArtist {
     required this.followed,
     required List<Track> tracks,
     this.artworkAsset,
+    this.providerName,
   }) : tracks = List.unmodifiable(tracks);
 
   final String id;
@@ -103,6 +111,11 @@ final class ExploreArtist {
   final bool followed;
   final List<Track> tracks;
   final String? artworkAsset;
+
+  /// Display name of the remote provider plugin that supplied this artist,
+  /// or `null` for local/debug content.
+  final String? providerName;
+
   Track? get leadTrack => tracks.firstOrNull;
 }
 
@@ -111,6 +124,7 @@ final class ExploreCurrent {
     ExploreAlbum album, {
     this.badge = ExploreBadge.newRelease,
     String? cardId,
+    this.providerName,
   }) : id = cardId ?? album.id,
        title = album.title,
        subtitle = album.artist,
@@ -127,6 +141,10 @@ final class ExploreCurrent {
   final Track? leadTrack;
   final List<Track> tracks;
   final String? artworkAsset;
+
+  /// Display name of the remote provider plugin that supplied this card,
+  /// or `null` for local/debug content.
+  final String? providerName;
 }
 
 final class ExploreChartEntry {
@@ -156,6 +174,7 @@ final class ExploreCategory {
     required List<ExploreAlbum> albums,
     required List<ExploreArtist> artists,
     required List<String> relatedCategoryIds,
+    this.providerName,
   }) : tracks = List.unmodifiable(tracks),
        highlights = List.unmodifiable(highlights),
        albums = List.unmodifiable(albums),
@@ -173,6 +192,11 @@ final class ExploreCategory {
   final List<ExploreAlbum> albums;
   final List<ExploreArtist> artists;
   final List<String> relatedCategoryIds;
+
+  /// Display name of the remote provider plugin that supplied this shelf,
+  /// or `null` for local/debug content. Rendered as a monochrome attribution
+  /// badge on the shelf heading per docs/PLAN.md §2.
+  final String? providerName;
 
   String displayTitle(String Function(String key) localize) =>
       title != null && title!.isNotEmpty ? title! : localize(labelKey);

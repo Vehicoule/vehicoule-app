@@ -7,10 +7,282 @@ import '../music/track_actions.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/connected_button_group.dart';
-import '../ui/feed.dart';
+import '../ui/edge_tuck.dart';
+import '../ui/press.dart';
+import '../ui/tokens.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
 import 'explore_sections.dart';
+import 'explore_strings.dart';
+
+/// Subtle monochrome provider attribution badge rendered beside a shelf
+/// heading when the shelf content comes from a remote provider plugin.
+/// Uses Zinc/Graphite tokens only — zero hardcoded colors, zero BackdropFilter.
+class ExploreProviderBadge extends StatelessWidget {
+  const ExploreProviderBadge({super.key, required this.providerName});
+
+  final String providerName;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final exploreStrings = ExploreStrings.of(context);
+    return Semantics(
+      label: exploreStrings.providerAttribution(providerName),
+      child: ExcludeSemantics(
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: colors.surfaceContainerHigh,
+            shape: g2Border(BorderRadius.circular(AppRadius.badge)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            child: Text(
+              providerName,
+              style: text.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Extracts a consistent provider name from a list of items, or `null` when
+/// items are mixed or unattributed.
+String? exploreCommonProvider(Iterable<String?> providerNames) {
+  String? common;
+  for (final name in providerNames) {
+    if (name == null || name.isEmpty) return null;
+    if (common == null) {
+      common = name;
+    } else if (common != name) {
+      return null;
+    }
+  }
+  return common;
+}
+
+/// Section heading with an optional provider attribution badge, matching the
+/// layout behavior of [SliverFeedHeading] (stacks trailing content at large
+/// text scales or narrow widths). Reads [FeedScope] during build so it must
+/// be instantiated inside the [Feed] subtree. When no badge is needed, falls
+/// back to [MediaCollection.heading] so existing layouts are unchanged.
+class ExploreSectionHeading extends StatelessWidget {
+  const ExploreSectionHeading({
+    super.key,
+    required this.title,
+    this.top = AppSpace.sectionGap,
+    this.actionLabel,
+    this.onAction,
+    this.actionKey,
+    this.trailing,
+    this.providerName,
+  });
+
+  final String title;
+  final double top;
+  final String? actionLabel;
+  final VoidCallback? onAction;
+  final Key? actionKey;
+  final Widget? trailing;
+  final String? providerName;
+
+  @override
+  Widget build(BuildContext context) {
+    final hasBadge = providerName != null && providerName!.isNotEmpty;
+    if (!hasBadge) {
+      return MediaCollection.heading(
+        title: title,
+        top: top,
+        actionLabel: actionLabel,
+        onAction: onAction,
+        actionKey: actionKey,
+        trailing: trailing,
+      );
+    }
+    final colors = Theme.of(context).colorScheme;
+    final s = Strings.of(context);
+    final gutter = FeedScope.of(context).gutter;
+    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+    final tooltip = (actionLabel != null && actionLabel!.isNotEmpty) ? actionLabel! : s.seeAll;
+
+    Widget actionButton() => EdgeActions(
+      kind: EdgeKind.label,
+      child: ExpressiveIconButton(
+        key: actionKey,
+        tooltip: tooltip,
+        icon: const Icon(Icons.arrow_forward_rounded),
+        iconSize: 22,
+        size: const Size.square(48),
+        background: Colors.transparent,
+        foreground: colors.onSurfaceVariant,
+        onPressed: onAction,
+      ),
+    );
+
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter + 6, top, gutter + 6, AppSpace.headingBottom),
+      sliver: SliverToBoxAdapter(
+        child: LayoutBuilder(
+          builder: (context, bounds) {
+            final stack = scale > 1.3 || bounds.maxWidth < 320;
+            final heading = Semantics(
+              header: true,
+              child: Text(
+                title,
+                style: Theme.of(context).textTheme.headlineSmall,
+                maxLines: stack ? 2 : 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            );
+            final trailingRow = Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ExploreProviderBadge(providerName: providerName!),
+                if (trailing case final trailingWidget?) ...[
+                  const SizedBox(width: 8),
+                  trailingWidget,
+                ],
+                if (onAction != null) ...[const SizedBox(width: 4), actionButton()],
+              ],
+            );
+            if (stack) {
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [heading, const SizedBox(height: 10), trailingRow],
+              );
+            }
+            return Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                Expanded(child: heading),
+                const SizedBox(width: 12),
+                trailingRow,
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Offline/no-plugins empty state with EN+FR explanation and a ≥ 48 dp
+/// pill button opening Sources & Plugins. Reads [FeedScope] during build so
+/// it must be instantiated inside the [Feed] subtree, not in the slivers
+/// callback.
+class ExploreOfflineEmptyState extends StatelessWidget {
+  const ExploreOfflineEmptyState({super.key, required this.onOpenSources});
+
+  final VoidCallback? onOpenSources;
+
+  @override
+  Widget build(BuildContext context) {
+    final exploreStrings = ExploreStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final gutter = FeedScope.of(context).gutter;
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter + 6, 32, gutter + 6, 32),
+      sliver: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                exploreStrings.offlineTitle,
+                textAlign: TextAlign.center,
+                style: text.titleMedium?.copyWith(color: colors.onSurface),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              exploreStrings.offlineExplanation,
+              textAlign: TextAlign.center,
+              style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+            ),
+            const SizedBox(height: 20),
+            Semantics(
+              button: true,
+              label: exploreStrings.openSources,
+              child: ExcludeSemantics(
+                child: FilledButton.tonal(
+                  key: const ValueKey('explore-open-sources'),
+                  onPressed: onOpenSources,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    shape: g2Border(BorderRadius.circular(AppRadius.pill)),
+                  ),
+                  child: Text(exploreStrings.openSources),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Error state with EN+FR explanation and a ≥ 48 dp Retry pill button shown
+/// when an active remote catalog plugin fails to load.
+class ExploreErrorState extends StatelessWidget {
+  const ExploreErrorState({super.key, required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final exploreStrings = ExploreStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final gutter = FeedScope.of(context).gutter;
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter + 6, 32, gutter + 6, 32),
+      sliver: SliverToBoxAdapter(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Semantics(
+              header: true,
+              child: Text(
+                exploreStrings.loadFailed,
+                textAlign: TextAlign.center,
+                style: text.titleMedium?.copyWith(color: colors.onSurface),
+              ),
+            ),
+            const SizedBox(height: 20),
+            Semantics(
+              button: true,
+              label: exploreStrings.retry,
+              child: ExcludeSemantics(
+                child: FilledButton.tonal(
+                  key: const ValueKey('explore-retry'),
+                  onPressed: onRetry,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                    shape: g2Border(BorderRadius.circular(AppRadius.pill)),
+                  ),
+                  child: Text(exploreStrings.retry),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
 
 /// Calm, duplication-free M3E Explore hub pairing connected top shortcuts,
 /// hero weighted discover carousel, monochrome moods, square releases,
@@ -30,6 +302,9 @@ class ExploreHub extends StatelessWidget {
     this.onOpenAlbum,
     this.region,
     this.onRegionChanged,
+    this.onOpenSources,
+    this.failed = false,
+    this.onRetry,
   });
 
   final ScrollController scroll;
@@ -44,6 +319,16 @@ class ExploreHub extends StatelessWidget {
   final ValueChanged<String>? onOpenAlbum;
   final ExploreRegion? region;
   final ValueChanged<ExploreRegion>? onRegionChanged;
+
+  /// Optional callback to open the Sources & Plugins settings page. When
+  /// provided and the catalog is empty, an offline empty state with a
+  /// call-to-action pill is rendered instead of the generic empty message.
+  final VoidCallback? onOpenSources;
+
+  /// Whether the active remote catalog load failed. When `true` and the
+  /// catalog is empty, renders [ExploreErrorState] with [onRetry].
+  final bool failed;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +349,13 @@ class ExploreHub extends StatelessWidget {
     final discoverItems = view.discover;
     final releaseAlbums = view.albums;
     final trendingTracks = <Track>[for (final entry in view.topTracks.take(9)) entry.track];
+
+    // Provider attribution for section headings (docs/PLAN.md §2: "Catalog
+    // shelves keep their provider attribution").
+    final discoverProvider = exploreCommonProvider(discoverItems.map((c) => c.providerName));
+    final releasesProvider = exploreCommonProvider(releaseAlbums.map((a) => a.providerName));
+    final moodsProvider = exploreCommonProvider(moods.map((m) => m.providerName));
+    final genresProvider = exploreCommonProvider(topGenres.map((g) => g.providerName));
 
     return ExploreFeed(
       scroll: scroll,
@@ -98,10 +390,19 @@ class ExploreHub extends StatelessWidget {
           ),
         ),
         if (catalog.tracks.isEmpty)
-          MediaCollection.empty(message: s.exploreEmpty)
+          failed && onRetry != null
+              ? ExploreErrorState(onRetry: onRetry!)
+              : onOpenSources != null
+              ? ExploreOfflineEmptyState(onOpenSources: onOpenSources)
+              : MediaCollection.empty(message: s.exploreEmpty)
         else ...[
           if (discoverItems.isNotEmpty) ...[
-            MediaCollection.heading(title: s.discover, top: 20, trailing: regionChip),
+            ExploreSectionHeading(
+              title: s.discover,
+              top: 20,
+              trailing: regionChip,
+              providerName: discoverProvider,
+            ),
             exploreHighlights(
               discoverItems,
               actions,
@@ -117,11 +418,12 @@ class ExploreHub extends StatelessWidget {
               ),
             ),
           if (moods.isNotEmpty) ...[
-            MediaCollection.heading(
+            ExploreSectionHeading(
               title: s.moodsAndMoments,
               actionLabel: s.seeAllMoodsGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-open-moods-genres'),
+              providerName: moodsProvider,
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('moods'),
@@ -139,11 +441,12 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (releaseAlbums.isNotEmpty) ...[
-            MediaCollection.heading(
+            ExploreSectionHeading(
               title: s.newAlbumsAndSingles,
               actionLabel: s.seeAllNewReleases,
               onAction: onOpenReleases,
               actionKey: const ValueKey('explore-see-all-releases'),
+              providerName: releasesProvider,
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('releases'),
@@ -189,11 +492,12 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (topGenres.isNotEmpty) ...[
-            MediaCollection.heading(
+            ExploreSectionHeading(
               title: s.genresHeading,
               actionLabel: s.seeAllGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-see-all-moods-genres'),
+              providerName: genresProvider,
             ),
             MediaCollection.tiles(
               items: categoryCards(

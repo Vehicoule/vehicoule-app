@@ -246,6 +246,7 @@ Widget Function(SheetFrame) queueListBuilder({
     return list = ListView.builder(
       controller: controller.queueScroll,
       primary: false,
+      addAutomaticKeepAlives: false,
       physics: !scrollable ? const NeverScrollableScrollPhysics() : detailScrollPhysics,
       padding: EdgeInsets.only(bottom: m.bottomPadding + 24),
       itemCount: count,
