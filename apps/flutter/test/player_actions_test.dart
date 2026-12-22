@@ -105,6 +105,18 @@ class HangingDownloadGateway extends FakePlayerActionsGateway {
   Future<PlayerDownloadState> startDownload(String mediaId) => startCompleter.future;
 }
 
+class _SlowAppendGateway extends FakePlayerActionsGateway {
+  _SlowAppendGateway(this.appendCompleter);
+  final Completer<bool> appendCompleter;
+
+  @override
+  Future<bool> appendToPlaylist({
+    required String playlistId,
+    required int version,
+    required String trackId,
+  }) => appendCompleter.future;
+}
+
 // ---------------------------------------------------------------------------
 // Controller tests.
 // ---------------------------------------------------------------------------
@@ -420,6 +432,57 @@ void main() {
       controller.setTrack(null);
       expect(controller.mediaId, isNull);
       expect(controller.downloadState.phase, PlayerDownloadPhase.none);
+    });
+
+    test(
+      'track switch during in-flight toggleDownload clears busyDownload for new track',
+      () async {
+        final gateway = HangingDownloadGateway();
+        final controller = PlayerActionsController(gateway: gateway);
+        addTearDown(controller.dispose);
+
+        controller.setTrack('track-a');
+        await Future<void>.delayed(Duration.zero);
+
+        final inFlight = controller.toggleDownload();
+        expect(controller.busyDownload, isTrue);
+
+        // Switch to a different track while track-a's download start is still pending.
+        controller.setTrack('track-b');
+        expect(controller.busyDownload, isFalse);
+
+        // Complete track-a's download; it must not corrupt track-b or re-stick busyDownload.
+        gateway.startCompleter.complete(
+          const PlayerDownloadState(phase: PlayerDownloadPhase.downloading, downloadId: 'dl-a'),
+        );
+        await inFlight;
+        expect(controller.mediaId, 'track-b');
+        expect(controller.busyDownload, isFalse);
+        expect(controller.downloadState.phase, PlayerDownloadPhase.none);
+      },
+    );
+
+    test('track switch during in-flight addTrackToPlaylist fences lastAddedPlaylistName', () async {
+      final appendCompleter = Completer<bool>();
+      final gateway = _SlowAppendGateway(appendCompleter);
+      gateway.setPlaylists([
+        const PlayerPlaylistSummary(id: 'pl-1', name: 'Favorites', trackCount: 5, version: 1),
+      ]);
+      final controller = PlayerActionsController(gateway: gateway);
+      addTearDown(controller.dispose);
+
+      controller.setTrack('track-a');
+      await controller.loadPlaylists();
+
+      final inFlight = controller.addTrackToPlaylist(controller.playlists.single);
+      controller.setTrack('track-b');
+      appendCompleter.complete(true);
+      final ok = await inFlight;
+
+      expect(ok, isTrue);
+      expect(controller.mediaId, 'track-b');
+      expect(controller.lastAddedPlaylistName, isNull);
+      expect(controller.busyPlaylist, isFalse);
     });
   });
 

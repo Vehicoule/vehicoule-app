@@ -36,6 +36,8 @@ final class HomeStrings {
   String get empty => _fr ? 'Aucun titre dans cette sélection.' : 'No tracks in this selection.';
   String get loadFailed =>
       _fr ? 'Impossible de charger cette sélection.' : 'Could not load this selection.';
+  String get refreshFailed =>
+      _fr ? 'Impossible d’actualiser l’accueil.' : 'Could not refresh Home.';
   String get explicit => _fr ? 'Explicite' : 'Explicit';
   String get back => _fr ? 'Retour' : 'Back';
 

@@ -1,3 +1,6 @@
+import 'dart:async' show unawaited;
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
@@ -25,7 +28,7 @@ Future<bool?> showPlayerPlaylistPicker({
 
   // Kick off the load before the sheet builds so notifyListeners doesn't
   // fire during the build phase.
-  controller.loadPlaylists();
+  unawaited(controller.loadPlaylists());
 
   return showModalBottomSheet<bool>(
     context: context,
@@ -209,76 +212,80 @@ class _PlaylistPickerSheetState extends State<_PlaylistPickerSheet> {
         ),
       );
     }
-    return ListView.separated(
-      key: const ValueKey('playlist-picker-list'),
-      shrinkWrap: true,
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-      itemCount: playlists.length,
-      separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
-      itemBuilder: (context, index) {
-        final playlist = playlists[index];
-        final first = index == 0;
-        final last = index == playlists.length - 1;
-        final shape = g2Border(
-          BorderRadius.vertical(
-            top: Radius.circular(first ? AppRadius.card : AppRadius.groupInner),
-            bottom: Radius.circular(last ? AppRadius.card : AppRadius.groupInner),
-          ),
-        );
-        return Semantics(
-          key: ValueKey('playlist-picker-row-${playlist.id}'),
-          button: true,
-          enabled: !busy,
-          child: Material(
-            color: colors.surface,
-            shape: shape,
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: busy ? null : () => _onPlaylistTap(playlist),
-              customBorder: shape,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 56),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                  child: Row(
-                    children: [
-                      ClipRSuperellipse(
-                        borderRadius: BorderRadius.circular(AppRadius.thumbInner),
-                        child: Cover(asset: playlist.artworkAsset, size: 44),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            ellipsizedText(playlist.name, text.titleMedium, maxLines: 1),
-                            const SizedBox(height: 2),
-                            ellipsizedText(
-                              s.playerTrackCount(playlist.trackCount),
-                              text.bodyMedium,
-                              maxLines: 1,
-                            ),
-                          ],
+    final estimatedHeight = math.min(420.0, math.max(120.0, playlists.length * 76.0 + 24.0));
+    return SizedBox(
+      height: estimatedHeight,
+      child: ListView.separated(
+        key: const ValueKey('playlist-picker-list'),
+        addAutomaticKeepAlives: false,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+        itemCount: playlists.length,
+        separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
+        itemBuilder: (context, index) {
+          final playlist = playlists[index];
+          final first = index == 0;
+          final last = index == playlists.length - 1;
+          final shape = g2Border(
+            BorderRadius.vertical(
+              top: Radius.circular(first ? AppRadius.card : AppRadius.groupInner),
+              bottom: Radius.circular(last ? AppRadius.card : AppRadius.groupInner),
+            ),
+          );
+          return Semantics(
+            key: ValueKey('playlist-picker-row-${playlist.id}'),
+            button: true,
+            enabled: !busy,
+            child: Material(
+              color: colors.surface,
+              shape: shape,
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: busy ? null : () => _onPlaylistTap(playlist),
+                customBorder: shape,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 56),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    child: Row(
+                      children: [
+                        ClipRSuperellipse(
+                          borderRadius: BorderRadius.circular(AppRadius.thumbInner),
+                          child: Cover(asset: playlist.artworkAsset, size: 44),
                         ),
-                      ),
-                      const SizedBox(width: 8),
-                      Icon(
-                        Icons.add_rounded,
-                        size: 22,
-                        color: busy
-                            ? colors.onSurfaceVariant.withValues(alpha: 0.38)
-                            : colors.onSurfaceVariant,
-                      ),
-                      const SizedBox(width: 4),
-                    ],
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              ellipsizedText(playlist.name, text.titleMedium, maxLines: 1),
+                              const SizedBox(height: 2),
+                              ellipsizedText(
+                                s.playerTrackCount(playlist.trackCount),
+                                text.bodyMedium,
+                                maxLines: 1,
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Icon(
+                          Icons.add_rounded,
+                          size: 22,
+                          color: busy
+                              ? colors.onSurfaceVariant.withValues(alpha: 0.38)
+                              : colors.onSurfaceVariant,
+                        ),
+                        const SizedBox(width: 4),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
 }

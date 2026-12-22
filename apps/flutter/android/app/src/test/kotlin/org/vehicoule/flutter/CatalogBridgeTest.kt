@@ -3,13 +3,18 @@ package org.vehicoule.flutter
 import io.flutter.plugin.common.BinaryMessenger
 import java.lang.reflect.Proxy
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -350,7 +355,10 @@ class CatalogBridgeTest {
             assertEquals("media:saved-prov-1", ingested.track?.artworkAsset)
             assertEquals("https://cdn.example/raw-url.jpg", runtime.savedHits.single().item.artworkUrl)
 
+            val ioBeforeDetach = io.dispatches
             bridge.detach(messenger)
+            yield()
+            assertTrue(io.dispatches > ioBeforeDetach)
             assertEquals(1, runtime.cancelHomeCalls)
             val afterDetach = bridge.ingestCatalogTrack("plug-a", "prov-1")
             assertEquals(HostCatalogProblem.DISCONNECTED, afterDetach.problem)
@@ -405,6 +413,30 @@ class CatalogBridgeTest {
     }
 
     @Test
+    fun catalogHomeSurfacesProblemWhenAllPluginsFail() = runBlocking {
+        val current = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        val runtime = FakeCatalogRuntime(RecordingDispatcher(current), RecordingDispatcher(current))
+        val messenger = noopMessenger()
+        val bridge = CatalogBridge(runtime)
+
+        runtime.plugins = listOf(pluginInfo("plug-a", "Alpha"), pluginInfo("plug-b", "Beta"))
+        runtime.catalogHomeHandler = { pid, _, _, _ ->
+            if (pid == "plug-a") {
+                throw FfiException.Offline(detail = "offline")
+            }
+            throw FfiException.UpstreamTimeout(detail = "timeout")
+        }
+
+        withMainDispatcher(Dispatchers.Unconfined) {
+            bridge.attach(messenger)
+            val res = bridge.catalogHome("en")
+            assertTrue(res.shelves.isEmpty())
+            assertEquals(HostCatalogProblem.TIMEOUT, res.problem)
+            bridge.detach(messenger)
+        }
+    }
+
+    @Test
     fun catalogDetailUsesOpaqueMediaRefsAndDownloadLifecycleWorks() = runBlocking {
         val current = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
         val executor = RecordingDispatcher(current)
@@ -452,17 +484,201 @@ class CatalogBridgeTest {
             assertEquals("v-completed-track-42", started.version)
             assertEquals(4096L, started.reclaimableBytes)
 
-            val removed = bridge.removeTrackOfflineCopy("track-42", started.downloadId!!, started.version!!)
+            // Stale version on remove returns UNAVAILABLE without deleting the entry.
+            val staleRemove = bridge.removeTrackOfflineCopy("track-42", started.downloadId!!, "wrong-version")
+            assertEquals(HostCatalogProblem.UNAVAILABLE, staleRemove.problem)
+            assertEquals(HostDownloadPhase.COMPLETED, staleRemove.phase)
+
+            val removed = bridge.removeTrackOfflineCopy("track-42", started.downloadId, started.version!!)
+            assertNull(removed.problem)
             assertEquals(HostDownloadPhase.NONE, removed.phase)
             bridge.detach(messenger)
         }
     }
 
     @Test
-    fun playbackChangesTracksHomeSnapshotVersion() {
+    fun ingestCacheMissAndLruEviction() = runBlocking {
+        val current = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        val runtime = FakeCatalogRuntime(RecordingDispatcher(current), RecordingDispatcher(current))
+        val messenger = noopMessenger()
+        val bridge = CatalogBridge(runtime)
+
+        runtime.plugins = listOf(pluginInfo("plug-a", "Alpha"))
+        val total = CatalogBridge.MAX_CACHED_CATALOG_ITEMS + 10
+        runtime.homeSnap = runtime.homeSnap.copy(
+            catalogShelves = listOf(
+                FfiHomeCatalogShelf(
+                    pluginId = "plug-a",
+                    shelf = FfiCatalogShelf(
+                        id = "many",
+                        title = "Many",
+                        subtitle = null,
+                        items = (0 until total).map { i ->
+                            FfiCatalogItemRef("item-$i", "track", "Song $i", "Artist", null, false)
+                        },
+                    ),
+                ),
+            ),
+        )
+
+        withMainDispatcher(Dispatchers.Unconfined) {
+            bridge.attach(messenger)
+            // Cache miss while attached -> UNAVAILABLE.
+            val miss = bridge.ingestCatalogTrack("plug-a", "never-seen")
+            assertEquals(HostCatalogProblem.UNAVAILABLE, miss.problem)
+
+            bridge.homeSnapshot()
+            // Oldest entry (item-0) evicted beyond MAX_CACHED_CATALOG_ITEMS.
+            val evicted = bridge.ingestCatalogTrack("plug-a", "item-0")
+            assertEquals(HostCatalogProblem.UNAVAILABLE, evicted.problem)
+            // Newest entry remains cached and ingests cleanly.
+            val fresh = bridge.ingestCatalogTrack("plug-a", "item-${total - 1}")
+            assertNull(fresh.problem)
+            assertEquals("saved-item-${total - 1}", fresh.track?.id)
+            bridge.detach(messenger)
+        }
+    }
+
+    @Test
+    fun concurrentTransientIngestDeduplicatesSaveSearchHit() = runBlocking {
+        val runtime = FakeCatalogRuntime(Dispatchers.IO, Dispatchers.IO)
+        val messenger = noopMessenger()
+        val bridge = CatalogBridge(runtime)
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = AtomicInteger(0)
+
+        runtime.plugins = listOf(pluginInfo("plug-a", "Alpha"))
+        runtime.homeSnap = runtime.homeSnap.copy(
+            catalogShelves = listOf(
+                FfiHomeCatalogShelf(
+                    pluginId = "plug-a",
+                    shelf = FfiCatalogShelf(
+                        id = "s1",
+                        title = "Shelf",
+                        subtitle = null,
+                        items = listOf(FfiCatalogItemRef("dup-1", "track", "Song", "Artist", null, false)),
+                    ),
+                ),
+            ),
+        )
+        runtime.saveHandler = { hit ->
+            calls.incrementAndGet()
+            entered.countDown()
+            release.await(2, TimeUnit.SECONDS)
+            val saved = hit.item.copy(id = "saved-${hit.providerId}")
+            runtime.mediaById[saved.id] = saved
+            saved
+        }
+
+        withMainDispatcher(Dispatchers.Unconfined) {
+            bridge.attach(messenger)
+            bridge.homeSnapshot()
+            val first = async(Dispatchers.IO) { bridge.ingestCatalogTrack("plug-a", "dup-1") }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val second = async(Dispatchers.IO) { bridge.ingestCatalogTrack("plug-a", "dup-1") }
+            // Give second caller a moment to attach to activeIngests before releasing.
+            Thread.sleep(50)
+            release.countDown()
+            val r1 = first.await()
+            val r2 = second.await()
+            assertEquals(1, calls.get())
+            assertNull(r1.problem)
+            assertNull(r2.problem)
+            assertEquals("saved-dup-1", r1.track?.id)
+            assertEquals("saved-dup-1", r2.track?.id)
+            bridge.detach(messenger)
+        }
+    }
+
+    @Test
+    fun startDownloadDeduplicatesIgnoresUnrelatedLibraryChangeAndSurfacesFailure() = runBlocking {
+        val runtime = FakeCatalogRuntime(Dispatchers.IO, Dispatchers.IO)
+        val messenger = noopMessenger()
+        val bridge = CatalogBridge(runtime)
+
+        // 1. Concurrent dedup + unrelated library bump ignored until mediaId download row appears.
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val downloadCalls = AtomicInteger(0)
+        runtime.mediaById["track-9"] = sampleItem("track-9", "Nine", null)
+        runtime.downloadTrackHandler = { mediaId ->
+            downloadCalls.incrementAndGet()
+            entered.countDown()
+            release.await(2, TimeUnit.SECONDS)
+            val rec = FfiDownloadRecord(
+                id = "dl-$mediaId",
+                mediaId = mediaId,
+                pluginId = "plug-a",
+                providerItemId = "prov-$mediaId",
+                sourceUrl = "https://cdn.example/secret.flac",
+                localPath = "/tmp/secret.flac",
+                totalBytes = 2048uL,
+                downloadedBytes = 1024uL,
+                etag = null,
+                lastModified = null,
+                sha256 = null,
+                status = FfiDownloadStatus.DOWNLOADING,
+                errorCode = null,
+                updatedAtMs = 5L,
+            )
+            runtime.downloads.add(rec)
+            runtime.transferEntries.add(
+                FfiOfflineEntry(
+                    id = rec.id,
+                    version = "v-xfer-9",
+                    item = runtime.mediaById[mediaId]!!,
+                    status = FfiDownloadStatus.DOWNLOADING,
+                    downloadedBytes = 1024uL,
+                    totalBytes = 2048uL,
+                    reclaimableBytes = 0uL,
+                    playable = false,
+                    canCancel = true,
+                    canRetry = false,
+                    canRemove = false,
+                ),
+            )
+            runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 2uL)
+            rec
+        }
+
+        withMainDispatcher(Dispatchers.Unconfined) {
+            bridge.attach(messenger)
+            val first = async(Dispatchers.IO) { bridge.startTrackDownload("track-9") }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            // Unrelated library bump before download row exists must NOT prematurely unblock startTrackDownload.
+            runtime.changes.onSnapshotChanged(FfiSnapshotKind.LIBRARY, 1uL)
+            val second = async(Dispatchers.IO) { bridge.startTrackDownload("track-9") }
+            Thread.sleep(50)
+            release.countDown()
+            val s1 = first.await()
+            val s2 = second.await()
+            assertEquals(1, downloadCalls.get())
+            assertEquals(HostDownloadPhase.DOWNLOADING, s1.phase)
+            assertEquals(HostDownloadPhase.DOWNLOADING, s2.phase)
+
+            // 2. Stale version on cancel falls back to cancelDownloadsForMedia.
+            val cancelled = bridge.cancelTrackDownload("track-9", "dl-track-9", "stale-v")
+            assertEquals(1, runtime.cancelForMediaCalls)
+            assertEquals(HostDownloadPhase.NONE, cancelled.phase)
+
+            // 3. Failure path surfaces problem.
+            runtime.downloadTrackHandler = { throw FfiException.Offline(detail = "no net") }
+            val failed = bridge.startTrackDownload("track-9")
+            assertEquals(HostDownloadPhase.FAILED, failed.phase)
+            assertEquals(HostCatalogProblem.OFFLINE, failed.problem)
+            bridge.detach(messenger)
+        }
+    }
+
+    @Test
+    fun playbackChangesTracksHomeSnapshotVersionMonotonically() {
         val changes = PlaybackChanges()
-        assertEquals(0L, changes.home.value)
+        assertEquals(0L to 0L, changes.home.value)
         changes.onSnapshotChanged(FfiSnapshotKind.HOME, 42uL)
-        assertEquals(42L, changes.home.value)
+        assertEquals(1L to 42L, changes.home.value)
+        // Repeating the same Rust version still bumps the sequence counter so no event is conflated.
+        changes.onSnapshotChanged(FfiSnapshotKind.HOME, 42uL)
+        assertEquals(2L to 42L, changes.home.value)
     }
 }

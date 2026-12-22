@@ -1,3 +1,5 @@
+import 'dart:collection';
+
 import '../playback.g.dart';
 import 'player_actions.dart';
 
@@ -12,41 +14,62 @@ final class PigeonPlayerActionsGateway implements PlayerActionsGateway {
     required this.playbackApi,
     required this.catalogApi,
     required this.libraryRevision,
+    this.currentMediaId,
   });
+
+  static const _maxCachedDownloads = 128;
 
   final PlaybackApi playbackApi;
   final CatalogApi catalogApi;
   final int? Function() libraryRevision;
+  final String? Function()? currentMediaId;
 
-  final Map<String, String> _playlistRawVersions = {};
-  final Map<String, int> _playlistIntVersions = {};
-  final Map<String, String> _downloadRawVersions = {};
-  final Map<String, String> _downloadMediaIds = {};
-  final Map<String, int> _downloadIntVersions = {};
+  Map<String, String> _playlistRawVersions = {};
+  Map<String, int> _playlistIntVersions = {};
+  final LinkedHashMap<String, ({String mediaId, String rawVersion, int intVersion})>
+  _downloadCache = LinkedHashMap();
   int _nextVersionSeq = 1;
 
-  int _rememberPlaylistVersion(String playlistId, String rawVersion) {
-    final prevRaw = _playlistRawVersions[playlistId];
-    if (prevRaw == rawVersion && _playlistIntVersions.containsKey(playlistId)) {
-      return _playlistIntVersions[playlistId]!;
+  int _rememberDownloadVersion(String downloadId, String mediaId, String? rawVersion) {
+    final clean = rawVersion ?? '';
+    final existing = _downloadCache.remove(downloadId);
+    final intVersion = existing != null && existing.rawVersion == clean
+        ? existing.intVersion
+        : _nextVersionSeq++;
+    _downloadCache[downloadId] = (mediaId: mediaId, rawVersion: clean, intVersion: intVersion);
+    while (_downloadCache.length > _maxCachedDownloads) {
+      _downloadCache.remove(_downloadCache.keys.first);
     }
-    final next = _nextVersionSeq++;
-    _playlistRawVersions[playlistId] = rawVersion;
-    _playlistIntVersions[playlistId] = next;
-    return next;
+    return intVersion;
   }
 
-  int _rememberDownloadVersion(String downloadId, String mediaId, String? rawVersion) {
-    _downloadMediaIds[downloadId] = mediaId;
-    final clean = rawVersion ?? '';
-    final prevRaw = _downloadRawVersions[downloadId];
-    if (prevRaw == clean && _downloadIntVersions.containsKey(downloadId)) {
-      return _downloadIntVersions[downloadId]!;
+  void _evictDownloadsForMedia(String mediaId) {
+    if (mediaId.isEmpty) return;
+    _downloadCache.removeWhere((_, entry) => entry.mediaId == mediaId);
+  }
+
+  Future<({String mediaId, String rawVersion})> _resolveDownloadTarget(
+    String downloadId,
+    int version,
+  ) async {
+    var cached = _downloadCache[downloadId];
+    if (cached == null || cached.intVersion != version) {
+      final fallbackMediaId = currentMediaId?.call();
+      if (fallbackMediaId != null && fallbackMediaId.isNotEmpty) {
+        final refreshed = await catalogApi.trackDownloadState(fallbackMediaId);
+        if (refreshed.problem == null) {
+          _mapDownloadState(fallbackMediaId, refreshed);
+          cached = _downloadCache[downloadId];
+          if (cached == null && refreshed.downloadId != null) {
+            cached = _downloadCache[refreshed.downloadId!];
+          }
+        }
+      }
     }
-    final next = _nextVersionSeq++;
-    _downloadRawVersions[downloadId] = clean;
-    _downloadIntVersions[downloadId] = next;
-    return next;
+    return (
+      mediaId: cached?.mediaId ?? currentMediaId?.call() ?? '',
+      rawVersion: cached?.rawVersion ?? '',
+    );
   }
 
   @override
@@ -57,16 +80,30 @@ final class PigeonPlayerActionsGateway implements PlayerActionsGateway {
     if (page == null || page.problem != null) {
       throw StateError('playlist list failed: ${page?.problem}');
     }
-    return List<PlayerPlaylistSummary>.unmodifiable([
-      for (final playlist in page.items)
+    final nextRaw = <String, String>{};
+    final nextInt = <String, int>{};
+    final summaries = <PlayerPlaylistSummary>[];
+    for (final playlist in page.items) {
+      final prevRaw = _playlistRawVersions[playlist.id];
+      final intVersion =
+          prevRaw == playlist.version && _playlistIntVersions.containsKey(playlist.id)
+          ? _playlistIntVersions[playlist.id]!
+          : _nextVersionSeq++;
+      nextRaw[playlist.id] = playlist.version;
+      nextInt[playlist.id] = intVersion;
+      summaries.add(
         PlayerPlaylistSummary(
           id: playlist.id,
           name: playlist.title,
           trackCount: playlist.count,
-          version: _rememberPlaylistVersion(playlist.id, playlist.version),
+          version: intVersion,
           artworkAsset: playlist.artworkAsset,
         ),
-    ]);
+      );
+    }
+    _playlistRawVersions = nextRaw;
+    _playlistIntVersions = nextInt;
+    return List<PlayerPlaylistSummary>.unmodifiable(summaries);
   }
 
   @override
@@ -128,24 +165,30 @@ final class PigeonPlayerActionsGateway implements PlayerActionsGateway {
 
   @override
   Future<PlayerDownloadState> cancelDownload(String downloadId, int version) async {
-    final mediaId = _downloadMediaIds[downloadId] ?? '';
-    final rawVersion = _downloadRawVersions[downloadId] ?? '';
-    final state = await catalogApi.cancelTrackDownload(mediaId, downloadId, rawVersion);
+    final target = await _resolveDownloadTarget(downloadId, version);
+    final state = await catalogApi.cancelTrackDownload(
+      target.mediaId,
+      downloadId,
+      target.rawVersion,
+    );
     if (state.problem != null) {
       throw StateError('cancel download failed: ${state.problem}');
     }
-    return _mapDownloadState(mediaId, state);
+    return _mapDownloadState(target.mediaId, state);
   }
 
   @override
   Future<PlayerDownloadState> removeOfflineCopy(String downloadId, int version) async {
-    final mediaId = _downloadMediaIds[downloadId] ?? '';
-    final rawVersion = _downloadRawVersions[downloadId] ?? '';
-    final state = await catalogApi.removeTrackOfflineCopy(mediaId, downloadId, rawVersion);
+    final target = await _resolveDownloadTarget(downloadId, version);
+    final state = await catalogApi.removeTrackOfflineCopy(
+      target.mediaId,
+      downloadId,
+      target.rawVersion,
+    );
     if (state.problem != null) {
       throw StateError('remove offline copy failed: ${state.problem}');
     }
-    return _mapDownloadState(mediaId, state);
+    return _mapDownloadState(target.mediaId, state);
   }
 
   PlayerDownloadState _mapDownloadState(String mediaId, HostDownloadState state) {
@@ -156,8 +199,11 @@ final class PigeonPlayerActionsGateway implements PlayerActionsGateway {
       HostDownloadPhase.completed => PlayerDownloadPhase.completed,
       HostDownloadPhase.failed => PlayerDownloadPhase.failed,
     };
+    if (phase == PlayerDownloadPhase.none) {
+      _evictDownloadsForMedia(mediaId);
+    }
     final downloadId = state.downloadId;
-    final intVersion = downloadId != null
+    final intVersion = downloadId != null && phase != PlayerDownloadPhase.none
         ? _rememberDownloadVersion(downloadId, mediaId, state.version)
         : 0;
     return PlayerDownloadState(

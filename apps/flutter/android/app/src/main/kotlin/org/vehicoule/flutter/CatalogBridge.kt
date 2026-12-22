@@ -6,7 +6,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
@@ -37,6 +39,13 @@ internal class CatalogBridge(
 ) : CatalogApi {
     private data class CatalogItemKey(val pluginId: String, val providerId: String)
 
+    private data class StartDownloadTicket(
+        val deferred: CompletableDeferred<FfiException?>,
+        val created: Boolean,
+        val scope: CoroutineScope,
+        val beforeLibrary: Long,
+    )
+
     private sealed interface CachedCatalogTrack {
         data class Saved(val mediaId: String) : CachedCatalogTrack
         data class Transient(val hit: FfiRemoteSearchHit) : CachedCatalogTrack
@@ -52,27 +61,48 @@ internal class CatalogBridge(
         ): Boolean = size > MAX_CACHED_CATALOG_ITEMS
     }
 
-    // Track in-flight background downloads keyed by mediaId so rapid retries
-    // never spawn duplicate downloads. Captures only host + io dispatcher, never Activity.
-    private val downloadScope = CoroutineScope(SupervisorJob() + runtime.io)
+    // Track in-flight background downloads and transient track ingests so rapid
+    // retries never spawn duplicate Rust FFI work. Captures only host + io dispatcher,
+    // never Activity, and is cancelled on detach.
+    private var downloadScope = CoroutineScope(SupervisorJob() + runtime.io)
     private val activeDownloads = mutableMapOf<String, CompletableDeferred<FfiException?>>()
+    private val activeIngests = mutableMapOf<CatalogItemKey, CompletableDeferred<HostIngestTrackResult>>()
 
     fun attach(messenger: BinaryMessenger) {
         synchronized(stateLock) {
             attached = true
             attachEpoch += 1
+            if (!downloadScope.isActive) {
+                downloadScope = CoroutineScope(SupervisorJob() + runtime.io)
+            }
         }
         CatalogApi.setUp(messenger, this)
     }
 
     fun detach(messenger: BinaryMessenger) {
+        val scopeToCancel: CoroutineScope
+        val pendingDownloads: List<CompletableDeferred<FfiException?>>
+        val pendingIngests: List<CompletableDeferred<HostIngestTrackResult>>
         synchronized(stateLock) {
             attached = false
             attachEpoch += 1
             cachedTracks.clear()
+            scopeToCancel = downloadScope
+            pendingDownloads = activeDownloads.values.toList()
+            activeDownloads.clear()
+            pendingIngests = activeIngests.values.toList()
+            activeIngests.clear()
         }
+        scopeToCancel.cancel()
+        val cancelled = FfiException.Cancelled()
+        pendingDownloads.forEach { it.complete(cancelled) }
+        val disconnectedIngest = HostIngestTrackResult(track = null, problem = HostCatalogProblem.DISCONNECTED)
+        pendingIngests.forEach { it.complete(disconnectedIngest) }
         CatalogApi.setUp(messenger, null)
-        runCatching { runtime.host.cancelHomeRefresh() }
+        // Dispatch non-playback FFI cancellation off the main thread.
+        CoroutineScope(SupervisorJob() + runtime.io).launch {
+            runCatching { runtime.host.cancelHomeRefresh() }
+        }
     }
 
     private fun currentAttachedEpoch(): Long? = synchronized(stateLock) {
@@ -300,11 +330,12 @@ internal class CatalogBridge(
         if (pluginId.isBlank() || providerId.isBlank()) {
             return HostIngestTrackResult(track = null, problem = HostCatalogProblem.UNAVAILABLE)
         }
+        val key = CatalogItemKey(pluginId, providerId)
         val (epoch, entry) = synchronized(stateLock) {
             if (!attached) {
                 return HostIngestTrackResult(track = null, problem = HostCatalogProblem.DISCONNECTED)
             }
-            attachEpoch to cachedTracks[CatalogItemKey(pluginId, providerId)]
+            attachEpoch to cachedTracks[key]
         }
         if (entry == null) {
             return HostIngestTrackResult(track = null, problem = HostCatalogProblem.UNAVAILABLE)
@@ -315,25 +346,99 @@ internal class CatalogBridge(
             }
             try {
                 val host = runtime.host
-                val saved: FfiMediaItem = when (entry) {
-                    is CachedCatalogTrack.Saved ->
-                        host.getMediaItem(entry.mediaId)
-                            ?: return@withContext HostIngestTrackResult(track = null, problem = HostCatalogProblem.UNAVAILABLE)
+                when (entry) {
+                    is CachedCatalogTrack.Saved -> {
+                        val saved = host.getMediaItem(entry.mediaId)
+                            ?: return@withContext HostIngestTrackResult(
+                                track = null,
+                                problem = HostCatalogProblem.UNAVAILABLE,
+                            )
+                        if (!isAttachedAt(epoch)) {
+                            return@withContext HostIngestTrackResult(
+                                track = null,
+                                problem = HostCatalogProblem.DISCONNECTED,
+                            )
+                        }
+                        HostIngestTrackResult(track = saved.toCatalogTrack(), problem = null)
+                    }
                     is CachedCatalogTrack.Transient -> {
-                        val persisted = host.saveSearchHit(entry.hit)
-                        synchronized(stateLock) {
-                            if (attached && attachEpoch == epoch) {
-                                cachedTracks[CatalogItemKey(pluginId, providerId)] =
-                                    CachedCatalogTrack.Saved(persisted.id)
+                        val (deferred, created) = synchronized(stateLock) {
+                            if (!attached || attachEpoch != epoch) {
+                                return@withContext HostIngestTrackResult(
+                                    track = null,
+                                    problem = HostCatalogProblem.DISCONNECTED,
+                                )
+                            }
+                            val existing = activeIngests[key]
+                            if (existing != null && !existing.isCompleted) {
+                                existing to false
+                            } else {
+                                val fresh = CompletableDeferred<HostIngestTrackResult>()
+                                activeIngests[key] = fresh
+                                fresh to true
                             }
                         }
-                        persisted
+                        if (!created) {
+                            val shared = deferred.await()
+                            return@withContext if (!isAttachedAt(epoch)) {
+                                HostIngestTrackResult(track = null, problem = HostCatalogProblem.DISCONNECTED)
+                            } else {
+                                shared
+                            }
+                        }
+                        val result = try {
+                            val persisted = host.saveSearchHit(entry.hit)
+                            synchronized(stateLock) {
+                                if (attached && attachEpoch == epoch) {
+                                    cachedTracks[key] = CachedCatalogTrack.Saved(persisted.id)
+                                }
+                            }
+                            if (!isAttachedAt(epoch)) {
+                                HostIngestTrackResult(track = null, problem = HostCatalogProblem.DISCONNECTED)
+                            } else {
+                                HostIngestTrackResult(track = persisted.toCatalogTrack(), problem = null)
+                            }
+                        } catch (ce: CancellationException) {
+                            deferred.complete(
+                                HostIngestTrackResult(
+                                    track = null,
+                                    problem = if (!isAttachedAt(epoch)) {
+                                        HostCatalogProblem.DISCONNECTED
+                                    } else {
+                                        HostCatalogProblem.FAILED
+                                    },
+                                ),
+                            )
+                            throw ce
+                        } catch (e: FfiException) {
+                            HostIngestTrackResult(
+                                track = null,
+                                problem = if (!isAttachedAt(epoch)) {
+                                    HostCatalogProblem.DISCONNECTED
+                                } else {
+                                    e.toCatalogProblem()
+                                },
+                            )
+                        } catch (_: Exception) {
+                            HostIngestTrackResult(
+                                track = null,
+                                problem = if (!isAttachedAt(epoch)) {
+                                    HostCatalogProblem.DISCONNECTED
+                                } else {
+                                    HostCatalogProblem.FAILED
+                                },
+                            )
+                        } finally {
+                            synchronized(stateLock) {
+                                if (activeIngests[key] === deferred) {
+                                    activeIngests.remove(key)
+                                }
+                            }
+                        }
+                        deferred.complete(result)
+                        result
                     }
                 }
-                if (!isAttachedAt(epoch)) {
-                    return@withContext HostIngestTrackResult(track = null, problem = HostCatalogProblem.DISCONNECTED)
-                }
-                HostIngestTrackResult(track = saved.toCatalogTrack(), problem = null)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: FfiException) {
@@ -374,19 +479,23 @@ internal class CatalogBridge(
         return withContext(runtime.io) {
             if (!isAttachedAt(epoch)) return@withContext disconnectedDownload()
             val host = runtime.host
-            val beforeLibrary = runtime.changes.library.value
-            val (deferred, created) = synchronized(stateLock) {
+            val ticket = synchronized(stateLock) {
+                if (!attached || attachEpoch != epoch) {
+                    return@withContext disconnectedDownload()
+                }
+                val rev = runtime.changes.library.value
                 val existing = activeDownloads[mediaId]
                 if (existing != null && !existing.isCompleted) {
-                    existing to false
+                    StartDownloadTicket(existing, created = false, scope = downloadScope, beforeLibrary = rev)
                 } else {
                     val fresh = CompletableDeferred<FfiException?>()
                     activeDownloads[mediaId] = fresh
-                    fresh to true
+                    StartDownloadTicket(fresh, created = true, scope = downloadScope, beforeLibrary = rev)
                 }
             }
-            if (created) {
-                downloadScope.launch {
+            val deferred = ticket.deferred
+            if (ticket.created) {
+                ticket.scope.launch {
                     val failure: FfiException? = try {
                         host.downloadSavedTrack(mediaId)
                         null
@@ -403,11 +512,27 @@ internal class CatalogBridge(
                     }
                     deferred.complete(failure)
                 }
+            } else if (hasActiveOrCompletedDownload(host, mediaId)) {
+                // Another caller already reserved this download; return current state without stalling.
+                return@withContext try {
+                    val state = readDownloadStateForMedia(host, mediaId)
+                    if (!isAttachedAt(epoch)) disconnectedDownload() else state
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: FfiException) {
+                    failedDownload(if (!isAttachedAt(epoch)) HostCatalogProblem.DISCONNECTED else e.toCatalogProblem())
+                } catch (_: Exception) {
+                    failedDownload(if (!isAttachedAt(epoch)) HostCatalogProblem.DISCONNECTED else HostCatalogProblem.FAILED)
+                }
             }
             // Wait until either the download finishes/fails immediately OR Rust
-            // notifies a library revision change (indicating the download was
-            // reserved and is now active/cancellable).
-            val libraryChanged = async { runtime.changes.library.first { it != beforeLibrary } }
+            // notifies a library revision change whose download row for this
+            // mediaId is active/completed (filtering out unrelated library edits).
+            val libraryChanged = async {
+                runtime.changes.library.first { rev ->
+                    rev != ticket.beforeLibrary && hasActiveOrCompletedDownload(host, mediaId)
+                }
+            }
             val immediateError: FfiException? = try {
                 select {
                     deferred.onAwait { it }
@@ -572,6 +697,19 @@ internal class CatalogBridge(
         )
     }
 
+    private fun hasActiveOrCompletedDownload(
+        host: VehicouleHostInterface,
+        mediaId: String,
+    ): Boolean = runCatching {
+        host.listDownloads(FfiUniverse.MUSIC, null).any {
+            it.mediaId == mediaId && (
+                it.status == FfiDownloadStatus.QUEUED ||
+                    it.status == FfiDownloadStatus.DOWNLOADING ||
+                    it.status == FfiDownloadStatus.COMPLETED
+                )
+        }
+    }.getOrDefault(false)
+
     private fun readDownloadStateForMedia(
         host: VehicouleHostInterface,
         mediaId: String,
@@ -654,7 +792,7 @@ internal class CatalogBridge(
     companion object {
         internal const val MAX_CACHED_CATALOG_ITEMS = 256
         private const val OFFLINE_SCAN_PAGE_SIZE = 100
-        private const val MAX_OFFLINE_SCAN_PAGES = 10
+        private const val MAX_OFFLINE_SCAN_PAGES = 50
     }
 }
 

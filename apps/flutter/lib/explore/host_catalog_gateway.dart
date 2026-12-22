@@ -52,6 +52,8 @@ final class HostCatalogShelf {
   });
 
   final HostPluginId pluginId;
+
+  /// Provider-assigned opaque identifier for this shelf.
   final HostProviderId providerId;
   final String providerName;
   final String title;

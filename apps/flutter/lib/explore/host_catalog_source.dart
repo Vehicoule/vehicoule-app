@@ -20,6 +20,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   final HostExploreGateway _gateway;
 
   List<HostCatalogShelf> _shelves = const [];
+  final Map<String, ({String pluginId, String providerId})> _trackRefs = {};
 
   /// The most recent gateway error, or `null` after a successful [load].
   Object? lastError;
@@ -27,6 +28,11 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   /// Whether [load] has completed at least once (successfully or not).
   bool get isLoaded => _loaded;
   bool _loaded = false;
+
+  /// Returns the exact `(pluginId, providerId)` for a remote catalog track
+  /// produced by [build], or `null` if [trackId] is not a remote track from
+  /// this source. Avoids fragile delimiter splitting when IDs contain `:`.
+  ({String pluginId, String providerId})? remoteRefForTrack(String trackId) => _trackRefs[trackId];
 
   /// Fetches home catalog shelves from the gateway and caches them.
   /// Errors are captured in [lastError] rather than thrown.
@@ -55,6 +61,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
   @override
   ExploreCatalog build(List<Track> tracks) {
+    _trackRefs.clear();
     if (_shelves.isEmpty) {
       return ExploreCatalog(
         tracks: const [],
@@ -87,6 +94,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
       for (final (itemIndex, item) in shelf.items.indexed) {
         final trackId = '${item.pluginId}:${item.providerId}';
+        _trackRefs[trackId] = (pluginId: item.pluginId, providerId: item.providerId);
         final track = Track(
           id: trackId,
           title: item.title,

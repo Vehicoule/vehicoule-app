@@ -143,9 +143,10 @@ class ExploreFlowState extends State<ExploreFlow> {
   late bool _wasActive;
   int _hostLoadSeq = 0;
 
-  void _maybeLoadHostCatalog() {
+  void _maybeLoadHostCatalog({bool force = false}) {
     final source = widget.catalogSource;
-    if (source is! HostExploreCatalogSource || source.isLoaded) return;
+    if (source is! HostExploreCatalogSource) return;
+    if (!force && source.isLoaded) return;
     final seq = ++_hostLoadSeq;
     unawaited(
       source.load().then((_) {
@@ -159,6 +160,8 @@ class ExploreFlowState extends State<ExploreFlow> {
       }),
     );
   }
+
+  void _retryHostCatalog() => _maybeLoadHostCatalog(force: true);
 
   ExploreRegion get _effectiveRegion => _catalog.resolveRegion(_region);
   bool get _canPop => _routes.length > 1;
@@ -618,6 +621,9 @@ class ExploreFlowState extends State<ExploreFlow> {
             favorite: (_) => null,
           )
         : actions;
+    final hostSource = widget.catalogSource is HostExploreCatalogSource
+        ? widget.catalogSource! as HostExploreCatalogSource
+        : null;
     return switch (entry.destination) {
       (_RouteKind.hub, _) => ExploreHub.actions(
         key: _hub,
@@ -634,6 +640,8 @@ class ExploreFlowState extends State<ExploreFlow> {
         region: region,
         onRegionChanged: changeRegion,
         onOpenSources: widget.onOpenSources,
+        failed: hostSource != null && hostSource.lastError != null,
+        onRetry: hostSource != null ? _retryHostCatalog : null,
       ),
       (_RouteKind.moodsGenres, _) => MoodsGenresPage(
         scroll: scroll,

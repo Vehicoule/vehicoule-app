@@ -44,6 +44,8 @@ class ShelfDetailPage extends StatefulWidget {
 
 class _ShelfDetailPageState extends State<ShelfDetailPage> {
   int _generation = 0;
+  int _playSeq = 0;
+  final Set<(String, String)> _ingestingTracks = {};
   bool _loading = true;
   bool _failed = false;
   ShelfDetailData? _detail;
@@ -82,14 +84,19 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   }
 
   Future<void> _playTrack(HomeShelfItem item) async {
+    final key = (item.pluginId, item.providerId);
+    if (!_ingestingTracks.add(key)) return;
+    final seq = ++_playSeq;
     final fallback = Strings.of(context).failed;
     String? problem;
     try {
       problem = await widget.gateway.ingestAndPlayTrack(item);
     } catch (_) {
       problem = fallback;
+    } finally {
+      _ingestingTracks.remove(key);
     }
-    if (!mounted) return;
+    if (!mounted || seq != _playSeq) return;
     if (problem != null && problem.isNotEmpty) {
       setState(() => _actionProblem = problem);
     } else if (_actionProblem != null) {
@@ -197,6 +204,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
           delegate: SliverChildBuilderDelegate(
             (_, index) => _TrackRow(item: detail.tracks[index], gutter: gutter, onTap: _playTrack),
             childCount: detail.tracks.length,
+            addAutomaticKeepAlives: false,
           ),
         ),
         const SliverToBoxAdapter(child: SizedBox(height: AppSpace.feedBottom)),

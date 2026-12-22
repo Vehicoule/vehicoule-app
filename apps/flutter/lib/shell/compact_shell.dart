@@ -14,6 +14,7 @@ import '../explore/pigeon_explore_gateway.dart';
 import '../home/banner_progress.dart';
 import '../home/home_controller.dart';
 import '../home/home_models.dart';
+import '../home/home_strings.dart';
 import '../home/music_home.dart' show MusicHome;
 import '../home/pigeon_home_gateway.dart';
 import '../home/shelf_detail_page.dart';
@@ -113,6 +114,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   HomeController? _observedHome;
   ExploreCatalogSource? _exploreSource;
   (bool, HostExploreGateway?, String)? _exploreSourceKey;
+  Object? _explorePlayKey;
+  VoidCallback? Function(Track)? _cachedExplorePlay;
+  final Set<(String, String)> _ingestingTracks = {};
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
@@ -324,8 +328,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       }
     }
     Navigator.of(context).push<void>(
-      MaterialPageRoute<void>(
-        builder: (_) => ShelfDetailPage(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, _, _) => ShelfDetailPage(
           gateway: gateway,
           pluginId: item.pluginId,
           providerId: item.providerId,
@@ -339,7 +345,24 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     );
   }
 
+  Future<void> _refreshHome(HomeController controller) async {
+    await controller.refresh();
+    if (!mounted) return;
+    final problem = controller.problem;
+    if (problem == null) return;
+    final s = Strings.of(context);
+    final hs = HomeStrings.of(context);
+    final message = switch (problem) {
+      HomeProblem.offline => s.offline,
+      HomeProblem.disconnected => s.disconnected,
+      HomeProblem.failed => hs.refreshFailed,
+    };
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
+  }
+
   Future<void> _ingestAndPlayCatalogTrack(HomeCatalogGateway gateway, HomeShelfItem item) async {
+    final key = (item.pluginId, item.providerId);
+    if (!_ingestingTracks.add(key)) return;
     try {
       final problem = await gateway.ingestAndPlayTrack(item);
       if (!mounted || problem == null || problem.isEmpty) return;
@@ -348,6 +371,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       if (!mounted) return;
       ScaffoldMessenger.maybeOf(context)
           ?.showSnackBar(SnackBar(content: Text(Strings.of(context).failed)));
+    } finally {
+      _ingestingTracks.remove(key);
     }
   }
 
@@ -358,19 +383,22 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (source is! HostExploreCatalogSource || homeGateway == null) {
       return widget.play;
     }
+    final key = (source, homeGateway, widget.play, widget.tracks);
+    if (_cachedExplorePlay != null && _explorePlayKey == key) {
+      return _cachedExplorePlay!;
+    }
+    _explorePlayKey = key;
     final localIds = {for (final t in widget.tracks) t.id};
-    return (track) {
+    return _cachedExplorePlay = (track) {
       if (localIds.contains(track.id)) return widget.play(track);
-      final sep = track.id.indexOf(':');
-      if (sep <= 0 || sep >= track.id.length - 1) return widget.play(track);
-      final pluginId = track.id.substring(0, sep);
-      final providerId = track.id.substring(sep + 1);
+      final ref = source.remoteRefForTrack(track.id);
+      if (ref == null) return widget.play(track);
       return () => unawaited(
         _ingestAndPlayCatalogTrack(
           homeGateway,
           HomeShelfItem(
-            pluginId: pluginId,
-            providerId: providerId,
+            pluginId: ref.pluginId,
+            providerId: ref.providerId,
             kind: HomeItemKind.track,
             title: track.title,
             subtitle: track.artist,
@@ -669,7 +697,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       if (homeController != null) {
         homeWidget = RefreshIndicator(
           edgeOffset: header,
-          onRefresh: homeController.refresh,
+          onRefresh: () => _refreshHome(homeController),
           child: homeWidget,
         );
       }

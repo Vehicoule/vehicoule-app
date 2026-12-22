@@ -141,6 +141,7 @@ class PlayerActionsController extends ChangeNotifier {
   String? _mediaId;
   PlayerDownloadState _downloadState = PlayerDownloadState.none;
   int _generation = 0;
+  int _downloadOpId = 0;
   bool _disposed = false;
 
   bool _busyDownload = false;
@@ -178,16 +179,19 @@ class PlayerActionsController extends ChangeNotifier {
   }
 
   /// Switches the tracked media item. Bumps the generation so any in-flight
-  /// read for the previous track is fenced off and cannot overwrite state.
+  /// read or download mutation for the previous track is fenced off and
+  /// cannot overwrite state or leave [busyDownload] stuck.
   void setTrack(String? mediaId) {
     if (_mediaId == mediaId) return;
     _mediaId = mediaId;
     _generation++;
+    _downloadOpId++;
+    _busyDownload = false;
     _downloadState = PlayerDownloadState.none;
     _lastAddedPlaylistName = null;
     _notify();
     if (mediaId != null) {
-      refreshDownload();
+      unawaited(refreshDownload());
     }
   }
 
@@ -224,6 +228,7 @@ class PlayerActionsController extends ChangeNotifier {
     switch (state.phase) {
       case PlayerDownloadPhase.none:
       case PlayerDownloadPhase.failed:
+        final opId = ++_downloadOpId;
         _busyDownload = true;
         _notify();
         try {
@@ -234,7 +239,7 @@ class PlayerActionsController extends ChangeNotifier {
           if (_disposed || generation != _generation || mediaId != _mediaId) return;
           _downloadState = state.copyWith(phase: PlayerDownloadPhase.failed);
         } finally {
-          if (!_disposed && generation == _generation) {
+          if (!_disposed && opId == _downloadOpId) {
             _busyDownload = false;
             _notify();
           }
@@ -243,6 +248,7 @@ class PlayerActionsController extends ChangeNotifier {
       case PlayerDownloadPhase.downloading:
         final downloadId = state.downloadId;
         if (downloadId == null) return;
+        final opId = ++_downloadOpId;
         _busyDownload = true;
         _notify();
         try {
@@ -254,7 +260,7 @@ class PlayerActionsController extends ChangeNotifier {
           // Keep the previous state on cancel failure; the download may
           // still be running on the host.
         } finally {
-          if (!_disposed && generation == _generation) {
+          if (!_disposed && opId == _downloadOpId) {
             _busyDownload = false;
             _notify();
           }
@@ -278,6 +284,7 @@ class PlayerActionsController extends ChangeNotifier {
     final downloadId = state.downloadId;
     if (downloadId == null) return;
 
+    final opId = ++_downloadOpId;
     _busyDownload = true;
     _notify();
     try {
@@ -288,7 +295,7 @@ class PlayerActionsController extends ChangeNotifier {
       if (_disposed || generation != _generation || mediaId != _mediaId) return;
       // Keep the completed state on failure so the user can retry.
     } finally {
-      if (!_disposed && generation == _generation) {
+      if (!_disposed && opId == _downloadOpId) {
         _busyDownload = false;
         _notify();
       }
@@ -323,6 +330,7 @@ class PlayerActionsController extends ChangeNotifier {
     if (_disposed || _busyPlaylist) return false;
     final mediaId = _mediaId;
     if (mediaId == null) return false;
+    final generation = _generation;
 
     _busyPlaylist = true;
     _notify();
@@ -334,7 +342,9 @@ class PlayerActionsController extends ChangeNotifier {
       );
       if (_disposed) return false;
       if (ok) {
-        _lastAddedPlaylistName = playlist.name;
+        if (generation == _generation && mediaId == _mediaId) {
+          _lastAddedPlaylistName = playlist.name;
+        }
         // Bump the local track count optimistically.
         _playlists = [
           for (final p in _playlists)

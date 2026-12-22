@@ -1510,7 +1510,6 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             remaining: remaining,
             queueList: queueList,
             onClearQueue: _usesRealQueue ? widget.onClearQueue : null,
-            actionsController: widget.actionsController,
           ),
         ),
       if (gatedModeActions != null)

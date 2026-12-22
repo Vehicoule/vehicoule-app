@@ -123,7 +123,9 @@ class ShelfCard extends StatelessWidget {
       button: true,
       enabled: onTap != null,
       label: hasSubtitle ? '${item.title}, $subtitle' : item.title,
-      onTapHint: item.kind == HomeItemKind.track ? hs.play : hs.openShelf(item.title),
+      onTapHint: item.kind == HomeItemKind.track
+          ? hs.playTrack(item.title)
+          : hs.openShelf(item.title),
       onTap: onTap,
       excludeSemantics: true,
       child: SizedBox(
@@ -216,7 +218,7 @@ class ExplicitBadge extends StatelessWidget {
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-          child: Text('E', style: theme.textTheme.labelSmall?.copyWith(fontSize: 9)),
+          child: Text('E', style: theme.textTheme.labelSmall),
         ),
       ),
     );

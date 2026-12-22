@@ -35,6 +35,7 @@ class HomeController extends ChangeNotifier {
   bool _refreshing = false;
   HomeProblem? _problem;
   int _generation = 0;
+  int? _lastEventVersion;
   bool _disposed = false;
 
   HomeSnapshotData? get snapshot => _snapshot;
@@ -68,6 +69,7 @@ class HomeController extends ChangeNotifier {
   Future<void> refresh() async {
     if (_disposed || _refreshing) return;
     final gen = ++_generation;
+    _lastEventVersion = null;
     _refreshing = true;
     _problem = null;
     notifyListeners();
@@ -80,18 +82,21 @@ class HomeController extends ChangeNotifier {
     } catch (_) {
       caught = HomeProblem.failed;
     }
-    if (_disposed) return;
-    // Release the spinner even when a newer generation superseded this reply.
+    // Release the spinner even when disposed or superseded by a newer generation.
     _refreshing = false;
+    if (_disposed) return;
     if (gen == _generation) _apply(result, caught, fromRefresh: true);
     notifyListeners();
   }
 
   /// Re-reads the snapshot when the host reports a newer [version]
-  /// (`SnapshotObserver`, PLAN.md §5). A version already on screen is ignored.
+  /// (`SnapshotObserver`, PLAN.md §5). A version already on screen (or already
+  /// handled while offline with a null snapshot) is ignored.
   Future<void> onHomeChanged(int version) async {
     if (_disposed) return;
     if (_snapshot?.version == version) return;
+    if (_snapshot == null && _lastEventVersion == version) return;
+    _lastEventVersion = version;
     await load();
   }
 
@@ -111,6 +116,7 @@ class HomeController extends ChangeNotifier {
       return;
     }
     _snapshot = result;
+    _lastEventVersion = result.version;
     _problem = null;
   }
 

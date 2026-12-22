@@ -293,21 +293,39 @@ void main() {
       expect(controller.snapshot, isNull);
     });
 
-    test('dispose during an in-flight refresh suppresses notifications', () async {
-      final gateway = FakeGateway();
+    test('onHomeChanged deduplicates identical versions while snapshot is null', () async {
+      final gateway = FakeGateway()..onRead = () => Future.value(null);
       final controller = HomeController(gateway: gateway);
-      var notifications = 0;
-      controller.addListener(() => notifications++);
-      final pending = Completer<HomeSnapshotData?>();
-      gateway.onRefresh = () => pending.future;
-      final refresh = controller.refresh();
-      expect(controller.refreshing, isTrue);
-      final countBefore = notifications;
-      controller.dispose();
-      pending.complete(_snapshot(1));
-      await refresh;
-      expect(notifications, countBefore);
+      addTearDown(controller.dispose);
+      await controller.load();
+      expect(gateway.reads, 1);
+      await controller.onHomeChanged(5);
+      expect(gateway.reads, 2);
+      await controller.onHomeChanged(5);
+      expect(gateway.reads, 2);
+      await controller.onHomeChanged(6);
+      expect(gateway.reads, 3);
     });
+
+    test(
+      'dispose during an in-flight refresh suppresses notifications and clears refreshing',
+      () async {
+        final gateway = FakeGateway();
+        final controller = HomeController(gateway: gateway);
+        var notifications = 0;
+        controller.addListener(() => notifications++);
+        final pending = Completer<HomeSnapshotData?>();
+        gateway.onRefresh = () => pending.future;
+        final refresh = controller.refresh();
+        expect(controller.refreshing, isTrue);
+        final countBefore = notifications;
+        controller.dispose();
+        pending.complete(_snapshot(1));
+        await refresh;
+        expect(notifications, countBefore);
+        expect(controller.refreshing, isFalse);
+      },
+    );
 
     test('offline zero-shelf snapshot stays clean', () async {
       final gateway = FakeGateway()..onRead = () => Future.value(_snapshot(0));

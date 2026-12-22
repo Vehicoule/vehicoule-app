@@ -558,5 +558,202 @@ void main() {
       expect(catalogApi.catalogHomeCalls, 1);
       expect(find.text('Neon Highway'), findsWidgets);
     });
+
+    testWidgets(
+      'Explore remote track with colon in pluginId ingests with exact IDs and recovers from catalog error via Retry',
+      (tester) async {
+        final events = StreamController<PlaybackEvent>();
+        addTearDown(events.close);
+        final commands = <PlaybackCommand>[];
+        final ingestedPairs = <(String, String)>[];
+        final catalogApi = _FakeCatalogApi()
+          ..exploreResult = HostExploreHomeResult(
+            shelves: const [],
+            problem: HostCatalogProblem.offline,
+          )
+          ..ingestHandler = (pluginId, providerId) {
+            ingestedPairs.add((pluginId, providerId));
+            return HostIngestTrackResult(
+              track: Track(
+                id: 'saved-$providerId',
+                title: 'Colon Song',
+                artist: 'Artist',
+                liked: false,
+              ),
+            );
+          };
+
+        final plugins = PluginsController(
+          initial: PluginCatalogState(
+            firstRunComplete: true,
+            defaultCatalogUrl: 'https://example.invalid/index.json',
+            plugins: [
+              PluginInfo(
+                id: 'org:vendor:music',
+                name: 'Vendor',
+                version: '1.0.0',
+                contractVersion: '1.1',
+                universes: const ['music'],
+                capabilities: const ['catalog', 'stream'],
+                enabled: true,
+                active: true,
+              ),
+            ],
+            pendingUpdateCount: 0,
+          ),
+        );
+        addTearDown(plugins.dispose);
+
+        await tester.pumpWidget(
+          VehicouleApp(
+            pluginsController: plugins,
+            home: PlaybackShell(
+              events: events.stream,
+              send: (cmd) async {
+                commands.add(cmd);
+                return null;
+              },
+              catalogApi: catalogApi,
+            ),
+          ),
+        );
+        events.add(Connection(ready: true));
+        events.add(Player(selected: false, playing: false, seekable: false, choices: const []));
+        await tester.pumpAndSettle();
+
+        // Navigate to Explore -> initial load fails and shows Retry CTA instead of no-plugins state.
+        await tester.tap(find.byIcon(Icons.explore_outlined));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('explore-retry')), findsOneWidget);
+        expect(find.byKey(const ValueKey('explore-open-sources')), findsNothing);
+
+        // Retry succeeds with a pluginId containing ':' and a providerId containing ':'.
+        catalogApi.exploreResult = HostExploreHomeResult(
+          shelves: [
+            HostHomeShelf(
+              id: 'discover',
+              pluginId: 'org:vendor:music',
+              providerName: 'Vendor',
+              title: 'Fresh',
+              items: [
+                HostHomeShelfItem(
+                  pluginId: 'org:vendor:music',
+                  providerId: 'trk:99',
+                  kind: HostCatalogKind.track,
+                  title: 'Colon Song',
+                  subtitle: 'Artist',
+                  explicit: false,
+                ),
+              ],
+            ),
+          ],
+        );
+        await tester.tap(find.byKey(const ValueKey('explore-retry')));
+        await tester.pumpAndSettle();
+        expect(catalogApi.catalogHomeCalls, 2);
+        expect(find.text('Colon Song'), findsWidgets);
+
+        // Tap the discover card -> ingests with exact unsplit (pluginId, providerId).
+        await tester.tap(find.text('Colon Song').first, warnIfMissed: false);
+        await tester.pumpAndSettle();
+        expect(ingestedPairs, [('org:vendor:music', 'trk:99')]);
+        expect(commands, hasLength(1));
+        expect(commands.single.fromCatalog, isTrue);
+      },
+    );
+
+    test(
+      'PigeonPlayerActionsGateway recovers mediaId and rawVersion on cache miss via currentMediaId',
+      () async {
+        final catalogApi = _FakeCatalogApi();
+        catalogApi.downloadState = HostDownloadState(
+          phase: HostDownloadPhase.completed,
+          downloadId: 'dl-42',
+          version: 'rv-42',
+          bytesDownloaded: 1024,
+          totalBytes: 1024,
+          reclaimableBytes: 1024,
+        );
+        String? removedMediaId;
+        String? removedVersion;
+        catalogApi.removeOfflineHandler = (mediaId, downloadId, version) {
+          removedMediaId = mediaId;
+          removedVersion = version;
+          return HostDownloadState(
+            phase: HostDownloadPhase.none,
+            bytesDownloaded: 0,
+            reclaimableBytes: 0,
+          );
+        };
+
+        // Simulate freshly recreated gateway with empty download cache.
+        final gateway = PigeonPlayerActionsGateway(
+          playbackApi: _FakePlaybackApi(),
+          catalogApi: catalogApi,
+          libraryRevision: () => 1,
+          currentMediaId: () => 'media-42',
+        );
+        final removed = await gateway.removeOfflineCopy('dl-42', 99);
+        expect(removed.phase, PlayerDownloadPhase.none);
+        expect(removedMediaId, 'media-42');
+        expect(removedVersion, 'rv-42');
+      },
+    );
+
+    testWidgets('Home pull-to-refresh failure surfaces localized SnackBar', (tester) async {
+      final events = StreamController<PlaybackEvent>();
+      addTearDown(events.close);
+      final catalogApi = _FakeCatalogApi()
+        ..homeSnap = HostHomeSnapshot(
+          version: 1,
+          resumeItems: const [],
+          shelves: [
+            HostHomeShelf(
+              id: 's1',
+              pluginId: 'plug-a',
+              providerName: 'Bandcamp',
+              title: 'Featured',
+              items: [
+                HostHomeShelfItem(
+                  pluginId: 'plug-a',
+                  providerId: 'tr-1',
+                  kind: HostCatalogKind.track,
+                  title: 'Track One',
+                  subtitle: 'Artist',
+                  explicit: false,
+                ),
+              ],
+            ),
+          ],
+        )
+        ..refreshSnap = HostHomeSnapshot(
+          version: 0,
+          resumeItems: const [],
+          shelves: const [],
+          problem: HostCatalogProblem.offline,
+        );
+
+      await tester.pumpWidget(
+        VehicouleApp(
+          home: PlaybackShell(
+            events: events.stream,
+            send: (_) async => null,
+            catalogApi: catalogApi,
+          ),
+        ),
+      );
+      events.add(Connection(ready: true));
+      events.add(Player(selected: false, playing: false, seekable: false, choices: const []));
+      await tester.pumpAndSettle();
+
+      // Trigger RefreshIndicator directly via its onRefresh callback.
+      final indicator = tester.widget<RefreshIndicator>(find.byType(RefreshIndicator));
+      await indicator.onRefresh();
+      await tester.pumpAndSettle();
+
+      expect(catalogApi.refreshHomeCalls, 1);
+      expect(find.byType(SnackBar), findsOneWidget);
+      expect(find.text('Offline'), findsOneWidget);
+    });
   });
 }

@@ -354,6 +354,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           playbackApi: _api,
           catalogApi: api,
           libraryRevision: () => _libraryRevision,
+          currentMediaId: () => _player?.track?.id,
         ),
       );
     } else {

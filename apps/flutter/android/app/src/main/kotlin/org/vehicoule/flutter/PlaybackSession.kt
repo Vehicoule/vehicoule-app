@@ -214,7 +214,7 @@ internal class PlaybackChanges : SnapshotObserver {
     val library = MutableStateFlow(0L)
     val paused = MutableStateFlow(0L)
     val queue = MutableStateFlow(0L)
-    val home = MutableStateFlow(0L)
+    val home = MutableStateFlow(0L to 0L)
 
     override fun onSnapshotChanged(kind: FfiSnapshotKind, version: ULong) {
         when (kind) {
@@ -222,7 +222,7 @@ internal class PlaybackChanges : SnapshotObserver {
             FfiSnapshotKind.LIBRARY -> library.update { it + 1 }
             FfiSnapshotKind.PAUSED_PLAYHEAD -> paused.update { it + 1 }
             FfiSnapshotKind.QUEUE -> queue.update { it + 1 }
-            FfiSnapshotKind.HOME -> home.value = version.toNonNegativeLong()
+            FfiSnapshotKind.HOME -> home.update { (seq, _) -> (seq + 1) to version.toNonNegativeLong() }
         }
     }
 }
@@ -369,7 +369,7 @@ internal class PlaybackSession(
             }
         }
         val homeJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            changes.home.drop(1).collect { version ->
+            changes.home.drop(1).collect { (_, version) ->
                 emit(HomeChanged(version))
             }
         }
