@@ -388,6 +388,7 @@ jobs:
           flutter analyze --no-pub
           flutter test --no-pub
           python3 test/android_session_test.py
+          python3 test/localization_audit_test.py
           python3 -m unittest discover -s test/bench -p '*_test.py'
 
       - name: Verify Flutter Pigeon bindings

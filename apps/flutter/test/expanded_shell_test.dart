@@ -1,12 +1,44 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/main.dart' show PlaybackShell;
 import 'package:vehicoule/playback.g.dart';
+import 'package:vehicoule/playback_clock.dart';
+import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/plugins/plugins_controller.dart';
+import 'package:vehicoule/search/search_models.dart';
+import 'package:vehicoule/search/search_page.dart';
 import 'package:vehicoule/settings/settings_controller.dart';
+import 'package:vehicoule/shell/compact_shell.dart';
 import 'package:vehicoule/shell/expanded_shell.dart';
 import 'package:vehicoule/theme.dart';
 import 'package:vehicoule/ui/press.dart';
+
+class _FakeSearchBackend implements SearchBackend {
+  @override
+  Future<SearchResponse> searchUnified(
+    String query,
+    SearchUniverse universe,
+    SearchKind kind,
+    bool includeLyrics,
+  ) async => SearchResponse(query: query);
+
+  @override
+  Future<SearchResponse> searchLocal(
+    String query,
+    SearchUniverse universe,
+    SearchKind kind,
+  ) async => SearchResponse(query: query);
+
+  @override
+  Future<void> cancelSearch() async {}
+
+  @override
+  Future<SaveSearchHitResult> saveSearchHit(SearchHitItem hit) async =>
+      const SaveSearchHitResult(savedId: 'saved-1');
+}
 
 PluginCatalogState _makePluginState({
   bool firstRunComplete = true,
@@ -63,13 +95,16 @@ void main() {
     bool playing = false,
     AppSettingsController? settings,
     PluginsController? plugins,
+    SearchBackend? searchBackend,
     int pendingPluginUpdates = 0,
     ValueListenable<Position?>? progress,
     VoidCallback? onToggle,
     VoidCallback? onLike,
+    ValueChanged<PlaybackSeek>? onSeek,
     VoidCallback? onNext,
     VoidCallback? onPrevious,
     QueueSnapshot? queue,
+    VoidCallback? Function(QueueEntry)? jumpToEntry,
     LyricsResult? lyrics,
     bool lyricsLoading = false,
     VoidCallback? onRequestLyrics,
@@ -98,13 +133,16 @@ void main() {
               () => actions.add('like ${item.id}'),
           settings: settings,
           pluginsController: plugins,
+          searchBackend: searchBackend,
           pendingPluginUpdates: pendingPluginUpdates,
           progress: progress,
           onToggle: onToggle,
           onLike: onLike,
+          onSeek: onSeek,
           onNext: onNext,
           onPrevious: onPrevious,
           queue: queue,
+          jumpToEntry: jumpToEntry,
           lyrics: lyrics,
           lyricsLoading: lyricsLoading,
           onRequestLyrics: onRequestLyrics,
@@ -770,4 +808,149 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('settings-theme-system')), findsNothing);
   });
+
+  testWidgets('seek bar reacts to live progress updates and dispatches PlaybackSeek', (
+    tester,
+  ) async {
+    final progress = ValueNotifier<Position?>(
+      Position(positionMs: 30000, durationMs: 120000, advancing: false),
+    );
+    addTearDown(progress.dispose);
+    PlaybackSeek? sought;
+
+    await mount(
+      tester,
+      viewport: const Size(1280, 800),
+      current: tracks[0],
+      playing: false,
+      progress: progress,
+      onSeek: (seek) => sought = seek,
+    );
+
+    Slider slider() => tester.widget<Slider>(find.byKey(const ValueKey('player-seek')));
+    expect(slider().value, closeTo(0.25, 0.01));
+
+    // Updating the notifier updates the slider without needing a parent rebuild.
+    progress.value = Position(positionMs: 60000, durationMs: 120000, advancing: false);
+    await tester.pump();
+    expect(slider().value, closeTo(0.5, 0.01));
+
+    // Dragging the slider dispatches PlaybackSeek on release.
+    final rect = tester.getRect(find.byKey(const ValueKey('player-seek')));
+    await tester.dragFrom(rect.center, Offset(rect.width * 0.25, 0));
+    await tester.pumpAndSettle();
+    expect(sought, isNotNull);
+    expect(sought!.positionMs, greaterThan(60000));
+    expect(sought!.positionMs, lessThanOrEqualTo(120000));
+  });
+
+  testWidgets('sidebar search button opens SearchPage and back closes it', (tester) async {
+    await mount(tester, viewport: const Size(1280, 800), searchBackend: _FakeSearchBackend());
+
+    expect(find.byKey(const ValueKey('shell-search')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('shell-search')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SearchPage), findsOneWidget);
+
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(SearchPage), findsNothing);
+  });
+
+  testWidgets('queue side pane invokes jumpToEntry on upcoming track tap', (tester) async {
+    final queue = QueueSnapshot(
+      entries: [
+        QueueEntry(entryId: 10, track: tracks[0]),
+        QueueEntry(entryId: 20, track: tracks[1]),
+      ],
+      currentIndex: 0,
+      version: 1,
+    );
+    int? jumpedEntryId;
+
+    await mount(
+      tester,
+      viewport: const Size(1280, 800),
+      current: tracks[0],
+      queue: queue,
+      jumpToEntry: (entry) =>
+          () => jumpedEntryId = entry.entryId,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('player-queue-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('queue-pane-list')),
+        matching: find.text('Track 1'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(jumpedEntryId, 20);
+  });
+
+  testWidgets('PlaybackShell switches responsively between ExpandedShell and PlayerSheet', (
+    tester,
+  ) async {
+    final events = StreamController<PlaybackEvent>.broadcast();
+    addTearDown(events.close);
+
+    Widget app() => MaterialApp(
+      theme: playerTheme(Brightness.dark),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en'), Locale('fr')],
+      home: PlaybackShell(events: events.stream, send: (_) async => null),
+    );
+
+    // Desktop-class viewport (>= 1080x480) -> ExpandedShell.
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    expect(find.byType(ExpandedShell), findsOneWidget);
+    expect(find.byType(PlayerSheet), findsNothing);
+
+    // Mid-size Android tablet (900x760) stays on PlayerSheet + CompactShell.
+    await tester.binding.setSurfaceSize(const Size(900, 760));
+    await tester.pumpAndSettle();
+    expect(find.byType(PlayerSheet), findsOneWidget);
+    expect(find.byType(CompactShell), findsOneWidget);
+    expect(find.byType(ExpandedShell), findsNothing);
+
+    // Compact portrait phone -> PlayerSheet + CompactShell.
+    await tester.binding.setSurfaceSize(const Size(412, 890));
+    await tester.pumpAndSettle();
+    expect(find.byType(PlayerSheet), findsOneWidget);
+    expect(find.byType(CompactShell), findsOneWidget);
+    expect(find.byType(ExpandedShell), findsNothing);
+
+    // Landscape phone (800x360) stays on PlayerSheet.
+    await tester.binding.setSurfaceSize(const Size(800, 360));
+    await tester.pumpAndSettle();
+    expect(find.byType(PlayerSheet), findsOneWidget);
+    expect(find.byType(ExpandedShell), findsNothing);
+  });
+
+  testWidgets('PlaybackShell uses ExpandedShell on desktop platforms down to 600x480', (
+    tester,
+  ) async {
+    final events = StreamController<PlaybackEvent>.broadcast();
+    addTearDown(events.close);
+
+    Widget app() => MaterialApp(
+      theme: playerTheme(Brightness.dark),
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      supportedLocales: const [Locale('en'), Locale('fr')],
+      home: PlaybackShell(events: events.stream, send: (_) async => null),
+    );
+
+    await tester.binding.setSurfaceSize(const Size(700, 600));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    expect(find.byType(ExpandedShell), findsOneWidget);
+    expect(find.byKey(const ValueKey('shell-world-0')), findsOneWidget);
+    expect(find.text('Music'), findsNothing);
+    expect(find.byType(PlayerSheet), findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 }

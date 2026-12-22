@@ -1,21 +1,40 @@
+import 'dart:async' show unawaited;
+
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
 import '../downloads/downloads_flow.dart';
 import '../explore/explore_flow.dart';
+import '../explore/explore_repository.dart' show ExploreCatalogSource, useLocalExplore;
+import '../explore/host_catalog_gateway.dart';
+import '../explore/host_catalog_source.dart';
+import '../explore/pigeon_explore_gateway.dart';
 import '../home/banner_progress.dart';
+import '../home/home_controller.dart';
+import '../home/home_models.dart';
+import '../home/home_strings.dart';
 import '../home/music_home.dart' show MusicHome;
+import '../home/pigeon_home_gateway.dart';
+import '../home/shelf_detail_page.dart';
 import '../music/library_flow.dart';
 import '../music/media_card.dart';
 import '../music/media_row.dart';
 import '../music/track_actions.dart';
-import '../player/queue_pane.dart' show buildQueueRowContent;
+import '../music_library.dart';
 import '../playback.g.dart';
 import '../playback_clock.dart';
+import '../player/player_actions.dart';
+import '../player/player_actions_strings.dart';
+import '../player/playlist_picker_sheet.dart';
+import '../player/queue_pane.dart' show buildQueueRowContent;
 import '../plugins/first_run_sheet.dart';
 import '../plugins/plugins_controller.dart';
 import '../plugins/sources_plugins_page.dart';
+import '../search/pigeon_search_backend.dart';
+import '../search/search_controller.dart';
+import '../search/search_models.dart';
+import '../search/search_page.dart';
 import '../settings/settings_controller.dart';
 import '../settings/settings_page.dart';
 import '../strings.dart';
@@ -51,6 +70,8 @@ class ExpandedShell extends StatefulWidget {
     this.message,
     this.settings,
     this.pluginsController,
+    this.searchBackend,
+    this.onSearchHitSaved,
     this.pendingPluginUpdates = 0,
     this.onOpenSources,
     // ── Desktop player bar (all optional) ──
@@ -61,10 +82,12 @@ class ExpandedShell extends StatefulWidget {
     this.onNext,
     this.onPrevious,
     this.queue,
+    this.jumpToEntry,
     this.lyrics,
     this.lyricsLoading = false,
     this.onRequestLyrics,
     this.onRetryLyrics,
+    this.actionsController,
   });
 
   final List<Track> tracks;
@@ -75,6 +98,8 @@ class ExpandedShell extends StatefulWidget {
   final String? message;
   final AppSettingsController? settings;
   final PluginsController? pluginsController;
+  final SearchBackend? searchBackend;
+  final ValueChanged<String>? onSearchHitSaved;
   final int pendingPluginUpdates;
   final VoidCallback? onOpenSources;
 
@@ -96,10 +121,16 @@ class ExpandedShell extends StatefulWidget {
   /// Current queue snapshot for the side pane.
   final QueueSnapshot? queue;
 
+  /// Jump callback for upcoming queue entries in the side pane.
+  final VoidCallback? Function(QueueEntry)? jumpToEntry;
+
   /// Current lyrics result for the side pane.
   final LyricsResult? lyrics;
   final bool lyricsLoading;
   final VoidCallback? onRequestLyrics, onRetryLyrics;
+
+  /// Optional controller for player release actions (add to playlist, download).
+  final PlayerActionsController? actionsController;
 
   @override
   State<ExpandedShell> createState() => _ExpandedShellState();
@@ -137,6 +168,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   int _tab = 0; // 0=Home, 1=Explore, 2=Library, 3=Downloads
   bool _settingsOpen = false;
   bool _sourcesOpen = false;
+  bool _searchOpen = false;
+  UnifiedSearchController? _searchController;
   _SidePane _sidePane = _SidePane.none;
 
   // ── Lazy mount flags ──
@@ -161,6 +194,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   final _homePointers = PagePointers();
   final _settingsPointers = PagePointers();
   final _sourcesPointers = PagePointers();
+  final _searchPointers = PagePointers();
   final _worldLibraryPointers = PagePointers();
 
   // ── Banner progress for MusicHome ──
@@ -168,12 +202,26 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
 
-  // ── Plugins observation ──
+  // ── Plugins / Home / Explore observation ──
   PluginsController? _observedPlugins;
+  HomeController? _observedHome;
+  ExploreCatalogSource? _exploreSource;
+  (bool, HostExploreGateway?, String)? _exploreSourceKey;
+  Object? _explorePlayKey;
+  VoidCallback? Function(Track)? _cachedExplorePlay;
+  final Set<(String, String)> _ingestingTracks = {};
   bool _firstRunSheetShown = false;
 
   PluginsController? get _pluginsController =>
       widget.pluginsController ?? PluginsScope.maybeOf(context);
+
+  SearchBackend? get _searchBackend => widget.searchBackend ?? SearchScope.readMaybe(context);
+
+  SearchUniverse get _currentSearchUniverse => switch (_world) {
+    1 => SearchUniverse.video,
+    2 => SearchUniverse.books,
+    _ => SearchUniverse.music,
+  };
 
   int get _effectivePendingUpdates {
     if (widget.pendingPluginUpdates > 0) return widget.pendingPluginUpdates;
@@ -181,20 +229,56 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   // ── Destination visibility ──
-  bool get _isHome => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 0;
-  bool get _isExplore => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 1;
-  bool get _isLibrary => !_settingsOpen && !_sourcesOpen && _world == 0 && _tab == 2;
-  bool get _isWorldLibrary => !_settingsOpen && !_sourcesOpen && _world != 0 && _tab == 2;
-  bool get _isDownloads => !_settingsOpen && !_sourcesOpen && _tab == 3;
+  bool get _isHome => !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 0;
+  bool get _isExplore =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 1;
+  bool get _isLibrary =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 2;
+  bool get _isWorldLibrary =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world != 0 && _tab == 2;
+  bool get _isDownloads => !_settingsOpen && !_sourcesOpen && !_searchOpen && _tab == 3;
+
+  void _disposeSearchController() {
+    _searchController?.dispose();
+    _searchController = null;
+    _searchOpen = false;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.actionsController?.setTrack(widget.current?.id);
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final scopedSearch = SearchScope.maybeOf(context);
+    final activeSearchBackend = widget.searchBackend ?? scopedSearch;
+    if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
+      _settingsOpen = false;
+    }
+    if (_sourcesOpen && _pluginsController == null) {
+      _sourcesOpen = false;
+    }
+    if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
+      _disposeSearchController();
+    }
     final plugins = _pluginsController;
     if (!identical(plugins, _observedPlugins)) {
       _observedPlugins?.removeListener(_onPluginsChanged);
       _observedPlugins = plugins;
       plugins?.addListener(_onPluginsChanged);
+    }
+    final home = HomeScope.maybeOf(context);
+    if (!identical(home, _observedHome)) {
+      _observedHome?.removeListener(_onHomeChanged);
+      _observedHome = home;
+      home?.addListener(_onHomeChanged);
+      if (home != null && home.snapshot == null) {
+        // Offline local snapshot read only; never triggers remote plugin refreshes.
+        unawaited(home.load());
+      }
     }
     if (plugins != null && !_firstRunSheetShown && plugins.needsFirstRunPrompt) {
       _firstRunSheetShown = true;
@@ -209,19 +293,34 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   void didUpdateWidget(ExpandedShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     _banner.featured = widget.tracks.length >= 5;
+    if (widget.actionsController != oldWidget.actionsController ||
+        widget.current?.id != oldWidget.current?.id) {
+      widget.actionsController?.setTrack(widget.current?.id);
+    }
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
     }
     if (_sourcesOpen && _pluginsController == null) {
       _sourcesOpen = false;
     }
+    if (_searchOpen && !identical(_searchController?.backend, _searchBackend)) {
+      _disposeSearchController();
+    }
+  }
+
+  void _onHomeChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onPluginsChanged() {
     final plugins = _observedPlugins;
     if (plugins == null || !mounted) return;
     setState(() {});
-    if (!_firstRunSheetShown && plugins.needsFirstRunPrompt && !_sourcesOpen && !_settingsOpen) {
+    if (!_firstRunSheetShown &&
+        plugins.needsFirstRunPrompt &&
+        !_sourcesOpen &&
+        !_settingsOpen &&
+        !_searchOpen) {
       _firstRunSheetShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !plugins.needsFirstRunPrompt) return;
@@ -234,6 +333,9 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   void dispose() {
     _observedPlugins?.removeListener(_onPluginsChanged);
     _observedPlugins = null;
+    _observedHome?.removeListener(_onHomeChanged);
+    _observedHome = null;
+    _disposeSearchController();
     _banner.dispose();
     _homeScroll.dispose();
     _settingsScroll.dispose();
@@ -246,10 +348,128 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     super.dispose();
   }
 
+  ExploreCatalogSource _resolveExploreSource(
+    PluginsController? pluginsController,
+    HostExploreGateway? exploreGateway,
+  ) {
+    final activeCatalogIds = [
+      for (final p in pluginsController?.plugins ?? const <PluginInfo>[])
+        if (p.active && p.capabilities.contains('catalog')) p.id,
+    ]..sort();
+    final hasActiveCatalogPlugin = activeCatalogIds.isNotEmpty;
+    final key = (hasActiveCatalogPlugin, exploreGateway, activeCatalogIds.join(','));
+    if (_exploreSource == null || _exploreSourceKey != key) {
+      _exploreSourceKey = key;
+      _exploreSource = resolveExploreCatalogSource(
+        debugLocal: useLocalExplore,
+        hasActiveCatalogPlugin: hasActiveCatalogPlugin,
+        gateway: exploreGateway,
+      );
+    }
+    return _exploreSource!;
+  }
+
+  void _handleHomeShelfItemTap(HomeShelfItem item) {
+    final gateway = HomeGatewayScope.readMaybe(context);
+    if (gateway == null) return;
+    if (item.kind == HomeItemKind.track) {
+      unawaited(_ingestAndPlayCatalogTrack(gateway, item));
+      return;
+    }
+    String? providerName;
+    for (final shelf in _observedHome?.shelves ?? const <AttributedHomeShelf>[]) {
+      if (shelf.pluginId == item.pluginId) {
+        providerName = shelf.providerName;
+        break;
+      }
+    }
+    Navigator.of(context).push<void>(
+      PageRouteBuilder<void>(
+        transitionDuration: Duration.zero,
+        reverseTransitionDuration: Duration.zero,
+        pageBuilder: (_, _, _) => ShelfDetailPage(
+          gateway: gateway,
+          pluginId: item.pluginId,
+          providerId: item.providerId,
+          kind: item.kind,
+          title: item.title,
+          subtitle: item.subtitle,
+          artworkAsset: item.artworkAsset,
+          providerName: providerName,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _refreshHome(HomeController controller) async {
+    await controller.refresh();
+    if (!mounted) return;
+    final problem = controller.problem;
+    if (problem == null) return;
+    final s = Strings.of(context);
+    final hs = HomeStrings.of(context);
+    final message = switch (problem) {
+      HomeProblem.offline => s.offline,
+      HomeProblem.disconnected => s.disconnected,
+      HomeProblem.failed => hs.refreshFailed,
+    };
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _ingestAndPlayCatalogTrack(HomeCatalogGateway gateway, HomeShelfItem item) async {
+    final key = (item.pluginId, item.providerId);
+    if (!_ingestingTracks.add(key)) return;
+    try {
+      final problem = await gateway.ingestAndPlayTrack(item);
+      if (!mounted || problem == null || problem.isEmpty) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(Strings.of(context).failed)));
+    } finally {
+      _ingestingTracks.remove(key);
+    }
+  }
+
+  VoidCallback? Function(Track) _explorePlayFor(
+    ExploreCatalogSource source,
+    HomeCatalogGateway? homeGateway,
+  ) {
+    if (source is! HostExploreCatalogSource || homeGateway == null) {
+      return widget.play;
+    }
+    final key = (source, homeGateway, widget.play, widget.tracks);
+    if (_cachedExplorePlay != null && _explorePlayKey == key) {
+      return _cachedExplorePlay!;
+    }
+    _explorePlayKey = key;
+    final localIds = {for (final t in widget.tracks) t.id};
+    return _cachedExplorePlay = (track) {
+      if (localIds.contains(track.id)) return widget.play(track);
+      final ref = source.remoteRefForTrack(track.id);
+      if (ref == null) return widget.play(track);
+      return () => unawaited(
+        _ingestAndPlayCatalogTrack(
+          homeGateway,
+          HomeShelfItem(
+            pluginId: ref.pluginId,
+            providerId: ref.providerId,
+            kind: HomeItemKind.track,
+            title: track.title,
+            subtitle: track.artist,
+            artworkAsset: track.artworkAsset,
+          ),
+        ),
+      );
+    };
+  }
+
   void _cancelPointers() {
     _homePointers.cancel();
     _settingsPointers.cancel();
     _sourcesPointers.cancel();
+    _searchPointers.cancel();
     _worldLibraryPointers.cancel();
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
@@ -265,6 +485,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       _world = index;
       _settingsOpen = false;
       _sourcesOpen = false;
+      if (_searchOpen) _disposeSearchController();
       _sidePane = _SidePane.none;
       if (_tab == 3) _tab = 2; // Downloads is shared; return to Library per-universe.
       _visitedExplore |= _isExplore;
@@ -273,11 +494,12 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   void _selectTab(int index) {
-    if (_settingsOpen || _sourcesOpen) {
+    if (_settingsOpen || _sourcesOpen || _searchOpen) {
       _cancelPointers();
       setState(() {
         _settingsOpen = false;
         _sourcesOpen = false;
+        if (_searchOpen) _disposeSearchController();
         _tab = index;
         if (index == 1) _visitedExplore = true;
         if (index == 3) _visitedDownloads = true;
@@ -300,12 +522,61 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     });
   }
 
+  void _openSearch() {
+    final backend = _searchBackend;
+    if (backend == null || _searchOpen) return;
+    _cancelPointers();
+    _searchController?.dispose();
+    final unified = _tab != 2;
+    _searchController = UnifiedSearchController(
+      backend: backend,
+      universe: _currentSearchUniverse,
+      unified: unified,
+    );
+    setState(() {
+      _searchOpen = true;
+      _settingsOpen = false;
+      _sourcesOpen = false;
+    });
+  }
+
+  void _exitSearch() {
+    if (!_searchOpen) return;
+    _cancelPointers();
+    setState(_disposeSearchController);
+  }
+
+  void _playLocalSearchHit(SearchHitItem hit) {
+    if (!mounted || hit.id.isEmpty || hit.kind != SearchKind.tracks) return;
+    for (final existing in widget.tracks) {
+      if (existing.id == hit.id) {
+        widget.play(existing)?.call();
+        return;
+      }
+    }
+    final track = Track(
+      id: hit.id,
+      title: hit.title,
+      artist: hit.artists,
+      liked: false,
+      artworkAsset: hit.artworkAsset,
+    );
+    final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
+    final reader = libraryScope?.notifier?.value;
+    if (libraryScope != null && reader != null) {
+      unawaited(libraryScope.command(reader, PlaybackAction.start, track));
+      return;
+    }
+    widget.play(track)?.call();
+  }
+
   void _openSettings() {
     if (_settingsOpen) return;
     _cancelPointers();
     setState(() {
       _settingsOpen = true;
       _sourcesOpen = false;
+      if (_searchOpen) _disposeSearchController();
       _visitedSettings = true;
       _sidePane = _SidePane.none;
     });
@@ -322,6 +593,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     _cancelPointers();
     setState(() {
       _sourcesOpen = true;
+      if (_searchOpen) _disposeSearchController();
       _visitedSources = true;
     });
   }
@@ -359,6 +631,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final settingsController = widget.settings ?? AppSettingsScope.maybeOf(context);
     final pluginsController = _pluginsController;
     final pendingUpdates = _effectivePendingUpdates;
+    final hasSearch = _searchBackend != null;
 
     // Desktop content header: modest fixed clearance (no floating top bar).
     const header = 24.0;
@@ -378,10 +651,12 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       tab: _tab,
       settingsOpen: _settingsOpen,
       sourcesOpen: _sourcesOpen,
+      searchOpen: _searchOpen,
       pendingUpdates: pendingUpdates,
       universes: s.universes,
       onSelectWorld: _selectWorld,
       onSelectTab: _selectTab,
+      onOpenSearch: hasSearch ? _openSearch : null,
       onOpenSettings: settingsController != null ? _openSettings : null,
     );
 
@@ -402,6 +677,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       onToggleLyrics: widget.current != null ? () => _toggleSidePane(_SidePane.lyrics) : null,
       showSidePaneToggles: width >= ExpandedShellBreakpoints.sidePaneWidth,
       message: widget.message,
+      actionsController: widget.actionsController,
     );
 
     Widget? sidePane;
@@ -409,6 +685,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       sidePane = switch (_sidePane) {
         _SidePane.queue => _QueueSidePane(
           queue: widget.queue,
+          jumpToEntry: widget.jumpToEntry,
           onClose: () => setState(() => _sidePane = _SidePane.none),
         ),
         _SidePane.lyrics => _LyricsSidePane(
@@ -422,11 +699,20 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     }
 
     return PopScope(
-      canPop: _tab == 0 && !_settingsOpen && !_sourcesOpen && _sidePane == _SidePane.none,
+      canPop:
+          _tab == 0 &&
+          !_settingsOpen &&
+          !_sourcesOpen &&
+          !_searchOpen &&
+          _sidePane == _SidePane.none,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (_sidePane != _SidePane.none) {
           setState(() => _sidePane = _SidePane.none);
+          return;
+        }
+        if (_searchOpen) {
+          _exitSearch();
           return;
         }
         if (_sourcesOpen) {
@@ -486,6 +772,14 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final colors = Theme.of(context).colorScheme;
     final canvas = Theme.of(context).scaffoldBackgroundColor;
     final pendingUpdates = _effectivePendingUpdates;
+    final homeController = _observedHome;
+    final homeGateway = HomeGatewayScope.maybeOf(context);
+    final exploreGateway = ExploreGatewayScope.maybeOf(context);
+    final remoteShelves = homeController?.shelves ?? const <AttributedHomeShelf>[];
+    final openSourcesCallback =
+        widget.onOpenSources ?? (pluginsController != null ? _openSources : null);
+    final searchController = _searchController;
+    final showSearch = _searchOpen && searchController != null;
 
     return LayoutBuilder(
       builder: (context, contentBounds) {
@@ -498,20 +792,33 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             : 0.0;
         _banner.resize(featured ? bannerHeight - header : 0);
 
-        final home = _homePointers.listen(
-          MusicHome(
-            progress: _banner,
-            scroll: _homeScroll,
-            header: header,
-            bannerHeight: bannerHeight,
-            tracks: widget.tracks,
-            playbackIdentity: widget.playbackIdentity,
-            current: widget.current,
-            playing: widget.playing,
-            play: widget.play,
-            favorite: widget.favorite,
-          ),
+        Widget homeWidget = MusicHome(
+          progress: _banner,
+          scroll: _homeScroll,
+          header: header,
+          bannerHeight: bannerHeight,
+          tracks: widget.tracks,
+          playbackIdentity: widget.playbackIdentity,
+          current: widget.current,
+          playing: widget.playing,
+          play: widget.play,
+          favorite: widget.favorite,
+          remoteShelves: remoteShelves,
+          onShelfItemTap: homeGateway != null ? _handleHomeShelfItemTap : null,
+          onManageSources: openSourcesCallback,
         );
+        if (homeController != null) {
+          homeWidget = RefreshIndicator(
+            edgeOffset: header,
+            onRefresh: () => _refreshHome(homeController),
+            child: homeWidget,
+          );
+        }
+        final home = _homePointers.listen(homeWidget);
+
+        final exploreSource = _visitedExplore
+            ? _resolveExploreSource(pluginsController, exploreGateway)
+            : null;
 
         return Stack(
           fit: StackFit.expand,
@@ -523,7 +830,11 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
               child: ColoredBox(color: canvas, child: home),
             ),
             // ── Empty universe notice (Video/Books Home & Explore) ──
-            if (_world != 0 && !_settingsOpen && !_sourcesOpen && (_tab == 0 || _tab == 1))
+            if (_world != 0 &&
+                !_settingsOpen &&
+                !_sourcesOpen &&
+                !_searchOpen &&
+                (_tab == 0 || _tab == 1))
               ColoredBox(
                 color: canvas,
                 child: Center(
@@ -546,8 +857,10 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                     playbackIdentity: widget.playbackIdentity,
                     current: widget.current,
                     playing: widget.playing,
-                    play: widget.play,
+                    play: _explorePlayFor(exploreSource!, homeGateway),
                     favorite: widget.favorite,
+                    catalogSource: exploreSource,
+                    onOpenSources: openSourcesCallback,
                   ),
                 ),
               ),
@@ -601,8 +914,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             // ── Settings (shared) ──
             if (_visitedSettings && settingsController != null)
               _Pane(
-                visible: _settingsOpen && !_sourcesOpen,
-                interactive: _settingsOpen && !_sourcesOpen,
+                visible: _settingsOpen && !_sourcesOpen && !showSearch,
+                interactive: _settingsOpen && !_sourcesOpen && !showSearch,
                 child: ColoredBox(
                   color: canvas,
                   child: _settingsPointers.listen(
@@ -611,8 +924,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                       header: header,
                       controller: settingsController,
                       pendingPluginUpdates: pendingUpdates,
-                      onOpenSources:
-                          widget.onOpenSources ?? (pluginsController != null ? _openSources : null),
+                      onOpenSources: openSourcesCallback,
                     ),
                   ),
                 ),
@@ -620,8 +932,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             // ── Sources & Plugins (shared) ──
             if (_visitedSources && pluginsController != null)
               _Pane(
-                visible: _sourcesOpen,
-                interactive: _sourcesOpen,
+                visible: _sourcesOpen && !showSearch,
+                interactive: _sourcesOpen && !showSearch,
                 child: ColoredBox(
                   color: canvas,
                   child: _sourcesPointers.listen(
@@ -629,6 +941,24 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                       scroll: _sourcesScroll,
                       header: header,
                       controller: pluginsController,
+                    ),
+                  ),
+                ),
+              ),
+            // ── Unified Search (shared overlay) ──
+            if (showSearch)
+              _Pane(
+                visible: true,
+                interactive: true,
+                child: ColoredBox(
+                  color: canvas,
+                  child: _searchPointers.listen(
+                    SearchPage(
+                      controller: searchController,
+                      topPadding: 0,
+                      onBack: _exitSearch,
+                      onPlayLocal: _playLocalSearchHit,
+                      onHitSaved: widget.onSearchHitSaved,
                     ),
                   ),
                 ),
@@ -682,10 +1012,12 @@ class _Sidebar extends StatelessWidget {
     required this.tab,
     required this.settingsOpen,
     required this.sourcesOpen,
+    required this.searchOpen,
     required this.pendingUpdates,
     required this.universes,
     required this.onSelectWorld,
     required this.onSelectTab,
+    required this.onOpenSearch,
     required this.onOpenSettings,
   });
 
@@ -695,10 +1027,12 @@ class _Sidebar extends StatelessWidget {
   final int tab;
   final bool settingsOpen;
   final bool sourcesOpen;
+  final bool searchOpen;
   final int pendingUpdates;
   final List<String> universes;
   final ValueChanged<int> onSelectWorld;
   final ValueChanged<int> onSelectTab;
+  final VoidCallback? onOpenSearch;
   final VoidCallback? onOpenSettings;
 
   static const _universeIcons = [
@@ -719,7 +1053,7 @@ class _Sidebar extends StatelessWidget {
       (s.downloads, Icons.download_outlined, Icons.download_rounded),
     ];
 
-    final navActive = !settingsOpen && !sourcesOpen;
+    final navActive = !settingsOpen && !sourcesOpen && !searchOpen;
 
     return SizedBox(
       width: width,
@@ -764,6 +1098,15 @@ class _Sidebar extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (onOpenSearch != null)
+                    _SidebarTile(
+                      key: const ValueKey('shell-search'),
+                      icon: Icons.search_rounded,
+                      label: s.search,
+                      selected: searchOpen,
+                      extended: extended,
+                      onTap: onOpenSearch,
+                    ),
                   for (var i = 0; i < destinations.length; i++)
                     _SidebarTile(
                       key: ValueKey('shell-dest-$i'),
@@ -921,6 +1264,99 @@ class _Pane extends StatelessWidget {
 
 // ─── Desktop bottom player bar ───
 
+class _DesktopSeekBar extends StatefulWidget {
+  const _DesktopSeekBar({
+    required this.trackId,
+    required this.playing,
+    required this.progress,
+    required this.onSeek,
+  });
+
+  final String trackId;
+  final bool playing;
+  final ValueListenable<Position?>? progress;
+  final ValueChanged<PlaybackSeek>? onSeek;
+
+  @override
+  State<_DesktopSeekBar> createState() => _DesktopSeekBarState();
+}
+
+class _DesktopSeekBarState extends State<_DesktopSeekBar> with SingleTickerProviderStateMixin {
+  final ValueNotifier<Position?> _fallbackProgress = ValueNotifier<Position?>(null);
+  late final PlaybackClock _clock = PlaybackClock(
+    vsync: this,
+    progress: widget.progress ?? _fallbackProgress,
+    active: widget.playing,
+    trackId: widget.trackId,
+  );
+  double? _draggingFraction;
+
+  @override
+  void didUpdateWidget(_DesktopSeekBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.trackId != oldWidget.trackId || widget.onSeek == null) {
+      _draggingFraction = null;
+    }
+    _clock.update(
+      progress: widget.progress ?? _fallbackProgress,
+      active: widget.playing,
+      trackId: widget.trackId,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clock.dispose();
+    _fallbackProgress.dispose();
+    super.dispose();
+  }
+
+  Widget _buildSlider(BuildContext context, Position? position) {
+    final colors = Theme.of(context).colorScheme;
+    final hasDuration = position != null && position.durationMs > 0;
+    final canSeek = hasDuration && widget.onSeek != null;
+    final fraction = canSeek ? (_draggingFraction ?? position.fraction) : position.fraction;
+
+    return SizedBox(
+      height: 16,
+      child: SliderTheme(
+        data: SliderTheme.of(context).copyWith(
+          trackHeight: 3,
+          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+          overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+          activeTrackColor: colors.primary,
+          inactiveTrackColor: colors.outlineVariant,
+          thumbColor: colors.primary,
+          overlayColor: colors.primary.withValues(alpha: 0.12),
+        ),
+        child: Slider(
+          key: const ValueKey('player-seek'),
+          value: fraction.clamp(0.0, 1.0),
+          onChanged: canSeek ? (value) => setState(() => _draggingFraction = value) : null,
+          onChangeEnd: canSeek
+              ? (value) {
+                  setState(() => _draggingFraction = null);
+                  final durationMs = position.durationMs;
+                  final targetMs = (value.clamp(0.0, 1.0) * durationMs).round();
+                  widget.onSeek?.call(PlaybackSeek(_clock, targetMs));
+                }
+              : null,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final listenable = widget.progress;
+    if (listenable == null) return _buildSlider(context, null);
+    return ValueListenableBuilder<Position?>(
+      valueListenable: listenable,
+      builder: (context, position, _) => _buildSlider(context, position),
+    );
+  }
+}
+
 class _DesktopPlayerBar extends StatelessWidget {
   const _DesktopPlayerBar({
     required this.current,
@@ -937,6 +1373,7 @@ class _DesktopPlayerBar extends StatelessWidget {
     required this.onToggleLyrics,
     required this.showSidePaneToggles,
     required this.message,
+    this.actionsController,
   });
 
   final Track? current;
@@ -953,6 +1390,7 @@ class _DesktopPlayerBar extends StatelessWidget {
   final VoidCallback? onToggleLyrics;
   final bool showSidePaneToggles;
   final String? message;
+  final PlayerActionsController? actionsController;
 
   @override
   Widget build(BuildContext context) {
@@ -1029,33 +1467,13 @@ class _DesktopPlayerBar extends StatelessWidget {
     Track track,
   ) {
     final liked = track.liked;
-    final position = progress?.value;
-    final hasDuration = position != null && position.durationMs > 0;
-    final fraction = position.fraction;
+    final controller = actionsController;
 
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        // ── Seek bar ──
-        SizedBox(
-          height: 16,
-          child: SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 3,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-              activeTrackColor: colors.primary,
-              inactiveTrackColor: colors.outlineVariant,
-              thumbColor: colors.primary,
-              overlayColor: colors.primary.withValues(alpha: 0.12),
-            ),
-            child: Slider(
-              key: const ValueKey('player-seek'),
-              value: fraction,
-              onChanged: hasDuration && onSeek != null ? (_) {} : null,
-            ),
-          ),
-        ),
+        // ── Live seek bar ──
+        _DesktopSeekBar(trackId: track.id, playing: playing, progress: progress, onSeek: onSeek),
         // ── Controls row ──
         Expanded(
           child: Row(
@@ -1085,6 +1503,30 @@ class _DesktopPlayerBar extends StatelessWidget {
                 onPressed: onLike,
                 selected: liked,
               ),
+              if (controller != null) ...[
+                const SizedBox(width: 4),
+                _transportButton(
+                  context,
+                  key: const ValueKey('player-add-to-playlist'),
+                  tooltip: s.playerAddToPlaylist,
+                  icon: Icons.playlist_add_rounded,
+                  onPressed: () {
+                    unawaited(
+                      showPlayerPlaylistPicker(
+                        context: context,
+                        controller: controller,
+                        trackTitle: track.title,
+                        onAdded: (name) {
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.maybeOf(
+                            context,
+                          )?.showSnackBar(SnackBar(content: Text(s.playerAddedToPlaylist(name))));
+                        },
+                      ),
+                    );
+                  },
+                ),
+              ],
               const SizedBox(width: 8),
               // Transport: prev / play-pause / next
               _transportButton(
@@ -1168,9 +1610,10 @@ class _DesktopPlayerBar extends StatelessWidget {
 // ─── Queue side pane ───
 
 class _QueueSidePane extends StatelessWidget {
-  const _QueueSidePane({required this.queue, required this.onClose});
+  const _QueueSidePane({required this.queue, required this.onClose, this.jumpToEntry});
 
   final QueueSnapshot? queue;
+  final VoidCallback? Function(QueueEntry)? jumpToEntry;
   final VoidCallback onClose;
 
   @override
@@ -1217,24 +1660,27 @@ class _QueueSidePane extends StatelessWidget {
                   )
                 : ListView.builder(
                     key: const ValueKey('queue-pane-list'),
+                    addAutomaticKeepAlives: false,
                     padding: const EdgeInsets.all(8),
                     itemCount: upcoming.length,
                     itemBuilder: (context, index) {
                       final entry = upcoming[index];
+                      final onTap = jumpToEntry?.call(entry);
+                      final row = buildQueueRowContent(
+                        track: entry.track,
+                        index: index,
+                        count: upcoming.length,
+                        theme: theme,
+                        strings: s,
+                        interactive: onTap != null,
+                      );
                       return Padding(
                         padding: const EdgeInsets.only(bottom: AppSpace.groupGap),
                         child: Material(
                           color: colors.surface,
                           shape: g2Border(BorderRadius.circular(AppRadius.card)),
                           clipBehavior: Clip.antiAlias,
-                          child: buildQueueRowContent(
-                            track: entry.track,
-                            index: index,
-                            count: upcoming.length,
-                            theme: theme,
-                            strings: s,
-                            interactive: false,
-                          ),
+                          child: onTap != null ? InkWell(onTap: onTap, child: row) : row,
                         ),
                       );
                     },
@@ -1355,15 +1801,18 @@ class _LyricsSidePane extends StatelessWidget {
 
     return ListView.builder(
       key: const ValueKey('lyrics-pane-list'),
+      addAutomaticKeepAlives: false,
       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
       itemCount: lines.length,
       itemBuilder: (context, index) {
         final line = lines[index].trim();
         final display = line.replaceFirst(RegExp(r'^\[\d{2}:\d{2}\.\d{2,3}\]\s*'), '');
         if (display.isEmpty) return const SizedBox(height: 12);
-        return Padding(
-          padding: const EdgeInsets.symmetric(vertical: 6),
-          child: Text(display, style: text.titleMedium?.copyWith(height: 1.3)),
+        return RepaintBoundary(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Text(display, style: text.titleMedium?.copyWith(height: 1.3)),
+          ),
         );
       },
     );

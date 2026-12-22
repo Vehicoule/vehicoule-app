@@ -129,8 +129,9 @@ def _is_violation(raw_text):
 
 
 def _should_exclude(rel_path):
+    posix = rel_path.as_posix()
     name = rel_path.name
-    if name in EXCLUDED_FILES:
+    if posix in EXCLUDED_FILES or name in EXCLUDED_FILES:
         return True
     if name.endswith("_strings.dart"):
         return True

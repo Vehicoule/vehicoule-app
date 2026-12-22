@@ -40,6 +40,15 @@ jobs:
           path: vehicoule-plugins
           persist-credentials: false
 
+      - name: Verify sibling vehicoule-plugins pin
+        working-directory: vehicoule-app
+        run: |
+          set -euo pipefail
+          pinned="$(tr -d '[:space:]' < VEHICOULE_PLUGINS_REV)"
+          test "$pinned" = "$VEHICOULE_PLUGINS_REV"
+          actual="$(git -C ../vehicoule-plugins rev-parse HEAD)"
+          test "$actual" = "$pinned"
+
       - name: Set up Temurin 25
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
@@ -50,7 +59,7 @@ jobs:
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
         with:
           gradle-version: 9.9.2
-          cache-read-only: false
+          cache-disabled: true
 
       - name: Install Android SDK 37.1, Build-Tools 37.0.0 & NDK 30
         run: |
@@ -70,22 +79,8 @@ jobs:
           toolchain: "1.100.0"
           targets: aarch64-linux-android
 
-      - name: Cache cargo-ndk
-        id: cache-cargo-ndk
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cargo/bin/cargo-ndk
-          key: ${{ runner.os }}-cargo-ndk-4.1.2
-
       - name: Install cargo-ndk
-        if: steps.cache-cargo-ndk.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-ndk --version 4.1.2
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: vehicoule-app -> target
-          key: android-arm64-release
 
       - name: Set up Flutter
         uses: subosito/flutter-action@fd55f4c5af5b953cc57a2be44cb082c8f6635e8e # v2.21.0
@@ -96,12 +91,25 @@ jobs:
       - name: Build ARM64 release APK
         working-directory: vehicoule-app/apps/flutter
         env:
-          VEHICOULE_KEYSTORE_PATH: ${{ secrets.VEHICOULE_KEYSTORE_PATH }}
+          KEYSTORE_B64: ${{ secrets.VEHICOULE_KEYSTORE_BASE64 }}
           VEHICOULE_KEYSTORE_PASSWORD: ${{ secrets.VEHICOULE_KEYSTORE_PASSWORD }}
           VEHICOULE_KEY_ALIAS: ${{ secrets.VEHICOULE_KEY_ALIAS }}
           VEHICOULE_KEY_PASSWORD: ${{ secrets.VEHICOULE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          keystore=""
+          cleanup() {
+            if [ -n "$keystore" ]; then
+              rm -f "$keystore"
+            fi
+          }
+          trap cleanup EXIT
+          if [ -n "$KEYSTORE_B64" ]; then
+            keystore="$RUNNER_TEMP/vehicoule-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$keystore"
+            chmod 600 "$keystore"
+            export VEHICOULE_KEYSTORE_PATH="$keystore"
+          fi
           flutter pub get --enforce-lockfile
           flutter build apk --release --target-platform android-arm64 --no-pub
 
@@ -116,7 +124,8 @@ jobs:
         run: |
           set -euo pipefail
           apk="build/app/outputs/flutter-apk/app-release.apk"
-          name="vehicoule-${GITHUB_REF_NAME}-arm64.apk"
+          ref_slug="${GITHUB_REF_NAME//\//-}"
+          name="vehicoule-${ref_slug}-arm64.apk"
           cp "$apk" "$name"
           sha256="$(sha256sum "$name" | cut -d' ' -f1)"
           echo "$sha256  $name" > "$name.sha256"
@@ -124,12 +133,14 @@ jobs:
           echo "SHA-256: $sha256"
 
       - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: vehicoule-app/apps/flutter
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          name="vehicoule-${GITHUB_REF_NAME}-arm64.apk"
+          ref_slug="${GITHUB_REF_NAME//\//-}"
+          name="vehicoule-${ref_slug}-arm64.apk"
           gh release create "${GITHUB_REF_NAME}" \
             --title "Vehicoule ${GITHUB_REF_NAME}" \
             --generate-notes \
