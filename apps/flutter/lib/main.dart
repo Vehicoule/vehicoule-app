@@ -22,6 +22,7 @@ import 'plugins/plugins_controller.dart';
 import 'search/pigeon_search_backend.dart';
 import 'search/search_models.dart';
 import 'settings/settings_controller.dart';
+import 'shell/expanded_shell.dart';
 import 'strings.dart';
 import 'theme.dart';
 
@@ -943,58 +944,113 @@ class _PlaybackShellState extends State<PlaybackShell> {
       .unavailable => strings.unavailable,
       .failed => strings.failed,
     };
-    Widget sheet = PlayerSheet(
-      tracks: choices.isNotEmpty ? choices : [?track],
-      current: selected ? track : null,
-      loadId: selected ? player?.loadId : null,
-      inputEpoch: inputEpoch,
-      playing: player?.playing == true,
-      message: message,
-      play: (item) =>
-          toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item)),
-      favorite: (item) => bind(.favorite, target: choices.isEmpty ? null : item),
-      progress: _progress,
-      onToggle: toggle,
-      onLike: selected ? bind(.favorite) : null,
-      seekEpoch: seekEpoch,
-      onSeek: canCommand && selected && player.seekable
-          ? (seek) {
-              if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
-            }
-          : null,
-      queue: queue,
-      repeatMode: _hasRealQueue ? (player?.repeatMode ?? PlaybackRepeatMode.off) : null,
-      shuffle: _hasRealQueue ? (player?.shuffle ?? false) : null,
-      onNext: bindQueue(.next),
-      onPrevious: bindQueue(.previous),
-      onToggleShuffle: bindQueue(.toggleShuffle),
-      onCycleRepeat: bindQueue(.cycleRepeat),
-      jumpToEntry: queue == null
-          ? null
-          : (entry) => bindQueue(.jumpToEntry, queueVersion: queue.version, entryId: entry.entryId),
-      removeEntry: queue == null
-          ? null
-          : (entry) => bindQueue(.removeEntry, queueVersion: queue.version, entryId: entry.entryId),
-      moveEntry: queue == null
-          ? null
-          : (entry, toIndex) => bindQueue(
-              .moveEntry,
-              queueVersion: queue.version,
-              entryId: entry.entryId,
-              toIndex: toIndex,
-            ),
-      onClearQueue: queue == null ? null : bindQueue(.clearQueue, queueVersion: queue.version),
-      favoriteQueueEntry: queue == null || !canCommand || !selected
-          ? null
-          : (entry) => () {
-              if (inputEpoch != _inputEpoch) return;
-              _send(session, .favorite, player, target: entry.track, fromQueue: true);
-            },
-      lyrics: selected && _lyricsTrackId == track?.id ? _lyrics : null,
-      lyricsLoading: selected && _lyricsTrackId == track?.id && _lyricsLoading,
-      onRequestLyrics: selected && _link != .lost ? _requestLyrics : null,
-      onRetryLyrics: selected && _link != .lost ? () => _requestLyrics(force: true) : null,
-      actionsController: _playerActions,
+    final trackList = choices.isNotEmpty ? choices : [?track];
+    final currentTrack = selected ? track : null;
+    final playing = player?.playing == true;
+    VoidCallback? playItem(Track item) =>
+        toggle == null ? null : (item.id == track?.id ? toggle : bind(.start, target: item));
+    VoidCallback? favoriteItem(Track item) =>
+        bind(.favorite, target: choices.isEmpty ? null : item);
+    final onLike = selected ? bind(.favorite) : null;
+    final onSeek = canCommand && selected && player.seekable
+        ? (PlaybackSeek seek) {
+            if (seekEpoch == _seekEpoch) _send(session, .seek, player, seek: seek);
+          }
+        : null;
+    final onNext = bindQueue(.next);
+    final onPrevious = bindQueue(.previous);
+    final jumpToEntry = queue == null
+        ? null
+        : (QueueEntry entry) =>
+              bindQueue(.jumpToEntry, queueVersion: queue.version, entryId: entry.entryId);
+    final activeLyrics = selected && _lyricsTrackId == track?.id ? _lyrics : null;
+    final activeLyricsLoading = selected && _lyricsTrackId == track?.id && _lyricsLoading;
+    final onRequestLyrics = selected && _link != .lost ? _requestLyrics : null;
+    final onRetryLyrics = selected && _link != .lost ? () => _requestLyrics(force: true) : null;
+
+    final isDesktop = switch (defaultTargetPlatform) {
+      .macOS || .windows || .linux => true,
+      _ => false,
+    };
+    Widget sheet = LayoutBuilder(
+      builder: (context, bounds) {
+        final useExpanded =
+            bounds.maxHeight >= 480 &&
+            (isDesktop
+                ? bounds.maxWidth >= ExpandedShellBreakpoints.minWidth
+                : bounds.maxWidth >= ExpandedShellBreakpoints.sidePaneWidth);
+        if (useExpanded) {
+          return ExpandedShell(
+            tracks: trackList,
+            current: currentTrack,
+            playing: playing,
+            play: playItem,
+            favorite: favoriteItem,
+            message: message,
+            progress: _progress,
+            onToggle: toggle,
+            onLike: onLike,
+            seekEpoch: seekEpoch,
+            onSeek: onSeek,
+            onNext: onNext,
+            onPrevious: onPrevious,
+            queue: queue,
+            jumpToEntry: jumpToEntry,
+            lyrics: activeLyrics,
+            lyricsLoading: activeLyricsLoading,
+            onRequestLyrics: onRequestLyrics,
+            onRetryLyrics: onRetryLyrics,
+            actionsController: _playerActions,
+          );
+        }
+        return PlayerSheet(
+          tracks: trackList,
+          current: currentTrack,
+          loadId: selected ? player?.loadId : null,
+          inputEpoch: inputEpoch,
+          playing: playing,
+          message: message,
+          play: playItem,
+          favorite: favoriteItem,
+          progress: _progress,
+          onToggle: toggle,
+          onLike: onLike,
+          seekEpoch: seekEpoch,
+          onSeek: onSeek,
+          queue: queue,
+          repeatMode: _hasRealQueue ? (player?.repeatMode ?? PlaybackRepeatMode.off) : null,
+          shuffle: _hasRealQueue ? (player?.shuffle ?? false) : null,
+          onNext: onNext,
+          onPrevious: onPrevious,
+          onToggleShuffle: bindQueue(.toggleShuffle),
+          onCycleRepeat: bindQueue(.cycleRepeat),
+          jumpToEntry: jumpToEntry,
+          removeEntry: queue == null
+              ? null
+              : (entry) =>
+                    bindQueue(.removeEntry, queueVersion: queue.version, entryId: entry.entryId),
+          moveEntry: queue == null
+              ? null
+              : (entry, toIndex) => bindQueue(
+                  .moveEntry,
+                  queueVersion: queue.version,
+                  entryId: entry.entryId,
+                  toIndex: toIndex,
+                ),
+          onClearQueue: queue == null ? null : bindQueue(.clearQueue, queueVersion: queue.version),
+          favoriteQueueEntry: queue == null || !canCommand || !selected
+              ? null
+              : (entry) => () {
+                  if (inputEpoch != _inputEpoch) return;
+                  _send(session, .favorite, player, target: entry.track, fromQueue: true);
+                },
+          lyrics: activeLyrics,
+          lyricsLoading: activeLyricsLoading,
+          onRequestLyrics: onRequestLyrics,
+          onRetryLyrics: onRetryLyrics,
+          actionsController: _playerActions,
+        );
+      },
     );
     if (_exploreGateway case final gateway?) {
       sheet = ExploreGatewayScope(gateway: gateway, child: sheet);

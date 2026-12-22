@@ -1,0 +1,19 @@
+Vehicoule is a local-first music player that puts your library first.
+
+Your music stays on your device. Vehicoule has no account, no backend, no ads and no telemetry. The network stays idle until you explicitly choose to install a source plugin.
+
+FEATURES
+
+- Import audio files and track folders from your device storage
+- Build playlists, like tracks and browse listening history
+- Full playback queue with shuffle, repeat and synced lyrics
+- Download offline copies of saved tracks
+- Optional signed Wasm plugins add remote catalogs — only when you opt in
+- Material 3 design with Zinc (light) and Graphite (dark) themes
+- Available in English and French
+
+PRIVACY
+
+Vehicoule works offline by default. Every remote request is mediated by a strict egress policy. Plugins are verified before activation and run in a bounded Wasm sandbox. No data leaves your device without your consent.
+
+Music ships first. Video and Books universes are planned.
