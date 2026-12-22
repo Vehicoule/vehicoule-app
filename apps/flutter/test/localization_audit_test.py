@@ -28,13 +28,71 @@ EXCLUDED_FILES = {
 }
 
 PATTERNS = [
-    ("Text", re.compile(r"\bText\(\s*")),
+    ("Text", re.compile(r"(?<![A-Za-z_])(?:Selectable)?Text\s*\(\s*")),
     ("tooltip", re.compile(r"\btooltip:\s*")),
     ("semanticsLabel", re.compile(r"\bsemanticsLabel:\s*")),
     ("hintText", re.compile(r"\bhintText:\s*")),
+    ("labelText", re.compile(r"\blabelText:\s*")),
+    ("helperText", re.compile(r"\bhelperText:\s*")),
+    ("errorText", re.compile(r"\berrorText:\s*")),
+    ("Tooltip.message", re.compile(r"\bTooltip\s*\([^)]*\bmessage:\s*", re.DOTALL)),
+    ("Semantics.label", re.compile(r"\bSemantics\s*\([^)]*\blabel:\s*", re.DOTALL)),
 ]
 
 ALLOWED_PROPER_NOUNS = {"Vehicoule"}
+
+
+def _strip_line_comments(source):
+    """Blank out // line comments (outside strings) while preserving line numbers."""
+    out = []
+    i = 0
+    n = len(source)
+    in_quote = None
+    is_raw = False
+    while i < n:
+        c = source[i]
+        if in_quote is not None:
+            out.append(c)
+            if not is_raw and c == "\\" and i + 1 < n:
+                out.append(source[i + 1])
+                i += 2
+                continue
+            if source.startswith(in_quote, i):
+                for _ in range(len(in_quote) - 1):
+                    i += 1
+                    out.append(source[i])
+                in_quote = None
+                is_raw = False
+            i += 1
+        elif c == "/" and i + 1 < n and source[i + 1] == "/":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+        elif c == "r" and i + 1 < n and source[i + 1] in "'\"":
+            is_raw = True
+            q = source[i + 1]
+            if i + 3 < n and source[i + 2] == q and source[i + 3] == q:
+                in_quote = q * 3
+                out.append(source[i:i + 4])
+                i += 4
+            else:
+                in_quote = q
+                out.append(source[i:i + 2])
+                i += 2
+        elif c in "'\"":
+            is_raw = False
+            if i + 2 < n and source[i + 1] == c and source[i + 2] == c:
+                in_quote = c * 3
+                out.append(source[i:i + 3])
+                i += 3
+            else:
+                in_quote = c
+                out.append(c)
+                i += 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def _parse_dart_string(source, pos):
@@ -131,7 +189,7 @@ def _is_violation(raw_text):
 def _should_exclude(rel_path):
     posix = rel_path.as_posix()
     name = rel_path.name
-    if posix in EXCLUDED_FILES or name in EXCLUDED_FILES:
+    if posix in EXCLUDED_FILES:
         return True
     if name.endswith("_strings.dart"):
         return True
@@ -139,7 +197,7 @@ def _should_exclude(rel_path):
 
 
 def _find_violations(file_path):
-    source = file_path.read_text(encoding="utf-8")
+    source = _strip_line_comments(file_path.read_text(encoding="utf-8"))
     violations = []
     for pattern_name, pattern in PATTERNS:
         for match in pattern.finditer(source):

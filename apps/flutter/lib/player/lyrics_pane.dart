@@ -26,6 +26,7 @@ class SyncedLyricsView extends StatefulWidget {
     required this.lyrics,
     this.loading = false,
     this.onRetry,
+    this.retryButtonKey,
     required this.seekEpoch,
     required this.progress,
     required this.clock,
@@ -36,11 +37,14 @@ class SyncedLyricsView extends StatefulWidget {
     required this.reduced,
     required this.baseStyle,
     required this.onSeek,
+    this.foregroundColor,
+    this.edgeFade = true,
   });
 
   final LyricsResult? lyrics;
   final bool loading;
   final VoidCallback? onRetry;
+  final Key? retryButtonKey;
   final int seekEpoch;
   final ValueListenable<Position?> progress;
   final PlaybackClock clock;
@@ -51,6 +55,13 @@ class SyncedLyricsView extends StatefulWidget {
   final bool reduced;
   final TextStyle baseStyle;
   final ValueChanged<PlaybackSeek>? onSeek;
+
+  /// Foreground base color for lyric lines and status indicators. Defaults to
+  /// [Colors.white] for the full-screen blurred artwork backdrop.
+  final Color? foregroundColor;
+
+  /// Whether to apply the soft vertical [ShaderMask] edge fade.
+  final bool edgeFade;
 
   @override
   State<SyncedLyricsView> createState() => _SyncedLyricsViewState();
@@ -99,9 +110,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   /// Laid-out heights of built synced lines, used to estimate scroll offsets
   /// for off-screen lines during auto-follow with the lazy list.
   final _lineExtents = <int, double>{};
+  double? _lastViewportWidth;
 
   int _activeIndex = -1;
   bool _hasDuration = false;
+
+  Color get _foreground => widget.foregroundColor ?? Colors.white;
 
   double get _estimatedLineExtent {
     if (_lineExtents.isNotEmpty) {
@@ -136,6 +150,9 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     if (oldWidget.progress != widget.progress) {
       oldWidget.progress.removeListener(_syncActiveLine);
       widget.progress.addListener(_syncActiveLine);
+    }
+    if (oldWidget.short != widget.short) {
+      _lineExtents.clear();
     }
 
     final lyricsChanged = oldWidget.lyrics != widget.lyrics;
@@ -240,13 +257,61 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     if (moved) _scheduleFollow();
   }
 
-  void _jumpToEstimatedLine(int visibleIndex) {
+  double _sumExtents(int from, int to, double fallback) {
+    var total = 0.0;
+    for (var i = from; i < to; i++) {
+      total += _lineExtents[i] ?? fallback;
+    }
+    return total;
+  }
+
+  bool _jumpToEstimatedLine(int visibleIndex) {
     final position = _scroll.position;
-    final topPadding = math.max(28.0, position.viewportDimension * _fadeTopStop);
-    final estimated = topPadding + visibleIndex * _estimatedLineExtent;
+    final avg = _estimatedLineExtent;
+    final desiredAnchor = position.viewportDimension * _followAlignment;
+
+    // Anchor from the nearest currently-built line when available so jumps
+    // converge rapidly even when line heights are heterogeneous or the lazy
+    // sliver initially underestimated maxScrollExtent.
+    int? nearestIndex;
+    RenderObject? nearestRender;
+    var bestDistance = 1 << 30;
+    for (var i = 0; i < _lineKeys.length; i++) {
+      final ctx = _lineKeys[i].currentContext;
+      if (ctx == null) continue;
+      final dist = (i - visibleIndex).abs();
+      if (dist < bestDistance) {
+        final ro = ctx.findRenderObject();
+        if (ro != null) {
+          bestDistance = dist;
+          nearestIndex = i;
+          nearestRender = ro;
+        }
+      }
+    }
+
+    double estimated;
+    if (nearestIndex != null && nearestRender != null) {
+      final viewport = RenderAbstractViewport.maybeOf(nearestRender);
+      if (viewport != null) {
+        final anchorLeading = viewport.getOffsetToReveal(nearestRender, 0).offset;
+        final delta = visibleIndex >= nearestIndex
+            ? _sumExtents(nearestIndex, visibleIndex, avg)
+            : -_sumExtents(visibleIndex, nearestIndex, avg);
+        estimated = anchorLeading + delta - desiredAnchor;
+      } else {
+        final topPadding = math.max(28.0, position.viewportDimension * _fadeTopStop);
+        estimated = topPadding + _sumExtents(0, visibleIndex, avg) - desiredAnchor;
+      }
+    } else {
+      final topPadding = math.max(28.0, position.viewportDimension * _fadeTopStop);
+      estimated = topPadding + _sumExtents(0, visibleIndex, avg) - desiredAnchor;
+    }
+
     final target = estimated.clamp(position.minScrollExtent, position.maxScrollExtent);
-    if ((position.pixels - target).abs() <= 0.5) return;
+    if ((position.pixels - target).abs() <= 0.5) return false;
     position.jumpTo(target);
+    return true;
   }
 
   void _scheduleFollow() {
@@ -278,9 +343,8 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
           // The lazy list has not built the target line yet (it is off-screen).
           // Jump to an estimated offset so the line enters the built range,
           // then retry exact positioning on the next frame.
-          if (retries < 3) {
+          if (retries < 6 && _jumpToEstimatedLine(visibleIndex)) {
             retries++;
-            _jumpToEstimatedLine(visibleIndex);
             binding.ensureVisualUpdate();
             attempt();
           } else {
@@ -395,15 +459,21 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     required Widget Function(double viewportHeight) builder,
     bool withFade = true,
   }) {
+    final fade = withFade && widget.edgeFade;
     final content = LayoutBuilder(
       builder: (_, constraints) {
         final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-        final padding = withFade
-            ? EdgeInsets.only(
-                top: math.max(28.0, viewportHeight * _fadeTopStop),
-                bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
-              )
-            : EdgeInsets.zero;
+        final EdgeInsets padding;
+        if (fade) {
+          padding = EdgeInsets.only(
+            top: math.max(28.0, viewportHeight * _fadeTopStop),
+            bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
+          );
+        } else if (withFade) {
+          padding = const EdgeInsets.symmetric(horizontal: 16, vertical: 16);
+        } else {
+          padding = EdgeInsets.zero;
+        }
         return SingleChildScrollView(
           key: const ValueKey('lyrics-scroll'),
           controller: _scroll,
@@ -416,7 +486,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
         );
       },
     );
-    if (!withFade) return content;
+    if (!fade) return content;
     return ShaderMask(
       shaderCallback: _fadeGradient.createShader,
       blendMode: BlendMode.dstIn,
@@ -427,30 +497,37 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   /// Lazy scroll pane for long lyric tracks (above [_lazyThreshold] lines).
   /// Only the visible viewport sliver is built, instead of every line upfront.
   ///
-  /// The [ShaderMask] `dstIn` edge fade is intentional and preserved: the
-  /// lyrics pane renders directly over the blurred cover photo
-  /// ([_surfaceLayers] in player_sheet.dart applies `ImageFiltered` blur when
-  /// lyrics are open, plus a dark gradient scrim). A solid-color gradient
-  /// overlay cannot blend seamlessly over the non-uniform blurred artwork on
-  /// both Zinc & Graphite dark/light sheets, so the offscreen `dstIn` pass —
-  /// which fades lyric content to transparent, revealing the cover behind —
-  /// is kept for visual parity. The perf win comes from the lazy list and
-  /// per-line [RepaintBoundary], not from removing the mask.
+  /// The [ShaderMask] `dstIn` edge fade is intentional and preserved when
+  /// [SyncedLyricsView.edgeFade] is true: the lyrics pane renders directly over
+  /// the blurred cover photo ([_surfaceLayers] in player_sheet.dart applies
+  /// `ImageFiltered` blur when lyrics are open, plus a dark gradient scrim).
+  /// The perf win comes from the lazy list and per-line [RepaintBoundary], not
+  /// from removing the mask.
   Widget _buildLazyScrollPane({
     required int itemCount,
     required Widget Function(BuildContext context, int index) itemBuilder,
   }) {
+    final fade = widget.edgeFade;
     final content = LayoutBuilder(
       builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        if (_lastViewportWidth != null && (_lastViewportWidth! - width).abs() > 0.5) {
+          _lineExtents.clear();
+        }
+        _lastViewportWidth = width;
         final viewportHeight = constraints.hasBoundedHeight ? constraints.maxHeight : 0.0;
-        final padding = EdgeInsets.only(
-          top: math.max(28.0, viewportHeight * _fadeTopStop),
-          bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
-        );
+        final padding = fade
+            ? EdgeInsets.only(
+                top: math.max(28.0, viewportHeight * _fadeTopStop),
+                bottom: math.max(48.0, viewportHeight * (1.0 - _fadeBottomStop)),
+              )
+            : const EdgeInsets.symmetric(horizontal: 16, vertical: 16);
         return ListView.builder(
           key: const ValueKey('lyrics-scroll'),
           controller: _scroll,
           primary: false,
+          addAutomaticKeepAlives: false,
+          addRepaintBoundaries: false,
           physics: !widget.settled || widget.dragging
               ? const NeverScrollableScrollPhysics()
               : detailScrollPhysics,
@@ -460,6 +537,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
         );
       },
     );
+    if (!fade) return content;
     return ShaderMask(
       shaderCallback: _fadeGradient.createShader,
       blendMode: BlendMode.dstIn,
@@ -485,7 +563,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
           // auto-follow offset estimation.
           if (!_lineExtents.containsKey(index)) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted) return;
+              if (!mounted || index >= _lineKeys.length) return;
               final render = _lineKeys[index].currentContext?.findRenderObject();
               if (render is RenderBox && render.hasSize) {
                 _lineExtents[index] = render.size.height;
@@ -528,6 +606,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     Duration styleDuration,
     Alignment lineAlignment,
   ) {
+    final foreground = _foreground;
     final canSeek = widget.settled && !widget.dragging && _hasDuration && widget.onSeek != null;
     final isActive = _activeIndex >= 0 && entry.timedIndex == _activeIndex;
     final isPast = _activeIndex >= 0 && entry.timedIndex < _activeIndex;
@@ -552,8 +631,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
               child: InkWell(
                 onTap: canSeek ? () => _seekToTimedIndex(entry.timedIndex) : null,
                 customBorder: _lineBorder,
-                splashColor: _splashColor,
-                highlightColor: _highlightColor,
+                splashColor: widget.foregroundColor == null
+                    ? _splashColor
+                    : foreground.withValues(alpha: .12),
+                highlightColor: widget.foregroundColor == null
+                    ? _highlightColor
+                    : foreground.withValues(alpha: .08),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 4),
                   child: AnimatedScale(
@@ -568,7 +651,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                         height: 1.24,
                         fontSize: widget.short ? 22 : 28,
                         fontWeight: weight,
-                        color: Colors.white.withValues(alpha: alpha),
+                        color: foreground.withValues(alpha: alpha),
                       ),
                       child: Text(entry.lyric.text),
                     ),
@@ -583,12 +666,13 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   }
 
   Widget _buildPlainPane(BuildContext context) {
+    final foreground = _foreground;
     final reveal = Curves.easeInOut.transform(((widget.words - .22) / .42).clamp(0.0, 1.0));
     final style = widget.baseStyle.copyWith(
       height: 1.32,
       fontSize: widget.short ? 20 : 24,
       fontWeight: FontWeight.w500,
-      color: Colors.white.withValues(alpha: 0.92 * reveal),
+      color: foreground.withValues(alpha: 0.92 * reveal),
     );
     final count = _plainLines.length;
 
@@ -596,9 +680,11 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
       final line = _plainLines[index];
       return line.isEmpty
           ? SizedBox(height: widget.short ? 14 : 18)
-          : Padding(
-              padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
-              child: Text(line, style: style),
+          : RepaintBoundary(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 4),
+                child: Text(line, style: style),
+              ),
             );
     }
 
@@ -618,6 +704,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
 
   Widget _buildStatusPane(BuildContext context, {required bool loading}) {
     final s = Strings.of(context);
+    final foreground = _foreground;
     final reveal = Curves.easeInOut.transform(((widget.words - .22) / .42).clamp(0.0, 1.0));
     final status = widget.lyrics?.status ?? LyricsStatus.unavailable;
 
@@ -663,12 +750,12 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   if (loading)
-                    const SizedBox.square(
+                    SizedBox.square(
                       dimension: 28,
-                      child: CircularProgressIndicator(strokeWidth: 2.5, color: Colors.white),
+                      child: CircularProgressIndicator(strokeWidth: 2.5, color: foreground),
                     )
                   else
-                    Icon(icon, size: 32, color: Colors.white.withValues(alpha: 0.85)),
+                    Icon(icon, size: 32, color: foreground.withValues(alpha: 0.85)),
                   const SizedBox(height: 12),
                   Text(
                     message,
@@ -676,16 +763,17 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                     style: widget.baseStyle.copyWith(
                       fontSize: widget.short ? 16 : 18,
                       fontWeight: FontWeight.w600,
-                      color: Colors.white.withValues(alpha: 0.94),
+                      color: foreground.withValues(alpha: 0.94),
                     ),
                   ),
                   if (canRetry) ...[
                     const SizedBox(height: 16),
                     FilledButton.tonal(
+                      key: widget.retryButtonKey,
                       onPressed: widget.settled && !widget.dragging ? widget.onRetry : null,
                       style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white.withValues(alpha: 0.18),
-                        foregroundColor: Colors.white,
+                        backgroundColor: foreground.withValues(alpha: 0.18),
+                        foregroundColor: foreground,
                         minimumSize: const Size(88, 48),
                         shape: _retryBorder,
                       ),

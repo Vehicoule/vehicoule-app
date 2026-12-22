@@ -1,6 +1,7 @@
 import 'dart:async' show unawaited;
 
 import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/services.dart' show LogicalKeyboardKey;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
@@ -24,6 +25,7 @@ import '../music/track_actions.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
 import '../playback_clock.dart';
+import '../player/lyrics_pane.dart' show SyncedLyricsView;
 import '../player/player_actions.dart';
 import '../player/player_actions_strings.dart';
 import '../player/playlist_picker_sheet.dart';
@@ -56,7 +58,7 @@ import '../ui/tokens.dart';
 /// shells via [LayoutBuilder] without restructuring the caller. Player-bar
 /// callbacks are optional; when absent the bar renders a clean idle state.
 ///
-/// Follows the Zinc/Graphite tokens with zero hardcoded colors, zero
+/// Follows the Zinc/Graphite tokens with zero hardcoded palette colors, zero
 /// [BackdropFilter], >= 48 dp touch targets, and EN/FR localization.
 class ExpandedShell extends StatefulWidget {
   const ExpandedShell({
@@ -78,6 +80,7 @@ class ExpandedShell extends StatefulWidget {
     this.progress,
     this.onToggle,
     this.onLike,
+    this.seekEpoch = 0,
     this.onSeek,
     this.onNext,
     this.onPrevious,
@@ -103,7 +106,7 @@ class ExpandedShell extends StatefulWidget {
   final int pendingPluginUpdates;
   final VoidCallback? onOpenSources;
 
-  /// Live playback position for the seek bar.
+  /// Live playback position for the seek bar and synced lyrics pane.
   final ValueListenable<Position?>? progress;
 
   /// Play/pause toggle for the current track.
@@ -111,6 +114,9 @@ class ExpandedShell extends StatefulWidget {
 
   /// Like toggle for the current track.
   final VoidCallback? onLike;
+
+  /// Monotonic seek epoch bumped by the shell on track/load transitions.
+  final int seekEpoch;
 
   /// Seek request callback.
   final ValueChanged<PlaybackSeek>? onSeek;
@@ -156,8 +162,8 @@ abstract final class ExpandedShellBreakpoints {
   /// Width of the right-hand side pane when open.
   static const double sidePanePanelWidth = 360;
 
-  /// Height of the persistent bottom player bar.
-  static const double playerBarHeight = 88;
+  /// Height of the persistent bottom player bar (48dp seek hit area + 56dp controls).
+  static const double playerBarHeight = 104;
 }
 
 enum _SidePane { none, queue, lyrics }
@@ -202,6 +208,16 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   late final _banner = BannerProgress(_homeCurve, featured: widget.tracks.length >= 5);
 
+  // ── Shared playback clock for seek bar and synced lyrics pane ──
+  final ValueNotifier<Position?> _fallbackProgress = ValueNotifier<Position?>(null);
+  late final PlaybackClock _clock = PlaybackClock(
+    vsync: this,
+    progress: widget.progress ?? _fallbackProgress,
+    active: widget.playing,
+    trackId: widget.current?.id,
+  );
+  bool _reducedMotion = false;
+
   // ── Plugins / Home / Explore observation ──
   PluginsController? _observedPlugins;
   HomeController? _observedHome;
@@ -211,6 +227,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   VoidCallback? Function(Track)? _cachedExplorePlay;
   final Set<(String, String)> _ingestingTracks = {};
   bool _firstRunSheetShown = false;
+
+  ValueListenable<Position?> get _effectiveProgress => widget.progress ?? _fallbackProgress;
 
   PluginsController? get _pluginsController =>
       widget.pluginsController ?? PluginsScope.maybeOf(context);
@@ -244,41 +262,22 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     _searchOpen = false;
   }
 
-  @override
-  void initState() {
-    super.initState();
-    widget.actionsController?.setTrack(widget.current?.id);
+  void _syncClock({bool cancelPendingSeek = false}) {
+    if (cancelPendingSeek) _clock.cancelPendingSeek();
+    _clock.update(
+      progress: _effectiveProgress,
+      active: widget.playing,
+      trackId: widget.current?.id,
+      reduced: _reducedMotion,
+    );
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final scopedSearch = SearchScope.maybeOf(context);
-    final activeSearchBackend = widget.searchBackend ?? scopedSearch;
-    if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
-      _settingsOpen = false;
-    }
-    if (_sourcesOpen && _pluginsController == null) {
-      _sourcesOpen = false;
-    }
-    if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
-      _disposeSearchController();
-    }
+  void _syncObservedPlugins() {
     final plugins = _pluginsController;
     if (!identical(plugins, _observedPlugins)) {
       _observedPlugins?.removeListener(_onPluginsChanged);
       _observedPlugins = plugins;
       plugins?.addListener(_onPluginsChanged);
-    }
-    final home = HomeScope.maybeOf(context);
-    if (!identical(home, _observedHome)) {
-      _observedHome?.removeListener(_onHomeChanged);
-      _observedHome = home;
-      home?.addListener(_onHomeChanged);
-      if (home != null && home.snapshot == null) {
-        // Offline local snapshot read only; never triggers remote plugin refreshes.
-        unawaited(home.load());
-      }
     }
     if (plugins != null && !_firstRunSheetShown && plugins.needsFirstRunPrompt) {
       _firstRunSheetShown = true;
@@ -290,12 +289,58 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   @override
+  void initState() {
+    super.initState();
+    widget.actionsController?.setTrack(widget.current?.id);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _reducedMotion = MediaQuery.disableAnimationsOf(context);
+    _syncClock();
+    final scopedSearch = SearchScope.maybeOf(context);
+    final activeSearchBackend = widget.searchBackend ?? scopedSearch;
+    if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
+      _settingsOpen = false;
+    }
+    if (_sourcesOpen && _pluginsController == null) {
+      _sourcesOpen = false;
+    }
+    if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
+      _disposeSearchController();
+    }
+    _syncObservedPlugins();
+    final home = HomeScope.maybeOf(context);
+    if (!identical(home, _observedHome)) {
+      _observedHome?.removeListener(_onHomeChanged);
+      _observedHome = home;
+      home?.addListener(_onHomeChanged);
+      if (home != null && home.snapshot == null) {
+        // Offline local snapshot read only; never triggers remote plugin refreshes.
+        unawaited(home.load());
+      }
+    }
+  }
+
+  @override
   void didUpdateWidget(ExpandedShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     _banner.featured = widget.tracks.length >= 5;
-    if (widget.actionsController != oldWidget.actionsController ||
-        widget.current?.id != oldWidget.current?.id) {
+    final trackChanged = widget.current?.id != oldWidget.current?.id;
+    final epochChanged = widget.seekEpoch != oldWidget.seekEpoch;
+    _syncClock(cancelPendingSeek: epochChanged || trackChanged);
+    if (widget.actionsController != oldWidget.actionsController || trackChanged) {
       widget.actionsController?.setTrack(widget.current?.id);
+    }
+    if (widget.pluginsController != oldWidget.pluginsController) {
+      _syncObservedPlugins();
+    }
+    if (trackChanged && _sidePane == _SidePane.lyrics && widget.current != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _sidePane != _SidePane.lyrics || widget.current == null) return;
+        widget.onRequestLyrics?.call();
+      });
     }
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
@@ -336,6 +381,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     _observedHome?.removeListener(_onHomeChanged);
     _observedHome = null;
     _disposeSearchController();
+    _clock.dispose();
+    _fallbackProgress.dispose();
     _banner.dispose();
     _homeScroll.dispose();
     _settingsScroll.dispose();
@@ -537,6 +584,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       _searchOpen = true;
       _settingsOpen = false;
       _sourcesOpen = false;
+      _sidePane = _SidePane.none;
     });
   }
 
@@ -595,6 +643,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       _sourcesOpen = true;
       if (_searchOpen) _disposeSearchController();
       _visitedSources = true;
+      _sidePane = _SidePane.none;
     });
   }
 
@@ -605,10 +654,40 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   void _toggleSidePane(_SidePane pane) {
-    setState(() {
-      _sidePane = _sidePane == pane ? _SidePane.none : pane;
-      if (_sidePane == _SidePane.lyrics) widget.onRequestLyrics?.call();
-    });
+    final next = _sidePane == pane ? _SidePane.none : pane;
+    setState(() => _sidePane = next);
+    if (next == _SidePane.lyrics) widget.onRequestLyrics?.call();
+  }
+
+  bool _handleDismiss() {
+    if (_sidePane != _SidePane.none) {
+      setState(() => _sidePane = _SidePane.none);
+      return true;
+    }
+    if (_searchOpen) {
+      _exitSearch();
+      return true;
+    }
+    if (_sourcesOpen) {
+      _exitSources();
+      return true;
+    }
+    if (_settingsOpen) {
+      _exitSettings();
+      return true;
+    }
+    if (_isDownloads) {
+      if (_downloads.currentState?.pop() == true) return true;
+      _selectTab(2);
+      return true;
+    }
+    if (_isLibrary && _library.currentState?.pop() == true) return true;
+    if (_isExplore && _explore.currentState?.pop() == true) return true;
+    if (_tab != 0) {
+      _selectTab(0);
+      return true;
+    }
+    return false;
   }
 
   // ── Build ──
@@ -644,40 +723,46 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       favorite: widget.favorite,
     );
 
-    final sidebar = _Sidebar(
-      extended: extended,
-      width: navWidth,
-      world: _world,
-      tab: _tab,
-      settingsOpen: _settingsOpen,
-      sourcesOpen: _sourcesOpen,
-      searchOpen: _searchOpen,
-      pendingUpdates: pendingUpdates,
-      universes: s.universes,
-      onSelectWorld: _selectWorld,
-      onSelectTab: _selectTab,
-      onOpenSearch: hasSearch ? _openSearch : null,
-      onOpenSettings: settingsController != null ? _openSettings : null,
+    final sidebar = RepaintBoundary(
+      child: _Sidebar(
+        extended: extended,
+        width: navWidth,
+        world: _world,
+        tab: _tab,
+        settingsOpen: _settingsOpen,
+        sourcesOpen: _sourcesOpen,
+        searchOpen: _searchOpen,
+        pendingUpdates: pendingUpdates,
+        universes: s.universes,
+        onSelectWorld: _selectWorld,
+        onSelectTab: _selectTab,
+        onOpenSearch: hasSearch ? _openSearch : null,
+        onOpenSettings: settingsController != null ? _openSettings : null,
+      ),
     );
 
     final content = _buildContent(header, actions, settingsController, pluginsController);
 
-    final playerBar = _DesktopPlayerBar(
-      current: widget.current,
-      playing: widget.playing,
-      progress: widget.progress,
-      onToggle: widget.onToggle,
-      onLike: widget.onLike,
-      onSeek: widget.onSeek,
-      onNext: widget.onNext,
-      onPrevious: widget.onPrevious,
-      queueOpen: _sidePane == _SidePane.queue,
-      lyricsOpen: _sidePane == _SidePane.lyrics,
-      onToggleQueue: widget.queue != null ? () => _toggleSidePane(_SidePane.queue) : null,
-      onToggleLyrics: widget.current != null ? () => _toggleSidePane(_SidePane.lyrics) : null,
-      showSidePaneToggles: width >= ExpandedShellBreakpoints.sidePaneWidth,
-      message: widget.message,
-      actionsController: widget.actionsController,
+    final playerBar = RepaintBoundary(
+      child: _DesktopPlayerBar(
+        current: widget.current,
+        playing: widget.playing,
+        clock: _clock,
+        seekEpoch: widget.seekEpoch,
+        progress: _effectiveProgress,
+        onToggle: widget.onToggle,
+        onLike: widget.onLike,
+        onSeek: widget.onSeek,
+        onNext: widget.onNext,
+        onPrevious: widget.onPrevious,
+        queueOpen: _sidePane == _SidePane.queue,
+        lyricsOpen: _sidePane == _SidePane.lyrics,
+        onToggleQueue: widget.queue != null ? () => _toggleSidePane(_SidePane.queue) : null,
+        onToggleLyrics: widget.current != null ? () => _toggleSidePane(_SidePane.lyrics) : null,
+        showSidePaneToggles: width >= ExpandedShellBreakpoints.sidePaneWidth,
+        message: widget.message,
+        actionsController: widget.actionsController,
+      ),
     );
 
     Widget? sidePane;
@@ -691,6 +776,11 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
         _SidePane.lyrics => _LyricsSidePane(
           lyrics: widget.lyrics,
           loading: widget.lyricsLoading,
+          seekEpoch: widget.seekEpoch,
+          progress: _effectiveProgress,
+          clock: _clock,
+          reduced: _reducedMotion,
+          onSeek: widget.onSeek,
           onRetry: widget.onRetryLyrics,
           onClose: () => setState(() => _sidePane = _SidePane.none),
         ),
@@ -698,64 +788,50 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       };
     }
 
-    return PopScope(
-      canPop:
-          _tab == 0 &&
-          !_settingsOpen &&
-          !_sourcesOpen &&
-          !_searchOpen &&
-          _sidePane == _SidePane.none,
-      onPopInvokedWithResult: (popped, _) {
-        if (popped) return;
-        if (_sidePane != _SidePane.none) {
-          setState(() => _sidePane = _SidePane.none);
-          return;
-        }
-        if (_searchOpen) {
-          _exitSearch();
-          return;
-        }
-        if (_sourcesOpen) {
-          _exitSources();
-          return;
-        }
-        if (_settingsOpen) {
-          _exitSettings();
-          return;
-        }
-        if (_isDownloads) {
-          if (_downloads.currentState?.pop() == true) return;
-          _selectTab(2);
-          return;
-        }
-        if (_isLibrary && _library.currentState?.pop() == true) return;
-        if (_isExplore && _explore.currentState?.pop() == true) return;
-        if (_tab != 0) _selectTab(0);
-      },
-      child: Scaffold(
-        backgroundColor: theme.scaffoldBackgroundColor,
-        body: SafeArea(
-          child: Column(
-            children: [
-              Expanded(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    sidebar,
-                    VerticalDivider(width: 1, thickness: 1, color: colors.outlineVariant),
-                    Expanded(
-                      child: ColoredBox(color: colors.surface, child: content),
+    return CallbackShortcuts(
+      bindings: {const SingleActivator(LogicalKeyboardKey.escape): _handleDismiss},
+      child: Focus(
+        autofocus: true,
+        child: PopScope(
+          canPop:
+              _tab == 0 &&
+              !_settingsOpen &&
+              !_sourcesOpen &&
+              !_searchOpen &&
+              _sidePane == _SidePane.none,
+          onPopInvokedWithResult: (popped, _) {
+            if (popped) return;
+            _handleDismiss();
+          },
+          child: Scaffold(
+            backgroundColor: theme.scaffoldBackgroundColor,
+            body: SafeArea(
+              child: Column(
+                children: [
+                  Expanded(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        sidebar,
+                        VerticalDivider(width: 1, thickness: 1, color: colors.outlineVariant),
+                        Expanded(
+                          child: ColoredBox(color: colors.surface, child: content),
+                        ),
+                        if (sidePane != null) ...[
+                          VerticalDivider(width: 1, thickness: 1, color: colors.outlineVariant),
+                          SizedBox(
+                            width: ExpandedShellBreakpoints.sidePanePanelWidth,
+                            child: sidePane,
+                          ),
+                        ],
+                      ],
                     ),
-                    if (sidePane != null) ...[
-                      VerticalDivider(width: 1, thickness: 1, color: colors.outlineVariant),
-                      SizedBox(width: ExpandedShellBreakpoints.sidePanePanelWidth, child: sidePane),
-                    ],
-                  ],
-                ),
+                  ),
+                  Divider(height: 1, thickness: 1, color: colors.outlineVariant),
+                  playerBar,
+                ],
               ),
-              Divider(height: 1, thickness: 1, color: colors.outlineVariant),
-              playerBar,
-            ],
+            ),
           ),
         ),
       ),
@@ -1059,92 +1135,102 @@ class _Sidebar extends StatelessWidget {
       width: width,
       child: ColoredBox(
         color: Theme.of(context).scaffoldBackgroundColor,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SizedBox(height: 16),
-            // ── Universe switcher ──
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (var i = 0; i < universes.length; i++)
-                    _SidebarTile(
-                      key: ValueKey('shell-world-$i'),
-                      icon: _universeIcons[i],
-                      label: universes[i],
-                      selected: world == i,
-                      extended: extended,
-                      onTap: () => onSelectWorld(i),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            primary: false,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: constraints.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SizedBox(height: 16),
+                    // ── Universe switcher ──
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          for (var i = 0; i < universes.length; i++)
+                            _SidebarTile(
+                              key: ValueKey('shell-world-$i'),
+                              icon: _universeIcons[i],
+                              label: universes[i],
+                              selected: world == i,
+                              extended: extended,
+                              onTap: () => onSelectWorld(i),
+                            ),
+                        ],
+                      ),
                     ),
-                ],
+                    const SizedBox(height: 8),
+                    Divider(
+                      height: 1,
+                      thickness: 1,
+                      color: colors.outlineVariant,
+                      indent: 16,
+                      endIndent: 16,
+                    ),
+                    const SizedBox(height: 8),
+                    // ── Destinations ──
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          if (onOpenSearch != null)
+                            _SidebarTile(
+                              key: const ValueKey('shell-search'),
+                              icon: Icons.search_rounded,
+                              label: s.search,
+                              selected: searchOpen,
+                              extended: extended,
+                              onTap: onOpenSearch,
+                            ),
+                          for (var i = 0; i < destinations.length; i++)
+                            _SidebarTile(
+                              key: ValueKey('shell-dest-$i'),
+                              icon: navActive && tab == i ? destinations[i].$3 : destinations[i].$2,
+                              label: destinations[i].$1,
+                              selected: navActive && tab == i,
+                              extended: extended,
+                              onTap: () => onSelectTab(i),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const Spacer(),
+                    Divider(
+                      height: 1,
+                      thickness: 1,
+                      color: colors.outlineVariant,
+                      indent: 16,
+                      endIndent: 16,
+                    ),
+                    const SizedBox(height: 8),
+                    // ── Settings (shared, with badge) ──
+                    Padding(
+                      padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
+                      child: _SidebarTile(
+                        key: const ValueKey('shell-settings'),
+                        icon: settingsOpen || sourcesOpen
+                            ? Icons.settings_rounded
+                            : Icons.settings_outlined,
+                        label: pendingUpdates > 0 ? '${s.settings} ($pendingUpdates)' : s.settings,
+                        selected: settingsOpen || sourcesOpen,
+                        extended: extended,
+                        badge: pendingUpdates > 0,
+                        onTap: onOpenSettings,
+                      ),
+                    ),
+                    const SizedBox(height: 16),
+                  ],
+                ),
               ),
             ),
-            const SizedBox(height: 8),
-            Divider(
-              height: 1,
-              thickness: 1,
-              color: colors.outlineVariant,
-              indent: 16,
-              endIndent: 16,
-            ),
-            const SizedBox(height: 8),
-            // ── Destinations ──
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (onOpenSearch != null)
-                    _SidebarTile(
-                      key: const ValueKey('shell-search'),
-                      icon: Icons.search_rounded,
-                      label: s.search,
-                      selected: searchOpen,
-                      extended: extended,
-                      onTap: onOpenSearch,
-                    ),
-                  for (var i = 0; i < destinations.length; i++)
-                    _SidebarTile(
-                      key: ValueKey('shell-dest-$i'),
-                      icon: navActive && tab == i ? destinations[i].$3 : destinations[i].$2,
-                      label: destinations[i].$1,
-                      selected: navActive && tab == i,
-                      extended: extended,
-                      onTap: () => onSelectTab(i),
-                    ),
-                ],
-              ),
-            ),
-            const Spacer(),
-            Divider(
-              height: 1,
-              thickness: 1,
-              color: colors.outlineVariant,
-              indent: 16,
-              endIndent: 16,
-            ),
-            const SizedBox(height: 8),
-            // ── Settings (shared, with badge) ──
-            Padding(
-              padding: EdgeInsets.symmetric(horizontal: extended ? 12 : 8),
-              child: _SidebarTile(
-                key: const ValueKey('shell-settings'),
-                icon: settingsOpen || sourcesOpen
-                    ? Icons.settings_rounded
-                    : Icons.settings_outlined,
-                label: pendingUpdates > 0 ? '${s.settings} ($pendingUpdates)' : s.settings,
-                selected: settingsOpen || sourcesOpen,
-                extended: extended,
-                badge: pendingUpdates > 0,
-                onTap: onOpenSettings,
-              ),
-            ),
-            const SizedBox(height: 16),
-          ],
+          ),
         ),
       ),
     );
@@ -1267,92 +1353,93 @@ class _Pane extends StatelessWidget {
 class _DesktopSeekBar extends StatefulWidget {
   const _DesktopSeekBar({
     required this.trackId,
-    required this.playing,
+    required this.seekEpoch,
+    required this.clock,
     required this.progress,
     required this.onSeek,
   });
 
   final String trackId;
-  final bool playing;
-  final ValueListenable<Position?>? progress;
+  final int seekEpoch;
+  final PlaybackClock clock;
+  final ValueListenable<Position?> progress;
   final ValueChanged<PlaybackSeek>? onSeek;
 
   @override
   State<_DesktopSeekBar> createState() => _DesktopSeekBarState();
 }
 
-class _DesktopSeekBarState extends State<_DesktopSeekBar> with SingleTickerProviderStateMixin {
-  final ValueNotifier<Position?> _fallbackProgress = ValueNotifier<Position?>(null);
-  late final PlaybackClock _clock = PlaybackClock(
-    vsync: this,
-    progress: widget.progress ?? _fallbackProgress,
-    active: widget.playing,
-    trackId: widget.trackId,
-  );
+class _DesktopSeekBarState extends State<_DesktopSeekBar> {
   double? _draggingFraction;
+  bool _dragInvalidated = false;
 
   @override
   void didUpdateWidget(_DesktopSeekBar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.trackId != oldWidget.trackId || widget.onSeek == null) {
-      _draggingFraction = null;
+    if (widget.trackId != oldWidget.trackId ||
+        widget.seekEpoch != oldWidget.seekEpoch ||
+        widget.onSeek == null) {
+      if (_draggingFraction != null) {
+        _draggingFraction = null;
+        _dragInvalidated = true;
+      }
     }
-    _clock.update(
-      progress: widget.progress ?? _fallbackProgress,
-      active: widget.playing,
-      trackId: widget.trackId,
-    );
-  }
-
-  @override
-  void dispose() {
-    _clock.dispose();
-    _fallbackProgress.dispose();
-    super.dispose();
-  }
-
-  Widget _buildSlider(BuildContext context, Position? position) {
-    final colors = Theme.of(context).colorScheme;
-    final hasDuration = position != null && position.durationMs > 0;
-    final canSeek = hasDuration && widget.onSeek != null;
-    final fraction = canSeek ? (_draggingFraction ?? position.fraction) : position.fraction;
-
-    return SizedBox(
-      height: 16,
-      child: SliderTheme(
-        data: SliderTheme.of(context).copyWith(
-          trackHeight: 3,
-          thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-          overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-          activeTrackColor: colors.primary,
-          inactiveTrackColor: colors.outlineVariant,
-          thumbColor: colors.primary,
-          overlayColor: colors.primary.withValues(alpha: 0.12),
-        ),
-        child: Slider(
-          key: const ValueKey('player-seek'),
-          value: fraction.clamp(0.0, 1.0),
-          onChanged: canSeek ? (value) => setState(() => _draggingFraction = value) : null,
-          onChangeEnd: canSeek
-              ? (value) {
-                  setState(() => _draggingFraction = null);
-                  final durationMs = position.durationMs;
-                  final targetMs = (value.clamp(0.0, 1.0) * durationMs).round();
-                  widget.onSeek?.call(PlaybackSeek(_clock, targetMs));
-                }
-              : null,
-        ),
-      ),
-    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final listenable = widget.progress;
-    if (listenable == null) return _buildSlider(context, null);
-    return ValueListenableBuilder<Position?>(
-      valueListenable: listenable,
-      builder: (context, position, _) => _buildSlider(context, position),
+    final colors = Theme.of(context).colorScheme;
+    return AnimatedBuilder(
+      animation: Listenable.merge([widget.clock, widget.progress]),
+      builder: (context, _) {
+        final position = widget.progress.value;
+        final hasDuration = position != null && position.durationMs > 0;
+        final canSeek = hasDuration && widget.onSeek != null;
+        final liveFraction = hasDuration ? widget.clock.value : 0.0;
+        final fraction = canSeek ? (_draggingFraction ?? liveFraction) : liveFraction;
+
+        return SizedBox(
+          height: 48,
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 3,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
+              activeTrackColor: colors.primary,
+              inactiveTrackColor: colors.outlineVariant,
+              thumbColor: colors.primary,
+              overlayColor: colors.primary.withValues(alpha: 0.12),
+            ),
+            child: Slider(
+              key: const ValueKey('player-seek'),
+              value: fraction.clamp(0.0, 1.0),
+              onChangeStart: canSeek
+                  ? (value) => setState(() {
+                      _dragInvalidated = false;
+                      _draggingFraction = value;
+                    })
+                  : null,
+              onChanged: canSeek
+                  ? (value) {
+                      if (_dragInvalidated) return;
+                      setState(() => _draggingFraction = value);
+                    }
+                  : null,
+              onChangeEnd: canSeek
+                  ? (value) {
+                      final invalidated = _dragInvalidated;
+                      _dragInvalidated = false;
+                      setState(() => _draggingFraction = null);
+                      if (invalidated) return;
+                      final durationMs = position.durationMs;
+                      final targetMs = (value.clamp(0.0, 1.0) * durationMs).round();
+                      widget.onSeek?.call(PlaybackSeek(widget.clock, targetMs));
+                    }
+                  : null,
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1361,6 +1448,8 @@ class _DesktopPlayerBar extends StatelessWidget {
   const _DesktopPlayerBar({
     required this.current,
     required this.playing,
+    required this.clock,
+    required this.seekEpoch,
     required this.progress,
     required this.onToggle,
     required this.onLike,
@@ -1378,7 +1467,9 @@ class _DesktopPlayerBar extends StatelessWidget {
 
   final Track? current;
   final bool playing;
-  final ValueListenable<Position?>? progress;
+  final PlaybackClock clock;
+  final int seekEpoch;
+  final ValueListenable<Position?> progress;
   final VoidCallback? onToggle;
   final VoidCallback? onLike;
   final ValueChanged<PlaybackSeek>? onSeek;
@@ -1407,8 +1498,8 @@ class _DesktopPlayerBar extends StatelessWidget {
       label: s.playing,
       child: Material(
         color: barSurface,
-        child: SizedBox(
-          height: ExpandedShellBreakpoints.playerBarHeight,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: ExpandedShellBreakpoints.playerBarHeight),
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: track == null
@@ -1470,19 +1561,26 @@ class _DesktopPlayerBar extends StatelessWidget {
     final controller = actionsController;
 
     return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
       children: [
-        // ── Live seek bar ──
-        _DesktopSeekBar(trackId: track.id, playing: playing, progress: progress, onSeek: onSeek),
+        // ── Live seek bar (48dp touch height) ──
+        _DesktopSeekBar(
+          trackId: track.id,
+          seekEpoch: seekEpoch,
+          clock: clock,
+          progress: progress,
+          onSeek: onSeek,
+        ),
         // ── Controls row ──
-        Expanded(
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
           child: Row(
             children: [
               Cover(asset: track.artworkAsset, size: 56, radius: AppRadius.thumbInner),
               const SizedBox(width: 12),
               Expanded(
                 child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                  mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     ellipsizedText(track.title, text.titleSmall),
@@ -1616,18 +1714,25 @@ class _QueueSidePane extends StatelessWidget {
   final VoidCallback? Function(QueueEntry)? jumpToEntry;
   final VoidCallback onClose;
 
+  List<QueueEntry> _resolveUpcoming() {
+    final q = queue;
+    if (q == null || q.entries.isEmpty) return const [];
+    var idx = q.currentIndex ?? -1;
+    if (idx < 0 || idx >= q.entries.length) {
+      final eid = q.currentEntryId;
+      idx = eid == null ? -1 : q.entries.indexWhere((e) => e.entryId == eid);
+    }
+    if (idx < 0 || idx + 1 >= q.entries.length) return const [];
+    return q.entries.sublist(idx + 1);
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = Strings.of(context);
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
     final theme = Theme.of(context);
-    final entries = queue?.entries ?? const <QueueEntry>[];
-    final currentIndex = queue?.currentIndex ?? -1;
-
-    final upcoming = currentIndex >= 0 && currentIndex + 1 < entries.length
-        ? entries.sublist(currentIndex + 1)
-        : entries;
+    final upcoming = _resolveUpcoming();
 
     return ColoredBox(
       color: Theme.of(context).scaffoldBackgroundColor,
@@ -1698,12 +1803,22 @@ class _LyricsSidePane extends StatelessWidget {
   const _LyricsSidePane({
     required this.lyrics,
     required this.loading,
+    required this.seekEpoch,
+    required this.progress,
+    required this.clock,
+    required this.reduced,
+    required this.onSeek,
     required this.onRetry,
     required this.onClose,
   });
 
   final LyricsResult? lyrics;
   final bool loading;
+  final int seekEpoch;
+  final ValueListenable<Position?> progress;
+  final PlaybackClock clock;
+  final bool reduced;
+  final ValueChanged<PlaybackSeek>? onSeek;
   final VoidCallback? onRetry;
   final VoidCallback onClose;
 
@@ -1712,6 +1827,12 @@ class _LyricsSidePane extends StatelessWidget {
     final s = Strings.of(context);
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
+    final result = lyrics;
+    final hasTextContent =
+        !loading &&
+        result != null &&
+        result.status == LyricsStatus.text &&
+        ((result.synced?.trim().isNotEmpty ?? false) || (result.plain?.trim().isNotEmpty ?? false));
 
     return ColoredBox(
       color: Theme.of(context).scaffoldBackgroundColor,
@@ -1734,87 +1855,31 @@ class _LyricsSidePane extends StatelessWidget {
             ),
           ),
           Divider(height: 1, thickness: 1, color: colors.outlineVariant),
-          Expanded(child: _buildBody(context, s, colors, text)),
+          Expanded(
+            child: KeyedSubtree(
+              key: hasTextContent ? const ValueKey('lyrics-pane-list') : null,
+              child: SyncedLyricsView(
+                lyrics: lyrics,
+                loading: loading,
+                onRetry: onRetry,
+                retryButtonKey: const ValueKey('lyrics-pane-retry'),
+                seekEpoch: seekEpoch,
+                progress: progress,
+                clock: clock,
+                words: 1.0,
+                settled: true,
+                dragging: false,
+                short: true,
+                reduced: reduced,
+                baseStyle: text.titleMedium ?? const TextStyle(),
+                onSeek: onSeek,
+                foregroundColor: colors.onSurface,
+                edgeFade: false,
+              ),
+            ),
+          ),
         ],
       ),
-    );
-  }
-
-  Widget _buildBody(BuildContext context, Strings s, ColorScheme colors, TextTheme text) {
-    if (loading) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const SizedBox.square(
-              dimension: 28,
-              child: CircularProgressIndicator(strokeWidth: 2.5),
-            ),
-            const SizedBox(height: 12),
-            Text(s.loadingLyrics, style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant)),
-          ],
-        ),
-      );
-    }
-
-    final result = lyrics;
-    if (result == null || result.status != LyricsStatus.text) {
-      final message = switch (result?.status) {
-        LyricsStatus.instrumental => s.lyricsInstrumental,
-        LyricsStatus.offline => s.lyricsOffline,
-        LyricsStatus.failed => s.lyricsFailed,
-        _ => s.lyricsUnavailable,
-      };
-      final canRetry =
-          result?.status == LyricsStatus.failed || result?.status == LyricsStatus.offline;
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(Icons.lyrics_outlined, size: 32, color: colors.onSurfaceVariant),
-              const SizedBox(height: 12),
-              Text(
-                message,
-                textAlign: TextAlign.center,
-                style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-              ),
-              if (canRetry && onRetry != null) ...[
-                const SizedBox(height: 16),
-                FilledButton.tonal(
-                  key: const ValueKey('lyrics-pane-retry'),
-                  onPressed: onRetry,
-                  style: FilledButton.styleFrom(minimumSize: const Size(88, 48)),
-                  child: Text(s.retry),
-                ),
-              ],
-            ],
-          ),
-        ),
-      );
-    }
-
-    final lines = result.synced != null && result.synced!.trim().isNotEmpty
-        ? result.synced!.split('\n')
-        : (result.plain ?? '').split('\n');
-
-    return ListView.builder(
-      key: const ValueKey('lyrics-pane-list'),
-      addAutomaticKeepAlives: false,
-      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-      itemCount: lines.length,
-      itemBuilder: (context, index) {
-        final line = lines[index].trim();
-        final display = line.replaceFirst(RegExp(r'^\[\d{2}:\d{2}\.\d{2,3}\]\s*'), '');
-        if (display.isEmpty) return const SizedBox(height: 12);
-        return RepaintBoundary(
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Text(display, style: text.titleMedium?.copyWith(height: 1.3)),
-          ),
-        );
-      },
     );
   }
 }

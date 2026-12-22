@@ -990,6 +990,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
             progress: _progress,
             onToggle: toggle,
             onLike: onLike,
+            seekEpoch: seekEpoch,
             onSeek: onSeek,
             onNext: onNext,
             onPrevious: onPrevious,

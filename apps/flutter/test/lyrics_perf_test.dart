@@ -27,7 +27,11 @@ LyricsResult _longSyncedLyrics(int count) {
 int _linePositionMs(int index) => ((index * _durationMs) / _lineCount).ceil() + 500;
 
 Future<({ValueNotifier<Position?> progress, PlaybackClock clock, ScrollController scroll})>
-_mountLongLyrics(WidgetTester t, {Size viewportSize = const Size(360, 400)}) async {
+_mountLongLyrics(
+  WidgetTester t, {
+  Size viewportSize = const Size(360, 400),
+  LyricsResult? lyrics,
+}) async {
   await loadPlayerFonts(t);
   final progress = ValueNotifier<Position?>(
     Position(positionMs: 500, durationMs: _durationMs, advancing: false, loadId: 1),
@@ -48,7 +52,7 @@ _mountLongLyrics(WidgetTester t, {Size viewportSize = const Size(360, 400)}) asy
             child: SizedBox.fromSize(
               size: viewportSize,
               child: SyncedLyricsView(
-                lyrics: _longSyncedLyrics(_lineCount),
+                lyrics: lyrics ?? _longSyncedLyrics(_lineCount),
                 seekEpoch: 0,
                 progress: progress,
                 clock: clock,
@@ -237,5 +241,48 @@ void main() {
       isTrue,
       reason: 'Each synced line must be isolated by a RepaintBoundary',
     );
+  });
+
+  testWidgets('off-screen auto-follow converges to mid-list line with heterogeneous heights', (
+    t,
+  ) async {
+    final buffer = StringBuffer();
+    for (var i = 0; i < _lineCount; i++) {
+      final ms = ((i * _durationMs) / _lineCount).ceil();
+      final minutes = (ms ~/ 60000).toString().padLeft(2, '0');
+      final seconds = ((ms % 60000) ~/ 1000).toString().padLeft(2, '0');
+      final millis = (ms % 1000).toString().padLeft(3, '0');
+      final text = i % 3 == 0
+          ? 'Line ${i + 1} with a much longer chorus phrase that wraps onto multiple lines inside the lyrics pane'
+          : 'Short line ${i + 1}';
+      buffer.writeln('[$minutes:$seconds.$millis]$text');
+    }
+    final state = await _mountLongLyrics(
+      t,
+      lyrics: LyricsResult(status: LyricsStatus.text, synced: buffer.toString()),
+    );
+
+    const targetIndex = 250;
+    expect(find.text('Short line 251'), findsNothing);
+
+    state.progress.value = Position(
+      positionMs: _linePositionMs(targetIndex),
+      durationMs: _durationMs,
+      advancing: false,
+      loadId: 1,
+    );
+    await t.pumpAndSettle();
+
+    expect(
+      find.text('Short line 251'),
+      findsOneWidget,
+      reason: 'Auto-follow must converge onto off-screen line 251 despite mixed heights',
+    );
+    final viewportRect = t.getRect(find.byKey(const ValueKey('lyrics-scroll')));
+    final clearTop = viewportRect.top + viewportRect.height * 0.14;
+    final clearBottom = viewportRect.top + viewportRect.height * 0.84;
+    final settledRect = t.getRect(find.text('Short line 251'));
+    expect(settledRect.top, greaterThanOrEqualTo(clearTop - 1));
+    expect(settledRect.bottom, lessThanOrEqualTo(clearBottom + 1));
   });
 }
