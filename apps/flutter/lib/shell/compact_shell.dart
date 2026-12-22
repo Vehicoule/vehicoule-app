@@ -7,8 +7,16 @@ import 'package:material_ui/material_ui.dart';
 
 import '../downloads/downloads_flow.dart';
 import '../explore/explore_flow.dart';
+import '../explore/explore_repository.dart' show ExploreCatalogSource, useLocalExplore;
+import '../explore/host_catalog_gateway.dart';
+import '../explore/host_catalog_source.dart';
+import '../explore/pigeon_explore_gateway.dart';
 import '../home/banner_progress.dart';
+import '../home/home_controller.dart';
+import '../home/home_models.dart';
 import '../home/music_home.dart' show MusicHome;
+import '../home/pigeon_home_gateway.dart';
+import '../home/shelf_detail_page.dart';
 import '../music/library_flow.dart';
 import '../music/media_card.dart';
 import '../music/media_row.dart';
@@ -102,6 +110,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   UnifiedSearchController? _searchController;
   bool _firstRunSheetShown = false;
   PluginsController? _observedPlugins;
+  HomeController? _observedHome;
+  ExploreCatalogSource? _exploreSource;
+  (bool, HostExploreGateway?, String)? _exploreSourceKey;
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
@@ -188,6 +199,16 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       _observedPlugins = plugins;
       plugins?.addListener(_onPluginsChanged);
     }
+    final home = HomeScope.maybeOf(context);
+    if (!identical(home, _observedHome)) {
+      _observedHome?.removeListener(_onHomeChanged);
+      _observedHome = home;
+      home?.addListener(_onHomeChanged);
+      if (home != null && home.snapshot == null) {
+        // Offline local snapshot read only; never triggers remote plugin refreshes.
+        unawaited(home.load());
+      }
+    }
     _syncHomeFade();
     // Check immediately in case the controller hydrated before the shell mounted.
     if (plugins != null && !_firstRunSheetShown && plugins.needsFirstRunPrompt) {
@@ -197,6 +218,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         showFirstRunConsentSheet(context, controller: plugins);
       });
     }
+  }
+
+  void _onHomeChanged() {
+    if (mounted) setState(() {});
   }
 
   void _onPluginsChanged() {
@@ -246,6 +271,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void dispose() {
     _observedPlugins?.removeListener(_onPluginsChanged);
     _observedPlugins = null;
+    _observedHome?.removeListener(_onHomeChanged);
+    _observedHome = null;
     _disposeSearchController();
     _banner.dispose();
     _scroll.dispose();
@@ -259,6 +286,99 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _homeCurve.dispose();
     _homeFade.dispose();
     super.dispose();
+  }
+
+  ExploreCatalogSource _resolveExploreSource(
+    PluginsController? pluginsController,
+    HostExploreGateway? exploreGateway,
+  ) {
+    final activeCatalogIds = [
+      for (final p in pluginsController?.plugins ?? const <PluginInfo>[])
+        if (p.active && p.capabilities.contains('catalog')) p.id,
+    ]..sort();
+    final hasActiveCatalogPlugin = activeCatalogIds.isNotEmpty;
+    final key = (hasActiveCatalogPlugin, exploreGateway, activeCatalogIds.join(','));
+    if (_exploreSource == null || _exploreSourceKey != key) {
+      _exploreSourceKey = key;
+      _exploreSource = resolveExploreCatalogSource(
+        debugLocal: useLocalExplore,
+        hasActiveCatalogPlugin: hasActiveCatalogPlugin,
+        gateway: exploreGateway,
+      );
+    }
+    return _exploreSource!;
+  }
+
+  void _handleHomeShelfItemTap(HomeShelfItem item) {
+    final gateway = HomeGatewayScope.readMaybe(context);
+    if (gateway == null) return;
+    if (item.kind == HomeItemKind.track) {
+      unawaited(_ingestAndPlayCatalogTrack(gateway, item));
+      return;
+    }
+    String? providerName;
+    for (final shelf in _observedHome?.shelves ?? const <AttributedHomeShelf>[]) {
+      if (shelf.pluginId == item.pluginId) {
+        providerName = shelf.providerName;
+        break;
+      }
+    }
+    Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => ShelfDetailPage(
+          gateway: gateway,
+          pluginId: item.pluginId,
+          providerId: item.providerId,
+          kind: item.kind,
+          title: item.title,
+          subtitle: item.subtitle,
+          artworkAsset: item.artworkAsset,
+          providerName: providerName,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _ingestAndPlayCatalogTrack(HomeCatalogGateway gateway, HomeShelfItem item) async {
+    try {
+      final problem = await gateway.ingestAndPlayTrack(item);
+      if (!mounted || problem == null || problem.isEmpty) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)
+          ?.showSnackBar(SnackBar(content: Text(Strings.of(context).failed)));
+    }
+  }
+
+  VoidCallback? Function(Track) _explorePlayFor(
+    ExploreCatalogSource source,
+    HomeCatalogGateway? homeGateway,
+  ) {
+    if (source is! HostExploreCatalogSource || homeGateway == null) {
+      return widget.play;
+    }
+    final localIds = {for (final t in widget.tracks) t.id};
+    return (track) {
+      if (localIds.contains(track.id)) return widget.play(track);
+      final sep = track.id.indexOf(':');
+      if (sep <= 0 || sep >= track.id.length - 1) return widget.play(track);
+      final pluginId = track.id.substring(0, sep);
+      final providerId = track.id.substring(sep + 1);
+      return () => unawaited(
+        _ingestAndPlayCatalogTrack(
+          homeGateway,
+          HomeShelfItem(
+            pluginId: pluginId,
+            providerId: providerId,
+            kind: HomeItemKind.track,
+            title: track.title,
+            subtitle: track.artist,
+            artworkAsset: track.artworkAsset,
+          ),
+        ),
+      );
+    };
   }
 
   void _cancelPagePointers() {
@@ -496,6 +616,21 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
     final extra = _cachedExtra;
 
+    final settingsController = widget.settings ?? AppSettingsScope.maybeOf(context);
+    final showSettings = _settingsOpen && settingsController != null;
+    final pluginsController = _pluginsController;
+    final showSources = _sourcesOpen && pluginsController != null;
+    final searchController = _searchController;
+    final showSearch = _searchOpen && searchController != null;
+    final hasSearch = _searchBackend != null;
+    final effectivePendingUpdates = _effectivePendingUpdates;
+    final homeController = _observedHome;
+    final homeGateway = HomeGatewayScope.maybeOf(context);
+    final exploreGateway = ExploreGatewayScope.maybeOf(context);
+    final remoteShelves = homeController?.shelves ?? const <AttributedHomeShelf>[];
+    final openSourcesCallback =
+        widget.onOpenSources ?? (pluginsController != null ? _openSources : null);
+
     final homeKey = (
       header,
       bannerHeight,
@@ -509,23 +644,36 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       widget.playbackIdentity,
       widget.play,
       widget.favorite,
+      homeController,
+      homeController?.snapshot,
+      homeGateway,
+      openSourcesCallback != null,
     );
     if (_cachedHome == null || _homeKey != homeKey) {
       _homeKey = homeKey;
-      _cachedHome = _homePointers.listen(
-        MusicHome(
-          progress: _banner,
-          scroll: _scroll,
-          header: header,
-          bannerHeight: bannerHeight,
-          tracks: widget.tracks,
-          playbackIdentity: widget.playbackIdentity,
-          current: widget.current,
-          playing: widget.playing,
-          play: widget.play,
-          favorite: widget.favorite,
-        ),
+      Widget homeWidget = MusicHome(
+        progress: _banner,
+        scroll: _scroll,
+        header: header,
+        bannerHeight: bannerHeight,
+        tracks: widget.tracks,
+        playbackIdentity: widget.playbackIdentity,
+        current: widget.current,
+        playing: widget.playing,
+        play: widget.play,
+        favorite: widget.favorite,
+        remoteShelves: remoteShelves,
+        onShelfItemTap: homeGateway != null ? _handleHomeShelfItemTap : null,
+        onManageSources: openSourcesCallback,
       );
+      if (homeController != null) {
+        homeWidget = RefreshIndicator(
+          edgeOffset: header,
+          onRefresh: homeController.refresh,
+          child: homeWidget,
+        );
+      }
+      _cachedHome = _homePointers.listen(homeWidget);
     }
 
     final actions = TrackActions(
@@ -535,15 +683,6 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       play: widget.play,
       favorite: widget.favorite,
     );
-
-    final settingsController = widget.settings ?? AppSettingsScope.maybeOf(context);
-    final showSettings = _settingsOpen && settingsController != null;
-    final pluginsController = _pluginsController;
-    final showSources = _sourcesOpen && pluginsController != null;
-    final searchController = _searchController;
-    final showSearch = _searchOpen && searchController != null;
-    final hasSearch = _searchBackend != null;
-    final effectivePendingUpdates = _effectivePendingUpdates;
 
     Widget overlay(Widget navigator, TopBarSpec? spec) => LibraryFlow(
       key: _library,
@@ -731,18 +870,24 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   color: colors.onSurface,
                 ),
               if (_visitedExplore)
-                ExploreFlow(
-                  key: _explore,
-                  builder: overlay,
-                  header: header,
-                  isActive: () => _isExplore,
-                  tracks: widget.tracks,
-                  playbackIdentity: widget.playbackIdentity,
-                  current: widget.current,
-                  playing: widget.playing,
-                  play: widget.play,
-                  favorite: widget.favorite,
-                )
+                () {
+                  final exploreSource = _resolveExploreSource(pluginsController, exploreGateway);
+                  return ExploreFlow(
+                    key: _explore,
+                    builder: overlay,
+                    catalogSource: exploreSource,
+                    hostGateway: exploreGateway,
+                    onOpenSources: openSourcesCallback,
+                    header: header,
+                    isActive: () => _isExplore,
+                    tracks: widget.tracks,
+                    playbackIdentity: widget.playbackIdentity,
+                    current: widget.current,
+                    playing: widget.playing,
+                    play: _explorePlayFor(exploreSource, homeGateway),
+                    favorite: widget.favorite,
+                  );
+                }()
               else
                 overlay(const SizedBox.shrink(), null),
             ],

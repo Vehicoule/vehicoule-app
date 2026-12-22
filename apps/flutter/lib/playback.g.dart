@@ -149,6 +149,12 @@ enum HostSearchKind { all, tracks, albums, artists, playlists, lyrics }
 
 enum HostSearchUniverse { music, video, books }
 
+enum HostCatalogProblem { disconnected, offline, timeout, unavailable, failed }
+
+enum HostCatalogKind { track, album, artist, playlist }
+
+enum HostDownloadPhase { none, queued, downloading, completed, failed }
+
 sealed class PlaybackEvent {}
 
 class Connection extends PlaybackEvent {
@@ -228,6 +234,46 @@ class QueueChanged extends PlaybackEvent {
   @override
   String toString() {
     return 'QueueChanged(revision: $revision)';
+  }
+}
+
+class HomeChanged extends PlaybackEvent {
+  HomeChanged({required this.version});
+
+  int version;
+
+  List<Object?> _toList() {
+    return <Object?>[version];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HomeChanged decode(Object result) {
+    result as List<Object?>;
+    return HomeChanged(version: result[0]! as int);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HomeChanged || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(version, other.version);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HomeChanged(version: $version)';
   }
 }
 
@@ -690,6 +736,7 @@ class PlaybackCommand {
     this.localOrigin,
     this.downloadId,
     this.fromQueue,
+    this.fromCatalog,
     this.queueIds,
   });
 
@@ -721,6 +768,8 @@ class PlaybackCommand {
 
   bool? fromQueue;
 
+  bool? fromCatalog;
+
   List<String>? queueIds;
 
   List<Object?> _toList() {
@@ -739,6 +788,7 @@ class PlaybackCommand {
       localOrigin,
       downloadId,
       fromQueue,
+      fromCatalog,
       queueIds,
     ];
   }
@@ -764,7 +814,8 @@ class PlaybackCommand {
       localOrigin: result[11] as String?,
       downloadId: result[12] as String?,
       fromQueue: result[13] as bool?,
-      queueIds: (result[14] as List<Object?>?)?.cast<String>(),
+      fromCatalog: result[14] as bool?,
+      queueIds: (result[15] as List<Object?>?)?.cast<String>(),
     );
   }
 
@@ -791,6 +842,7 @@ class PlaybackCommand {
         _deepEquals(localOrigin, other.localOrigin) &&
         _deepEquals(downloadId, other.downloadId) &&
         _deepEquals(fromQueue, other.fromQueue) &&
+        _deepEquals(fromCatalog, other.fromCatalog) &&
         _deepEquals(queueIds, other.queueIds);
   }
 
@@ -800,7 +852,7 @@ class PlaybackCommand {
 
   @override
   String toString() {
-    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin, downloadId: $downloadId, fromQueue: $fromQueue, queueIds: $queueIds)';
+    return 'PlaybackCommand(action: $action, mediaId: $mediaId, selectedId: $selectedId, loadId: $loadId, playing: $playing, liked: $liked, positionMs: $positionMs, fromLikedTracks: $fromLikedTracks, fromListening: $fromListening, parentId: $parentId, playlistId: $playlistId, localOrigin: $localOrigin, downloadId: $downloadId, fromQueue: $fromQueue, fromCatalog: $fromCatalog, queueIds: $queueIds)';
   }
 }
 
@@ -2557,6 +2609,479 @@ class HostSaveHitResult {
   }
 }
 
+class HostHomeShelfItem {
+  HostHomeShelfItem({
+    required this.pluginId,
+    required this.providerId,
+    required this.kind,
+    required this.title,
+    this.subtitle,
+    this.artworkAsset,
+    required this.explicit,
+  });
+
+  String pluginId;
+
+  String providerId;
+
+  HostCatalogKind kind;
+
+  String title;
+
+  String? subtitle;
+
+  String? artworkAsset;
+
+  bool explicit;
+
+  List<Object?> _toList() {
+    return <Object?>[pluginId, providerId, kind, title, subtitle, artworkAsset, explicit];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostHomeShelfItem decode(Object result) {
+    result as List<Object?>;
+    return HostHomeShelfItem(
+      pluginId: result[0]! as String,
+      providerId: result[1]! as String,
+      kind: result[2]! as HostCatalogKind,
+      title: result[3]! as String,
+      subtitle: result[4] as String?,
+      artworkAsset: result[5] as String?,
+      explicit: result[6]! as bool,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostHomeShelfItem || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(pluginId, other.pluginId) &&
+        _deepEquals(providerId, other.providerId) &&
+        _deepEquals(kind, other.kind) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(subtitle, other.subtitle) &&
+        _deepEquals(artworkAsset, other.artworkAsset) &&
+        _deepEquals(explicit, other.explicit);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostHomeShelfItem(pluginId: $pluginId, providerId: $providerId, kind: $kind, title: $title, subtitle: $subtitle, artworkAsset: $artworkAsset, explicit: $explicit)';
+  }
+}
+
+class HostHomeShelf {
+  HostHomeShelf({
+    required this.id,
+    required this.pluginId,
+    required this.providerName,
+    required this.title,
+    this.subtitle,
+    required this.items,
+  });
+
+  String id;
+
+  String pluginId;
+
+  String providerName;
+
+  String title;
+
+  String? subtitle;
+
+  List<HostHomeShelfItem> items;
+
+  List<Object?> _toList() {
+    return <Object?>[id, pluginId, providerName, title, subtitle, items];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostHomeShelf decode(Object result) {
+    result as List<Object?>;
+    return HostHomeShelf(
+      id: result[0]! as String,
+      pluginId: result[1]! as String,
+      providerName: result[2]! as String,
+      title: result[3]! as String,
+      subtitle: result[4] as String?,
+      items: (result[5]! as List<Object?>).cast<HostHomeShelfItem>(),
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostHomeShelf || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(id, other.id) &&
+        _deepEquals(pluginId, other.pluginId) &&
+        _deepEquals(providerName, other.providerName) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(subtitle, other.subtitle) &&
+        _deepEquals(items, other.items);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostHomeShelf(id: $id, pluginId: $pluginId, providerName: $providerName, title: $title, subtitle: $subtitle, items: $items)';
+  }
+}
+
+class HostHomeSnapshot {
+  HostHomeSnapshot({
+    required this.version,
+    required this.resumeItems,
+    this.randomPick,
+    required this.shelves,
+    this.problem,
+  });
+
+  int version;
+
+  List<Track> resumeItems;
+
+  Track? randomPick;
+
+  List<HostHomeShelf> shelves;
+
+  HostCatalogProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[version, resumeItems, randomPick, shelves, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostHomeSnapshot decode(Object result) {
+    result as List<Object?>;
+    return HostHomeSnapshot(
+      version: result[0]! as int,
+      resumeItems: (result[1]! as List<Object?>).cast<Track>(),
+      randomPick: result[2] as Track?,
+      shelves: (result[3]! as List<Object?>).cast<HostHomeShelf>(),
+      problem: result[4] as HostCatalogProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostHomeSnapshot || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(version, other.version) &&
+        _deepEquals(resumeItems, other.resumeItems) &&
+        _deepEquals(randomPick, other.randomPick) &&
+        _deepEquals(shelves, other.shelves) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostHomeSnapshot(version: $version, resumeItems: $resumeItems, randomPick: $randomPick, shelves: $shelves, problem: $problem)';
+  }
+}
+
+class HostCatalogDetailResult {
+  HostCatalogDetailResult({
+    this.pluginId,
+    this.providerId,
+    this.providerName,
+    this.kind,
+    this.title,
+    this.subtitle,
+    this.artworkAsset,
+    required this.tracks,
+    this.problem,
+  });
+
+  String? pluginId;
+
+  String? providerId;
+
+  String? providerName;
+
+  HostCatalogKind? kind;
+
+  String? title;
+
+  String? subtitle;
+
+  String? artworkAsset;
+
+  List<HostHomeShelfItem> tracks;
+
+  HostCatalogProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      pluginId,
+      providerId,
+      providerName,
+      kind,
+      title,
+      subtitle,
+      artworkAsset,
+      tracks,
+      problem,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostCatalogDetailResult decode(Object result) {
+    result as List<Object?>;
+    return HostCatalogDetailResult(
+      pluginId: result[0] as String?,
+      providerId: result[1] as String?,
+      providerName: result[2] as String?,
+      kind: result[3] as HostCatalogKind?,
+      title: result[4] as String?,
+      subtitle: result[5] as String?,
+      artworkAsset: result[6] as String?,
+      tracks: (result[7]! as List<Object?>).cast<HostHomeShelfItem>(),
+      problem: result[8] as HostCatalogProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostCatalogDetailResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(pluginId, other.pluginId) &&
+        _deepEquals(providerId, other.providerId) &&
+        _deepEquals(providerName, other.providerName) &&
+        _deepEquals(kind, other.kind) &&
+        _deepEquals(title, other.title) &&
+        _deepEquals(subtitle, other.subtitle) &&
+        _deepEquals(artworkAsset, other.artworkAsset) &&
+        _deepEquals(tracks, other.tracks) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostCatalogDetailResult(pluginId: $pluginId, providerId: $providerId, providerName: $providerName, kind: $kind, title: $title, subtitle: $subtitle, artworkAsset: $artworkAsset, tracks: $tracks, problem: $problem)';
+  }
+}
+
+class HostExploreHomeResult {
+  HostExploreHomeResult({required this.shelves, this.problem});
+
+  List<HostHomeShelf> shelves;
+
+  HostCatalogProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[shelves, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostExploreHomeResult decode(Object result) {
+    result as List<Object?>;
+    return HostExploreHomeResult(
+      shelves: (result[0]! as List<Object?>).cast<HostHomeShelf>(),
+      problem: result[1] as HostCatalogProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostExploreHomeResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(shelves, other.shelves) && _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostExploreHomeResult(shelves: $shelves, problem: $problem)';
+  }
+}
+
+class HostIngestTrackResult {
+  HostIngestTrackResult({this.track, this.problem});
+
+  Track? track;
+
+  HostCatalogProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[track, problem];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostIngestTrackResult decode(Object result) {
+    result as List<Object?>;
+    return HostIngestTrackResult(
+      track: result[0] as Track?,
+      problem: result[1] as HostCatalogProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostIngestTrackResult || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(track, other.track) && _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostIngestTrackResult(track: $track, problem: $problem)';
+  }
+}
+
+class HostDownloadState {
+  HostDownloadState({
+    required this.phase,
+    this.downloadId,
+    this.version,
+    required this.bytesDownloaded,
+    this.totalBytes,
+    required this.reclaimableBytes,
+    this.problem,
+  });
+
+  HostDownloadPhase phase;
+
+  String? downloadId;
+
+  String? version;
+
+  int bytesDownloaded;
+
+  int? totalBytes;
+
+  int reclaimableBytes;
+
+  HostCatalogProblem? problem;
+
+  List<Object?> _toList() {
+    return <Object?>[
+      phase,
+      downloadId,
+      version,
+      bytesDownloaded,
+      totalBytes,
+      reclaimableBytes,
+      problem,
+    ];
+  }
+
+  Object encode() {
+    return _toList();
+  }
+
+  static HostDownloadState decode(Object result) {
+    result as List<Object?>;
+    return HostDownloadState(
+      phase: result[0]! as HostDownloadPhase,
+      downloadId: result[1] as String?,
+      version: result[2] as String?,
+      bytesDownloaded: result[3]! as int,
+      totalBytes: result[4] as int?,
+      reclaimableBytes: result[5]! as int,
+      problem: result[6] as HostCatalogProblem?,
+    );
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  bool operator ==(Object other) {
+    if (other is! HostDownloadState || other.runtimeType != runtimeType) {
+      return false;
+    }
+    if (identical(this, other)) {
+      return true;
+    }
+    return _deepEquals(phase, other.phase) &&
+        _deepEquals(downloadId, other.downloadId) &&
+        _deepEquals(version, other.version) &&
+        _deepEquals(bytesDownloaded, other.bytesDownloaded) &&
+        _deepEquals(totalBytes, other.totalBytes) &&
+        _deepEquals(reclaimableBytes, other.reclaimableBytes) &&
+        _deepEquals(problem, other.problem);
+  }
+
+  @override
+  // ignore: avoid_equals_and_hash_code_on_mutable_classes
+  int get hashCode => _deepHash(<Object?>[runtimeType, ..._toList()]);
+
+  @override
+  String toString() {
+    return 'HostDownloadState(phase: $phase, downloadId: $downloadId, version: $version, bytesDownloaded: $bytesDownloaded, totalBytes: $totalBytes, reclaimableBytes: $reclaimableBytes, problem: $problem)';
+  }
+}
+
 class _PigeonCodec extends StandardMessageCodec {
   const _PigeonCodec();
   @override
@@ -2618,116 +3143,149 @@ class _PigeonCodec extends StandardMessageCodec {
     } else if (value is HostSearchUniverse) {
       buffer.putUint8(146);
       writeValue(buffer, value.index);
-    } else if (value is Connection) {
+    } else if (value is HostCatalogProblem) {
       buffer.putUint8(147);
-      writeValue(buffer, value.encode());
-    } else if (value is QueueChanged) {
+      writeValue(buffer, value.index);
+    } else if (value is HostCatalogKind) {
       buffer.putUint8(148);
-      writeValue(buffer, value.encode());
-    } else if (value is ListeningInfo) {
+      writeValue(buffer, value.index);
+    } else if (value is HostDownloadPhase) {
       buffer.putUint8(149);
-      writeValue(buffer, value.encode());
-    } else if (value is Track) {
+      writeValue(buffer, value.index);
+    } else if (value is Connection) {
       buffer.putUint8(150);
       writeValue(buffer, value.encode());
-    } else if (value is QueueEntry) {
+    } else if (value is QueueChanged) {
       buffer.putUint8(151);
       writeValue(buffer, value.encode());
-    } else if (value is QueueSnapshot) {
+    } else if (value is HomeChanged) {
       buffer.putUint8(152);
       writeValue(buffer, value.encode());
-    } else if (value is Player) {
+    } else if (value is ListeningInfo) {
       buffer.putUint8(153);
       writeValue(buffer, value.encode());
-    } else if (value is Position) {
+    } else if (value is Track) {
       buffer.putUint8(154);
       writeValue(buffer, value.encode());
-    } else if (value is PlaybackCommand) {
+    } else if (value is QueueEntry) {
       buffer.putUint8(155);
       writeValue(buffer, value.encode());
-    } else if (value is QueueCommand) {
+    } else if (value is QueueSnapshot) {
       buffer.putUint8(156);
       writeValue(buffer, value.encode());
-    } else if (value is MusicOverview) {
+    } else if (value is Player) {
       buffer.putUint8(157);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPage) {
+    } else if (value is Position) {
       buffer.putUint8(158);
       writeValue(buffer, value.encode());
-    } else if (value is MusicDestination) {
+    } else if (value is PlaybackCommand) {
       buffer.putUint8(159);
       writeValue(buffer, value.encode());
-    } else if (value is DirectoryPage) {
+    } else if (value is QueueCommand) {
       buffer.putUint8(160);
       writeValue(buffer, value.encode());
-    } else if (value is MusicPlaylist) {
+    } else if (value is MusicOverview) {
       buffer.putUint8(161);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistDirectory) {
+    } else if (value is MusicPage) {
       buffer.putUint8(162);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistPage) {
+    } else if (value is MusicDestination) {
       buffer.putUint8(163);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistEdit) {
+    } else if (value is DirectoryPage) {
       buffer.putUint8(164);
       writeValue(buffer, value.encode());
-    } else if (value is PlaylistResult) {
+    } else if (value is MusicPlaylist) {
       buffer.putUint8(165);
       writeValue(buffer, value.encode());
-    } else if (value is LocalFolder) {
+    } else if (value is PlaylistDirectory) {
       buffer.putUint8(166);
       writeValue(buffer, value.encode());
-    } else if (value is FolderPage) {
+    } else if (value is PlaylistPage) {
       buffer.putUint8(167);
       writeValue(buffer, value.encode());
-    } else if (value is OfflineEntry) {
+    } else if (value is PlaylistEdit) {
       buffer.putUint8(168);
       writeValue(buffer, value.encode());
-    } else if (value is OfflinePage) {
+    } else if (value is PlaylistResult) {
       buffer.putUint8(169);
       writeValue(buffer, value.encode());
-    } else if (value is LyricsResult) {
+    } else if (value is LocalFolder) {
       buffer.putUint8(170);
       writeValue(buffer, value.encode());
-    } else if (value is AppSettings) {
+    } else if (value is FolderPage) {
       buffer.putUint8(171);
       writeValue(buffer, value.encode());
-    } else if (value is AppSettingsResult) {
+    } else if (value is OfflineEntry) {
       buffer.putUint8(172);
       writeValue(buffer, value.encode());
-    } else if (value is PluginInfo) {
+    } else if (value is OfflinePage) {
       buffer.putUint8(173);
       writeValue(buffer, value.encode());
-    } else if (value is CatalogEntry) {
+    } else if (value is LyricsResult) {
       buffer.putUint8(174);
       writeValue(buffer, value.encode());
-    } else if (value is PluginCatalogState) {
+    } else if (value is AppSettings) {
       buffer.putUint8(175);
       writeValue(buffer, value.encode());
-    } else if (value is PluginStateResult) {
+    } else if (value is AppSettingsResult) {
       buffer.putUint8(176);
       writeValue(buffer, value.encode());
-    } else if (value is CatalogCheckResult) {
+    } else if (value is PluginInfo) {
       buffer.putUint8(177);
       writeValue(buffer, value.encode());
-    } else if (value is PluginActionResult) {
+    } else if (value is CatalogEntry) {
       buffer.putUint8(178);
       writeValue(buffer, value.encode());
-    } else if (value is ArtworkBytes) {
+    } else if (value is PluginCatalogState) {
       buffer.putUint8(179);
       writeValue(buffer, value.encode());
-    } else if (value is HostSearchHit) {
+    } else if (value is PluginStateResult) {
       buffer.putUint8(180);
       writeValue(buffer, value.encode());
-    } else if (value is HostLyricMatch) {
+    } else if (value is CatalogCheckResult) {
       buffer.putUint8(181);
       writeValue(buffer, value.encode());
-    } else if (value is HostSearchResults) {
+    } else if (value is PluginActionResult) {
       buffer.putUint8(182);
       writeValue(buffer, value.encode());
-    } else if (value is HostSaveHitResult) {
+    } else if (value is ArtworkBytes) {
       buffer.putUint8(183);
+      writeValue(buffer, value.encode());
+    } else if (value is HostSearchHit) {
+      buffer.putUint8(184);
+      writeValue(buffer, value.encode());
+    } else if (value is HostLyricMatch) {
+      buffer.putUint8(185);
+      writeValue(buffer, value.encode());
+    } else if (value is HostSearchResults) {
+      buffer.putUint8(186);
+      writeValue(buffer, value.encode());
+    } else if (value is HostSaveHitResult) {
+      buffer.putUint8(187);
+      writeValue(buffer, value.encode());
+    } else if (value is HostHomeShelfItem) {
+      buffer.putUint8(188);
+      writeValue(buffer, value.encode());
+    } else if (value is HostHomeShelf) {
+      buffer.putUint8(189);
+      writeValue(buffer, value.encode());
+    } else if (value is HostHomeSnapshot) {
+      buffer.putUint8(190);
+      writeValue(buffer, value.encode());
+    } else if (value is HostCatalogDetailResult) {
+      buffer.putUint8(191);
+      writeValue(buffer, value.encode());
+    } else if (value is HostExploreHomeResult) {
+      buffer.putUint8(192);
+      writeValue(buffer, value.encode());
+    } else if (value is HostIngestTrackResult) {
+      buffer.putUint8(193);
+      writeValue(buffer, value.encode());
+    } else if (value is HostDownloadState) {
+      buffer.putUint8(194);
       writeValue(buffer, value.encode());
     } else {
       super.writeValue(buffer, value);
@@ -2792,79 +3350,104 @@ class _PigeonCodec extends StandardMessageCodec {
         final value = readValue(buffer) as int?;
         return value == null ? null : HostSearchUniverse.values[value];
       case 147:
-        return Connection.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : HostCatalogProblem.values[value];
       case 148:
-        return QueueChanged.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : HostCatalogKind.values[value];
       case 149:
-        return ListeningInfo.decode(readValue(buffer)!);
+        final value = readValue(buffer) as int?;
+        return value == null ? null : HostDownloadPhase.values[value];
       case 150:
-        return Track.decode(readValue(buffer)!);
+        return Connection.decode(readValue(buffer)!);
       case 151:
-        return QueueEntry.decode(readValue(buffer)!);
+        return QueueChanged.decode(readValue(buffer)!);
       case 152:
-        return QueueSnapshot.decode(readValue(buffer)!);
+        return HomeChanged.decode(readValue(buffer)!);
       case 153:
-        return Player.decode(readValue(buffer)!);
+        return ListeningInfo.decode(readValue(buffer)!);
       case 154:
-        return Position.decode(readValue(buffer)!);
+        return Track.decode(readValue(buffer)!);
       case 155:
-        return PlaybackCommand.decode(readValue(buffer)!);
+        return QueueEntry.decode(readValue(buffer)!);
       case 156:
-        return QueueCommand.decode(readValue(buffer)!);
+        return QueueSnapshot.decode(readValue(buffer)!);
       case 157:
-        return MusicOverview.decode(readValue(buffer)!);
+        return Player.decode(readValue(buffer)!);
       case 158:
-        return MusicPage.decode(readValue(buffer)!);
+        return Position.decode(readValue(buffer)!);
       case 159:
-        return MusicDestination.decode(readValue(buffer)!);
+        return PlaybackCommand.decode(readValue(buffer)!);
       case 160:
-        return DirectoryPage.decode(readValue(buffer)!);
+        return QueueCommand.decode(readValue(buffer)!);
       case 161:
-        return MusicPlaylist.decode(readValue(buffer)!);
+        return MusicOverview.decode(readValue(buffer)!);
       case 162:
-        return PlaylistDirectory.decode(readValue(buffer)!);
+        return MusicPage.decode(readValue(buffer)!);
       case 163:
-        return PlaylistPage.decode(readValue(buffer)!);
+        return MusicDestination.decode(readValue(buffer)!);
       case 164:
-        return PlaylistEdit.decode(readValue(buffer)!);
+        return DirectoryPage.decode(readValue(buffer)!);
       case 165:
-        return PlaylistResult.decode(readValue(buffer)!);
+        return MusicPlaylist.decode(readValue(buffer)!);
       case 166:
-        return LocalFolder.decode(readValue(buffer)!);
+        return PlaylistDirectory.decode(readValue(buffer)!);
       case 167:
-        return FolderPage.decode(readValue(buffer)!);
+        return PlaylistPage.decode(readValue(buffer)!);
       case 168:
-        return OfflineEntry.decode(readValue(buffer)!);
+        return PlaylistEdit.decode(readValue(buffer)!);
       case 169:
-        return OfflinePage.decode(readValue(buffer)!);
+        return PlaylistResult.decode(readValue(buffer)!);
       case 170:
-        return LyricsResult.decode(readValue(buffer)!);
+        return LocalFolder.decode(readValue(buffer)!);
       case 171:
-        return AppSettings.decode(readValue(buffer)!);
+        return FolderPage.decode(readValue(buffer)!);
       case 172:
-        return AppSettingsResult.decode(readValue(buffer)!);
+        return OfflineEntry.decode(readValue(buffer)!);
       case 173:
-        return PluginInfo.decode(readValue(buffer)!);
+        return OfflinePage.decode(readValue(buffer)!);
       case 174:
-        return CatalogEntry.decode(readValue(buffer)!);
+        return LyricsResult.decode(readValue(buffer)!);
       case 175:
-        return PluginCatalogState.decode(readValue(buffer)!);
+        return AppSettings.decode(readValue(buffer)!);
       case 176:
-        return PluginStateResult.decode(readValue(buffer)!);
+        return AppSettingsResult.decode(readValue(buffer)!);
       case 177:
-        return CatalogCheckResult.decode(readValue(buffer)!);
+        return PluginInfo.decode(readValue(buffer)!);
       case 178:
-        return PluginActionResult.decode(readValue(buffer)!);
+        return CatalogEntry.decode(readValue(buffer)!);
       case 179:
-        return ArtworkBytes.decode(readValue(buffer)!);
+        return PluginCatalogState.decode(readValue(buffer)!);
       case 180:
-        return HostSearchHit.decode(readValue(buffer)!);
+        return PluginStateResult.decode(readValue(buffer)!);
       case 181:
-        return HostLyricMatch.decode(readValue(buffer)!);
+        return CatalogCheckResult.decode(readValue(buffer)!);
       case 182:
-        return HostSearchResults.decode(readValue(buffer)!);
+        return PluginActionResult.decode(readValue(buffer)!);
       case 183:
+        return ArtworkBytes.decode(readValue(buffer)!);
+      case 184:
+        return HostSearchHit.decode(readValue(buffer)!);
+      case 185:
+        return HostLyricMatch.decode(readValue(buffer)!);
+      case 186:
+        return HostSearchResults.decode(readValue(buffer)!);
+      case 187:
         return HostSaveHitResult.decode(readValue(buffer)!);
+      case 188:
+        return HostHomeShelfItem.decode(readValue(buffer)!);
+      case 189:
+        return HostHomeShelf.decode(readValue(buffer)!);
+      case 190:
+        return HostHomeSnapshot.decode(readValue(buffer)!);
+      case 191:
+        return HostCatalogDetailResult.decode(readValue(buffer)!);
+      case 192:
+        return HostExploreHomeResult.decode(readValue(buffer)!);
+      case 193:
+        return HostIngestTrackResult.decode(readValue(buffer)!);
+      case 194:
+        return HostDownloadState.decode(readValue(buffer)!);
       default:
         return super.readValueOfType(type, buffer);
     }
@@ -3863,5 +4446,212 @@ class SearchApi {
       isNullValid: false,
     );
     return pigeonVar_replyValue! as HostSaveHitResult;
+  }
+}
+
+class CatalogApi {
+  /// Constructor for [CatalogApi]. The [binaryMessenger] named argument is
+  /// available for dependency injection. If it is left null, the default
+  /// BinaryMessenger will be used which routes to the host platform.
+  CatalogApi({BinaryMessenger? binaryMessenger, String messageChannelSuffix = ''})
+    : pigeonVar_binaryMessenger = binaryMessenger,
+      pigeonVar_messageChannelSuffix = messageChannelSuffix.isNotEmpty
+          ? '.$messageChannelSuffix'
+          : '';
+
+  final BinaryMessenger? pigeonVar_binaryMessenger;
+  static const MessageCodec<Object?> pigeonChannelCodec = _PigeonCodec();
+
+  final String pigeonVar_messageChannelSuffix;
+
+  Future<HostHomeSnapshot> homeSnapshot() async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.homeSnapshot$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(null);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostHomeSnapshot;
+  }
+
+  Future<HostHomeSnapshot> refreshHome(String? locale) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.refreshHome$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[locale]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostHomeSnapshot;
+  }
+
+  Future<HostExploreHomeResult> catalogHome(String? locale) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.catalogHome$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[locale]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostExploreHomeResult;
+  }
+
+  Future<HostCatalogDetailResult> catalogDetail(
+    String pluginId,
+    String providerId,
+    HostCatalogKind kind,
+    String? locale,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.catalogDetail$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      pluginId,
+      providerId,
+      kind,
+      locale,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostCatalogDetailResult;
+  }
+
+  Future<HostIngestTrackResult> ingestCatalogTrack(String pluginId, String providerId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.ingestCatalogTrack$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      pluginId,
+      providerId,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostIngestTrackResult;
+  }
+
+  Future<HostDownloadState> trackDownloadState(String mediaId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.trackDownloadState$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mediaId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostDownloadState;
+  }
+
+  Future<HostDownloadState> startTrackDownload(String mediaId) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.startTrackDownload$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[mediaId]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostDownloadState;
+  }
+
+  Future<HostDownloadState> cancelTrackDownload(
+    String mediaId,
+    String downloadId,
+    String version,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.cancelTrackDownload$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      mediaId,
+      downloadId,
+      version,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostDownloadState;
+  }
+
+  Future<HostDownloadState> removeTrackOfflineCopy(
+    String mediaId,
+    String downloadId,
+    String version,
+  ) async {
+    final pigeonVar_channelName =
+        'dev.flutter.pigeon.vehicoule.CatalogApi.removeTrackOfflineCopy$pigeonVar_messageChannelSuffix';
+    final pigeonVar_channel = BasicMessageChannel<Object?>(
+      pigeonVar_channelName,
+      pigeonChannelCodec,
+      binaryMessenger: pigeonVar_binaryMessenger,
+    );
+    final Future<Object?> pigeonVar_sendFuture = pigeonVar_channel.send(<Object?>[
+      mediaId,
+      downloadId,
+      version,
+    ]);
+    final pigeonVar_replyList = await pigeonVar_sendFuture as List<Object?>?;
+    final Object? pigeonVar_replyValue = _extractReplyValueOrThrow(
+      pigeonVar_replyList,
+      pigeonVar_channelName,
+      isNullValid: false,
+    );
+    return pigeonVar_replyValue! as HostDownloadState;
   }
 }

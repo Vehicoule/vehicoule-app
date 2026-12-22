@@ -36,6 +36,11 @@ class QueueChanged extends PlaybackEvent {
   int revision;
 }
 
+class HomeChanged extends PlaybackEvent {
+  HomeChanged(this.version);
+  int version;
+}
+
 enum ListeningView { history, days30, months6, year, shuffleHistory }
 
 class ListeningInfo {
@@ -143,6 +148,7 @@ class PlaybackCommand {
     this.localOrigin,
     this.downloadId,
     this.fromQueue,
+    this.fromCatalog,
     this.queueIds,
   );
   PlaybackAction action;
@@ -159,6 +165,7 @@ class PlaybackCommand {
   String? localOrigin;
   String? downloadId;
   bool? fromQueue;
+  bool? fromCatalog;
   List<String>? queueIds;
 }
 
@@ -693,4 +700,137 @@ abstract class SearchApi {
 
   @async
   HostSaveHitResult saveSearchHit(String pluginId, String providerId);
+}
+
+enum HostCatalogProblem { disconnected, offline, timeout, unavailable, failed }
+
+enum HostCatalogKind { track, album, artist, playlist }
+
+class HostHomeShelfItem {
+  HostHomeShelfItem(
+    this.pluginId,
+    this.providerId,
+    this.kind,
+    this.title,
+    this.subtitle,
+    this.artworkAsset,
+    this.explicit,
+  );
+  String pluginId;
+  String providerId;
+  HostCatalogKind kind;
+  String title;
+  String? subtitle;
+  String? artworkAsset;
+  bool explicit;
+}
+
+class HostHomeShelf {
+  HostHomeShelf(this.id, this.pluginId, this.providerName, this.title, this.subtitle, this.items);
+  String id;
+  String pluginId;
+  String providerName;
+  String title;
+  String? subtitle;
+  List<HostHomeShelfItem> items;
+}
+
+class HostHomeSnapshot {
+  HostHomeSnapshot(this.version, this.resumeItems, this.randomPick, this.shelves, this.problem);
+  int version;
+  List<Track> resumeItems;
+  Track? randomPick;
+  List<HostHomeShelf> shelves;
+  HostCatalogProblem? problem;
+}
+
+class HostCatalogDetailResult {
+  HostCatalogDetailResult(
+    this.pluginId,
+    this.providerId,
+    this.providerName,
+    this.kind,
+    this.title,
+    this.subtitle,
+    this.artworkAsset,
+    this.tracks,
+    this.problem,
+  );
+  String? pluginId;
+  String? providerId;
+  String? providerName;
+  HostCatalogKind? kind;
+  String? title;
+  String? subtitle;
+  String? artworkAsset;
+  List<HostHomeShelfItem> tracks;
+  HostCatalogProblem? problem;
+}
+
+class HostExploreHomeResult {
+  HostExploreHomeResult(this.shelves, this.problem);
+  List<HostHomeShelf> shelves;
+  HostCatalogProblem? problem;
+}
+
+class HostIngestTrackResult {
+  HostIngestTrackResult(this.track, this.problem);
+  Track? track;
+  HostCatalogProblem? problem;
+}
+
+enum HostDownloadPhase { none, queued, downloading, completed, failed }
+
+class HostDownloadState {
+  HostDownloadState(
+    this.phase,
+    this.downloadId,
+    this.version,
+    this.bytesDownloaded,
+    this.totalBytes,
+    this.reclaimableBytes,
+    this.problem,
+  );
+  HostDownloadPhase phase;
+  String? downloadId;
+  String? version;
+  int bytesDownloaded;
+  int? totalBytes;
+  int reclaimableBytes;
+  HostCatalogProblem? problem;
+}
+
+@HostApi()
+abstract class CatalogApi {
+  @async
+  HostHomeSnapshot homeSnapshot();
+
+  @async
+  HostHomeSnapshot refreshHome(String? locale);
+
+  @async
+  HostExploreHomeResult catalogHome(String? locale);
+
+  @async
+  HostCatalogDetailResult catalogDetail(
+    String pluginId,
+    String providerId,
+    HostCatalogKind kind,
+    String? locale,
+  );
+
+  @async
+  HostIngestTrackResult ingestCatalogTrack(String pluginId, String providerId);
+
+  @async
+  HostDownloadState trackDownloadState(String mediaId);
+
+  @async
+  HostDownloadState startTrackDownload(String mediaId);
+
+  @async
+  HostDownloadState cancelTrackDownload(String mediaId, String downloadId, String version);
+
+  @async
+  HostDownloadState removeTrackOfflineCopy(String mediaId, String downloadId, String version);
 }
