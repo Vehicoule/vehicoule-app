@@ -266,11 +266,31 @@ void main() {
         await _tapVisible(tester, find.byIcon(Icons.library_books_outlined));
         expect(tester.takeException(), isNull);
 
+        final likedCardFinder = find.byKey(const ValueKey('library-open-liked'));
+        final likedFinder = find.text(cfg.french ? 'Titres aimés' : 'Liked tracks');
+        final historyFinder = find.text(cfg.french ? 'Historique' : 'History');
+        final top50Finder = find.text(cfg.french ? 'Mon Top 50' : 'My Top 50');
         final downloadsFinder = find.byKey(const ValueKey('library-open-downloads'));
+        expect(likedCardFinder, findsOneWidget);
+        expect(likedFinder, findsOneWidget);
         expect(downloadsFinder, findsOneWidget);
         expect(find.text(cfg.french ? 'Téléchargements' : 'Downloads'), findsOneWidget);
-        expect(find.text(cfg.french ? 'Titres aimés' : 'Liked tracks'), findsNothing);
+        expect(historyFinder, findsOneWidget);
+        expect(top50Finder, findsOneWidget);
         expect(tester.getSize(downloadsFinder).height, greaterThanOrEqualTo(48));
+
+        final isPairedLayout = cfg.viewport.width >= 320 && cfg.textScale <= 1.35;
+        if (isPairedLayout) {
+          expect(
+            tester.getTopRight(likedCardFinder).dx,
+            lessThan(tester.getTopLeft(downloadsFinder).dx),
+          );
+        } else {
+          expect(
+            tester.getBottomLeft(likedCardFinder).dy,
+            lessThan(tester.getTopLeft(downloadsFinder).dy),
+          );
+        }
 
         // Downloads appears above Collections in the empty hub.
         final collectionsHeading = find.text('Collections');
@@ -280,12 +300,12 @@ void main() {
           lessThan(tester.getTopLeft(collectionsHeading).dy),
         );
 
-        // Standalone shape on empty hub: first == true && last == true.
+        // Downloads is ALWAYS the first of the 3 grouped rows (Downloads / History / My Top 50).
         final emptyTileRow = tester.widget<TileMediaRow>(
           find.ancestor(of: downloadsFinder, matching: find.byType(TileMediaRow)),
         );
         expect(emptyTileRow.first, isTrue);
-        expect(emptyTileRow.last, isTrue);
+        expect(emptyTileRow.last, isFalse);
 
         // Tapping opens shared DownloadsFlow from the empty hub.
         await _tapVisible(tester, downloadsFinder);
@@ -311,10 +331,9 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        final likedFinder = find.text(cfg.french ? 'Titres aimés' : 'Liked tracks');
+        expect(likedCardFinder, findsOneWidget);
         expect(likedFinder, findsOneWidget);
         expect(downloadsFinder, findsOneWidget);
-        expect(tester.getTopLeft(likedFinder).dy, lessThan(tester.getTopLeft(downloadsFinder).dy));
         expect(
           tester.getTopLeft(downloadsFinder).dy,
           lessThan(tester.getTopLeft(collectionsHeading).dy),
@@ -323,7 +342,7 @@ void main() {
           find.ancestor(of: downloadsFinder, matching: find.byType(TileMediaRow)),
         );
         expect(sparseTileRow.first, isTrue);
-        expect(sparseTileRow.last, isTrue);
+        expect(sparseTileRow.last, isFalse);
 
         // Populated hub: Downloads is the FIRST grouped row before History and My Top 50.
         h.hasHistory = true;
@@ -333,13 +352,10 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
-        final historyFinder = find.text(cfg.french ? 'Historique' : 'History');
-        final top50Finder = find.text(cfg.french ? 'Mon Top 50' : 'My Top 50');
         expect(downloadsFinder, findsOneWidget);
         expect(historyFinder, findsOneWidget);
         expect(top50Finder, findsOneWidget);
 
-        expect(tester.getTopLeft(likedFinder).dy, lessThan(tester.getTopLeft(downloadsFinder).dy));
         expect(
           tester.getTopLeft(downloadsFinder).dy,
           lessThan(tester.getTopLeft(historyFinder).dy),
@@ -583,11 +599,11 @@ void main() {
         final hubScrollable = tester.state<ScrollableState>(
           find.ancestor(of: downloadsTile, matching: find.byType(Scrollable)).first,
         );
-        expect(hubScrollable.position.maxScrollExtent, greaterThan(40));
-        hubScrollable.position.jumpTo(40);
+        expect(hubScrollable.position.maxScrollExtent, greaterThan(16));
+        hubScrollable.position.jumpTo(16);
         await tester.pumpAndSettle();
         final offsetBeforeEnter = hubScrollable.position.pixels;
-        expect(offsetBeforeEnter, closeTo(40, 1.0));
+        expect(offsetBeforeEnter, closeTo(16, 1.0));
 
         // Enter Downloads from scrolled Music Library hub.
         await tester.tap(downloadsTile);

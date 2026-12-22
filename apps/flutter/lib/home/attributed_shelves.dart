@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
@@ -10,8 +8,7 @@ import '../ui/tokens.dart';
 import 'home_models.dart';
 import 'home_strings.dart';
 
-/// One remote catalog shelf on Home, attributed to its provider
-/// (PLAN.md §2: "Catalog shelves keep their provider attribution").
+/// One remote catalog shelf on Home.
 ///
 /// Cards are a horizontal lazy [ListView.builder] with G2 continuous corners,
 /// opaque [Cover] artwork (never raw URLs) and ≥ 48 dp tap targets. The section
@@ -36,8 +33,6 @@ class AttributedShelfSection extends StatelessWidget {
     final feed = FeedScope.maybeOf(context);
     final width = feed?.width ?? MediaQuery.sizeOf(context).width;
     final gutter = feed?.gutter ?? compactGutter(width);
-    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-    final stackBadge = scale > 1.3 || width < 320;
     final items = shelf.items;
     final subtitle = shelf.subtitle;
     final itemSize = width < 340 ? 116.0 : 132.0;
@@ -47,32 +42,12 @@ class AttributedShelfSection extends StatelessWidget {
       header: true,
       child: ellipsizedText(shelf.title, text.headlineSmall, maxLines: 2),
     );
-    final badgeWidget = ProviderBadge(provider: shelf.providerName);
 
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          padding: EdgeInsets.fromLTRB(gutter + 6, 0, gutter, 0),
-          child: stackBadge
-              ? Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [titleWidget, const SizedBox(height: 6), badgeWidget],
-                )
-              : Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(child: titleWidget),
-                    const SizedBox(width: 12),
-                    ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: math.max(96.0, width * 0.38)),
-                      child: badgeWidget,
-                    ),
-                  ],
-                ),
-        ),
+        Padding(padding: EdgeInsets.fromLTRB(gutter + 6, 0, gutter, 0), child: titleWidget),
         if (subtitle != null && subtitle.isNotEmpty) ...[
           const SizedBox(height: 2),
           Padding(

@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import '../playback.g.dart';
 import 'explore_model.dart';
 import 'explore_repository.dart';
@@ -15,9 +17,9 @@ typedef HostCollectionRef = ({
 /// [ExploreCatalogSource] backed by a remote [HostExploreGateway].
 ///
 /// Shelves fetched from active provider plugins are mapped into the shared
-/// [ExploreCatalog] structure with provider attribution preserved on every
-/// category, album, artist, and carousel card (docs/PLAN.md §2). Regions
-/// collapse to the global region when plugins do not supply region taxonomy.
+/// [ExploreCatalog] structure with provider metadata preserved on data models.
+/// Regions collapse to the global region when plugins do not supply region
+/// taxonomy.
 ///
 /// The gateway is asynchronous; call [load] before the first [build] to
 /// populate the cache. [build] never throws: gateway errors are captured in
@@ -88,6 +90,13 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   Future<HostCatalogDetail?> loadPlaylist(String pluginId, String providerId) =>
       _gateway.loadCatalogPlaylist(pluginId, providerId);
 
+  static String _cleanSubtitle(String? subtitle, String providerName) {
+    final trimmed = subtitle?.trim();
+    if (trimmed == null || trimmed.isEmpty) return '';
+    if (trimmed.toLowerCase() == providerName.trim().toLowerCase()) return '';
+    return trimmed;
+  }
+
   @override
   ExploreCatalog build(List<Track> tracks) {
     _trackRefs.clear();
@@ -106,16 +115,13 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       );
     }
 
-    final categories = <ExploreCategory>[];
     final allTracks = <Track>[];
     final primaryByTrackId = <String, String>{};
-    final discoverCards = <ExploreCurrent>[];
     final firstShelfAlbums = <ExploreAlbum>[];
-    final collectionAlbums = <ExploreAlbum>[];
-    final seenCollectionAlbumIds = <String>{};
     final topTrackEntries = <ExploreChartEntry>[];
     final seenTopTrackIds = <String>{};
     final regions = <ExploreRegion>{};
+    final processed = <_ProcessedShelf>[];
 
     for (final (shelfIndex, shelf) in _shelves.indexed) {
       final region = _regionFor(shelf.regionCode);
@@ -123,14 +129,17 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       final categoryId = 'host-shelf-$shelfIndex';
       final shelfBadge = _badgeForShelf(shelf.title);
       final moodIcon = _moodIconForShelf(shelf.title);
+      final isReleaseShelf = _isAlbumReleaseShelf(shelf.title);
       final shelfTracks = <Track>[];
       final shelfAlbums = <ExploreAlbum>[];
       final shelfArtists = <ExploreArtist>[];
       final seenArtists = <String>{};
+      final collectionEntries = <_CollectionEntry>[];
+      final fallbackCards = <ExploreAlbum>[];
 
-      for (final (itemIndex, item) in shelf.items.indexed) {
+      for (final item in shelf.items) {
         final itemId = '${item.pluginId}:${item.providerId}';
-        final artistName = item.subtitle ?? item.providerName;
+        final artistName = _cleanSubtitle(item.subtitle, item.providerName);
 
         if (item.kind == HostCatalogItemKind.track) {
           _trackRefs[itemId] = (pluginId: item.pluginId, providerId: item.providerId);
@@ -155,7 +164,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
             );
           }
 
-          if (seenArtists.add(artistName)) {
+          if (artistName.isNotEmpty && seenArtists.add(artistName)) {
             shelfArtists.add(
               ExploreArtist(
                 id: '${item.pluginId}:artist:$artistName',
@@ -179,17 +188,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
             providerName: item.providerName,
           );
           shelfAlbums.add(trackCard);
-
-          if (shelfIndex == 0 && discoverCards.length < 6) {
-            discoverCards.add(
-              ExploreCurrent.fromAlbum(
-                trackCard,
-                badge: shelfBadge,
-                cardId: 'host-discover-$itemIndex',
-                providerName: item.providerName,
-              ),
-            );
-          }
+          fallbackCards.add(trackCard);
           if (shelfIndex == 0) {
             firstShelfAlbums.add(trackCard);
           }
@@ -216,8 +215,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
               ),
             );
           }
-          if (shelfIndex == 0 && discoverCards.length < 6) {
-            final artistCard = ExploreAlbum(
+          fallbackCards.add(
+            ExploreAlbum(
               id: itemId,
               title: item.title,
               artist: artistName,
@@ -226,16 +225,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
               tracks: const [],
               artworkAsset: item.artworkAsset,
               providerName: item.providerName,
-            );
-            discoverCards.add(
-              ExploreCurrent.fromAlbum(
-                artistCard,
-                badge: shelfBadge,
-                cardId: 'host-discover-$itemIndex',
-                providerName: item.providerName,
-              ),
-            );
-          }
+            ),
+          );
           continue;
         }
 
@@ -251,19 +242,14 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
           providerName: item.providerName,
         );
         shelfAlbums.add(album);
-        if (seenCollectionAlbumIds.add(itemId)) {
-          collectionAlbums.add(album);
-        }
-        if (shelfIndex == 0 && discoverCards.length < 6) {
-          discoverCards.add(
-            ExploreCurrent.fromAlbum(
-              album,
-              badge: shelfBadge,
-              cardId: 'host-discover-$itemIndex',
-              providerName: item.providerName,
-            ),
-          );
-        }
+        fallbackCards.add(album);
+        collectionEntries.add(
+          _CollectionEntry(
+            album: album,
+            isAlbum: item.kind == HostCatalogItemKind.album,
+            fromReleaseShelf: isReleaseShelf,
+          ),
+        );
         if (shelfIndex == 0) {
           firstShelfAlbums.add(album);
         }
@@ -271,38 +257,171 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
       if (shelfTracks.isEmpty && shelfAlbums.isEmpty && shelfArtists.isEmpty) continue;
 
-      categories.add(
-        ExploreCategory(
-          id: categoryId,
-          kind: moodIcon != null ? ExploreCategoryKind.mood : ExploreCategoryKind.genre,
-          labelKey: shelf.title,
-          title: shelf.title,
+      processed.add(
+        _ProcessedShelf(
+          shelfIndex: shelfIndex,
+          shelf: shelf,
+          categoryId: categoryId,
+          badge: shelfBadge,
           moodIcon: moodIcon,
-          artworkAsset: shelf.items.firstOrNull?.artworkAsset,
           tracks: shelfTracks,
-          highlights: [
-            for (final album in shelfAlbums.take(5))
-              ExploreCurrent.fromAlbum(album, providerName: album.providerName),
-          ],
           albums: shelfAlbums,
           artists: shelfArtists,
-          relatedCategoryIds: const [],
-          providerName: shelf.providerName,
+          collectionEntries: collectionEntries,
+          fallbackCards: fallbackCards,
+          isDiscoverPreferred: _isDiscoverPreferredShelf(shelf.title),
+          isGenuineGenre: moodIcon == null && _isGenuineGenreShelf(shelf.title),
         ),
       );
     }
 
-    final regionList = regions.isEmpty ? [ExploreRegion.world] : regions.toList();
-    // Clean partition: cards placed in the discover carousel never lead the
-    // new-albums shelf while other collection items exist. Discover items
-    // only fall back into newAlbums when no other collection items exist at
-    // all, so the same cards never repeat back-to-back on the hub.
-    final discoverIds = {for (final card in discoverCards) card.albumId};
-    final freshCollections = [
-      for (final album in collectionAlbums)
-        if (!discoverIds.contains(album.id)) album,
+    // Pick discoverCards without duplicating Home's shelf 0 item 0 hero banner
+    // whenever >= 2 collection shelves exist, while preserving album-kind
+    // shelves for New albums & singles.
+    final discoverCards = <ExploreCurrent>[];
+    final collectionShelves = [
+      for (final s in processed)
+        if (s.collectionEntries.isNotEmpty) s,
     ];
+    if (collectionShelves.length >= 2) {
+      final albumShelfCount = collectionShelves.where((s) => s.hasRealAlbums).length;
+      bool keepsAlbumsForReleases(_ProcessedShelf s) => !s.hasRealAlbums || albumShelfCount > 1;
+
+      _ProcessedShelf? pickWhere(bool Function(_ProcessedShelf) test) {
+        for (final s in collectionShelves) {
+          if (test(s)) return s;
+        }
+        return null;
+      }
+
+      final chosen =
+          pickWhere(
+            (s) =>
+                s.shelfIndex > 0 &&
+                s.collectionEntries.length >= 2 &&
+                s.isDiscoverPreferred &&
+                keepsAlbumsForReleases(s),
+          ) ??
+          pickWhere(
+            (s) => s.shelfIndex > 0 && s.collectionEntries.length >= 2 && s.isDiscoverPreferred,
+          ) ??
+          pickWhere(
+            (s) => s.shelfIndex > 0 && s.collectionEntries.length >= 2 && keepsAlbumsForReleases(s),
+          ) ??
+          pickWhere((s) => s.shelfIndex > 0 && s.collectionEntries.length >= 2) ??
+          pickWhere((s) => s.shelfIndex > 0 && keepsAlbumsForReleases(s)) ??
+          pickWhere((s) => s.shelfIndex > 0) ??
+          collectionShelves.first;
+
+      final entries = chosen.collectionEntries;
+      final ordered = chosen.shelfIndex == 0 && entries.length >= 2
+          ? [...entries.skip(1), entries.first]
+          : entries;
+      final seenDiscoverIds = <String>{};
+      for (final entry in ordered) {
+        if (discoverCards.length >= 6) break;
+        if (!seenDiscoverIds.add(entry.album.id)) continue;
+        discoverCards.add(
+          ExploreCurrent.fromAlbum(
+            entry.album,
+            badge: chosen.badge,
+            cardId: 'host-discover-${discoverCards.length}',
+            providerName: entry.album.providerName,
+          ),
+        );
+      }
+    } else if (processed.isNotEmpty) {
+      final first = processed.first;
+      final seenDiscoverIds = <String>{};
+      for (final card in first.fallbackCards) {
+        if (discoverCards.length >= 6) break;
+        if (!seenDiscoverIds.add(card.id)) continue;
+        discoverCards.add(
+          ExploreCurrent.fromAlbum(
+            card,
+            badge: first.badge,
+            cardId: 'host-discover-${discoverCards.length}',
+            providerName: card.providerName,
+          ),
+        );
+      }
+    }
+
+    // Partition New albums & singles: prefer actual albums (release-titled
+    // shelves first) ahead of playlists, keeping items disjoint from Discover.
+    final discoverIds = {for (final card in discoverCards) card.albumId};
+    List<ExploreAlbum> prioritizeCollections({required Set<String> excludeIds}) {
+      final releaseAlbums = <ExploreAlbum>[];
+      final otherAlbums = <ExploreAlbum>[];
+      final releasePlaylists = <ExploreAlbum>[];
+      final otherPlaylists = <ExploreAlbum>[];
+      final seen = <String>{};
+      for (final shelf in processed) {
+        for (final entry in shelf.collectionEntries) {
+          final id = entry.album.id;
+          if (excludeIds.contains(id) || !seen.add(id)) continue;
+          if (entry.isAlbum) {
+            (entry.fromReleaseShelf ? releaseAlbums : otherAlbums).add(entry.album);
+          } else {
+            (entry.fromReleaseShelf ? releasePlaylists : otherPlaylists).add(entry.album);
+          }
+        }
+      }
+      return [...releaseAlbums, ...otherAlbums, ...releasePlaylists, ...otherPlaylists];
+    }
+
+    final freshCollections = prioritizeCollections(excludeIds: discoverIds);
+    final allCollections = prioritizeCollections(excludeIds: const {});
     final newAlbums = freshCollections.isNotEmpty ? freshCollections : firstShelfAlbums;
+
+    // Build categories: mood shelves populate Moods & moments; genuine genre
+    // shelves populate Genres. When no genuine genre shelves exist, only keep
+    // an even pair (2, 4, or 6) of browseable collection shelves (excluding
+    // track-only shelves already surfaced in Trending), or omit Genres when
+    // fewer than 2 distinct collection shelves remain.
+    ExploreCategory toCategory(_ProcessedShelf s, ExploreCategoryKind kind) => ExploreCategory(
+      id: s.categoryId,
+      kind: kind,
+      labelKey: s.shelf.title,
+      title: s.shelf.title,
+      moodIcon: kind == ExploreCategoryKind.mood ? s.moodIcon : null,
+      artworkAsset: s.shelf.items.firstOrNull?.artworkAsset,
+      tracks: s.tracks,
+      highlights: [
+        for (final album in s.albums.take(5))
+          ExploreCurrent.fromAlbum(album, providerName: album.providerName),
+      ],
+      albums: s.albums,
+      artists: s.artists,
+      relatedCategoryIds: const [],
+      providerName: s.shelf.providerName,
+    );
+
+    final categories = <ExploreCategory>[
+      for (final s in processed)
+        if (s.moodIcon != null) toCategory(s, ExploreCategoryKind.mood),
+    ];
+
+    final genuineGenres = [
+      for (final s in processed)
+        if (s.isGenuineGenre) s,
+    ];
+    if (genuineGenres.isNotEmpty) {
+      for (final s in genuineGenres) {
+        categories.add(toCategory(s, ExploreCategoryKind.genre));
+      }
+    } else {
+      final browseableCollections = [
+        for (final s in processed)
+          if (s.moodIcon == null && s.isBrowseableCollection) s,
+      ];
+      final evenCount = math.min(6, (browseableCollections.length ~/ 2) * 2);
+      for (var i = 0; i < evenCount; i++) {
+        categories.add(toCategory(browseableCollections[i], ExploreCategoryKind.genre));
+      }
+    }
+
+    final regionList = regions.isEmpty ? [ExploreRegion.world] : regions.toList();
     return ExploreCatalog(
       tracks: allTracks,
       categories: categories,
@@ -311,7 +430,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       newAlbums: newAlbums,
       newSingles: const [],
       topTracks: {for (final r in regionList) r: topTrackEntries},
-      topAlbums: {for (final r in regionList) r: collectionAlbums},
+      topAlbums: {for (final r in regionList) r: allCollections},
       regions: regionList,
     );
   }
@@ -335,6 +454,117 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
         if (keyword.length >= 5 && word.startsWith(keyword)) return true;
       }
     }
+    return false;
+  }
+
+  static bool _isAlbumReleaseShelf(String title) => _matchesAnyKeyword(_titleWords(title), const [
+    'album',
+    'single',
+    'ep',
+    'release',
+    'new',
+    'nouveau',
+    'nouvelle',
+    'sortie',
+    'latest',
+    'fresh',
+    'fraîche',
+    'fraiche',
+    'drop',
+    'ajout',
+    'addition',
+  ]);
+
+  static bool _isDiscoverPreferredShelf(String title) {
+    final badge = _badgeForShelf(title);
+    if (badge == ExploreBadge.newRelease || badge == ExploreBadge.trending) return true;
+    return _matchesAnyKeyword(_titleWords(title), const [
+      'album',
+      'single',
+      'discover',
+      'découvrir',
+      'decouvrir',
+      'featured',
+      'highlight',
+      'spotlight',
+    ]);
+  }
+
+  static const List<String> _genreKeywords = [
+    'pop',
+    'rock',
+    'hip',
+    'hop',
+    'rap',
+    'rnb',
+    'electronic',
+    'electro',
+    'jazz',
+    'classical',
+    'classique',
+    'metal',
+    'indie',
+    'folk',
+    'soul',
+    'funk',
+    'blues',
+    'reggae',
+    'country',
+    'latin',
+    'latino',
+    'afro',
+    'afrobeats',
+    'kpop',
+    'jpop',
+    'synthwave',
+    'house',
+    'techno',
+    'trance',
+    'dubstep',
+    'punk',
+    'grunge',
+    'alternative',
+    'alternatif',
+    'disco',
+    'gospel',
+    'soundtrack',
+    'chanson',
+    'variété',
+    'variete',
+    'opera',
+    'opéra',
+    'acoustic',
+    'acoustique',
+    'instrumental',
+    'samba',
+    'bossa',
+    'flamenco',
+    'celtic',
+    'celtique',
+    'bluegrass',
+    'ska',
+    'grime',
+    'drill',
+    'trap',
+    'shoegaze',
+    'psychedelic',
+    'edm',
+    'dancehall',
+    'world',
+  ];
+
+  static bool _isGenuineGenreShelf(String title) {
+    final lower = title.toLowerCase();
+    if (lower.contains('r&b') ||
+        lower.contains('hip-hop') ||
+        lower.contains('k-pop') ||
+        lower.contains('j-pop') ||
+        lower.contains('lo-fi')) {
+      return true;
+    }
+    final words = _titleWords(title);
+    if (words.isEmpty) return false;
+    if (_matchesAnyKeyword(words, _genreKeywords)) return true;
     return false;
   }
 
@@ -442,8 +672,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
   /// Returns the [ExploreMoodIcon] for a shelf whose title matches mood,
   /// moment, or seasonal keywords (case-insensitive EN + FR), or `null`
-  /// when the shelf is a plain genre. Mood shelves populate the M3E
-  /// monochrome Moods & moments chip rail; the rest stay in Genres.
+  /// when the shelf is not a mood. Mood shelves populate the M3E monochrome
+  /// Moods & moments chip rail.
   static ExploreMoodIcon? _moodIconForShelf(String title) {
     final words = _titleWords(title);
     for (final (keywords, icon) in _moodKeywordGroups) {
@@ -460,6 +690,52 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     }
     return ExploreRegion.country(code.toUpperCase());
   }
+}
+
+final class _CollectionEntry {
+  const _CollectionEntry({
+    required this.album,
+    required this.isAlbum,
+    required this.fromReleaseShelf,
+  });
+
+  final ExploreAlbum album;
+  final bool isAlbum;
+  final bool fromReleaseShelf;
+}
+
+final class _ProcessedShelf {
+  const _ProcessedShelf({
+    required this.shelfIndex,
+    required this.shelf,
+    required this.categoryId,
+    required this.badge,
+    required this.moodIcon,
+    required this.tracks,
+    required this.albums,
+    required this.artists,
+    required this.collectionEntries,
+    required this.fallbackCards,
+    required this.isDiscoverPreferred,
+    required this.isGenuineGenre,
+  });
+
+  final int shelfIndex;
+  final HostCatalogShelf shelf;
+  final String categoryId;
+  final ExploreBadge badge;
+  final ExploreMoodIcon? moodIcon;
+  final List<Track> tracks;
+  final List<ExploreAlbum> albums;
+  final List<ExploreArtist> artists;
+  final List<_CollectionEntry> collectionEntries;
+  final List<ExploreAlbum> fallbackCards;
+  final bool isDiscoverPreferred;
+  final bool isGenuineGenre;
+
+  bool get hasRealAlbums => collectionEntries.any((entry) => entry.isAlbum);
+  bool get isBrowseableCollection =>
+      collectionEntries.isNotEmpty || (tracks.isEmpty && artists.isNotEmpty);
 }
 
 /// Release-safe catalog source for builds with no active catalog plugin.

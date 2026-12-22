@@ -79,7 +79,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(offsets, isEmpty);
       Future<void> tap(Finder finder) async {
-        await tester.ensureVisible(finder);
+        if (finder.hitTestable().evaluate().isEmpty) await tester.ensureVisible(finder);
         await tester.pumpAndSettle();
         await tester.tap(finder);
         await tester.pumpAndSettle();
@@ -161,7 +161,17 @@ void main() {
       expect(tester.getCenter(back), position);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
-      expect(find.text(dark ? 'Imports récents' : 'Recent imports'), findsOneWidget);
+      expect(find.byKey(const ValueKey('library-open-liked')), findsOneWidget);
+      final recentImports = find.text(dark ? 'Imports récents' : 'Recent imports');
+      if (recentImports.evaluate().isEmpty) {
+        await tester.scrollUntilVisible(
+          recentImports,
+          300,
+          scrollable: find.byType(Scrollable).first,
+        );
+        await tester.pumpAndSettle();
+      }
+      expect(recentImports, findsOneWidget);
     });
     testWidgets('history occurrences and stale chart periods ($dark)', (tester) async {
       tester.view.devicePixelRatio = 1;
@@ -328,5 +338,135 @@ void main() {
       ]);
       await tap(back);
     });
+  }
+
+  for (final dark in [false, true]) {
+    testWidgets(
+      'compact M2 hub renders paired Liked hero, 3 grouped rows, and 2x2 Collections at 1.0x and stacks cleanly at 2.0x on 360dp ($dark)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(360, 800);
+        addTearDown(tester.view.reset);
+
+        final events = StreamController<PlaybackEvent>.broadcast(sync: true);
+        addTearDown(events.close);
+        const channel = 'dev.flutter.pigeon.vehicoule.PlaybackApi.musicPage';
+        final messenger = tester.binding.defaultBinaryMessenger;
+        const codec = PlaybackApi.pigeonChannelCodec;
+        messenger.setMockMessageHandler(channel, (data) async {
+          final args = codec.decodeMessage(data) as List;
+          final offset = args[1] as int;
+          return codec.encodeMessage([
+            MusicPage(
+              tracks: [],
+              overview: offset == 0
+                  ? MusicOverview(
+                      savedTracks: 0,
+                      likedTracks: 0,
+                      hasHistory: false,
+                      hasAlbums: false,
+                      hasArtists: false,
+                    )
+                  : null,
+            ),
+          ]);
+        });
+        addTearDown(() => messenger.setMockMessageHandler(channel, null));
+
+        final scaleNotifier = ValueNotifier<double>(1.0);
+        addTearDown(scaleNotifier.dispose);
+
+        await tester.pumpWidget(
+          ValueListenableBuilder<double>(
+            valueListenable: scaleNotifier,
+            builder: (context, scale, _) => MaterialApp(
+              locale: Locale(dark ? 'fr' : 'en'),
+              supportedLocales: const [Locale('en'), Locale('fr')],
+              localizationsDelegates: GlobalMaterialLocalizations.delegates,
+              theme: playerTheme(dark ? Brightness.dark : Brightness.light),
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(textScaler: TextScaler.linear(scale)),
+                child: child!,
+              ),
+              home: PlaybackShell(events: events.stream, send: (_) async => null),
+            ),
+          ),
+        );
+        events.add(
+          Player(
+            choices: const [],
+            selected: false,
+            playing: false,
+            seekable: false,
+            libraryRevision: 1,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byIcon(Icons.library_books_outlined));
+        await tester.pumpAndSettle();
+
+        final likedFinder = find.byKey(const ValueKey('library-open-liked'));
+        final downloadsFinder = find.byKey(const ValueKey('library-open-downloads'));
+        final historyFinder = find.byKey(const ValueKey('library-open-history'));
+        final topFinder = find.byKey(const ValueKey('library-open-top'));
+        final playlistsFinder = find.byKey(const ValueKey('library-open-playlists'));
+        final albumsFinder = find.byKey(const ValueKey('library-open-albums'));
+        final artistsFinder = find.byKey(const ValueKey('library-open-artists'));
+        final localFilesFinder = find.byKey(const ValueKey('library-open-local-files'));
+        final createPlaylistFinder = find.byKey(const ValueKey('library-create-playlist'));
+
+        // All M2 hub entries are present even when empty.
+        expect(likedFinder, findsOneWidget);
+        expect(downloadsFinder, findsOneWidget);
+        expect(historyFinder, findsOneWidget);
+        expect(topFinder, findsOneWidget);
+        expect(playlistsFinder, findsOneWidget);
+        expect(albumsFinder, findsOneWidget);
+        expect(artistsFinder, findsOneWidget);
+        expect(localFilesFinder, findsOneWidget);
+        expect(createPlaylistFinder, findsOneWidget);
+        expect(find.byKey(const ValueKey('audio-import-track-folder')), findsOneWidget);
+        expect(find.byKey(const ValueKey('audio-import-choose-audio')), findsOneWidget);
+        expect(find.byType(BackdropFilter), findsNothing);
+
+        // At 1.0x text scale on 360dp width:
+        // Left Liked hero is paired beside the 3 stacked right-hand rows and stretches to match.
+        final likedRect = tester.getRect(likedFinder);
+        final downloadsRect = tester.getRect(downloadsFinder);
+        final historyRect = tester.getRect(historyFinder);
+        final topRect = tester.getRect(topFinder);
+        expect(likedRect.right, lessThan(downloadsRect.left));
+        expect(likedRect.top, closeTo(downloadsRect.top, 1.0));
+        expect(likedRect.bottom, closeTo(topRect.bottom, 1.0));
+        expect(downloadsRect.bottom, lessThanOrEqualTo(historyRect.top));
+        expect(historyRect.bottom, lessThanOrEqualTo(topRect.top));
+        expect(likedRect.height, greaterThanOrEqualTo(48));
+
+        // Collections 2x2 grouped grid: Playlists | Albums on row 1, Artists | Local files on row 2.
+        final playlistsRect = tester.getRect(playlistsFinder);
+        final albumsRect = tester.getRect(albumsFinder);
+        final artistsRect = tester.getRect(artistsFinder);
+        final localFilesRect = tester.getRect(localFilesFinder);
+        expect(playlistsRect.right, lessThan(albumsRect.left));
+        expect(playlistsRect.top, closeTo(albumsRect.top, 1.0));
+        expect(artistsRect.right, lessThan(localFilesRect.left));
+        expect(artistsRect.top, closeTo(localFilesRect.top, 1.0));
+        expect(playlistsRect.bottom, lessThanOrEqualTo(artistsRect.top));
+        expect(tester.takeException(), isNull);
+
+        // At 2.0x text scale on 360dp width: top hub and Collections stack cleanly without overflow.
+        scaleNotifier.value = 2.0;
+        await tester.pumpAndSettle();
+
+        final stackedLikedRect = tester.getRect(likedFinder);
+        final stackedDownloadsRect = tester.getRect(downloadsFinder);
+        final stackedPlaylistsRect = tester.getRect(playlistsFinder);
+        final stackedAlbumsRect = tester.getRect(albumsFinder);
+        expect(stackedLikedRect.bottom, lessThanOrEqualTo(stackedDownloadsRect.top));
+        expect(stackedPlaylistsRect.bottom, lessThanOrEqualTo(stackedAlbumsRect.top));
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }

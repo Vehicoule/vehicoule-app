@@ -459,7 +459,8 @@ void main() {
       expect(catalogApi.homeSnapshotCalls, greaterThanOrEqualTo(1));
       expect(catalogApi.refreshHomeCalls, 0);
       expect(find.text('New Releases'), findsOneWidget);
-      expect(find.byType(ProviderBadge), findsOneWidget);
+      expect(find.byType(ProviderBadge), findsNothing);
+      expect(find.text('Bandcamp'), findsNothing);
 
       // HomeChanged event triggers a snapshot re-read when version advances.
       catalogApi.homeSnap = HostHomeSnapshot(
@@ -557,6 +558,7 @@ void main() {
 
       expect(catalogApi.catalogHomeCalls, 1);
       expect(find.text('Neon Highway'), findsWidgets);
+      expect(find.text('Bandcamp'), findsNothing);
     });
 
     testWidgets(

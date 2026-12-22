@@ -111,10 +111,7 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
       body: SafeArea(
         child: Column(
           children: [
-            _DetailHeader(
-              title: detail?.title ?? widget.title,
-              providerName: detail?.providerName ?? widget.providerName,
-            ),
+            _DetailHeader(title: detail?.title ?? widget.title),
             Expanded(child: _buildBody(context)),
           ],
         ),
@@ -210,6 +207,9 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 ),
                 child: _TrackRow(
                   item: detail.tracks[index],
+                  providerName: detail.providerName.isNotEmpty
+                      ? detail.providerName
+                      : widget.providerName,
                   first: index == 0,
                   last: index == detail.tracks.length - 1,
                   onTap: _playTrack,
@@ -226,11 +226,20 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
   }
 }
 
+String? _cleanDetailSubtitle(String? raw, String? providerName) {
+  final trimmed = raw?.trim();
+  if (trimmed == null || trimmed.isEmpty) return null;
+  final provider = providerName?.trim();
+  if (provider != null && provider.isNotEmpty && trimmed.toLowerCase() == provider.toLowerCase()) {
+    return null;
+  }
+  return trimmed;
+}
+
 class _DetailHeader extends StatelessWidget {
-  const _DetailHeader({required this.title, required this.providerName});
+  const _DetailHeader({required this.title});
 
   final String title;
-  final String? providerName;
 
   @override
   Widget build(BuildContext context) {
@@ -238,7 +247,6 @@ class _DetailHeader extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
     final gutter = compactGutter(MediaQuery.sizeOf(context).width);
-    final provider = providerName;
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: gutter, vertical: 8),
       child: Row(
@@ -254,22 +262,7 @@ class _DetailHeader extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (provider != null && provider.isNotEmpty)
-                  ellipsizedText(
-                    hs.providerAttribution(provider),
-                    text.labelMedium?.copyWith(color: colors.onSurfaceVariant),
-                    maxLines: 1,
-                  )
-                else
-                  ellipsizedText(title, text.titleLarge, maxLines: 1),
-              ],
-            ),
-          ),
+          Expanded(child: ellipsizedText(title, text.titleLarge, maxLines: 1)),
         ],
       ),
     );
@@ -286,7 +279,7 @@ class _DetailHero extends StatelessWidget {
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final gutter = compactGutter(MediaQuery.sizeOf(context).width);
-    final subtitle = detail.subtitle;
+    final subtitle = _cleanDetailSubtitle(detail.subtitle, detail.providerName);
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: gutter),
       child: Row(
@@ -316,12 +309,14 @@ class _DetailHero extends StatelessWidget {
 class _TrackRow extends StatelessWidget {
   const _TrackRow({
     required this.item,
+    this.providerName,
     required this.first,
     required this.last,
     required this.onTap,
   });
 
   final HomeShelfItem item;
+  final String? providerName;
   final bool first;
   final bool last;
   final ValueChanged<HomeShelfItem> onTap;
@@ -332,7 +327,7 @@ class _TrackRow extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final text = theme.textTheme;
-    final subtitle = item.subtitle;
+    final subtitle = _cleanDetailSubtitle(item.subtitle, providerName);
     final hasSubtitle = subtitle != null && subtitle.isNotEmpty;
     const outer = Radius.circular(AppRadius.card);
     const inner = Radius.circular(AppRadius.groupInner);

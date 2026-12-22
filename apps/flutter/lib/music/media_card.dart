@@ -103,6 +103,7 @@ Widget artworkThumbnail(
       key: ValueKey(artworkAsset),
       image: image,
       fit: BoxFit.cover,
+      filterQuality: FilterQuality.medium,
       gaplessPlayback: true,
       excludeFromSemantics: true,
       errorBuilder: (context, error, stackTrace) => placeholder,

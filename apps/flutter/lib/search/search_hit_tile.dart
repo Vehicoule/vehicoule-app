@@ -48,7 +48,7 @@ class ProviderBadge extends StatelessWidget {
 }
 
 /// One search result row: artwork, title, subtitle, optional explicit tag,
-/// provider badge, and a >= 48 dp Save/Saved button for remote hits.
+/// and a >= 48 dp Save/Saved button for remote hits.
 ///
 /// Local track rows are tappable to play; remote track rows save-and-play on
 /// tap while remote albums/artists/playlists open detail, alongside the
@@ -147,10 +147,6 @@ class SearchHitTile extends StatelessWidget {
                   text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
                   maxLines: 2,
                 ),
-              ],
-              if (!hit.isLocal) ...[
-                const SizedBox(height: 6),
-                ProviderBadge(providerName: hit.providerName),
               ],
             ],
           ),
@@ -267,7 +263,7 @@ class _SaveButton extends StatelessWidget {
   }
 }
 
-/// A lyrics match row with provider attribution badge.
+/// A lyrics match row.
 class SearchLyricTile extends StatelessWidget {
   const SearchLyricTile({
     super.key,
@@ -325,8 +321,6 @@ class SearchLyricTile extends StatelessWidget {
                           maxLines: 2,
                         ),
                       ],
-                      const SizedBox(height: 6),
-                      ProviderBadge(providerName: match.providerName),
                     ],
                   ),
                 ),

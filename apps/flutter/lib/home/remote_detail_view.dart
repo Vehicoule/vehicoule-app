@@ -229,16 +229,21 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
       HomeItemKind.playlist => hs.playlist,
       _ => s.kindAlbum,
     };
-    final eyebrow = providerName != null && providerName.isNotEmpty
-        ? '$kindLabel · $providerName'
-        : kindLabel;
+    final eyebrow = kindLabel;
+    final cleanedSubtitle =
+        (rawSubtitle != null &&
+            rawSubtitle.isNotEmpty &&
+            (providerName == null ||
+                rawSubtitle.toLowerCase() != providerName.trim().toLowerCase()))
+        ? rawSubtitle
+        : null;
 
     final destination = MusicDestination(
       id: '${request.pluginId}:${request.providerId}',
       title: (detail?.title.trim().isNotEmpty ?? false) ? detail!.title.trim() : request.title,
       artist: isArtist,
       liked: false,
-      subtitle: (rawSubtitle != null && rawSubtitle.isNotEmpty) ? rawSubtitle : null,
+      subtitle: cleanedSubtitle,
       artworkAsset: artworkAsset,
     );
 
@@ -254,13 +259,19 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
       final id = local?.id ?? syntheticId;
       itemsByTrackId[id] = item;
       if (local != null) localByTrackId[id] = local;
+      final rawArtist = item.subtitle?.trim();
+      final artist =
+          (rawArtist != null &&
+              rawArtist.isNotEmpty &&
+              (providerName == null ||
+                  rawArtist.toLowerCase() != providerName.trim().toLowerCase()))
+          ? rawArtist
+          : '';
       tracks.add(
         Track(
           id: id,
           title: item.title,
-          artist: (item.subtitle != null && item.subtitle!.isNotEmpty)
-              ? item.subtitle!
-              : (providerName ?? ''),
+          artist: artist,
           liked: local?.liked ?? false,
           artworkAsset: item.artworkAsset ?? artworkAsset,
           trackNumber: numberTracks ? i + 1 : null,

@@ -2058,6 +2058,7 @@ class _PlaylistHeroDelegate extends SliverPersistentHeaderDelegate {
                           metaLine: metaLine,
                           header: header,
                           width: width,
+                          height: maxExtent,
                           gutter: gutter,
                           contentWidth: contentWidth,
                           scale: scale,
@@ -2115,6 +2116,7 @@ class _PlaylistExpandedHero extends StatelessWidget {
     required this.metaLine,
     required this.header,
     required this.width,
+    required this.height,
     required this.gutter,
     required this.contentWidth,
     required this.scale,
@@ -2125,6 +2127,7 @@ class _PlaylistExpandedHero extends StatelessWidget {
   final String metaLine;
   final double header;
   final double width;
+  final double height;
   final double gutter;
   final double contentWidth;
   final double scale;
@@ -2207,6 +2210,7 @@ class _PlaylistExpandedHero extends StatelessWidget {
                 artworkAsset: playlist.artworkAsset,
                 banner: true,
                 decodeWidth: width,
+                decodeHeight: height,
               ),
             )
           else

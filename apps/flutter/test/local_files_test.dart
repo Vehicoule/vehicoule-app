@@ -164,6 +164,12 @@ void main() {
           // First-use card offers both folder tracking and individual audio import with >= 48dp targets.
           final trackFolderBtn = find.byKey(const ValueKey('audio-import-track-folder'));
           final chooseAudioBtn = find.byKey(const ValueKey('audio-import-choose-audio'));
+          await tester.scrollUntilVisible(
+            trackFolderBtn,
+            160,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await tester.pumpAndSettle();
           expect(trackFolderBtn, findsOneWidget);
           expect(chooseAudioBtn, findsOneWidget);
           expect(tester.getSize(trackFolderBtn).shortestSide, greaterThanOrEqualTo(48));

@@ -104,7 +104,7 @@ class ChartsPage extends StatelessWidget {
     final tailAlbums = albumEntries.skip(3).toList(growable: false);
     final genreCategories = [
       for (final id in rankedGenres)
-        if (view.categoriesById[id] case final category? when category.tracks.isNotEmpty) category,
+        if (view.categoriesById[id] case final category? when category.hasContent) category,
     ].take(6);
     final genreItems = categoryCards(genreCategories, s, region, 'charts-category', onOpenCategory);
 

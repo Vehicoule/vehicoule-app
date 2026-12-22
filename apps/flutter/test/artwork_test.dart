@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui';
 
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1162,6 +1163,110 @@ void main() {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
       await tester.pump();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'HostArtworkImage respects targetHeight for BoxFit.cover on tall and landscape artwork',
+      (tester) async {
+        final squareBytes = _fixtureBytes(_jpgFixture); // 400x400
+        final landscapeBytes = await tester.runAsync(() async {
+          final recorder = PictureRecorder();
+          final canvas = Canvas(recorder);
+          canvas.drawRect(const Rect.fromLTWH(0, 0, 320, 180), Paint()..color = Colors.blue);
+          final picture = recorder.endRecording();
+          final img = await picture.toImage(320, 180);
+          final data = await img.toByteData(format: ImageByteFormat.png);
+          img.dispose();
+          picture.dispose();
+          return data!.buffer.asUint8List();
+        });
+
+        final store = ArtworkStore(
+          _FakeSource((id) async {
+            final bytes = id == 'landscape' ? landscapeBytes! : squareBytes;
+            return ArtworkPayload(
+              bytes: bytes,
+              accentR: 1,
+              accentG: 2,
+              accentB: 3,
+              accentIsFallback: false,
+            );
+          }),
+        );
+        addTearDown(store.dispose);
+
+        // Tall container (128x256) with 400x400 square image: must decode at 256x256, not 128x128.
+        final tallResult = await _resolveOnRealLoop(
+          tester,
+          HostArtworkImage(store: store, mediaId: 'square', targetWidth: 128, targetHeight: 256),
+        );
+        expect(tallResult, isA<ImageInfo>());
+        final tallImage = (tallResult as ImageInfo).image;
+        expect(tallImage.width, 256);
+        expect(tallImage.height, 256);
+
+        // Square container (128x128) with 320x180 (16:9) landscape image:
+        // scale = max(128/320, 128/180) = 128/180 -> 228x128 (NOT 128x72).
+        final landscapeResult = await _resolveOnRealLoop(
+          tester,
+          HostArtworkImage(store: store, mediaId: 'landscape', targetWidth: 128, targetHeight: 128),
+        );
+        expect(landscapeResult, isA<ImageInfo>());
+        final landscapeImage = (landscapeResult as ImageInfo).image;
+        expect(landscapeImage.height, 128);
+        expect(landscapeImage.width, greaterThanOrEqualTo(227));
+
+        // Never upscales when intrinsic height < targetHeight (320x180 in 256x256 stays 320x180).
+        final noUpscale = await _resolveOnRealLoop(
+          tester,
+          HostArtworkImage(store: store, mediaId: 'landscape', targetWidth: 256, targetHeight: 256),
+        );
+        expect(noUpscale, isA<ImageInfo>());
+        final fullImage = (noUpscale as ImageInfo).image;
+        expect(fullImage.width, 320);
+        expect(fullImage.height, 180);
+      },
+    );
+
+    testWidgets('Cover and CoverBackdrop quantize targetHeight and use FilterQuality.medium', (
+      tester,
+    ) async {
+      final store = ArtworkStore(_FakeSource((id) async => null));
+      addTearDown(store.dispose);
+
+      await tester.pumpWidget(
+        _host(
+          Column(
+            children: const [
+              Cover(asset: 'media:track-1', size: 50),
+              SizedBox(
+                width: 120,
+                height: 200,
+                child: CoverBackdrop(
+                  artworkAsset: 'media:track-2',
+                  decodeWidth: 120,
+                  decodeHeight: 200,
+                ),
+              ),
+            ],
+          ),
+          store: store,
+        ),
+      );
+      await tester.pump();
+
+      final images = tester.widgetList<Image>(find.byType(Image)).toList();
+      expect(images.length, 2);
+      expect(images[0].filterQuality, FilterQuality.medium);
+      expect(images[1].filterQuality, FilterQuality.medium);
+
+      final coverProvider = images[0].image as HostArtworkImage;
+      expect(coverProvider.targetWidth, 64);
+      expect(coverProvider.targetHeight, 64);
+
+      final backdropProvider = images[1].image as HostArtworkImage;
+      expect(backdropProvider.targetWidth, 128);
+      expect(backdropProvider.targetHeight, 224);
     });
   });
 }

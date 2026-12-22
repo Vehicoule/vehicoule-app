@@ -940,20 +940,33 @@ void main() {
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
 
-          // 1. First-use empty hub shows Collections + create button beside heading + Playlists + import card.
+          // 1. First-use empty hub shows M2 paired hub, Collections + create button, and import card.
+          expect(find.text(dark ? 'Titres aimés' : 'Liked tracks'), findsOneWidget);
           expect(find.text('Collections'), findsOneWidget);
           expect(find.byKey(const ValueKey('library-create-playlist')), findsOneWidget);
           expect(find.byKey(const ValueKey('library-open-playlists')), findsOneWidget);
-          expect(
-            find.text(dark ? 'Choisir un fichier audio' : 'Choose an audio file'),
-            findsOneWidget,
+          final chooseAudioFinder = find.text(
+            dark ? 'Choisir un fichier audio' : 'Choose an audio file',
           );
-          expect(find.text(dark ? 'Titres aimés' : 'Liked tracks'), findsNothing);
+          await tester.scrollUntilVisible(
+            chooseAudioFinder,
+            160,
+            scrollable: find.byType(Scrollable).first,
+          );
+          expect(chooseAudioFinder, findsOneWidget);
           expect(find.byType(PlaylistDetail), findsNothing);
           expect(hostKey.currentState!.lastBar, isNull);
 
           // 1b. Empty Playlists directory hides grid/list switcher while retaining top-bar and in-body create.
-          await tester.tap(find.byKey(const ValueKey('library-open-playlists')));
+          final openPlaylists = find.byKey(const ValueKey('library-open-playlists'));
+          await tester.scrollUntilVisible(
+            openPlaylists,
+            -160,
+            scrollable: find.byType(Scrollable).first,
+          );
+          await Scrollable.ensureVisible(tester.element(openPlaylists), alignment: 0.5);
+          await tester.pumpAndSettle();
+          await tester.tap(openPlaylists);
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull);
           expect(find.byKey(const ValueKey('playlist-view-grid')), findsNothing);
