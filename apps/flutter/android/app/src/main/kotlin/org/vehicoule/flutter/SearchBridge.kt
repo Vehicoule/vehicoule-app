@@ -25,9 +25,10 @@ internal class SearchBridge(
 ) : SearchApi {
     private data class RemoteHitKey(val pluginId: String, val providerId: String)
 
-    @Volatile private var attached = false
+    private val stateLock = Any()
+    private var attached = false
+    private var attachEpoch = 0L
 
-    private val remoteCacheLock = Any()
     private val remoteHits = object : LinkedHashMap<RemoteHitKey, FfiRemoteSearchHit>(64, 0.75f, true) {
         override fun removeEldestEntry(
             eldest: MutableMap.MutableEntry<RemoteHitKey, FfiRemoteSearchHit>?,
@@ -35,16 +36,30 @@ internal class SearchBridge(
     }
 
     fun attach(messenger: BinaryMessenger) {
-        attached = true
+        synchronized(stateLock) {
+            attached = true
+            attachEpoch += 1
+        }
         SearchApi.setUp(messenger, this)
     }
 
     fun detach(messenger: BinaryMessenger) {
-        attached = false
+        synchronized(stateLock) {
+            attached = false
+            attachEpoch += 1
+            remoteHits.clear()
+        }
         SearchApi.setUp(messenger, null)
-        synchronized(remoteCacheLock) { remoteHits.clear() }
         // Route-exit / teardown cancellation: abort any in-flight Rust search.
         runCatching { runtime.host.cancelSearch() }
+    }
+
+    private fun currentAttachedEpoch(): Long? = synchronized(stateLock) {
+        if (attached) attachEpoch else null
+    }
+
+    private fun isAttachedAt(epoch: Long): Boolean = synchronized(stateLock) {
+        attached && attachEpoch == epoch
     }
 
     override suspend fun searchUnified(
@@ -53,34 +68,62 @@ internal class SearchBridge(
         kind: HostSearchKind,
         includeLyrics: Boolean,
     ): HostSearchResults {
-        if (!attached) return disconnectedResults(query)
+        val epoch = currentAttachedEpoch() ?: return disconnectedResults(query)
         return withContext(runtime.io) {
-            if (!attached) return@withContext disconnectedResults(query)
+            if (!isAttachedAt(epoch)) return@withContext disconnectedResults(query)
+            val lyricsOnly = kind == HostSearchKind.LYRICS
+            val effectiveIncludeLyrics = lyricsOnly || (includeLyrics && kind == HostSearchKind.ALL)
             try {
                 val results = runtime.host.searchUnified(
                     query = query,
                     universe = universe.toFfi(),
                     kind = kind.toFfiKind(),
                     limit = resultLimit,
-                    includeLyricsSearch = includeLyrics || kind == HostSearchKind.LYRICS,
+                    includeLyricsSearch = effectiveIncludeLyrics,
                 )
-                if (!attached) return@withContext disconnectedResults(query)
-                rememberRemoteHits(results.remoteItems)
-                results.toPigeon()
+                val cached = synchronized(stateLock) {
+                    if (!attached || attachEpoch != epoch) {
+                        false
+                    } else {
+                        if (!lyricsOnly) {
+                            for (hit in results.remoteItems) {
+                                remoteHits[RemoteHitKey(hit.pluginId, hit.providerId)] = hit
+                            }
+                        }
+                        true
+                    }
+                }
+                if (!cached) return@withContext disconnectedResults(query)
+                if (lyricsOnly) {
+                    HostSearchResults(
+                        query = results.query,
+                        localHits = emptyList(),
+                        remoteHits = emptyList(),
+                        lyricMatches = results.lyricMatches.map { it.toPigeon() },
+                        failedProviders = results.failedProviders.map { it.name.ifBlank { it.pluginId } },
+                        problem = null,
+                    )
+                } else {
+                    results.toPigeon()
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: FfiException) {
-                if (!attached) {
+                if (!isAttachedAt(epoch)) {
                     disconnectedResults(query)
                 } else if (e is FfiException.Cancelled) {
                     emptyResults(query, problem = null)
                 } else {
                     emptyResults(query, problem = e.toSearchProblem())
                 }
-            } catch (e: IllegalStateException) {
-                if (!attached) disconnectedResults(query) else emptyResults(query, HostSearchProblem.FAILED)
+            } catch (_: IllegalStateException) {
+                if (!isAttachedAt(epoch)) disconnectedResults(query) else emptyResults(query, HostSearchProblem.FAILED)
             } catch (_: Exception) {
-                emptyResults(query, if (!attached) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED)
+                emptyResults(query, if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED)
+            } finally {
+                if (!isAttachedAt(epoch)) {
+                    runCatching { runtime.host.cancelSearch() }
+                }
             }
         }
     }
@@ -90,9 +133,9 @@ internal class SearchBridge(
         universe: HostSearchUniverse,
         kind: HostSearchKind,
     ): HostSearchResults {
-        if (!attached) return disconnectedResults(query)
+        val epoch = currentAttachedEpoch() ?: return disconnectedResults(query)
         return withContext(runtime.io) {
-            if (!attached) return@withContext disconnectedResults(query)
+            if (!isAttachedAt(epoch)) return@withContext disconnectedResults(query)
             if (kind == HostSearchKind.LYRICS) {
                 return@withContext emptyResults(query, problem = null)
             }
@@ -103,7 +146,7 @@ internal class SearchBridge(
                     kind = kind.toFfiKind(),
                     limit = resultLimit,
                 )
-                if (!attached) return@withContext disconnectedResults(query)
+                if (!isAttachedAt(epoch)) return@withContext disconnectedResults(query)
                 HostSearchResults(
                     query = query,
                     localHits = items.map { it.toLocalSearchHit() },
@@ -115,48 +158,55 @@ internal class SearchBridge(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: FfiException) {
-                if (!attached) {
+                if (!isAttachedAt(epoch)) {
                     disconnectedResults(query)
                 } else if (e is FfiException.Cancelled) {
                     emptyResults(query, problem = null)
                 } else {
                     emptyResults(query, problem = e.toSearchProblem())
                 }
+            } catch (_: IllegalStateException) {
+                if (!isAttachedAt(epoch)) disconnectedResults(query) else emptyResults(query, HostSearchProblem.FAILED)
             } catch (_: Exception) {
-                emptyResults(query, if (!attached) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED)
+                emptyResults(query, if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED)
             }
         }
     }
 
     override suspend fun cancelSearch(): HostSearchProblem? {
-        if (!attached) return HostSearchProblem.DISCONNECTED
+        val epoch = currentAttachedEpoch() ?: return HostSearchProblem.DISCONNECTED
         return withContext(runtime.io) {
-            if (!attached) return@withContext HostSearchProblem.DISCONNECTED
+            if (!isAttachedAt(epoch)) return@withContext HostSearchProblem.DISCONNECTED
             try {
                 runtime.host.cancelSearch()
                 null
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: FfiException) {
-                e.toSearchProblem()
+                if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else e.toSearchProblem()
             } catch (_: Exception) {
-                if (!attached) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED
+                if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED
             }
         }
     }
 
     override suspend fun saveSearchHit(pluginId: String, providerId: String): HostSaveHitResult {
-        if (!attached) return HostSaveHitResult(savedId = null, problem = HostSearchProblem.DISCONNECTED)
-        val cached = synchronized(remoteCacheLock) {
-            remoteHits[RemoteHitKey(pluginId, providerId)]
-        } ?: return HostSaveHitResult(savedId = null, problem = HostSearchProblem.FAILED)
-        return withContext(runtime.io) {
+        val (epoch, cached) = synchronized(stateLock) {
             if (!attached) {
+                return HostSaveHitResult(savedId = null, problem = HostSearchProblem.DISCONNECTED)
+            }
+            attachEpoch to remoteHits[RemoteHitKey(pluginId, providerId)]
+        }
+        if (cached == null) {
+            return HostSaveHitResult(savedId = null, problem = HostSearchProblem.FAILED)
+        }
+        return withContext(runtime.io) {
+            if (!isAttachedAt(epoch)) {
                 return@withContext HostSaveHitResult(savedId = null, problem = HostSearchProblem.DISCONNECTED)
             }
             try {
                 val saved = runtime.host.saveSearchHit(cached)
-                if (!attached) {
+                if (!isAttachedAt(epoch)) {
                     return@withContext HostSaveHitResult(savedId = null, problem = HostSearchProblem.DISCONNECTED)
                 }
                 HostSaveHitResult(savedId = saved.id, problem = null)
@@ -165,21 +215,13 @@ internal class SearchBridge(
             } catch (e: FfiException) {
                 HostSaveHitResult(
                     savedId = null,
-                    problem = if (!attached) HostSearchProblem.DISCONNECTED else e.toSearchProblem(),
+                    problem = if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else e.toSearchProblem(),
                 )
             } catch (_: Exception) {
                 HostSaveHitResult(
                     savedId = null,
-                    problem = if (!attached) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED,
+                    problem = if (!isAttachedAt(epoch)) HostSearchProblem.DISCONNECTED else HostSearchProblem.FAILED,
                 )
-            }
-        }
-    }
-
-    private fun rememberRemoteHits(hits: List<FfiRemoteSearchHit>) {
-        synchronized(remoteCacheLock) {
-            for (hit in hits) {
-                remoteHits[RemoteHitKey(hit.pluginId, hit.providerId)] = hit
             }
         }
     }
@@ -198,7 +240,7 @@ internal class SearchBridge(
 
     companion object {
         private const val DEFAULT_SEARCH_LIMIT: UInt = 50u
-        private const val MAX_CACHED_REMOTE_HITS: Int = 256
+        internal const val MAX_CACHED_REMOTE_HITS: Int = 256
     }
 }
 

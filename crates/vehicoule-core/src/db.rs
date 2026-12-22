@@ -3284,85 +3284,28 @@ impl LibraryStore {
             return Ok(Vec::new());
         };
         let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
+                    m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
+                    m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
+                    m.created_at_ms, m.updated_at_ms
+             FROM media_items_fts f
+             INNER JOIN media_items m ON m.rowid = f.rowid
+             WHERE media_items_fts MATCH ?1
+               AND (?2 IS NULL OR m.universe = ?2)
+               AND (?3 IS NULL OR m.kind = ?3)
+             ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
+             LIMIT ?4",
+        )?;
+        let universe_param = universe.map(Universe::as_str);
+        let kind_param = kind.map(MediaKind::as_str);
+        let rows = stmt.query_map(
+            params![fts_query, universe_param, kind_param, limit as i64],
+            row_to_media_item,
+        )?;
         let mut out = Vec::new();
-        match (universe, kind) {
-            (Some(u), Some(k)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                            m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                            m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                            m.created_at_ms, m.updated_at_ms
-                     FROM media_items_fts f
-                     INNER JOIN media_items m ON m.rowid = f.rowid
-                     WHERE media_items_fts MATCH ?1 AND m.universe = ?2 AND m.kind = ?3
-                     ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                     LIMIT ?4",
-                )?;
-                let rows = stmt.query_map(
-                    params![fts_query, u.as_str(), k.as_str(), limit as i64],
-                    row_to_media_item,
-                )?;
-                for row in rows {
-                    out.push(row?);
-                }
-            }
-            (Some(u), None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                            m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                            m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                            m.created_at_ms, m.updated_at_ms
-                     FROM media_items_fts f
-                     INNER JOIN media_items m ON m.rowid = f.rowid
-                     WHERE media_items_fts MATCH ?1 AND m.universe = ?2
-                     ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![fts_query, u.as_str(), limit as i64],
-                    row_to_media_item,
-                )?;
-                for row in rows {
-                    out.push(row?);
-                }
-            }
-            (None, Some(k)) => {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                            m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                            m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                            m.created_at_ms, m.updated_at_ms
-                     FROM media_items_fts f
-                     INNER JOIN media_items m ON m.rowid = f.rowid
-                     WHERE media_items_fts MATCH ?1 AND m.kind = ?2
-                     ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                     LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(
-                    params![fts_query, k.as_str(), limit as i64],
-                    row_to_media_item,
-                )?;
-                for row in rows {
-                    out.push(row?);
-                }
-            }
-            (None, None) => {
-                let mut stmt = conn.prepare(
-                    "SELECT m.id, m.universe, m.kind, m.title, m.subtitle, m.artists_json, m.album,
-                            m.album_id, m.track_number, m.disc_number, m.duration_ms, m.isrc,
-                            m.artwork_url, m.artwork_plugin_id, m.explicit, m.liked, m.liked_at_ms,
-                            m.created_at_ms, m.updated_at_ms
-                     FROM media_items_fts f
-                     INNER JOIN media_items m ON m.rowid = f.rowid
-                     WHERE media_items_fts MATCH ?1
-                     ORDER BY bm25(media_items_fts), m.updated_at_ms DESC
-                     LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![fts_query, limit as i64], row_to_media_item)?;
-                for row in rows {
-                    out.push(row?);
-                }
-            }
+        for row in rows {
+            out.push(row?);
         }
         Ok(out)
     }

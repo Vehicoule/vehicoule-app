@@ -1,7 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:material_ui/material_ui.dart';
 
 import 'search_models.dart';
 
@@ -33,6 +33,11 @@ final class UnifiedSearchController extends ChangeNotifier {
 
   final SearchUniverse universe;
 
+  final ValueNotifier<SearchKind> _kindNotifier = ValueNotifier(SearchKind.all);
+  final ValueNotifier<int> _bannersVersion = ValueNotifier(0);
+  final ValueNotifier<int> _resultsVersion = ValueNotifier(0);
+  final ValueNotifier<int> _saveStateVersion = ValueNotifier(0);
+
   String _query = '';
   SearchKind _kind = SearchKind.all;
   SearchResponse? _response;
@@ -44,6 +49,13 @@ final class UnifiedSearchController extends ChangeNotifier {
   bool _disposed = false;
   final Set<String> _savingHitKeys = {};
   final Map<String, String> _savedHitIds = {};
+
+  /// Fine-grained listenables so `SearchPage` rebuilds only affected subtrees
+  /// at 120 Hz rather than rebuilding the full page on every keystroke.
+  ValueListenable<SearchKind> get kindListenable => _kindNotifier;
+  ValueListenable<int> get bannersVersion => _bannersVersion;
+  ValueListenable<int> get resultsVersion => _resultsVersion;
+  ValueListenable<int> get saveStateVersion => _saveStateVersion;
 
   String get query => _query;
   SearchKind get kind => _kind;
@@ -58,9 +70,6 @@ final class UnifiedSearchController extends ChangeNotifier {
   List<SearchLyricMatch> get lyricMatches => _response?.lyricMatches ?? const [];
   List<String> get failedProviders => _response?.failedProviders ?? const [];
 
-  /// Remote hit keys currently being saved: `$pluginId/$providerId`.
-  Set<String> get savingHitKeys => Set.unmodifiable(_savingHitKeys);
-
   /// Remote hit key → newly saved library ID, once a save succeeded.
   Map<String, String> get savedHitIds => Map.unmodifiable(_savedHitIds);
 
@@ -70,8 +79,16 @@ final class UnifiedSearchController extends ChangeNotifier {
 
   bool get _includeLyrics => unified && (_kind == SearchKind.all || _kind == SearchKind.lyrics);
 
+  void _bumpBanners() => _bannersVersion.value++;
+  void _bumpResults() => _resultsVersion.value++;
+  void _bumpSaveState() => _saveStateVersion.value++;
+
   void setQuery(String value) {
     if (_disposed || value == _query) return;
+    final hadQuery = hasQuery;
+    final wasSearching = _searching;
+    final hadBanner = _problem != null || _saveProblem != null;
+    final hadResponse = _response != null;
     _query = value;
     _generation++;
     _debounceTimer?.cancel();
@@ -79,12 +96,17 @@ final class UnifiedSearchController extends ChangeNotifier {
     _problem = null;
     _saveProblem = null;
     if (!hasQuery) {
+      final hadFailedProviders = failedProviders.isNotEmpty;
       _response = null;
       _searching = false;
+      if (hadBanner || hadFailedProviders) _bumpBanners();
+      if (hadQuery || wasSearching || hadResponse) _bumpResults();
       notifyListeners();
       return;
     }
     _searching = true;
+    if (hadBanner) _bumpBanners();
+    if (!hadQuery || !wasSearching || hadBanner) _bumpResults();
     notifyListeners();
     final gen = _generation;
     _debounceTimer = Timer(debounce, () => _runSearch(gen));
@@ -92,16 +114,22 @@ final class UnifiedSearchController extends ChangeNotifier {
 
   void setKind(SearchKind value) {
     if (_disposed || value == _kind) return;
+    final hadBanner = _problem != null || _saveProblem != null;
     _kind = value;
+    _kindNotifier.value = value;
     _generation++;
     _debounceTimer?.cancel();
     _debounceTimer = null;
     _problem = null;
+    _saveProblem = null;
+    if (hadBanner) _bumpBanners();
     if (!hasQuery) {
       notifyListeners();
       return;
     }
+    final wasSearching = _searching;
     _searching = true;
+    if (!wasSearching || hadBanner) _bumpResults();
     notifyListeners();
     final gen = _generation;
     _debounceTimer = Timer(debounce, () => _runSearch(gen));
@@ -110,11 +138,16 @@ final class UnifiedSearchController extends ChangeNotifier {
   /// Re-runs the current query immediately, bypassing the debounce.
   void retry() {
     if (_disposed || !hasQuery) return;
+    final hadBanner = _problem != null || _saveProblem != null;
+    final wasSearching = _searching;
     _generation++;
     _debounceTimer?.cancel();
     _debounceTimer = null;
     _problem = null;
+    _saveProblem = null;
     _searching = true;
+    if (hadBanner) _bumpBanners();
+    if (!wasSearching || hadBanner) _bumpResults();
     notifyListeners();
     _runSearch(_generation);
   }
@@ -122,6 +155,10 @@ final class UnifiedSearchController extends ChangeNotifier {
   /// Clears the query and all results, cancelling any pending search.
   void clear() {
     if (_disposed) return;
+    final hadQuery = hasQuery;
+    final wasSearching = _searching;
+    final hadBanner = _problem != null || _saveProblem != null || failedProviders.isNotEmpty;
+    final hadResponse = _response != null;
     _generation++;
     _debounceTimer?.cancel();
     _debounceTimer = null;
@@ -130,27 +167,32 @@ final class UnifiedSearchController extends ChangeNotifier {
     _problem = null;
     _saveProblem = null;
     _searching = false;
+    if (hadBanner) _bumpBanners();
+    if (hadQuery || wasSearching || hadResponse) _bumpResults();
     notifyListeners();
   }
 
   /// Cancels any pending or in-flight search and resets the spinner.
   Future<void> cancel() async {
     if (_disposed) return;
+    final wasSearching = _searching;
     _generation++;
     _debounceTimer?.cancel();
     _debounceTimer = null;
     _searching = false;
+    if (wasSearching) _bumpResults();
     notifyListeners();
-    await backend.cancelSearch();
+    await backend.cancelSearch().catchError((_) {});
   }
 
   Future<void> _runSearch(int gen) async {
+    final activeKind = _kind;
     SearchResponse? response;
     SearchProblem? caught;
     try {
       response = unified
-          ? await backend.searchUnified(_query, universe, _kind, _includeLyrics)
-          : await backend.searchLocal(_query, universe, _kind);
+          ? await backend.searchUnified(_query, universe, activeKind, _includeLyrics)
+          : await backend.searchLocal(_query, universe, activeKind);
     } on PlatformException {
       caught = SearchProblem.disconnected;
     } catch (_) {
@@ -168,9 +210,19 @@ final class UnifiedSearchController extends ChangeNotifier {
       _problem = problem;
       _response = null;
     } else if (response != null) {
-      _response = response;
+      // Defense-in-depth: Lyrics pill scopes results exclusively to lyric
+      // matches so unfiltered local/remote items never leak into the Lyrics view.
+      _response = activeKind == SearchKind.lyrics
+          ? SearchResponse(
+              query: response.query,
+              lyricMatches: response.lyricMatches,
+              failedProviders: response.failedProviders,
+            )
+          : response;
       _problem = null;
     }
+    _bumpBanners();
+    _bumpResults();
     notifyListeners();
   }
 
@@ -180,8 +232,12 @@ final class UnifiedSearchController extends ChangeNotifier {
     if (_disposed) return;
     final key = hit.hitKey;
     if (_savingHitKeys.contains(key) || _savedHitIds.containsKey(key)) return;
+    final gen = _generation;
+    final hadSaveProblem = _saveProblem != null;
     _savingHitKeys.add(key);
     _saveProblem = null;
+    if (hadSaveProblem) _bumpBanners();
+    _bumpSaveState();
     notifyListeners();
     SaveSearchHitResult? result;
     SearchProblem? caught;
@@ -196,18 +252,28 @@ final class UnifiedSearchController extends ChangeNotifier {
     _savingHitKeys.remove(key);
     final problem = caught ?? result?.problem;
     final savedId = result?.savedId;
+    var bannerChanged = false;
     if (problem == null && savedId != null) {
       _savedHitIds[key] = savedId;
-      _saveProblem = null;
-    } else {
+      if (gen == _generation && _saveProblem != null) {
+        _saveProblem = null;
+        bannerChanged = true;
+      }
+    } else if (gen == _generation) {
+      // Only surface save failure if still on the same search generation so
+      // stale save errors do not leak into a subsequent query or kind filter.
       _saveProblem = problem ?? SearchProblem.failed;
+      bannerChanged = true;
     }
+    if (bannerChanged) _bumpBanners();
+    _bumpSaveState();
     notifyListeners();
   }
 
   void dismissSaveProblem() {
     if (_disposed || _saveProblem == null) return;
     _saveProblem = null;
+    _bumpBanners();
     notifyListeners();
   }
 
@@ -217,7 +283,11 @@ final class UnifiedSearchController extends ChangeNotifier {
     _generation++;
     _debounceTimer?.cancel();
     _debounceTimer = null;
-    unawaited(backend.cancelSearch());
+    unawaited(backend.cancelSearch().catchError((_) {}));
+    _kindNotifier.dispose();
+    _bannersVersion.dispose();
+    _resultsVersion.dispose();
+    _saveStateVersion.dispose();
     super.dispose();
   }
 }

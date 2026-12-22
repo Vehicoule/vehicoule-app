@@ -72,8 +72,7 @@ class SearchHitTile extends StatelessWidget {
     final s = SearchStrings.of(context);
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
-    final saving = controller.isSaving(hit);
-    final saved = controller.isSaved(hit);
+    final canPlay = hit.isLocal && hit.kind == SearchKind.tracks && onPlayLocal != null;
 
     final subtitleParts = [
       if (hit.artists.isNotEmpty) hit.artists,
@@ -135,15 +134,18 @@ class SearchHitTile extends StatelessWidget {
         ),
         if (!hit.isLocal) ...[
           const SizedBox(width: 8),
-          _SaveButton(
-            hit: hit,
-            saving: saving,
-            saved: saved,
-            onSave: () async {
-              await controller.saveHit(hit);
-              final id = controller.savedIdFor(hit);
-              if (id != null) onHitSaved?.call(id);
-            },
+          ValueListenableBuilder<int>(
+            valueListenable: controller.saveStateVersion,
+            builder: (context, _, _) => _SaveButton(
+              hit: hit,
+              saving: controller.isSaving(hit),
+              saved: controller.isSaved(hit),
+              onSave: () async {
+                await controller.saveHit(hit);
+                final id = controller.savedIdFor(hit);
+                if (id != null) onHitSaved?.call(id);
+              },
+            ),
           ),
         ],
       ],
@@ -154,7 +156,7 @@ class SearchHitTile extends StatelessWidget {
       color: colors.surface,
       shape: g2Border(BorderRadius.circular(AppRadius.card)),
       child: InkWell(
-        onTap: hit.isLocal && onPlayLocal != null ? () => onPlayLocal!(hit) : null,
+        onTap: canPlay ? () => onPlayLocal!(hit) : null,
         borderRadius: BorderRadius.circular(AppRadius.card),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -163,11 +165,13 @@ class SearchHitTile extends StatelessWidget {
       ),
     );
 
-    return Semantics(
-      container: true,
-      button: hit.isLocal && onPlayLocal != null,
-      label: hit.isLocal ? '${hit.title}, $subtitle' : null,
-      child: tile,
+    return RepaintBoundary(
+      child: Semantics(
+        container: true,
+        button: canPlay,
+        label: hit.isLocal ? '${hit.title}, $subtitle' : null,
+        child: tile,
+      ),
     );
   }
 }
@@ -240,9 +244,10 @@ class _SaveButton extends StatelessWidget {
 
 /// A lyrics match row with provider attribution badge.
 class SearchLyricTile extends StatelessWidget {
-  const SearchLyricTile({super.key, required this.match});
+  const SearchLyricTile({super.key, required this.match, this.index});
 
   final SearchLyricMatch match;
+  final int? index;
 
   @override
   Widget build(BuildContext context) {
@@ -253,42 +258,45 @@ class SearchLyricTile extends StatelessWidget {
       if (match.album.isNotEmpty) match.album,
     ];
     final subtitle = subtitleParts.join(' · ');
-    return Semantics(
-      container: true,
-      label: '${match.title}, $subtitle',
-      child: Material(
-        key: ValueKey('search-lyric-${match.pluginId}/${match.providerId}'),
-        color: colors.surface,
-        shape: g2Border(BorderRadius.circular(AppRadius.card)),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              Icon(Icons.lyrics_rounded, size: 32, color: colors.onSurfaceVariant),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    ellipsizedText(
-                      match.title,
-                      text.titleMedium?.copyWith(color: colors.onSurface),
-                    ),
-                    if (subtitle.isNotEmpty) ...[
-                      const SizedBox(height: 2),
+    final keySuffix = index != null ? '#$index' : '';
+    return RepaintBoundary(
+      child: Semantics(
+        container: true,
+        label: '${match.title}, $subtitle',
+        child: Material(
+          key: ValueKey('search-lyric-${match.pluginId}/${match.providerId}$keySuffix'),
+          color: colors.surface,
+          shape: g2Border(BorderRadius.circular(AppRadius.card)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(Icons.lyrics_rounded, size: 32, color: colors.onSurfaceVariant),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
                       ellipsizedText(
-                        subtitle,
-                        text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-                        maxLines: 2,
+                        match.title,
+                        text.titleMedium?.copyWith(color: colors.onSurface),
                       ),
+                      if (subtitle.isNotEmpty) ...[
+                        const SizedBox(height: 2),
+                        ellipsizedText(
+                          subtitle,
+                          text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+                          maxLines: 2,
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      ProviderBadge(providerName: match.providerName),
                     ],
-                    const SizedBox(height: 6),
-                    ProviderBadge(providerName: match.providerName),
-                  ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

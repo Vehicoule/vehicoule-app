@@ -4,9 +4,9 @@
 //! also provides `resolve-stream`, ingested tracks immediately receive both
 //! `RefRole::Catalog` and `RefRole::Playback` references.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -90,12 +90,16 @@ impl CatalogService {
         }
         let store_for_fts = self.store.clone();
         let fts_query = query.to_string();
-        let local_task = tokio::task::spawn_blocking(move || {
+        let cancel_for_fts = cancel.clone();
+        let mut local_task = Some(tokio::task::spawn_blocking(move || {
+            if cancel_for_fts.is_cancelled() {
+                return Ok(Vec::new());
+            }
             store_for_fts.search_fts(&fts_query, Some(universe), kind, limit)
-        });
+        }));
 
         let providers = self.gateway.active_providers();
-        let provider_names: std::collections::HashMap<String, String> = providers
+        let provider_names: HashMap<String, String> = providers
             .iter()
             .map(|p| {
                 let name = if p.name.trim().is_empty() {
@@ -165,13 +169,30 @@ impl CatalogService {
             (0..search_providers.len()).map(|_| None).collect();
         let mut lyric_results: Vec<Option<Result<Vec<TrackCandidate>, CoreError>>> =
             (0..lyric_providers.len()).map(|_| None).collect();
+        let mut local_result: Option<Result<Vec<MediaItem>, CoreError>> = None;
+
+        async fn drain_local_on_abort(
+            local_task: Option<tokio::task::JoinHandle<Result<Vec<MediaItem>, CoreError>>>,
+        ) {
+            if let Some(handle) = local_task {
+                handle.abort();
+                let _ = tokio::time::timeout(Duration::from_millis(50), handle).await;
+            }
+        }
 
         loop {
             let next = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     tasks.abort_all();
+                    drain_local_on_abort(local_task.take()).await;
                     return Err(CoreError::Egress(EgressError::Cancelled));
+                }
+                res = async { local_task.as_mut().expect("checked").await }, if local_task.is_some() => {
+                    local_task = None;
+                    let items = res.map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))?;
+                    local_result = Some(items);
+                    continue;
                 }
                 res = tasks.join_next() => res,
             };
@@ -186,6 +207,7 @@ impl CatalogService {
                     ) = &res
                     {
                         tasks.abort_all();
+                        drain_local_on_abort(local_task.take()).await;
                         return Err(err.clone());
                     }
                     search_results[idx] = Some(res);
@@ -197,6 +219,7 @@ impl CatalogService {
                     ) = &res
                     {
                         tasks.abort_all();
+                        drain_local_on_abort(local_task.take()).await;
                         return Err(err.clone());
                     }
                     lyric_results[idx] = Some(res);
@@ -206,12 +229,18 @@ impl CatalogService {
         }
 
         if cancel.is_cancelled() {
+            drain_local_on_abort(local_task.take()).await;
             return Err(EgressError::Cancelled.into());
         }
 
-        let local_items = local_task
-            .await
-            .map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))??;
+        let local_items = match local_result {
+            Some(res) => res?,
+            None => local_task
+                .take()
+                .expect("local task still pending")
+                .await
+                .map_err(|e| CoreError::Storage(format!("local search task panicked: {e}")))??,
+        };
         let local_ids: HashSet<MediaId> = local_items.iter().map(|item| item.id.clone()).collect();
         let now_ms = now_epoch_ms();
 

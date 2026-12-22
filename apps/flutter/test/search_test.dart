@@ -16,6 +16,7 @@ class FakeSearchBackend implements SearchBackend {
   Completer<SearchResponse>? pendingUnified;
   Completer<SearchResponse>? pendingLocal;
   SearchResponse Function(String query, SearchKind kind)? unifiedResponder;
+  Future<SearchResponse> Function(String query, SearchKind kind)? unifiedAsyncResponder;
   SearchResponse Function(String query, SearchKind kind)? localResponder;
   Future<SaveSearchHitResult> Function(SearchHitItem hit)? saveResponder;
   Object? unifiedError;
@@ -31,6 +32,8 @@ class FakeSearchBackend implements SearchBackend {
   ) {
     calls.add('unified:$query:${kind.name}:$includeLyrics');
     if (unifiedError != null) return Future.error(unifiedError!);
+    final asyncResponder = unifiedAsyncResponder;
+    if (asyncResponder != null) return asyncResponder(query, kind);
     final pending = pendingUnified;
     if (pending != null) return pending.future;
     final responder = unifiedResponder;
@@ -880,12 +883,12 @@ void main() {
       expect(backSize.width, greaterThanOrEqualTo(48));
       expect(backSize.height, greaterThanOrEqualTo(48));
 
-      // Filter pills.
+      // Filter pills must expand past 48dp at 2.0x text scale instead of clipping labels.
       for (final kind in ['all', 'tracks', 'albums', 'artists', 'playlists', 'lyrics']) {
         final pill = find.byKey(ValueKey('search-pill-$kind'));
         if (pill.evaluate().isEmpty) continue; // scrolled out of horizontal view
         final size = tester.getSize(pill);
-        expect(size.height, greaterThanOrEqualTo(48), reason: 'pill $kind height');
+        expect(size.height, greaterThan(48), reason: 'pill $kind should expand at 2.0x');
       }
 
       // Save button on remote hit.
@@ -982,5 +985,272 @@ void main() {
       expect(find.byKey(const ValueKey('search-partial-failure-banner')), findsOneWidget);
       expect(find.byType(BackdropFilter), findsNothing);
     });
+
+    testWidgets('multiple local hits with empty pluginId/providerId render with distinct keys', (
+      tester,
+    ) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) => SearchResponse(
+        query: query,
+        localHits: const [
+          SearchHitItem(
+            id: 'media-1',
+            providerId: '',
+            pluginId: '',
+            providerName: '',
+            kind: SearchKind.tracks,
+            title: 'Local Track One',
+            isLocal: true,
+          ),
+          SearchHitItem(
+            id: 'media-2',
+            providerId: '',
+            pluginId: '',
+            providerName: '',
+            kind: SearchKind.tracks,
+            title: 'Local Track Two',
+            isLocal: true,
+          ),
+        ],
+      );
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      controller.setQuery('local');
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('search-hit-local/media-1')), findsOneWidget);
+      expect(find.byKey(const ValueKey('search-hit-local/media-2')), findsOneWidget);
+    });
+
+    testWidgets('local non-track hits (album/artist/playlist) do not trigger playback on tap', (
+      tester,
+    ) async {
+      final played = <SearchHitItem>[];
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) => const SearchResponse(
+        query: 'kind',
+        localHits: [
+          SearchHitItem(
+            id: 'album-1',
+            providerId: '',
+            pluginId: '',
+            providerName: '',
+            kind: SearchKind.albums,
+            title: 'Local Album',
+            isLocal: true,
+          ),
+          SearchHitItem(
+            id: 'track-1',
+            providerId: '',
+            pluginId: '',
+            providerName: '',
+            kind: SearchKind.tracks,
+            title: 'Playable Track',
+            isLocal: true,
+          ),
+        ],
+      );
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller, onPlayLocal: played.add));
+      controller.setQuery('kind');
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Local Album'));
+      await tester.pump();
+      expect(played, isEmpty);
+
+      await tester.tap(find.text('Playable Track'));
+      await tester.pump();
+      expect(played.map((h) => h.id), ['track-1']);
+    });
+
+    testWidgets('Lyrics filter pill shows only lyric matches and hides local/remote hits', (
+      tester,
+    ) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) => SearchResponse(
+        query: query,
+        localHits: [_localHit()],
+        remoteHits: [_remoteHit()],
+        lyricMatches: [_lyricMatch(title: 'Lyric Only Match')],
+      );
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      controller.setKind(SearchKind.lyrics);
+      controller.setQuery('test');
+      await tester.pumpAndSettle();
+
+      expect(controller.localHits, isEmpty);
+      expect(controller.remoteHits, isEmpty);
+      expect(controller.lyricMatches, hasLength(1));
+      expect(find.text('Local Track'), findsNothing);
+      expect(find.text('Remote Track'), findsNothing);
+      expect(find.text('Lyric Only Match'), findsOneWidget);
+    });
+
+    testWidgets('failedProviders banner co-renders with empty results prompt', (tester) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) =>
+          SearchResponse(query: query, failedProviders: const ['BrokenProvider']);
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      controller.setQuery('missing');
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('search-partial-failure-banner')), findsOneWidget);
+      expect(find.textContaining('No results for'), findsOneWidget);
+    });
+
+    testWidgets('widget double-tap on Save deduplicates backend saveSearchHit calls', (
+      tester,
+    ) async {
+      final backend = FakeSearchBackend();
+      final saveCompleter = Completer<SaveSearchHitResult>();
+      backend.unifiedResponder = (query, kind) =>
+          SearchResponse(query: query, remoteHits: [_remoteHit()]);
+      backend.saveResponder = (_) => saveCompleter.future;
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      controller.setQuery('test');
+      await tester.pumpAndSettle();
+
+      final saveBtn = find.byKey(ValueKey('search-save-${_remoteHit().hitKey}'));
+      await tester.tap(saveBtn);
+      await tester.pump();
+      await tester.tap(saveBtn);
+      await tester.pump();
+
+      expect(backend.calls.where((c) => c.startsWith('save:')), hasLength(1));
+      saveCompleter.complete(const SaveSearchHitResult(savedId: 'saved-1'));
+      await tester.pumpAndSettle();
+      expect(controller.isSaved(_remoteHit()), isTrue);
+    });
+
+    testWidgets('rapid typing during debounce does not bump resultsVersion or kindListenable', (
+      tester,
+    ) async {
+      final backend = FakeSearchBackend();
+      final controller = UnifiedSearchController(
+        backend: backend,
+        debounce: const Duration(milliseconds: 200),
+      );
+      addTearDown(controller.dispose);
+
+      var resultsRebuilds = 0;
+      var kindRebuilds = 0;
+      controller.resultsVersion.addListener(() => resultsRebuilds++);
+      controller.kindListenable.addListener(() => kindRebuilds++);
+
+      controller.setQuery('b');
+      controller.setQuery('bo');
+      controller.setQuery('boh');
+      controller.setQuery('bohe');
+      controller.setQuery('bohemian');
+
+      // Only the initial empty->non-empty transition bumps resultsVersion.
+      expect(resultsRebuilds, 1);
+      expect(kindRebuilds, 0);
+
+      // Whitespace-only query returns cleanly to idle without dispatching search.
+      controller.setQuery('   ');
+      expect(controller.hasQuery, isFalse);
+      expect(controller.searching, isFalse);
+      expect(backend.calls, isEmpty);
+    });
+
+    test('save error from prior query generation does not leak into a new query', () async {
+      final backend = FakeSearchBackend();
+      final saveCompleter = Completer<SaveSearchHitResult>();
+      backend.saveResponder = (_) => saveCompleter.future;
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+
+      final saveFuture = controller.saveHit(_remoteHit());
+      controller.setQuery('new query');
+      saveCompleter.complete(const SaveSearchHitResult(problem: SearchProblem.offline));
+      await saveFuture;
+
+      expect(controller.saveProblem, isNull);
+    });
+
+    test('setKind during in-flight search discards stale reply from prior kind', () async {
+      final backend = FakeSearchBackend();
+      final firstReply = Completer<SearchResponse>();
+      final secondReply = Completer<SearchResponse>();
+      var callCount = 0;
+      backend.unifiedAsyncResponder = (query, kind) {
+        callCount++;
+        return callCount == 1 ? firstReply.future : secondReply.future;
+      };
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+
+      controller.setQuery('miles');
+      await Future<void>.delayed(Duration.zero);
+      controller.setKind(SearchKind.albums);
+      await Future<void>.delayed(Duration.zero);
+
+      firstReply.complete(
+        SearchResponse(
+          query: 'miles',
+          remoteHits: [_remoteHit(title: 'Stale')],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.remoteHits, isEmpty);
+      expect(controller.searching, isTrue);
+
+      secondReply.complete(
+        SearchResponse(
+          query: 'miles',
+          remoteHits: [_remoteHit(title: 'Fresh Album', kind: SearchKind.albums)],
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.searching, isFalse);
+      expect(controller.remoteHits.single.title, 'Fresh Album');
+    });
+
+    test('dispose swallows PlatformException from cancelSearch cleanly', () async {
+      final backend = _ThrowingCancelBackend();
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      controller.dispose();
+      await Future<void>.delayed(Duration.zero);
+      expect(backend.cancelAttempts, 1);
+    });
   });
+}
+
+final class _ThrowingCancelBackend implements SearchBackend {
+  int cancelAttempts = 0;
+
+  @override
+  Future<void> cancelSearch() async {
+    cancelAttempts++;
+    throw PlatformException(code: 'detached');
+  }
+
+  @override
+  Future<SaveSearchHitResult> saveSearchHit(SearchHitItem hit) async => const SaveSearchHitResult();
+
+  @override
+  Future<SearchResponse> searchLocal(
+    String query,
+    SearchUniverse universe,
+    SearchKind kind,
+  ) async => SearchResponse(query: query);
+
+  @override
+  Future<SearchResponse> searchUnified(
+    String query,
+    SearchUniverse universe,
+    SearchKind kind,
+    bool includeLyrics,
+  ) async => SearchResponse(query: query);
 }

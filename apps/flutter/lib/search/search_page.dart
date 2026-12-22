@@ -60,8 +60,12 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   void _onTextChanged() {
-    if (_textController.text != widget.controller.query) {
-      widget.controller.setQuery(_textController.text);
+    final text = _textController.text;
+    if (text == widget.controller.query) return;
+    if (text.isEmpty) {
+      widget.controller.clear();
+    } else {
+      widget.controller.setQuery(text);
     }
   }
 
@@ -79,64 +83,81 @@ class _SearchPageState extends State<SearchPage> {
     final colors = Theme.of(context).colorScheme;
     final controller = widget.controller;
 
-    return ListenableBuilder(
-      listenable: controller,
-      builder: (context, _) {
-        final problem = controller.problem;
-        final saveProblem = controller.saveProblem;
-        final failedProviders = controller.failedProviders;
-        final localHits = controller.localHits;
-        final remoteHits = controller.remoteHits;
-        final lyricMatches = controller.lyricMatches;
-        final hasQuery = controller.hasQuery;
-        final searching = controller.searching;
-        final isEmpty =
-            hasQuery &&
-            !searching &&
-            problem == null &&
-            localHits.isEmpty &&
-            remoteHits.isEmpty &&
-            lyricMatches.isEmpty;
+    return Scaffold(
+      backgroundColor: colors.surface,
+      body: Column(
+        children: [
+          // ── Solid surface header (zero BackdropFilter) ──
+          _SearchHeader(
+            topPadding: widget.topPadding,
+            textController: _textController,
+            controller: controller,
+            onBack: widget.onBack,
+            hint: controller.unified ? s.hintUnified : s.hintLocal,
+          ),
+          // ── Kind filter pills (rebuilds only when selected kind changes) ──
+          ValueListenableBuilder<SearchKind>(
+            valueListenable: controller.kindListenable,
+            builder: (context, selectedKind, _) => SearchFilterPills(
+              selected: selectedKind,
+              unified: controller.unified,
+              onSelected: controller.setKind,
+            ),
+          ),
+          const SizedBox(height: 8),
+          // ── Banners (rebuild only when problem/saveProblem/failedProviders change) ──
+          ValueListenableBuilder<int>(
+            valueListenable: controller.bannersVersion,
+            builder: (context, _, _) {
+              final failedProviders = controller.failedProviders;
+              final problem = controller.problem;
+              final saveProblem = controller.saveProblem;
+              if (failedProviders.isEmpty && problem == null && saveProblem == null) {
+                return const SizedBox.shrink();
+              }
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (failedProviders.isNotEmpty)
+                    _PartialFailureBanner(message: s.partialFailureNames(failedProviders)),
+                  if (problem != null)
+                    _ErrorBanner(
+                      message: s.problemMessage(problem),
+                      retryLabel: s.retry,
+                      onRetry: controller.retry,
+                    ),
+                  if (saveProblem != null)
+                    _ErrorBanner(
+                      message: s.problemMessage(saveProblem),
+                      retryLabel: null,
+                      onRetry: null,
+                      onDismiss: controller.dismissSaveProblem,
+                      dismissLabel: s.clear,
+                    ),
+                ],
+              );
+            },
+          ),
+          // ── Results (rebuild only when result/searching/empty state changes) ──
+          Expanded(
+            child: ValueListenableBuilder<int>(
+              valueListenable: controller.resultsVersion,
+              builder: (context, _, _) {
+                final problem = controller.problem;
+                final localHits = controller.localHits;
+                final remoteHits = controller.remoteHits;
+                final lyricMatches = controller.lyricMatches;
+                final hasQuery = controller.hasQuery;
+                final searching = controller.searching;
+                final isEmpty =
+                    hasQuery &&
+                    !searching &&
+                    problem == null &&
+                    localHits.isEmpty &&
+                    remoteHits.isEmpty &&
+                    lyricMatches.isEmpty;
 
-        return Scaffold(
-          backgroundColor: colors.surface,
-          body: Column(
-            children: [
-              // ── Solid surface header (zero BackdropFilter) ──
-              _SearchHeader(
-                topPadding: widget.topPadding,
-                textController: _textController,
-                controller: controller,
-                onBack: widget.onBack,
-                hint: controller.unified ? s.hintUnified : s.hintLocal,
-              ),
-              // ── Kind filter pills ──
-              SearchFilterPills(
-                selected: controller.kind,
-                unified: controller.unified,
-                onSelected: controller.setKind,
-              ),
-              const SizedBox(height: 8),
-              // ── Banners ──
-              if (failedProviders.isNotEmpty)
-                _PartialFailureBanner(message: s.partialFailureNames(failedProviders)),
-              if (problem != null)
-                _ErrorBanner(
-                  message: s.problemMessage(problem),
-                  retryLabel: s.retry,
-                  onRetry: controller.retry,
-                ),
-              if (saveProblem != null)
-                _ErrorBanner(
-                  message: s.problemMessage(saveProblem),
-                  retryLabel: null,
-                  onRetry: null,
-                  onDismiss: controller.dismissSaveProblem,
-                  dismissLabel: s.clear,
-                ),
-              // ── Results ──
-              Expanded(
-                child: CustomScrollView(
+                return CustomScrollView(
                   key: const ValueKey('search-results-scroll'),
                   controller: _scrollController,
                   slivers: [
@@ -202,19 +223,19 @@ class _SearchPageState extends State<SearchPage> {
                             itemCount: lyricMatches.length,
                             separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
                             itemBuilder: (context, index) =>
-                                SearchLyricTile(match: lyricMatches[index]),
+                                SearchLyricTile(match: lyricMatches[index], index: index),
                           ),
                         ),
                       ],
                       const SliverToBoxAdapter(child: SizedBox(height: AppSpace.feedBottom)),
                     ],
                   ],
-                ),
-              ),
-            ],
+                );
+              },
+            ),
           ),
-        );
-      },
+        ],
+      ),
     );
   }
 }
@@ -261,7 +282,6 @@ class _SearchHeader extends StatelessWidget {
             Expanded(
               child: Semantics(
                 label: s.searchFieldLabel,
-                textField: true,
                 child: TextField(
                   key: const ValueKey('search-field'),
                   controller: textController,
@@ -291,10 +311,7 @@ class _SearchHeader extends StatelessWidget {
                           : IconButton(
                               key: const ValueKey('search-clear'),
                               tooltip: s.clearSearchLabel,
-                              onPressed: () {
-                                textController.clear();
-                                controller.clear();
-                              },
+                              onPressed: textController.clear,
                               icon: const Icon(Icons.close_rounded, size: 20),
                               constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                               style: IconButton.styleFrom(

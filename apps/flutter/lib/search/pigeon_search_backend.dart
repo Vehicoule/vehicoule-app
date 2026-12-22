@@ -117,14 +117,17 @@ final class PigeonSearchBackend implements SearchBackend {
   );
 }
 
-/// Exposes the host [SearchBackend] to descendants without registering an
-/// inherited dependency on scrolling lists.
+/// Exposes the host [SearchBackend] to descendants and notifies subscribers
+/// if the host engine reconnects with a fresh backend instance.
 class SearchScope extends InheritedWidget {
   const SearchScope({super.key, required this.backend, required super.child});
 
   final SearchBackend backend;
 
   static SearchBackend? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<SearchScope>()?.backend;
+
+  static SearchBackend? readMaybe(BuildContext context) =>
       context.getInheritedWidgetOfExactType<SearchScope>()?.backend;
 
   @override

@@ -38,34 +38,38 @@ class SearchFilterPills extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final kinds = unified ? _unifiedKinds : _localKinds;
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        key: const ValueKey('search-filter-pills'),
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 14),
-        itemCount: kinds.length,
-        separatorBuilder: (_, _) => const SizedBox(width: AppSpace.chipGap),
-        itemBuilder: (context, index) {
-          final kind = kinds[index];
-          final isSelected = kind == selected;
-          final fg = isSelected ? colors.onPrimary : colors.onSurface;
-          final bg = isSelected ? colors.primary : colors.surface;
-          return ExpressivePillButton(
-            key: ValueKey('search-pill-${kind.name}'),
-            selected: isSelected,
-            onPressed: () => onSelected(kind),
-            actionIdentity: ('search-pill', kind),
-            minimumSize: const Size(48, 48),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            background: bg,
-            foreground: fg,
-            textStyle: theme.textTheme.labelLarge,
-            restingRadius: AppRadius.pill,
-            pressedRadius: AppRadius.pressed,
-            child: ellipsizedText(s.kindLabel(kind), null),
-          );
-        },
+    return SingleChildScrollView(
+      key: const ValueKey('search-filter-pills'),
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: Row(
+        children: [
+          for (var i = 0; i < kinds.length; i++) ...[
+            if (i > 0) const SizedBox(width: AppSpace.chipGap),
+            Builder(
+              builder: (context) {
+                final kind = kinds[i];
+                final isSelected = kind == selected;
+                final fg = isSelected ? colors.onPrimary : colors.onSurface;
+                final bg = isSelected ? colors.primary : colors.surface;
+                return ExpressivePillButton(
+                  key: ValueKey('search-pill-${kind.name}'),
+                  selected: isSelected,
+                  onPressed: () => onSelected(kind),
+                  actionIdentity: ('search-pill', kind),
+                  minimumSize: const Size(48, 48),
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  background: bg,
+                  foreground: fg,
+                  textStyle: theme.textTheme.labelLarge,
+                  restingRadius: AppRadius.pill,
+                  pressedRadius: AppRadius.pressed,
+                  child: ellipsizedText(s.kindLabel(kind), null),
+                );
+              },
+            ),
+          ],
+        ],
       ),
     );
   }

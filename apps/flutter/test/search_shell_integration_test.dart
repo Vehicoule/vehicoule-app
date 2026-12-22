@@ -225,4 +225,146 @@ void main() {
       expect(api.cancelCalls, greaterThan(cancelsBeforeTab));
     },
   );
+
+  testWidgets('Android Back prioritizes PlayerSheet over SearchPage before closing search', (
+    tester,
+  ) async {
+    final api = _FakeSearchApi();
+    final backend = PigeonSearchBackend(api);
+    var playerSheetOpen = true;
+    var playerBackCalls = 0;
+
+    await tester.pumpWidget(
+      VehicouleApp(
+        home: SearchScope(
+          backend: backend,
+          child: CompactShell(
+            tracks: const [],
+            current: null,
+            playing: false,
+            play: (_) => () {},
+            favorite: (_) => () {},
+            onPlayerBack: () {
+              if (!playerSheetOpen) return false;
+              playerBackCalls++;
+              playerSheetOpen = false;
+              return true;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('shell-search')));
+    await tester.pumpAndSettle();
+    expect(find.byType(SearchPage), findsOneWidget);
+
+    // First Back press is consumed by PlayerSheet while Search stays open.
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(playerBackCalls, 1);
+    expect(find.byType(SearchPage), findsOneWidget);
+
+    // Second Back press closes SearchPage and cancels in-flight host search.
+    final cancelsBefore = api.cancelCalls;
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.byType(SearchPage), findsNothing);
+    expect(api.cancelCalls, greaterThan(cancelsBefore));
+  });
+
+  testWidgets('Video and Books universes route their SearchUniverse to host SearchApi', (
+    tester,
+  ) async {
+    final api = _FakeSearchApi();
+    final backend = PigeonSearchBackend(api);
+
+    await tester.pumpWidget(
+      VehicouleApp(
+        home: SearchScope(
+          backend: backend,
+          child: CompactShell(
+            tracks: const [],
+            current: null,
+            playing: false,
+            play: (_) => () {},
+            favorite: (_) => () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Switch to Video universe and run search.
+    await tester.tap(find.byIcon(Icons.smart_display_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('shell-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'dune');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(api.unifiedCalls.last.$2, HostSearchUniverse.video);
+
+    await tester.tap(find.byIcon(Icons.arrow_back_rounded));
+    await tester.pumpAndSettle();
+
+    // Switch to Books universe and run search.
+    await tester.tap(find.byIcon(Icons.auto_stories_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('shell-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'foundation');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(api.unifiedCalls.last.$2, HostSearchUniverse.books);
+  });
+
+  testWidgets('SearchScope backend swap disposes stale controller and onSearchHitSaved fires', (
+    tester,
+  ) async {
+    final api1 = _FakeSearchApi();
+    final api2 = _FakeSearchApi();
+    final savedIds = <String>[];
+    final activeBackend = ValueNotifier<SearchBackend>(PigeonSearchBackend(api1));
+    addTearDown(activeBackend.dispose);
+
+    await tester.pumpWidget(
+      VehicouleApp(
+        home: ValueListenableBuilder<SearchBackend>(
+          valueListenable: activeBackend,
+          builder: (context, backend, _) => SearchScope(
+            backend: backend,
+            child: CompactShell(
+              tracks: const [],
+              current: null,
+              playing: false,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              onSearchHitSaved: savedIds.add,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Open search, find remote hit, tap Save -> forwards saved ID.
+    await tester.tap(find.byKey(const ValueKey('shell-search')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), 'midnight');
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('search-save-org.vehicoule.ytm/vid-9')));
+    await tester.pumpAndSettle();
+    expect(savedIds, ['saved-9']);
+
+    // Swapping SearchScope backend closes stale search and cancels old backend.
+    final cancelsBeforeSwap = api1.cancelCalls;
+    activeBackend.value = PigeonSearchBackend(api2);
+    await tester.pumpAndSettle();
+    expect(find.byType(SearchPage), findsNothing);
+    expect(api1.cancelCalls, greaterThan(cancelsBeforeSwap));
+  });
 }

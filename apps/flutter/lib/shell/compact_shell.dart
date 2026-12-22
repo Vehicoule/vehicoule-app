@@ -47,6 +47,7 @@ class CompactShell extends StatefulWidget {
     this.settings,
     this.pluginsController,
     this.searchBackend,
+    this.onSearchHitSaved,
     this.pendingPluginUpdates = 0,
     this.onOpenSources,
   });
@@ -62,6 +63,7 @@ class CompactShell extends StatefulWidget {
   final AppSettingsController? settings;
   final PluginsController? pluginsController;
   final SearchBackend? searchBackend;
+  final ValueChanged<String>? onSearchHitSaved;
   final int pendingPluginUpdates;
   final VoidCallback? onOpenSources;
 
@@ -132,7 +134,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       _tab == 2 &&
       !_downloadsOpen[_world];
 
-  SearchBackend? get _searchBackend => widget.searchBackend ?? SearchScope.maybeOf(context);
+  SearchBackend? get _searchBackend => widget.searchBackend ?? SearchScope.readMaybe(context);
 
   SearchUniverse get _currentSearchUniverse => switch (_world) {
     1 => SearchUniverse.video,
@@ -159,7 +161,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       _sourcesOpen = false;
       _syncHomeFade();
     }
-    if (_searchOpen && _searchBackend == null) {
+    if (_searchOpen && !identical(_searchController?.backend, _searchBackend)) {
       _disposeSearchController();
       _syncHomeFade();
     }
@@ -169,13 +171,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void didChangeDependencies() {
     super.didChangeDependencies();
     _reduced = MediaQuery.disableAnimationsOf(context);
+    final scopedSearch = SearchScope.maybeOf(context);
+    final activeSearchBackend = widget.searchBackend ?? scopedSearch;
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
     }
     if (_sourcesOpen && _pluginsController == null) {
       _sourcesOpen = false;
     }
-    if (_searchOpen && _searchBackend == null) {
+    if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
       _disposeSearchController();
     }
     final plugins = _pluginsController;
@@ -294,7 +298,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   }
 
   void _playLocalSearchHit(SearchHitItem hit) {
-    if (hit.id.isEmpty) return;
+    if (!mounted || hit.id.isEmpty || hit.kind != SearchKind.tracks) return;
     for (final existing in widget.tracks) {
       if (existing.id == hit.id) {
         widget.play(existing)?.call();
@@ -643,6 +647,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                         topPadding: padding.top,
                         onBack: _exitSearch,
                         onPlayLocal: _playLocalSearchHit,
+                        onHitSaved: widget.onSearchHitSaved,
                       ),
                     ),
                   ),

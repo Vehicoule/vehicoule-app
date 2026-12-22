@@ -51,8 +51,12 @@ final class SearchHitItem {
   final bool explicit;
   final bool isLocal;
 
-  /// Stable key for save-state tracking: `(pluginId, providerId)`.
-  String get hitKey => '$pluginId/$providerId';
+  /// Stable key for widget identity and save-state tracking.
+  ///
+  /// Local hits carry empty `pluginId`/`providerId` from the host bridge and
+  /// are uniquely keyed by their opaque library `id`; remote hits use
+  /// `(pluginId, providerId)`.
+  String get hitKey => isLocal && id.isNotEmpty ? 'local/$id' : '$pluginId/$providerId';
 }
 
 /// A lyrics provider match for the query, with provider attribution.

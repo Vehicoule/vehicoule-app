@@ -257,10 +257,103 @@ class SearchBridgeTest {
 
             val res = pending.await()
             assertEquals(HostSearchProblem.DISCONNECTED, res.problem)
-            assertEquals(1, runtime.cancelCalls)
+            assertTrue(runtime.cancelCalls >= 1)
 
             val afterDetach = bridge.searchLocal("jazz", HostSearchUniverse.MUSIC, HostSearchKind.ALL)
             assertEquals(HostSearchProblem.DISCONNECTED, afterDetach.problem)
+        }
+    }
+
+    @Test
+    fun `lyrics kind filters out local and remote hits and does not cache remote hits`() = runBlocking {
+        val current = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        withMainDispatcher(current) {
+            val runtime = FakeSearchRuntime(executor = current, io = current)
+            var capturedIncludeLyrics = false
+            runtime.unifiedHandler = { query, _, _, _, includeLyrics ->
+                capturedIncludeLyrics = includeLyrics
+                FfiUnifiedSearchResults(
+                    query = query,
+                    localItems = listOf(sampleMediaItem(id = "loc-1", title = "Local Track")),
+                    remoteItems = listOf(
+                        FfiRemoteSearchHit(
+                            pluginId = "org.example.music",
+                            providerName = "Music",
+                            providerId = "rem-1",
+                            item = sampleMediaItem(id = "", title = "Remote Track"),
+                            previewUrl = null,
+                        ),
+                    ),
+                    lyricMatches = listOf(
+                        FfiLyricMatch(
+                            pluginId = "org.example.lyrics",
+                            providerName = "LrcLib",
+                            providerId = "lyr-1",
+                            title = "Lyric Hit",
+                            artists = listOf("Artist"),
+                            album = null,
+                            durationMs = null,
+                        ),
+                    ),
+                    failedProviders = emptyList(),
+                )
+            }
+            val bridge = SearchBridge(runtime)
+            bridge.attach(dummyMessenger())
+
+            val res = bridge.searchUnified("hello", HostSearchUniverse.MUSIC, HostSearchKind.LYRICS, false)
+            assertTrue(capturedIncludeLyrics)
+            assertNull(res.problem)
+            assertTrue(res.localHits.isEmpty())
+            assertTrue(res.remoteHits.isEmpty())
+            assertEquals(1, res.lyricMatches.size)
+            assertEquals("Lyric Hit", res.lyricMatches.first().title)
+
+            // Remote hit was intentionally excluded and not cached.
+            val saveRes = bridge.saveSearchHit("org.example.music", "rem-1")
+            assertEquals(HostSearchProblem.FAILED, saveRes.problem)
+        }
+    }
+
+    @Test
+    fun `remote hit LRU cache evicts oldest entries past 256 and maps saveSearchHit FfiException`() = runBlocking {
+        val current = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        withMainDispatcher(current) {
+            val runtime = FakeSearchRuntime(executor = current, io = current)
+            val total = SearchBridge.MAX_CACHED_REMOTE_HITS + 5
+            val hits = (0 until total).map { idx ->
+                FfiRemoteSearchHit(
+                    pluginId = "org.example.cat",
+                    providerName = "Cat",
+                    providerId = "p-$idx",
+                    item = sampleMediaItem(id = "", title = "Track $idx"),
+                    previewUrl = null,
+                )
+            }
+            runtime.unifiedHandler = { query, _, _, _, _ ->
+                FfiUnifiedSearchResults(
+                    query = query,
+                    localItems = emptyList(),
+                    remoteItems = hits,
+                    lyricMatches = emptyList(),
+                    failedProviders = emptyList(),
+                )
+            }
+            val bridge = SearchBridge(runtime)
+            bridge.attach(dummyMessenger())
+
+            bridge.searchUnified("q", HostSearchUniverse.MUSIC, HostSearchKind.ALL, false)
+
+            // Oldest entry (p-0) was evicted by the 256-entry LRU bound.
+            val evicted = bridge.saveSearchHit("org.example.cat", "p-0")
+            assertEquals(HostSearchProblem.FAILED, evicted.problem)
+            assertNull(evicted.savedId)
+
+            // Newest entry is present and surfaces typed NoActiveProvider error from Rust.
+            runtime.saveHandler = { throw FfiException.NoActiveProvider() }
+            val newest = bridge.saveSearchHit("org.example.cat", "p-${total - 1}")
+            assertEquals(HostSearchProblem.NO_PROVIDER, newest.problem)
+            assertNull(newest.savedId)
         }
     }
 

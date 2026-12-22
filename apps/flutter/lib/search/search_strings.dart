@@ -51,14 +51,11 @@ final class SearchStrings {
   String get emptyPromptLocal => _fr
       ? 'Retrouve la musique enregistrée dans ta bibliothèque.'
       : 'Find music saved in your library.';
-  String get noResults => _fr ? 'Aucun résultat' : 'No results';
   String noResultsFor(String query) =>
       _fr ? 'Aucun résultat pour « $query »' : 'No results for “$query”';
 
   // ── Partial failure banner ──
 
-  String get partialFailure =>
-      _fr ? 'Certaines sources sont indisponibles' : 'Some sources are unavailable';
   String partialFailureNames(List<String> names) => _fr
       ? 'Certaines sources sont indisponibles : ${names.join(', ')}'
       : 'Some sources are unavailable: ${names.join(', ')}';

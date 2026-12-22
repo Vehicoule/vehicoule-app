@@ -180,7 +180,7 @@ pub struct VehicouleHost {
     gateway: Arc<PluginRuntimeGateway>,
     store: LibraryStore,
     catalog: CatalogService,
-    active_search: Mutex<Option<CallCancel>>,
+    active_search: Mutex<(u64, Option<CallCancel>)>,
     snapshots: SnapshotHub,
     observer_relay: SnapshotObserverRelay,
     platform_player: Option<Arc<FfiPlaybackBackend>>,
@@ -329,7 +329,7 @@ impl VehicouleHost {
             gateway,
             store,
             catalog,
-            active_search: Mutex::new(None),
+            active_search: Mutex::new((0, None)),
             snapshots,
             observer_relay,
             platform_player,
@@ -2213,12 +2213,17 @@ impl VehicouleHost {
         include_lyrics_search: bool,
     ) -> Result<FfiUnifiedSearchResults, FfiError> {
         let cancel = CallCancel::new();
-        if let Some(previous) = self
-            .active_search
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace(cancel.clone())
-        {
+        let (generation, previous) = {
+            let mut active = self
+                .active_search
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.0 = active.0.wrapping_add(1);
+            let generation = active.0;
+            let prev = active.1.replace(cancel.clone());
+            (generation, prev)
+        };
+        if let Some(previous) = previous {
             previous.cancel();
         }
         let res = self.tokio.block_on(self.catalog.search_unified(
@@ -2228,17 +2233,29 @@ impl VehicouleHost {
             limit as usize,
             include_lyrics_search,
             cancel,
-        ))?;
-        Ok(res.into())
+        ));
+        {
+            let mut active = self
+                .active_search
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if active.0 == generation {
+                active.1 = None;
+            }
+        }
+        Ok(res?.into())
     }
 
     pub fn cancel_search(&self) {
-        if let Some(search) = self
-            .active_search
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
+        let previous = {
+            let mut active = self
+                .active_search
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            active.0 = active.0.wrapping_add(1);
+            active.1.take()
+        };
+        if let Some(search) = previous {
             search.cancel();
         }
     }
@@ -2251,6 +2268,8 @@ impl VehicouleHost {
             && item.kind == vehicoule_core::MediaKind::Track
         {
             self.snapshots.invalidate_music_overview();
+        } else {
+            self.snapshots.invalidate_library_revision();
         }
         Ok(item.into())
     }
