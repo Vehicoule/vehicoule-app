@@ -116,10 +116,13 @@ class EvidenceTest(unittest.TestCase):
         package = {"compose-debug": "org.vehicoule",
                    "benchmark-profile": "org.vehicoule.flutter.scrolltest"}.get(
                        variant, "org.vehicoule.flutter")
-        lines = [f"package: name='{package}' versionCode='1'", "native-code: 'arm64-v8a'"]
+        lines = [
+            f"package: name='{package}' versionCode='1'",
+            "native-code: 'arm64-v8a'",
+            "uses-permission: name='android.permission.INTERNET'",
+        ]
         if variant != "flutter-release":
-            lines += ["application-debuggable",
-                      "uses-permission: name='android.permission.INTERNET'"]
+            lines.append("application-debuggable")
         return "\n".join(lines)
 
     @staticmethod

@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Required for optional remote Wasm plugins (network stays idle until a plugin is installed). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <application
         android:label="Vehicoule"
         android:name=".FlutterPlaybackApplication"

@@ -151,8 +151,13 @@ jobs:
           set -euo pipefail
           ref_slug="${GITHUB_REF_NAME//\//-}"
           name="vehicoule-${ref_slug}-arm64.apk"
+          release_args=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" \
             --title "Vehicoule ${GITHUB_REF_NAME}" \
             --generate-notes \
+            "${release_args[@]}" \
             "$name" \
             "$name.sha256"
