@@ -40,6 +40,7 @@ class DestinationDetail extends StatefulWidget {
     this.discs,
     this.selectedDisc,
     this.onDiscChanged,
+    this.eyebrow,
   });
 
   final MusicDestination destination;
@@ -68,6 +69,10 @@ class DestinationDetail extends StatefulWidget {
   /// Optional controlled disc-selection callback. When non-null, the parent
   /// owns disc selection; when null, standalone internal selection is used.
   final ValueChanged<int?>? onDiscChanged;
+
+  /// Optional eyebrow override rendered above the hero title (for example
+  /// `PLAYLIST · YOUTUBE MUSIC` for remote catalog destinations).
+  final String? eyebrow;
 
   @override
   State<DestinationDetail> createState() => _DestinationDetailState();
@@ -303,6 +308,7 @@ class _DestinationDetailState extends State<DestinationDetail> {
           s: s,
           text: text,
           destination: destination,
+          eyebrowOverride: widget.eyebrow,
           subtitle: hasSubtitle ? subtitle : null,
           metaLine: metaLine,
           hasFavorite: widget.onFavorite != null,
@@ -327,6 +333,7 @@ class _DestinationDetailState extends State<DestinationDetail> {
             pinned: true,
             delegate: _DestinationHeroDelegate(
               destination: destination,
+              eyebrowOverride: widget.eyebrow,
               subtitle: hasSubtitle ? subtitle : null,
               metaLine: metaLine,
               compactSubtitle: compactSubtitle,
@@ -566,6 +573,7 @@ class _DestinationDetailState extends State<DestinationDetail> {
     required Strings s,
     required TextTheme text,
     required MusicDestination destination,
+    String? eyebrowOverride,
     required String? subtitle,
     required String? metaLine,
     required bool hasFavorite,
@@ -580,7 +588,8 @@ class _DestinationDetailState extends State<DestinationDetail> {
         ? 0.0
         : (destination.artist ? 2 * _favoriteSideSlot : _favoriteSideSlot);
     final textWidth = math.max(48.0, contentWidth - 16.0 - sideReserve);
-    final eyebrow = (destination.artist ? s.destinationArtist : s.kindAlbum).toUpperCase();
+    final eyebrow = (eyebrowOverride ?? (destination.artist ? s.destinationArtist : s.kindAlbum))
+        .toUpperCase();
     final titleStyle = _heroTitleStyle(text, contentWidth, scale);
     final subStyle = text.bodyMedium!;
 
@@ -725,6 +734,7 @@ class _DestinationTrackGroup extends StatelessWidget {
 class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
   const _DestinationHeroDelegate({
     required this.destination,
+    this.eyebrowOverride,
     required this.subtitle,
     required this.metaLine,
     required this.compactSubtitle,
@@ -742,6 +752,7 @@ class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
   });
 
   final MusicDestination destination;
+  final String? eyebrowOverride;
   final String? subtitle;
   final String? metaLine;
   final String? compactSubtitle;
@@ -766,6 +777,7 @@ class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
   @override
   bool shouldRebuild(covariant _DestinationHeroDelegate old) =>
       destination != old.destination ||
+      eyebrowOverride != old.eyebrowOverride ||
       subtitle != old.subtitle ||
       metaLine != old.metaLine ||
       compactSubtitle != old.compactSubtitle ||
@@ -834,6 +846,7 @@ class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
                         expandedAlpha,
                         _ExpandedHero(
                           destination: destination,
+                          eyebrowOverride: eyebrowOverride,
                           subtitle: subtitle,
                           metaLine: metaLine,
                           onFavorite: onFavorite,
@@ -892,6 +905,7 @@ class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
 class _ExpandedHero extends StatelessWidget {
   const _ExpandedHero({
     required this.destination,
+    this.eyebrowOverride,
     required this.subtitle,
     required this.metaLine,
     required this.onFavorite,
@@ -903,6 +917,7 @@ class _ExpandedHero extends StatelessWidget {
   });
 
   final MusicDestination destination;
+  final String? eyebrowOverride;
   final String? subtitle;
   final String? metaLine;
   final VoidCallback? onFavorite;
@@ -930,7 +945,8 @@ class _ExpandedHero extends StatelessWidget {
 
     final primaryInk = overPhoto ? Colors.white : colors.onSurface;
     final secondaryInk = overPhoto ? Colors.white.withValues(alpha: 0.86) : colors.onSurfaceVariant;
-    final eyebrow = (isArtist ? s.destinationArtist : s.kindAlbum).toUpperCase();
+    final eyebrow = (eyebrowOverride ?? (isArtist ? s.destinationArtist : s.kindAlbum))
+        .toUpperCase();
     final titleStyle = _DestinationDetailState._heroTitleStyle(
       text,
       contentWidth,

@@ -6,7 +6,6 @@ import 'package:vehicoule/explore/explore_hub.dart';
 import 'package:vehicoule/explore/explore_model.dart';
 import 'package:vehicoule/explore/host_catalog_gateway.dart';
 import 'package:vehicoule/explore/host_catalog_source.dart';
-import 'package:vehicoule/home/shelf_detail_page.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/music/destination_detail.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -706,12 +705,17 @@ void main() {
         expect(commands.last.mediaId, 'saved-vid-42');
         expect(commands.last.fromCatalog, isTrue);
 
-        // 3. Tap remote album row -> opens ShelfDetailPage and loads catalogDetail.
+        // 3. Tap remote album row -> opens in-shell DestinationDetail and loads catalogDetail.
         await tester.tap(find.text('Random Access Memories'));
         await tester.pumpAndSettle();
-        expect(find.byType(ShelfDetailPage), findsOneWidget);
+        expect(find.byType(DestinationDetail), findsOneWidget);
         expect(catalogApi.catalogDetailCalls, 1);
         expect(find.text('Give Life Back to Music'), findsOneWidget);
+        // Back returns cleanly to Search results without leaving the shell.
+        await tester.tap(find.byTooltip('Back'));
+        await tester.pumpAndSettle();
+        expect(find.byType(DestinationDetail), findsNothing);
+        expect(find.text('Random Access Memories'), findsOneWidget);
       },
     );
 

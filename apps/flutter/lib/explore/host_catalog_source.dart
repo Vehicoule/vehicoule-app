@@ -121,6 +121,8 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       final region = _regionFor(shelf.regionCode);
       regions.add(region);
       final categoryId = 'host-shelf-$shelfIndex';
+      final shelfBadge = _badgeForShelf(shelf.title);
+      final moodIcon = _moodIconForShelf(shelf.title);
       final shelfTracks = <Track>[];
       final shelfAlbums = <ExploreAlbum>[];
       final shelfArtists = <ExploreArtist>[];
@@ -182,7 +184,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
             discoverCards.add(
               ExploreCurrent.fromAlbum(
                 trackCard,
-                badge: ExploreBadge.values[itemIndex % ExploreBadge.values.length],
+                badge: shelfBadge,
                 cardId: 'host-discover-$itemIndex',
                 providerName: item.providerName,
               ),
@@ -228,7 +230,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
             discoverCards.add(
               ExploreCurrent.fromAlbum(
                 artistCard,
-                badge: ExploreBadge.values[itemIndex % ExploreBadge.values.length],
+                badge: shelfBadge,
                 cardId: 'host-discover-$itemIndex',
                 providerName: item.providerName,
               ),
@@ -256,7 +258,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
           discoverCards.add(
             ExploreCurrent.fromAlbum(
               album,
-              badge: ExploreBadge.values[itemIndex % ExploreBadge.values.length],
+              badge: shelfBadge,
               cardId: 'host-discover-$itemIndex',
               providerName: item.providerName,
             ),
@@ -272,9 +274,10 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       categories.add(
         ExploreCategory(
           id: categoryId,
-          kind: ExploreCategoryKind.genre,
+          kind: moodIcon != null ? ExploreCategoryKind.mood : ExploreCategoryKind.genre,
           labelKey: shelf.title,
           title: shelf.title,
+          moodIcon: moodIcon,
           artworkAsset: shelf.items.firstOrNull?.artworkAsset,
           tracks: shelfTracks,
           highlights: [
@@ -290,7 +293,16 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     }
 
     final regionList = regions.isEmpty ? [ExploreRegion.world] : regions.toList();
-    final newAlbums = collectionAlbums.isNotEmpty ? collectionAlbums : firstShelfAlbums;
+    // Clean partition: cards placed in the discover carousel never lead the
+    // new-albums shelf while other collection items exist. Discover items
+    // only fall back into newAlbums when no other collection items exist at
+    // all, so the same cards never repeat back-to-back on the hub.
+    final discoverIds = {for (final card in discoverCards) card.albumId};
+    final freshCollections = [
+      for (final album in collectionAlbums)
+        if (!discoverIds.contains(album.id)) album,
+    ];
+    final newAlbums = freshCollections.isNotEmpty ? freshCollections : firstShelfAlbums;
     return ExploreCatalog(
       tracks: allTracks,
       categories: categories,
@@ -302,6 +314,142 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       topAlbums: {for (final r in regionList) r: collectionAlbums},
       regions: regionList,
     );
+  }
+
+  /// Lowercase word tokens of a shelf title. Unicode-aware so accented FR
+  /// keywords (`détente`, `soirée`, `énergie`) stay intact.
+  static List<String> _titleWords(String title) => [
+    for (final match in RegExp(r'[\p{L}\p{N}]+', unicode: true).allMatches(title.toLowerCase()))
+      match.group(0)!,
+  ];
+
+  /// Whether any title word matches a keyword, allowing simple EN/FR
+  /// inflections: plural `s` (`hits` → `hit`) and prefix extensions for
+  /// keywords of five letters or more (`chillin'` → `chill`, `nouveautés` →
+  /// `nouveau`). Short keywords only match whole words so `white` never
+  /// reads as `hit` and `saddle` never reads as `sad`.
+  static bool _matchesAnyKeyword(List<String> words, List<String> keywords) {
+    for (final word in words) {
+      for (final keyword in keywords) {
+        if (word == keyword || word == '${keyword}s') return true;
+        if (keyword.length >= 5 && word.startsWith(keyword)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Coherent [ExploreBadge] for a shelf title: `newRelease` only when the
+  /// title suggests new releases, `trending` for charts/hits, `essential`
+  /// for essentials/classics collections, and `curated` otherwise. Badges
+  /// never cycle arbitrarily across unrelated values.
+  static ExploreBadge _badgeForShelf(String title) {
+    final words = _titleWords(title);
+    if (_matchesAnyKeyword(words, const [
+      'new',
+      'nouveau',
+      'nouvelle',
+      'release',
+      'sortie',
+      'latest',
+      'fraîche',
+      'fraiche',
+      'fresh',
+      'ajout',
+      'addition',
+    ])) {
+      return ExploreBadge.newRelease;
+    }
+    if (_matchesAnyKeyword(words, const [
+      'chart',
+      'hit',
+      'trending',
+      'top',
+      'palmarès',
+      'palmares',
+      'tube',
+      'biggest',
+      'best',
+      'popular',
+      'viral',
+    ])) {
+      return ExploreBadge.trending;
+    }
+    if (_matchesAnyKeyword(words, const ['essential', 'incontournable', 'classic', 'collection'])) {
+      return ExploreBadge.essential;
+    }
+    return ExploreBadge.curated;
+  }
+
+  /// Mood/moment keyword groups mapped to [ExploreMoodIcon], checked in
+  /// order (first match wins). Case-insensitive EN + FR.
+  static const List<(List<String>, ExploreMoodIcon)> _moodKeywordGroups = [
+    (['focus', 'study', 'studying', 'concentration', 'travail', 'deep'], ExploreMoodIcon.focus),
+    (
+      ['workout', 'gym', 'sport', 'fitness', 'running', 'training', 'muscu', 'run'],
+      ExploreMoodIcon.workout,
+    ),
+    (['sleep', 'sommeil', 'dormir', 'bedtime', 'night', 'nuit'], ExploreMoodIcon.sleep),
+    (
+      ['party', 'parties', 'fête', 'fete', 'soirée', 'soiree', 'dance', 'club'],
+      ExploreMoodIcon.party,
+    ),
+    (['energy', 'énergie', 'energie', 'boost', 'pump', 'power'], ExploreMoodIcon.energy),
+    (
+      ['commute', 'trajet', 'travel', 'voyage', 'route', 'driving', 'drive'],
+      ExploreMoodIcon.commute,
+    ),
+    (
+      [
+        'chill',
+        'relax',
+        'détente',
+        'detente',
+        'calme',
+        'calm',
+        'douceur',
+        'sweet',
+        'winter',
+        'hiver',
+        'sad',
+        'triste',
+        'mellow',
+        'ambient',
+        'lofi',
+      ],
+      ExploreMoodIcon.chill,
+    ),
+    (
+      [
+        'happy',
+        'feel',
+        'feeling',
+        'mood',
+        'summer',
+        'été',
+        'ete',
+        'sun',
+        'sunny',
+        'soleil',
+        'romance',
+        'amour',
+        'love',
+        'joie',
+        'good',
+      ],
+      ExploreMoodIcon.feelGood,
+    ),
+  ];
+
+  /// Returns the [ExploreMoodIcon] for a shelf whose title matches mood,
+  /// moment, or seasonal keywords (case-insensitive EN + FR), or `null`
+  /// when the shelf is a plain genre. Mood shelves populate the M3E
+  /// monochrome Moods & moments chip rail; the rest stay in Genres.
+  static ExploreMoodIcon? _moodIconForShelf(String title) {
+    final words = _titleWords(title);
+    for (final (keywords, icon) in _moodKeywordGroups) {
+      if (_matchesAnyKeyword(words, keywords)) return icon;
+    }
+    return null;
   }
 
   /// Maps an optional ISO region code to an [ExploreRegion]. Plugins that do

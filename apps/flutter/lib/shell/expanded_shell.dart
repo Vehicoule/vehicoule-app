@@ -17,7 +17,7 @@ import '../home/home_models.dart';
 import '../home/home_strings.dart';
 import '../home/music_home.dart' show MusicHome;
 import '../home/pigeon_home_gateway.dart';
-import '../home/shelf_detail_page.dart';
+import '../home/remote_detail_view.dart';
 import '../music/library_flow.dart';
 import '../music/media_card.dart';
 import '../music/media_row.dart';
@@ -175,6 +175,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   bool _settingsOpen = false;
   bool _sourcesOpen = false;
   bool _searchOpen = false;
+  RemoteDetailRequest? _remoteDetailRequest;
   UnifiedSearchController? _searchController;
   _SidePane _sidePane = _SidePane.none;
 
@@ -195,6 +196,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   final _downloads = GlobalKey<DownloadsFlowState>();
+  final _remoteDetail = GlobalKey<RemoteDetailFlowState>();
 
   // ── Pointer cancellation ──
   final _homePointers = PagePointers();
@@ -250,14 +252,42 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   // ── Destination visibility ──
-  bool get _isHome => !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 0;
+  bool get _remoteDetailOpen => _remoteDetailRequest != null;
+  bool get _isHome =>
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world == 0 &&
+      _tab == 0;
   bool get _isExplore =>
-      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 1;
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world == 0 &&
+      _tab == 1;
   bool get _isLibrary =>
-      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 2;
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world == 0 &&
+      _tab == 2;
   bool get _isWorldLibrary =>
-      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world != 0 && _tab == 2;
-  bool get _isDownloads => !_settingsOpen && !_sourcesOpen && !_searchOpen && _tab == 3;
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world != 0 &&
+      _tab == 2;
+  bool get _isDownloads =>
+      !_settingsOpen && !_sourcesOpen && !_searchOpen && !_remoteDetailOpen && _tab == 3;
+
+  void _syncBannerFeatured() {
+    _banner.featured =
+        MusicHome.resolveBannerLead(widget.tracks, _observedHome?.shelves ?? const []) != null;
+  }
 
   void _disposeSearchController() {
     _searchController?.dispose();
@@ -313,6 +343,9 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
       _disposeSearchController();
     }
+    if (_remoteDetailOpen && HomeGatewayScope.maybeOf(context) == null) {
+      _remoteDetailRequest = null;
+    }
     _syncObservedPlugins();
     final home = HomeScope.maybeOf(context);
     if (!identical(home, _observedHome)) {
@@ -326,13 +359,14 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
         unawaited(home.load());
       }
     }
+    _syncBannerFeatured();
     _maybeAutoRefreshHome();
   }
 
   @override
   void didUpdateWidget(ExpandedShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _banner.featured = widget.tracks.length >= 5;
+    _syncBannerFeatured();
     final trackChanged = widget.current?.id != oldWidget.current?.id;
     final epochChanged = widget.seekEpoch != oldWidget.seekEpoch;
     _syncClock(cancelPendingSeek: epochChanged || trackChanged);
@@ -395,6 +429,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
 
   void _onHomeChanged() {
     if (!mounted) return;
+    _syncBannerFeatured();
     _maybeAutoRefreshHome();
     setState(() {});
   }
@@ -408,7 +443,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
         plugins.needsFirstRunPrompt &&
         !_sourcesOpen &&
         !_settingsOpen &&
-        !_searchOpen) {
+        !_searchOpen &&
+        !_remoteDetailOpen) {
       _firstRunSheetShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !plugins.needsFirstRunPrompt) return;
@@ -459,6 +495,20 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     return _exploreSource!;
   }
 
+  void _openRemoteDetail(RemoteDetailRequest request) {
+    _cancelPointers();
+    setState(() {
+      _remoteDetailRequest = request;
+      _sidePane = _SidePane.none;
+    });
+  }
+
+  void _exitRemoteDetail() {
+    if (_remoteDetailRequest == null) return;
+    _cancelPointers();
+    setState(() => _remoteDetailRequest = null);
+  }
+
   void _handleHomeShelfItemTap(HomeShelfItem item) {
     final gateway = HomeGatewayScope.readMaybe(context);
     if (gateway == null) return;
@@ -473,20 +523,15 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
         break;
       }
     }
-    Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, _, _) => ShelfDetailPage(
-          gateway: gateway,
-          pluginId: item.pluginId,
-          providerId: item.providerId,
-          kind: item.kind,
-          title: item.title,
-          subtitle: item.subtitle,
-          artworkAsset: item.artworkAsset,
-          providerName: providerName,
-        ),
+    _openRemoteDetail(
+      RemoteDetailRequest(
+        pluginId: item.pluginId,
+        providerId: item.providerId,
+        kind: item.kind,
+        title: item.title,
+        subtitle: item.subtitle,
+        artworkAsset: item.artworkAsset,
+        providerName: providerName,
       ),
     );
   }
@@ -564,6 +609,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
     _downloads.currentState?.cancelPointers();
+    _remoteDetail.currentState?.cancelPointers();
   }
 
   // ── Navigation actions ──
@@ -575,6 +621,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       _world = index;
       _settingsOpen = false;
       _sourcesOpen = false;
+      _remoteDetailRequest = null;
       if (_searchOpen) _disposeSearchController();
       _sidePane = _SidePane.none;
       if (_tab == 3) _tab = 2; // Downloads is shared; return to Library per-universe.
@@ -584,11 +631,12 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   }
 
   void _selectTab(int index) {
-    if (_settingsOpen || _sourcesOpen || _searchOpen) {
+    if (_settingsOpen || _sourcesOpen || _searchOpen || _remoteDetailOpen) {
       _cancelPointers();
       setState(() {
         _settingsOpen = false;
         _sourcesOpen = false;
+        _remoteDetailRequest = null;
         if (_searchOpen) _disposeSearchController();
         _tab = index;
         if (index == 1) _visitedExplore = true;
@@ -627,6 +675,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
       _searchOpen = true;
       _settingsOpen = false;
       _sourcesOpen = false;
+      _remoteDetailRequest = null;
       _sidePane = _SidePane.none;
     });
   }
@@ -713,20 +762,15 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final subtitle = hit.artists.isNotEmpty
         ? hit.artists
         : (hit.album.isNotEmpty ? hit.album : null);
-    Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, _, _) => ShelfDetailPage(
-          gateway: gateway,
-          pluginId: hit.pluginId,
-          providerId: hit.providerId,
-          kind: kind,
-          title: hit.title,
-          subtitle: subtitle,
-          artworkAsset: hit.artworkAsset,
-          providerName: hit.providerName,
-        ),
+    _openRemoteDetail(
+      RemoteDetailRequest(
+        pluginId: hit.pluginId,
+        providerId: hit.providerId,
+        kind: kind,
+        title: hit.title,
+        subtitle: subtitle,
+        artworkAsset: hit.artworkAsset,
+        providerName: hit.providerName,
       ),
     );
   }
@@ -737,6 +781,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     setState(() {
       _settingsOpen = true;
       _sourcesOpen = false;
+      _remoteDetailRequest = null;
       if (_searchOpen) _disposeSearchController();
       _visitedSettings = true;
       _sidePane = _SidePane.none;
@@ -754,6 +799,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     _cancelPointers();
     setState(() {
       _sourcesOpen = true;
+      _remoteDetailRequest = null;
       if (_searchOpen) _disposeSearchController();
       _visitedSources = true;
       _sidePane = _SidePane.none;
@@ -775,6 +821,10 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
   bool _handleDismiss() {
     if (_sidePane != _SidePane.none) {
       setState(() => _sidePane = _SidePane.none);
+      return true;
+    }
+    if (_remoteDetailOpen) {
+      _exitRemoteDetail();
       return true;
     }
     if (_searchOpen) {
@@ -911,6 +961,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
               !_settingsOpen &&
               !_sourcesOpen &&
               !_searchOpen &&
+              !_remoteDetailOpen &&
               _sidePane == _SidePane.none,
           onPopInvokedWithResult: (popped, _) {
             if (popped) return;
@@ -974,15 +1025,21 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final homeRefreshFailed = homeController?.problem != null;
     final searchController = _searchController;
     final showSearch = _searchOpen && searchController != null;
+    final showRemoteDetail = _remoteDetailRequest != null && homeGateway != null;
 
     return LayoutBuilder(
       builder: (context, contentBounds) {
         final contentWidth = contentBounds.maxWidth;
-        final featured = widget.tracks.length >= 5;
-        final lead = featured ? widget.tracks.first : null;
+        final bannerLead = MusicHome.resolveBannerLead(widget.tracks, remoteShelves);
+        final featured = bannerLead != null;
 
         final bannerHeight = featured
-            ? MusicHome.bannerHeightFor(context, header: header, width: contentWidth, lead: lead!)
+            ? MusicHome.bannerHeightForLead(
+                context,
+                header: header,
+                width: contentWidth,
+                lead: bannerLead,
+              )
             : 0.0;
         _banner.resize(featured ? bannerHeight - header : 0);
 
@@ -1035,6 +1092,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                 !_settingsOpen &&
                 !_sourcesOpen &&
                 !_searchOpen &&
+                !_remoteDetailOpen &&
                 (_tab == 0 || _tab == 1))
               ColoredBox(
                 color: canvas,
@@ -1116,8 +1174,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             // ── Settings (shared) ──
             if (_visitedSettings && settingsController != null)
               _Pane(
-                visible: _settingsOpen && !_sourcesOpen && !showSearch,
-                interactive: _settingsOpen && !_sourcesOpen && !showSearch,
+                visible: _settingsOpen && !_sourcesOpen && !showSearch && !showRemoteDetail,
+                interactive: _settingsOpen && !_sourcesOpen && !showSearch && !showRemoteDetail,
                 child: ColoredBox(
                   color: canvas,
                   child: _settingsPointers.listen(
@@ -1126,6 +1184,9 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                       header: header,
                       controller: settingsController,
                       pendingPluginUpdates: pendingUpdates,
+                      installedPluginCount: pluginsController?.plugins.length ?? 0,
+                      activePluginCount:
+                          pluginsController?.plugins.where((p) => p.active).length ?? 0,
                       onOpenSources: openSourcesCallback,
                     ),
                   ),
@@ -1134,8 +1195,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             // ── Sources & Plugins (shared) ──
             if (_visitedSources && pluginsController != null)
               _Pane(
-                visible: _sourcesOpen && !showSearch,
-                interactive: _sourcesOpen && !showSearch,
+                visible: _sourcesOpen && !showSearch && !showRemoteDetail,
+                interactive: _sourcesOpen && !showSearch && !showRemoteDetail,
                 child: ColoredBox(
                   color: canvas,
                   child: _sourcesPointers.listen(
@@ -1150,8 +1211,8 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
             // ── Unified Search (shared overlay) ──
             if (showSearch)
               _Pane(
-                visible: true,
-                interactive: true,
+                visible: !showRemoteDetail,
+                interactive: !showRemoteDetail,
                 child: ColoredBox(
                   color: canvas,
                   child: _searchPointers.listen(
@@ -1164,6 +1225,29 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                       onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
                       onHitSaved: widget.onSearchHitSaved,
                     ),
+                  ),
+                ),
+              ),
+            // ── Remote album / artist / playlist detail (in-shell overlay) ──
+            if (showRemoteDetail)
+              _Pane(
+                visible: true,
+                interactive: true,
+                child: ColoredBox(
+                  color: canvas,
+                  child: RemoteDetailFlow(
+                    key: _remoteDetail,
+                    request: _remoteDetailRequest!,
+                    gateway: homeGateway,
+                    header: header,
+                    showInlineTopBar: true,
+                    playbackIdentity: widget.playbackIdentity,
+                    current: widget.current,
+                    playing: widget.playing,
+                    localTracks: widget.tracks,
+                    favoriteLocal: widget.favorite,
+                    onExit: _exitRemoteDetail,
+                    builder: (child, _) => child ?? const SizedBox.shrink(),
                   ),
                 ),
               ),

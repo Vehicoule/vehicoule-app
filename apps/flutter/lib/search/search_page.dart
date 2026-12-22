@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../ui/press.dart';
+import '../ui/text.dart';
 import '../ui/tokens.dart';
 import 'search_controller.dart';
 import 'search_filter_pills.dart';
@@ -84,14 +85,15 @@ class _SearchPageState extends State<SearchPage> {
   @override
   Widget build(BuildContext context) {
     final s = SearchStrings.of(context);
-    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
     final controller = widget.controller;
+    final gutter = compactGutter(MediaQuery.sizeOf(context).width);
 
     return Scaffold(
-      backgroundColor: colors.surface,
+      backgroundColor: theme.scaffoldBackgroundColor,
       body: Column(
         children: [
-          // ── Solid surface header (zero BackdropFilter) ──
+          // ── Floating M2 pill header on Zinc/Graphite canvas (zero BackdropFilter) ──
           _SearchHeader(
             topPadding: widget.topPadding,
             textController: _textController,
@@ -119,26 +121,29 @@ class _SearchPageState extends State<SearchPage> {
               if (failedProviders.isEmpty && problem == null && saveProblem == null) {
                 return const SizedBox.shrink();
               }
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (failedProviders.isNotEmpty)
-                    _PartialFailureBanner(message: s.partialFailureNames(failedProviders)),
-                  if (problem != null)
-                    _ErrorBanner(
-                      message: s.problemMessage(problem),
-                      retryLabel: s.retry,
-                      onRetry: controller.retry,
-                    ),
-                  if (saveProblem != null)
-                    _ErrorBanner(
-                      message: s.problemMessage(saveProblem),
-                      retryLabel: null,
-                      onRetry: null,
-                      onDismiss: controller.dismissSaveProblem,
-                      dismissLabel: s.clear,
-                    ),
-                ],
+              return Padding(
+                padding: EdgeInsets.symmetric(horizontal: gutter),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (failedProviders.isNotEmpty)
+                      _PartialFailureBanner(message: s.partialFailureNames(failedProviders)),
+                    if (problem != null)
+                      _ErrorBanner(
+                        message: s.problemMessage(problem),
+                        retryLabel: s.retry,
+                        onRetry: controller.retry,
+                      ),
+                    if (saveProblem != null)
+                      _ErrorBanner(
+                        message: s.problemMessage(saveProblem),
+                        retryLabel: null,
+                        onRetry: null,
+                        onDismiss: controller.dismissSaveProblem,
+                        dismissLabel: s.clear,
+                      ),
+                  ],
+                ),
               );
             },
           ),
@@ -190,9 +195,9 @@ class _SearchPageState extends State<SearchPage> {
                           ),
                         ),
                       if (localHits.isNotEmpty) ...[
-                        _SectionHeader(title: s.sectionLocal),
+                        _SectionHeader(title: s.sectionLocal, gutter: gutter),
                         SliverPadding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          padding: EdgeInsets.symmetric(horizontal: gutter),
                           sliver: SliverList.separated(
                             itemCount: localHits.length,
                             separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
@@ -200,14 +205,16 @@ class _SearchPageState extends State<SearchPage> {
                               hit: localHits[index],
                               controller: controller,
                               onPlayLocal: widget.onPlayLocal,
+                              first: index == 0,
+                              last: index == localHits.length - 1,
                             ),
                           ),
                         ),
                       ],
                       if (remoteHits.isNotEmpty) ...[
-                        _SectionHeader(title: s.sectionOnline),
+                        _SectionHeader(title: s.sectionOnline, gutter: gutter),
                         SliverPadding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          padding: EdgeInsets.symmetric(horizontal: gutter),
                           sliver: SliverList.separated(
                             itemCount: remoteHits.length,
                             separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
@@ -217,19 +224,25 @@ class _SearchPageState extends State<SearchPage> {
                               onPlayRemote: widget.onPlayRemote,
                               onOpenRemote: widget.onOpenRemote,
                               onHitSaved: widget.onHitSaved,
+                              first: index == 0,
+                              last: index == remoteHits.length - 1,
                             ),
                           ),
                         ),
                       ],
                       if (lyricMatches.isNotEmpty) ...[
-                        _SectionHeader(title: s.sectionLyrics),
+                        _SectionHeader(title: s.sectionLyrics, gutter: gutter),
                         SliverPadding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
+                          padding: EdgeInsets.symmetric(horizontal: gutter),
                           sliver: SliverList.separated(
                             itemCount: lyricMatches.length,
                             separatorBuilder: (_, _) => const SizedBox(height: AppSpace.groupGap),
-                            itemBuilder: (context, index) =>
-                                SearchLyricTile(match: lyricMatches[index], index: index),
+                            itemBuilder: (context, index) => SearchLyricTile(
+                              match: lyricMatches[index],
+                              index: index,
+                              first: index == 0,
+                              last: index == lyricMatches.length - 1,
+                            ),
                           ),
                         ),
                       ],
@@ -246,7 +259,7 @@ class _SearchPageState extends State<SearchPage> {
   }
 }
 
-/// Solid surface header: 48 dp Back button + clearable search TextField.
+/// Floating M2 search header: 48 dp primary Back capsule + G2 pill search bar.
 class _SearchHeader extends StatelessWidget {
   const _SearchHeader({
     required this.topPadding,
@@ -267,49 +280,55 @@ class _SearchHeader extends StatelessWidget {
     final s = SearchStrings.of(context);
     final colors = Theme.of(context).colorScheme;
     final text = Theme.of(context).textTheme;
-    return Material(
-      color: colors.surface,
-      child: Padding(
-        padding: EdgeInsets.only(top: topPadding, left: 8, right: 14, bottom: 8),
-        child: Row(
-          children: [
-            IconButton(
-              key: const ValueKey('search-back'),
-              tooltip: s.back,
-              onPressed: onBack,
-              icon: const Icon(Icons.arrow_back_rounded),
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              style: IconButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                foregroundColor: colors.onSurface,
-              ),
-            ),
-            const SizedBox(width: 4),
-            Expanded(
+    final gutter = compactGutter(MediaQuery.sizeOf(context).width);
+    return Padding(
+      padding: EdgeInsets.only(
+        top: topPadding + AppSpace.topChromeOffset,
+        left: gutter,
+        right: gutter,
+        bottom: 10,
+      ),
+      child: Row(
+        children: [
+          ExpressiveIconButton(
+            key: const ValueKey('search-back'),
+            tooltip: s.back,
+            onPressed: onBack,
+            actionIdentity: 'search-back',
+            icon: Icon(Icons.arrow_back_rounded, color: colors.onPrimary),
+            size: const Size.square(48),
+            background: colors.primary,
+            foreground: colors.onPrimary,
+            restingRadius: AppRadius.pill,
+            pressedRadius: AppRadius.pressed,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Material(
+              color: colors.surface,
+              shape: g2Border(BorderRadius.circular(AppRadius.pill)),
+              clipBehavior: Clip.antiAlias,
               child: Semantics(
                 label: s.searchFieldLabel,
                 child: TextField(
                   key: const ValueKey('search-field'),
                   controller: textController,
                   style: text.titleMedium?.copyWith(color: colors.onSurface),
+                  textAlignVertical: TextAlignVertical.center,
                   decoration: InputDecoration(
                     hintText: hint,
                     hintStyle: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
-                    filled: true,
-                    fillColor: colors.surfaceContainerHigh,
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-                    border: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.pill),
-                      borderSide: BorderSide.none,
+                    filled: false,
+                    isDense: false,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 12),
+                    border: InputBorder.none,
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                    prefixIcon: Padding(
+                      padding: const EdgeInsetsDirectional.only(start: 14, end: 8),
+                      child: Icon(Icons.search_rounded, size: 20, color: colors.onSurfaceVariant),
                     ),
-                    enabledBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.pill),
-                      borderSide: BorderSide.none,
-                    ),
-                    focusedBorder: OutlineInputBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.pill),
-                      borderSide: BorderSide(color: colors.outline, width: 1.5),
-                    ),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 42, minHeight: 48),
                     suffixIcon: ValueListenableBuilder<TextEditingValue>(
                       valueListenable: textController,
                       builder: (context, value, _) => value.text.isEmpty
@@ -332,29 +351,35 @@ class _SearchHeader extends StatelessWidget {
                 ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
 }
 
-/// Sliver section header with the shared heading typography.
+/// Sliver section header with the shared M2 heading typography.
 class _SectionHeader extends StatelessWidget {
-  const _SectionHeader({required this.title});
+  const _SectionHeader({required this.title, required this.gutter});
 
   final String title;
+  final double gutter;
 
   @override
   Widget build(BuildContext context) {
     final text = Theme.of(context).textTheme;
     final colors = Theme.of(context).colorScheme;
     return SliverPadding(
-      padding: const EdgeInsets.fromLTRB(14, AppSpace.sectionGap, 14, AppSpace.headingBottom),
+      padding: EdgeInsets.fromLTRB(
+        gutter + 6,
+        AppSpace.sectionGap,
+        gutter + 6,
+        AppSpace.headingBottom,
+      ),
       sliver: SliverToBoxAdapter(
         child: Text(
           title,
-          style: text.titleLarge?.copyWith(color: colors.onSurface),
+          style: text.headlineSmall?.copyWith(color: colors.onSurface),
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
         ),

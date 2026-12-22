@@ -28,11 +28,21 @@ final class SettingsStrings {
 
   String get sourcesHeading => _fr ? 'Sources & Plugins' : 'Sources & Plugins';
   String get sourcesTitle => _fr ? 'Sources & Plugins' : 'Sources & Plugins';
-  String get sourcesSubtitleNone =>
+  String get sourcesSubtitleDefault =>
       _fr ? 'Aucun plugin installé · Mode hors ligne' : 'No plugins installed · Offline mode';
   String sourcesSubtitleUpdates(int count) => _fr
       ? (count == 1 ? '1 mise à jour en attente' : '$count mises à jour en attente')
       : (count == 1 ? '1 update needs consent' : '$count updates need consent');
+  String sourcesSubtitleActive(int activeCount) => _fr
+      ? (activeCount == 1 ? '1 source active' : '$activeCount sources actives')
+      : (activeCount == 1 ? '1 active source' : '$activeCount active sources');
+  String sourcesSubtitleInstalledInactive(int installedCount) => _fr
+      ? (installedCount == 1
+            ? '1 plugin installé · Inactif'
+            : '$installedCount plugins installés · Inactifs')
+      : (installedCount == 1
+            ? '1 plugin installed · Inactive'
+            : '$installedCount plugins installed · Inactive');
 
   String get aboutHeading => _fr ? 'À propos' : 'About';
   String get licensesTitle => _fr ? 'Licences open source' : 'Open-source licenses';

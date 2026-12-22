@@ -839,6 +839,73 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('ArtworkScope resolves from routes pushed onto the root Navigator', (tester) async {
+      final api = _FakeArtworkApi((id) async => null);
+      ArtworkStore? homeStore;
+      ArtworkStore? pushedRouteStore;
+      ArtworkStore? sheetStore;
+
+      await tester.pumpWidget(
+        VehicouleApp(
+          artworkApi: api,
+          home: Builder(
+            builder: (context) {
+              homeStore = ArtworkScope.maybeOf(context);
+              return Scaffold(
+                body: Center(
+                  child: Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (context) {
+                              pushedRouteStore = ArtworkScope.maybeOf(context);
+                              return Scaffold(
+                                body: Builder(
+                                  builder: (context) => TextButton(
+                                    onPressed: () {
+                                      showModalBottomSheet<void>(
+                                        context: context,
+                                        builder: (context) {
+                                          sheetStore = ArtworkScope.maybeOf(context);
+                                          return const SizedBox(height: 200);
+                                        },
+                                      );
+                                    },
+                                    child: const Text('open sheet'),
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        );
+                      },
+                      child: const Text('push'),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(homeStore, isNotNull);
+
+      // Push a route onto the root Navigator.
+      await tester.tap(find.text('push'));
+      await tester.pumpAndSettle();
+      expect(pushedRouteStore, isNotNull);
+      expect(identical(pushedRouteStore, homeStore), isTrue);
+
+      // Open a modal bottom sheet from the pushed route.
+      await tester.tap(find.text('open sheet'));
+      await tester.pumpAndSettle();
+      expect(sheetStore, isNotNull);
+      expect(identical(sheetStore, homeStore), isTrue);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('HostArtworkImage clamps downscaling and never upscales small images', (
       tester,
     ) async {

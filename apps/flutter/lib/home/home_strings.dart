@@ -42,6 +42,7 @@ final class HomeStrings {
       _fr ? 'Impossible d’actualiser l’accueil.' : 'Could not refresh Home.';
   String get explicit => _fr ? 'Explicite' : 'Explicit';
   String get back => _fr ? 'Retour' : 'Back';
+  String get playlist => _fr ? 'Playlist' : 'Playlist';
 
   String playTrack(String title) => _fr ? 'Lire $title' : 'Play $title';
 }

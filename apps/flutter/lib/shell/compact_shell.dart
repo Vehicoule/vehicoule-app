@@ -17,7 +17,7 @@ import '../home/home_models.dart';
 import '../home/home_strings.dart';
 import '../home/music_home.dart' show MusicHome;
 import '../home/pigeon_home_gateway.dart';
-import '../home/shelf_detail_page.dart';
+import '../home/remote_detail_view.dart';
 import '../music/library_flow.dart';
 import '../music/media_card.dart';
 import '../music/media_row.dart';
@@ -102,12 +102,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   final _library = GlobalKey<LibraryFlowState>();
   final _explore = GlobalKey<ExploreFlowState>();
   final _downloads = GlobalKey<DownloadsFlowState>();
+  final _remoteDetail = GlobalKey<RemoteDetailFlowState>();
   final _downloadsOpen = [false, false, false];
   final _visitedWorldLibrary = [false, false];
   bool _visitedExplore = false;
   bool _settingsOpen = false;
   bool _sourcesOpen = false;
   bool _searchOpen = false;
+  RemoteDetailRequest? _remoteDetailRequest;
   UnifiedSearchController? _searchController;
   bool _firstRunSheetShown = false;
   PluginsController? _observedPlugins;
@@ -132,15 +134,33 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   bool _reduced = false;
   double _fadeTarget = 1;
 
-  bool get _isHome => !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 0;
+  bool get _remoteDetailOpen => _remoteDetailRequest != null;
+  bool get _isHome =>
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world == 0 &&
+      _tab == 0;
   bool get _isExplore =>
-      !_settingsOpen && !_sourcesOpen && !_searchOpen && _world == 0 && _tab == 1;
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _world == 0 &&
+      _tab == 1;
   bool get _isDownloads =>
-      !_settingsOpen && !_sourcesOpen && !_searchOpen && _tab == 2 && _downloadsOpen[_world];
+      !_settingsOpen &&
+      !_sourcesOpen &&
+      !_searchOpen &&
+      !_remoteDetailOpen &&
+      _tab == 2 &&
+      _downloadsOpen[_world];
   bool get _isLibrary =>
       !_settingsOpen &&
       !_sourcesOpen &&
       !_searchOpen &&
+      !_remoteDetailOpen &&
       _world == 0 &&
       _tab == 2 &&
       !_downloadsOpen[0];
@@ -148,6 +168,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       !_settingsOpen &&
       !_sourcesOpen &&
       !_searchOpen &&
+      !_remoteDetailOpen &&
       _world != 0 &&
       _tab == 2 &&
       !_downloadsOpen[_world];
@@ -160,6 +181,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _ => SearchUniverse.music,
   };
 
+  void _syncBannerFeatured() {
+    _banner.featured =
+        MusicHome.resolveBannerLead(widget.tracks, _observedHome?.shelves ?? const []) != null;
+  }
+
   void _disposeSearchController() {
     _searchController?.dispose();
     _searchController = null;
@@ -170,7 +196,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   void didUpdateWidget(CompactShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     // Cold-start library loads toggle the banner action on the same frame.
-    _banner.featured = widget.tracks.length >= 5;
+    _syncBannerFeatured();
     if (_settingsOpen && (widget.settings ?? AppSettingsScope.maybeOf(context)) == null) {
       _settingsOpen = false;
       _syncHomeFade();
@@ -200,6 +226,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (_searchOpen && !identical(_searchController?.backend, activeSearchBackend)) {
       _disposeSearchController();
     }
+    if (_remoteDetailOpen && HomeGatewayScope.maybeOf(context) == null) {
+      _remoteDetailRequest = null;
+    }
     final plugins = _pluginsController;
     if (!identical(plugins, _observedPlugins)) {
       _observedPlugins?.removeListener(_onPluginsChanged);
@@ -218,6 +247,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         unawaited(home.load());
       }
     }
+    _syncBannerFeatured();
     _maybeAutoRefreshHome();
     _syncHomeFade();
     // Check immediately in case the controller hydrated before the shell mounted.
@@ -265,6 +295,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
 
   void _onHomeChanged() {
     if (!mounted) return;
+    _syncBannerFeatured();
     _maybeAutoRefreshHome();
     setState(() {});
   }
@@ -279,7 +310,8 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         plugins.needsFirstRunPrompt &&
         !_sourcesOpen &&
         !_settingsOpen &&
-        !_searchOpen) {
+        !_searchOpen &&
+        !_remoteDetailOpen) {
       _firstRunSheetShown = true;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted || !plugins.needsFirstRunPrompt) return;
@@ -302,6 +334,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         _settingsOpen ||
         _sourcesOpen ||
         _searchOpen ||
+        _remoteDetailOpen ||
         _isExplore ||
         _isLibrary ||
         _isWorldLibrary ||
@@ -355,6 +388,19 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     return _exploreSource!;
   }
 
+  void _openRemoteDetail(RemoteDetailRequest request) {
+    _cancelPagePointers();
+    setState(() => _remoteDetailRequest = request);
+    _syncHomeFade();
+  }
+
+  void _exitRemoteDetail() {
+    if (_remoteDetailRequest == null) return;
+    _cancelPagePointers();
+    setState(() => _remoteDetailRequest = null);
+    _syncHomeFade();
+  }
+
   void _handleHomeShelfItemTap(HomeShelfItem item) {
     final gateway = HomeGatewayScope.readMaybe(context);
     if (gateway == null) return;
@@ -369,20 +415,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         break;
       }
     }
-    Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, _, _) => ShelfDetailPage(
-          gateway: gateway,
-          pluginId: item.pluginId,
-          providerId: item.providerId,
-          kind: item.kind,
-          title: item.title,
-          subtitle: item.subtitle,
-          artworkAsset: item.artworkAsset,
-          providerName: providerName,
-        ),
+    _openRemoteDetail(
+      RemoteDetailRequest(
+        pluginId: item.pluginId,
+        providerId: item.providerId,
+        kind: item.kind,
+        title: item.title,
+        subtitle: item.subtitle,
+        artworkAsset: item.artworkAsset,
+        providerName: providerName,
       ),
     );
   }
@@ -461,6 +502,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     _explore.currentState?.cancelPointers();
     _library.currentState?.cancelPointers();
     _downloads.currentState?.cancelPointers();
+    _remoteDetail.currentState?.cancelPointers();
   }
 
   void _openSearch() {
@@ -563,20 +605,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final subtitle = hit.artists.isNotEmpty
         ? hit.artists
         : (hit.album.isNotEmpty ? hit.album : null);
-    Navigator.of(context).push<void>(
-      PageRouteBuilder<void>(
-        transitionDuration: Duration.zero,
-        reverseTransitionDuration: Duration.zero,
-        pageBuilder: (_, _, _) => ShelfDetailPage(
-          gateway: gateway,
-          pluginId: hit.pluginId,
-          providerId: hit.providerId,
-          kind: kind,
-          title: hit.title,
-          subtitle: subtitle,
-          artworkAsset: hit.artworkAsset,
-          providerName: hit.providerName,
-        ),
+    _openRemoteDetail(
+      RemoteDetailRequest(
+        pluginId: hit.pluginId,
+        providerId: hit.providerId,
+        kind: kind,
+        title: hit.title,
+        subtitle: subtitle,
+        artworkAsset: hit.artworkAsset,
+        providerName: hit.providerName,
       ),
     );
   }
@@ -647,6 +684,16 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   }
 
   void _navigate(int index) {
+    if (_remoteDetailOpen) {
+      _cancelPagePointers();
+      setState(() {
+        _remoteDetailRequest = null;
+        if (_searchOpen) _disposeSearchController();
+        if (index != _tab) _selectTabState(index);
+      });
+      _syncHomeFade();
+      return;
+    }
     if (_searchOpen) {
       _cancelPagePointers();
       setState(() {
@@ -704,8 +751,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final headerWidth = bodyWidth - 2 * gutter;
     final top = padding.top + AppSpace.topChromeOffset;
     final header = top + AppSpace.topHeaderClearance;
-    final featured = widget.tracks.length >= 5;
-    final lead = featured ? widget.tracks.first : null;
+    final homeController = _observedHome;
+    final homeGateway = HomeGatewayScope.maybeOf(context);
+    final exploreGateway = ExploreGatewayScope.maybeOf(context);
+    final remoteShelves = homeController?.shelves ?? const <AttributedHomeShelf>[];
+    final bannerLead = MusicHome.resolveBannerLead(widget.tracks, remoteShelves);
+    final featured = bannerLead != null;
     final textEnv = (
       MediaQuery.textScalerOf(context),
       MediaQuery.boldTextOf(context),
@@ -718,9 +769,10 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
       featured,
       header,
       bodyWidth,
-      lead?.id,
-      lead?.title,
-      lead?.artist,
+      bannerLead?.id,
+      bannerLead?.title,
+      bannerLead?.subtitle,
+      bannerLead?.providerName,
       textEnv,
       theme.textTheme.displayMedium,
       theme.textTheme.titleMedium,
@@ -729,7 +781,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (_bannerKey != bannerKey) {
       _bannerKey = bannerKey;
       _cachedBannerHeight = featured
-          ? MusicHome.bannerHeightFor(context, header: header, width: bodyWidth, lead: lead!)
+          ? MusicHome.bannerHeightForLead(
+              context,
+              header: header,
+              width: bodyWidth,
+              lead: bannerLead,
+            )
           : 0.0;
     }
     final bannerHeight = _cachedBannerHeight;
@@ -762,12 +819,9 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final showSources = _sourcesOpen && pluginsController != null;
     final searchController = _searchController;
     final showSearch = _searchOpen && searchController != null;
+    final showRemoteDetail = _remoteDetailRequest != null && homeGateway != null;
     final hasSearch = _searchBackend != null;
     final effectivePendingUpdates = _effectivePendingUpdates;
-    final homeController = _observedHome;
-    final homeGateway = HomeGatewayScope.maybeOf(context);
-    final exploreGateway = ExploreGatewayScope.maybeOf(context);
-    final remoteShelves = homeController?.shelves ?? const <AttributedHomeShelf>[];
     final openSourcesCallback =
         widget.onOpenSources ?? (pluginsController != null ? _openSources : null);
     final hasCatalogSource = _activeCatalogKey(pluginsController).isNotEmpty;
@@ -854,137 +908,173 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
         isTabActive: () => _isDownloads,
         onExit: _exitDownloads,
         onCancelPointers: _cancelPagePointers,
-        builder: (downloadsLayer, downloadsBar) {
-          final activeSpec = showSources
-              ? TopBarSpec(onBack: _exitSources, solid: _sourcesSolid, hideTrailing: true)
-              : showSettings
-              ? TopBarSpec(onBack: _exitSettings, solid: _settingsSolid, hideTrailing: true)
-              : _isDownloads
-              ? downloadsBar
-              : _isLibrary
-              ? libraryBar
-              : _isExplore
-              ? spec
-              : null;
-          return Stack(
-            fit: StackFit.expand,
-            children: [
-              _Destination(
-                visible: _isExplore,
-                interactive: _isExplore,
-                child: ColoredBox(color: canvas, child: navigator),
-              ),
-              _Destination(
-                visible: _isLibrary,
-                interactive: _isLibrary,
-                child: ColoredBox(color: canvas, child: library),
-              ),
-              for (var world = 1; world <= 2; world++)
-                if (_visitedWorldLibrary[world - 1])
+        builder: (downloadsLayer, downloadsBar) => RemoteDetailFlow(
+          key: _remoteDetail,
+          request: showRemoteDetail ? _remoteDetailRequest : null,
+          gateway: homeGateway,
+          header: header,
+          current: widget.current,
+          playbackIdentity: widget.playbackIdentity,
+          playing: widget.playing,
+          localTracks: widget.tracks,
+          favoriteLocal: widget.favorite,
+          onExit: _exitRemoteDetail,
+          builder: (remoteDetailLayer, remoteDetailBar) {
+            final activeSpec = showRemoteDetail
+                ? remoteDetailBar
+                : showSources
+                ? TopBarSpec(onBack: _exitSources, solid: _sourcesSolid, hideTrailing: true)
+                : showSettings
+                ? TopBarSpec(onBack: _exitSettings, solid: _settingsSolid, hideTrailing: true)
+                : _isDownloads
+                ? downloadsBar
+                : _isLibrary
+                ? libraryBar
+                : _isExplore
+                ? spec
+                : null;
+            return Stack(
+              fit: StackFit.expand,
+              children: [
+                _Destination(
+                  visible: _isExplore,
+                  interactive: _isExplore,
+                  child: ColoredBox(color: canvas, child: navigator),
+                ),
+                _Destination(
+                  visible: _isLibrary,
+                  interactive: _isLibrary,
+                  child: ColoredBox(color: canvas, child: library),
+                ),
+                for (var world = 1; world <= 2; world++)
+                  if (_visitedWorldLibrary[world - 1])
+                    _Destination(
+                      visible: _isWorldLibrary && _world == world,
+                      interactive: _isWorldLibrary && _world == world,
+                      child: ColoredBox(
+                        color: canvas,
+                        child: _worldLibraryPointers.listen(_buildWorldLibrary(s, world, header)),
+                      ),
+                    ),
+                if (downloadsLayer != null)
                   _Destination(
-                    visible: _isWorldLibrary && _world == world,
-                    interactive: _isWorldLibrary && _world == world,
+                    visible: _isDownloads,
+                    interactive: _isDownloads,
+                    child: ColoredBox(color: canvas, child: downloadsLayer),
+                  ),
+                if (showSettings)
+                  _Destination(
+                    visible: !showSources && !showSearch && !showRemoteDetail,
+                    interactive: !showSources && !showSearch && !showRemoteDetail,
                     child: ColoredBox(
                       color: canvas,
-                      child: _worldLibraryPointers.listen(_buildWorldLibrary(s, world, header)),
-                    ),
-                  ),
-              if (downloadsLayer != null)
-                _Destination(
-                  visible: _isDownloads,
-                  interactive: _isDownloads,
-                  child: ColoredBox(color: canvas, child: downloadsLayer),
-                ),
-              if (showSettings)
-                _Destination(
-                  visible: !showSources && !showSearch,
-                  interactive: !showSources && !showSearch,
-                  child: ColoredBox(
-                    color: canvas,
-                    child: _settingsPointers.listen(
-                      SettingsPage(
-                        scroll: _settingsScroll,
-                        header: header,
-                        controller: settingsController,
-                        pendingPluginUpdates: effectivePendingUpdates,
-                        onOpenSources:
-                            widget.onOpenSources ??
-                            (pluginsController != null ? _openSources : null),
+                      child: _settingsPointers.listen(
+                        SettingsPage(
+                          scroll: _settingsScroll,
+                          header: header,
+                          controller: settingsController,
+                          pendingPluginUpdates: effectivePendingUpdates,
+                          installedPluginCount: pluginsController?.plugins.length ?? 0,
+                          activePluginCount:
+                              pluginsController?.plugins.where((p) => p.active).length ?? 0,
+                          onOpenSources:
+                              widget.onOpenSources ??
+                              (pluginsController != null ? _openSources : null),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (showSources)
-                _Destination(
-                  visible: !showSearch,
-                  interactive: !showSearch,
-                  child: ColoredBox(
-                    color: canvas,
-                    child: _sourcesPointers.listen(
-                      SourcesPluginsPage(
-                        scroll: _sourcesScroll,
-                        header: header,
-                        controller: pluginsController,
+                if (showSources)
+                  _Destination(
+                    visible: !showSearch && !showRemoteDetail,
+                    interactive: !showSearch && !showRemoteDetail,
+                    child: ColoredBox(
+                      color: canvas,
+                      child: _sourcesPointers.listen(
+                        SourcesPluginsPage(
+                          scroll: _sourcesScroll,
+                          header: header,
+                          controller: pluginsController,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (showSearch)
-                _Destination(
-                  visible: true,
-                  interactive: true,
-                  child: ColoredBox(
-                    color: canvas,
-                    child: _searchPointers.listen(
-                      SearchPage(
-                        controller: searchController,
-                        topPadding: padding.top,
-                        onBack: _exitSearch,
-                        onPlayLocal: _playLocalSearchHit,
-                        onPlayRemote: _playRemoteSearchHit,
-                        onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
-                        onHitSaved: widget.onSearchHitSaved,
+                if (showSearch)
+                  _Destination(
+                    visible: !showRemoteDetail,
+                    interactive: !showRemoteDetail,
+                    child: ColoredBox(
+                      color: canvas,
+                      child: _searchPointers.listen(
+                        SearchPage(
+                          controller: searchController,
+                          topPadding: padding.top,
+                          onBack: _exitSearch,
+                          onPlayLocal: _playLocalSearchHit,
+                          onPlayRemote: _playRemoteSearchHit,
+                          onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
+                          onHitSaved: widget.onSearchHitSaved,
+                        ),
                       ),
                     ),
                   ),
-                ),
-              if (!showSearch) ...[
-                _TopBarChromeOverlay(
-                  bannerFlags: _banner.flags,
-                  overrideSolid: activeSpec?.solid,
-                  dark: dark,
-                  header: header,
-                ),
-                Positioned(
-                  top: top,
-                  left: gutter,
-                  right: gutter,
-                  child: _headerPointers.listen(
-                    _headerRow(
-                      context,
-                      s,
-                      colors,
-                      extra,
-                      spec: activeSpec,
-                      showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
-                      hasSettings: settingsController != null,
-                      hasSearch: hasSearch,
+                if (showRemoteDetail && remoteDetailLayer != null)
+                  _Destination(
+                    visible: true,
+                    interactive: true,
+                    child: ColoredBox(color: canvas, child: remoteDetailLayer),
+                  ),
+                if (!showSearch || showRemoteDetail) ...[
+                  _TopBarChromeOverlay(
+                    bannerFlags: _banner.flags,
+                    overrideSolid: activeSpec?.solid,
+                    dark: dark,
+                    header: header,
+                  ),
+                  Positioned(
+                    top: top,
+                    left: gutter,
+                    right: gutter,
+                    child: _headerPointers.listen(
+                      _headerRow(
+                        context,
+                        s,
+                        colors,
+                        extra,
+                        spec: activeSpec,
+                        showUtilities: headerWidth >= _headerWidthWithUtilities + _headerGap,
+                        hasSettings: settingsController != null,
+                        hasSearch: hasSearch,
+                      ),
                     ),
                   ),
-                ),
+                ],
               ],
-            ],
-          );
-        },
+            );
+          },
+        ),
       ),
     );
 
     final miniPlayer = widget.miniPlayer ?? const SizedBox(width: double.infinity);
+    final hideEmptyNotice =
+        widget.message == s.empty &&
+        (_tab != 0 ||
+            showSettings ||
+            showSources ||
+            showSearch ||
+            showRemoteDetail ||
+            remoteShelves.isNotEmpty ||
+            hasCatalogSource);
     return PopScope(
-      canPop: _tab == 0 && !showSettings && !showSources && !showSearch,
+      canPop: _tab == 0 && !showSettings && !showSources && !showSearch && !showRemoteDetail,
       onPopInvokedWithResult: (popped, _) {
         if (popped) return;
         if (widget.onPlayerBack?.call() == true) return;
+        if (showRemoteDetail) {
+          _exitRemoteDetail();
+          return;
+        }
         if (showSearch) {
           _exitSearch();
           return;
@@ -1020,7 +1110,12 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                   child: CustomPaint(painter: _HomeFadeScrimPainter(_homeCurve, canvas)),
                 ),
               ),
-              if (!showSettings && !showSources && !showSearch && _world != 0 && _tab != 2)
+              if (!showSettings &&
+                  !showSources &&
+                  !showSearch &&
+                  !showRemoteDetail &&
+                  _world != 0 &&
+                  _tab != 2)
                 _EmptyUniverseNotice(
                   animation: _homeCurve,
                   label: s.noContent,
@@ -1055,7 +1150,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (widget.message != null && !(_tab == 2 && widget.message == s.empty))
+              if (widget.message != null && !hideEmptyNotice)
                 Semantics(
                   liveRegion: true,
                   child: Padding(padding: const EdgeInsets.all(8), child: Text(widget.message!)),

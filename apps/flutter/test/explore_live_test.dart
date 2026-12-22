@@ -47,11 +47,13 @@ HostCatalogItem _item(
   String providerName = 'Deezer',
   String? subtitle,
   String? artworkAsset,
+  HostCatalogItemKind kind = HostCatalogItemKind.track,
 }) => HostCatalogItem(
   pluginId: pluginId,
   providerId: providerId,
   providerName: providerName,
   title: title,
+  kind: kind,
   subtitle: subtitle ?? 'Artist $id',
   artworkAsset: artworkAsset,
 );
@@ -201,6 +203,230 @@ void main() {
       expect(await source.loadAlbum('p', 'a'), isNull);
       expect(await source.loadArtist('p', 'a'), isNull);
       expect(await source.loadPlaylist('p', 'a'), isNull);
+    });
+
+    test('discover cards are not duplicated at the front of newAlbums', () async {
+      final gateway = _FakeGateway(
+        shelves: [
+          _shelf('A sweet winter...', [
+            _item('w1', 'Winter Laziness', providerId: 'pl-w1', kind: HostCatalogItemKind.playlist),
+            _item(
+              'w2',
+              'Mellow Pop Classics',
+              providerId: 'pl-w2',
+              kind: HostCatalogItemKind.playlist,
+            ),
+          ]),
+          _shelf('Song mixes', [
+            _item('m1', 'Song mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
+            _item('m2', 'Song mix 2', providerId: 'pl-m2', kind: HostCatalogItemKind.playlist),
+          ]),
+          _shelf('All hits', [
+            _item('h1', 'Hit album', providerId: 'al-h1', kind: HostCatalogItemKind.album),
+          ]),
+        ],
+      );
+      final source = HostExploreCatalogSource(gateway);
+      await source.load();
+
+      final catalog = source.build(const []);
+
+      // Discover carousel takes the first shelf's cards.
+      expect(catalog.discoverCarousel.map((c) => c.title), [
+        'Winter Laziness',
+        'Mellow Pop Classics',
+      ]);
+      // New albums leads with non-discover collection items only.
+      expect(catalog.newAlbums.map((a) => a.title), ['Song mix 1', 'Song mix 2', 'Hit album']);
+      final discoverIds = catalog.discoverCarousel.map((c) => c.albumId).toSet();
+      expect(catalog.newAlbums.any((a) => discoverIds.contains(a.id)), isFalse);
+    });
+
+    test('newAlbums falls back to first shelf when no other collections exist', () async {
+      final gateway = _FakeGateway(
+        shelves: [
+          _shelf('A sweet winter...', [
+            _item('w1', 'Winter Laziness', providerId: 'pl-w1', kind: HostCatalogItemKind.playlist),
+            _item(
+              'w2',
+              'Mellow Pop Classics',
+              providerId: 'pl-w2',
+              kind: HostCatalogItemKind.playlist,
+            ),
+          ]),
+        ],
+      );
+      final source = HostExploreCatalogSource(gateway);
+      await source.load();
+
+      final catalog = source.build(const []);
+
+      expect(catalog.discoverCarousel, hasLength(2));
+      expect(catalog.newAlbums.map((a) => a.title), ['Winter Laziness', 'Mellow Pop Classics']);
+    });
+
+    test('track shelf plus album shelf keeps refs separate and newAlbums clean', () async {
+      // Mirrors m3_live_ux_regression_test's HostExploreCatalogSource scene:
+      // a track-only first shelf feeding Discover, then an album shelf whose
+      // collection items must lead newAlbums without discover duplication.
+      final gateway = _FakeGateway(
+        shelves: [
+          _shelf(
+            'Quick picks',
+            [
+              _item(
+                'tr-1',
+                'One More Time',
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'tr-1',
+                providerName: 'YouTube Music',
+                subtitle: 'Daft Punk',
+              ),
+            ],
+            pluginId: 'org.vehicoule.ytm',
+            providerId: 's-tracks',
+            providerName: 'YouTube Music',
+          ),
+          _shelf(
+            'Albums',
+            [
+              _item(
+                'al-1',
+                'Discovery',
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'al-1',
+                providerName: 'YouTube Music',
+                subtitle: 'Daft Punk',
+                kind: HostCatalogItemKind.album,
+              ),
+            ],
+            pluginId: 'org.vehicoule.ytm',
+            providerId: 's-albums',
+            providerName: 'YouTube Music',
+          ),
+        ],
+      );
+      final source = HostExploreCatalogSource(gateway);
+      await source.load();
+
+      final catalog = source.build(const []);
+
+      expect(source.remoteRefForTrack('org.vehicoule.ytm:tr-1'), isNotNull);
+      expect(source.remoteRefForCollection('org.vehicoule.ytm:tr-1'), isNull);
+      expect(source.remoteRefForTrack('org.vehicoule.ytm:al-1'), isNull);
+      expect(
+        source.remoteRefForCollection('org.vehicoule.ytm:al-1')?.kind,
+        HostCatalogItemKind.album,
+      );
+      expect(catalog.topTracks[ExploreRegion.world], hasLength(1));
+      expect(catalog.newAlbums.map((a) => a.title), ['Discovery']);
+    });
+
+    test('discover badges follow shelf title semantics, never arbitrary cycling', () async {
+      Future<ExploreCatalog> buildFor(String shelfTitle) async {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf(shelfTitle, [
+                _item('a', 'One', providerId: 'p1'),
+                _item('b', 'Two', providerId: 'p2'),
+                _item('c', 'Three', providerId: 'p3'),
+              ]),
+            ],
+          ),
+        );
+        await source.load();
+        return source.build(const []);
+      }
+
+      // Every card from one shelf shares one coherent badge.
+      final winter = await buildFor('A sweet winter...');
+      expect(winter.discoverCarousel, hasLength(3));
+      expect(winter.discoverCarousel.map((c) => c.badge).toSet(), {ExploreBadge.curated});
+
+      expect((await buildFor('Song mixes')).discoverCarousel.first.badge, ExploreBadge.curated);
+      expect((await buildFor('All hits')).discoverCarousel.first.badge, ExploreBadge.trending);
+      expect(
+        (await buildFor("Today's biggest hits")).discoverCarousel.first.badge,
+        ExploreBadge.trending,
+      );
+      expect((await buildFor('Chill Hits')).discoverCarousel.first.badge, ExploreBadge.trending);
+      expect(
+        (await buildFor('New releases')).discoverCarousel.first.badge,
+        ExploreBadge.newRelease,
+      );
+      expect((await buildFor('Nouveautés')).discoverCarousel.first.badge, ExploreBadge.newRelease);
+      expect(
+        (await buildFor('French Touch Essentials')).discoverCarousel.first.badge,
+        ExploreBadge.essential,
+      );
+    });
+
+    test('classifies mood/moment shelves (EN + FR) with coherent icons', () async {
+      Future<ExploreCategory> categoryFor(String shelfTitle) async {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf(shelfTitle, [_item('a', 'One', providerId: 'p1')]),
+            ],
+          ),
+        );
+        await source.load();
+        return source.build(const []).categories.single;
+      }
+
+      final moodCases = <(String, ExploreMoodIcon)>[
+        ('A sweet winter...', ExploreMoodIcon.chill),
+        ('Winter', ExploreMoodIcon.chill),
+        ('Chill Hits', ExploreMoodIcon.chill),
+        ('Relax', ExploreMoodIcon.chill),
+        ('Calm', ExploreMoodIcon.chill),
+        ('Sweet', ExploreMoodIcon.chill),
+        ('Sad', ExploreMoodIcon.chill),
+        ('Focus', ExploreMoodIcon.focus),
+        ('Study', ExploreMoodIcon.focus),
+        ('Concentration', ExploreMoodIcon.focus),
+        ('Workout', ExploreMoodIcon.workout),
+        ('Gym', ExploreMoodIcon.workout),
+        ('Sport', ExploreMoodIcon.workout),
+        ('Sleep', ExploreMoodIcon.sleep),
+        ('Party', ExploreMoodIcon.party),
+        ('Energy', ExploreMoodIcon.energy),
+        ('Commute', ExploreMoodIcon.commute),
+        ('Romance', ExploreMoodIcon.feelGood),
+        ('Happy', ExploreMoodIcon.feelGood),
+        ('Summer', ExploreMoodIcon.feelGood),
+        ('Mood', ExploreMoodIcon.feelGood),
+        ('Feel', ExploreMoodIcon.feelGood),
+        ('Hiver', ExploreMoodIcon.chill),
+        ('Détente', ExploreMoodIcon.chill),
+        ('Calme', ExploreMoodIcon.chill),
+        ('Douceur', ExploreMoodIcon.chill),
+        ('Travail', ExploreMoodIcon.focus),
+        ('Fête', ExploreMoodIcon.party),
+        ('Soirée', ExploreMoodIcon.party),
+        ('Énergie', ExploreMoodIcon.energy),
+        ('Été', ExploreMoodIcon.feelGood),
+      ];
+      for (final (title, icon) in moodCases) {
+        final category = await categoryFor(title);
+        expect(category.kind, ExploreCategoryKind.mood, reason: title);
+        expect(category.moodIcon, icon, reason: title);
+      }
+
+      // Non-mood shelves stay genres with no mood icon.
+      for (final title in [
+        'All hits',
+        'Song mixes',
+        "Today's biggest hits",
+        'Rock',
+        'Albums',
+        'Quick picks',
+      ]) {
+        final category = await categoryFor(title);
+        expect(category.kind, ExploreCategoryKind.genre, reason: title);
+        expect(category.moodIcon, isNull, reason: title);
+      }
     });
   });
 
@@ -403,6 +629,189 @@ void main() {
       // Mixed providers → no common provider badge.
       expect(find.byType(ExploreProviderBadge), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('ExploreSectionHeading provider attribution layout', () {
+    Future<void> pumpHostHub(
+      WidgetTester tester, {
+      required Locale locale,
+      required double scale,
+    }) async {
+      await tester.binding.setSurfaceSize(const Size(360, 10000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await loadPlayerFonts(tester);
+
+      // Live-provider shape: mood shelf up front, then genre shelves with
+      // playlist/album collections and chart tracks, all from one provider.
+      final gateway = _FakeGateway(
+        shelves: [
+          _shelf('A sweet winter...', [
+            _item(
+              'w1',
+              'Winter Laziness',
+              providerId: 'pl-w1',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.playlist,
+              artworkAsset: 'sillage.jpg',
+            ),
+            _item(
+              'w2',
+              'Mellow Pop Classics',
+              providerId: 'pl-w2',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.playlist,
+              artworkAsset: 'outside.jpg',
+            ),
+          ], providerName: 'YouTube Music'),
+          _shelf('Song mixes', [
+            _item(
+              'm1',
+              'Song mix 1',
+              providerId: 'pl-m1',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.playlist,
+            ),
+            _item(
+              'm2',
+              'Song mix 2',
+              providerId: 'pl-m2',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.playlist,
+            ),
+          ], providerName: 'YouTube Music'),
+          _shelf("Today's biggest hits", [
+            _item('h1', 'Hit One', providerId: 'tr-h1', providerName: 'YouTube Music'),
+            _item('h2', 'Hit Two', providerId: 'tr-h2', providerName: 'YouTube Music'),
+          ], providerName: 'YouTube Music'),
+          _shelf('Fresh drops', [
+            _item(
+              'n1',
+              'Fresh album',
+              providerId: 'al-n1',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.album,
+              artworkAsset: 'mauve.jpg',
+            ),
+          ], providerName: 'YouTube Music'),
+        ],
+      );
+      final source = HostExploreCatalogSource(gateway);
+      await source.load();
+      final catalog = source.build(const []);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.light),
+          locale: locale,
+          supportedLocales: const [Locale('fr'), Locale('en')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: const Size(360, 10000),
+              textScaler: TextScaler.linear(scale),
+              devicePixelRatio: 3,
+            ),
+            child: DefaultAssetBundle(
+              bundle: ArtworkBundle(),
+              child: Scaffold(
+                body: ExploreHub.actions(
+                  scroll: ScrollController(),
+                  header: 115,
+                  catalog: catalog,
+                  rankedGenres: catalog.genreIds,
+                  actions: TrackActions(
+                    current: null,
+                    playing: false,
+                    play: (_) => () {},
+                    favorite: (_) => () {},
+                  ),
+                  onOpenCategory: (_) {},
+                  onOpenMoodsGenres: () {},
+                  onOpenReleases: () {},
+                  onOpenCharts: () {},
+                  onOpenAlbum: (_) {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> expectCleanHeadings(WidgetTester tester, double scale, Locale locale) async {
+      final reason = 'scale $scale, locale $locale';
+      final headings = tester
+          .widgetList<ExploreSectionHeading>(find.byType(ExploreSectionHeading))
+          .toList();
+      // Discover, Moods & moments, New albums & singles, Genres.
+      expect(headings, hasLength(4), reason: reason);
+
+      for (final heading in headings) {
+        final headingFinder = find.byWidget(heading);
+        final titleFinder = find.descendant(of: headingFinder, matching: find.text(heading.title));
+        expect(titleFinder, findsOneWidget, reason: '${heading.title} ($reason)');
+
+        // Zero truncation: the headline never exceeds its line budget.
+        final paragraph = tester.renderObject<RenderParagraph>(titleFinder);
+        expect(
+          paragraph.didExceedMaxLines,
+          isFalse,
+          reason: '${heading.title} truncated ($reason)',
+        );
+
+        // The provider badge is tucked directly below the title, aligned to
+        // its start edge — never inline beside it.
+        final badgeFinder = find.descendant(
+          of: headingFinder,
+          matching: find.byType(ExploreProviderBadge),
+        );
+        expect(badgeFinder, findsOneWidget, reason: '${heading.title} ($reason)');
+        final titleRect = tester.getRect(titleFinder);
+        final badgeRect = tester.getRect(badgeFinder);
+        expect(
+          badgeRect.top,
+          greaterThanOrEqualTo(titleRect.bottom),
+          reason: '${heading.title} badge not below title ($reason)',
+        );
+        expect(
+          (badgeRect.left - titleRect.left).abs(),
+          lessThan(0.5),
+          reason: '${heading.title} badge not aligned under title ($reason)',
+        );
+      }
+
+      // ≥ 48 dp action targets survive the new layout.
+      final action = find.byKey(const ValueKey('explore-see-all-releases'));
+      expect(action, findsOneWidget, reason: reason);
+      final actionSize = tester.getSize(action);
+      expect(actionSize.height, greaterThanOrEqualTo(48), reason: reason);
+      expect(actionSize.width, greaterThanOrEqualTo(48), reason: reason);
+
+      expect(find.byType(BackdropFilter), findsNothing, reason: reason);
+      expect(tester.takeException(), isNull, reason: reason);
+    }
+
+    testWidgets('1.0x EN on 360dp: headings untruncated, badges below titles', (tester) async {
+      await pumpHostHub(tester, locale: const Locale('en'), scale: 1.0);
+      await expectCleanHeadings(tester, 1.0, const Locale('en'));
+    });
+
+    testWidgets('1.0x FR on 360dp: headings untruncated, badges below titles', (tester) async {
+      await pumpHostHub(tester, locale: const Locale('fr'), scale: 1.0);
+      await expectCleanHeadings(tester, 1.0, const Locale('fr'));
+    });
+
+    testWidgets('2.0x EN on 360dp: headings untruncated, badges below titles', (tester) async {
+      await pumpHostHub(tester, locale: const Locale('en'), scale: 2.0);
+      await expectCleanHeadings(tester, 2.0, const Locale('en'));
+    });
+
+    testWidgets('2.0x FR on 360dp: headings untruncated, badges below titles', (tester) async {
+      await pumpHostHub(tester, locale: const Locale('fr'), scale: 2.0);
+      await expectCleanHeadings(tester, 2.0, const Locale('fr'));
     });
   });
 

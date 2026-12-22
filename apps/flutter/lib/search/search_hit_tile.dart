@@ -8,6 +8,12 @@ import 'search_controller.dart';
 import 'search_models.dart';
 import 'search_strings.dart';
 
+RoundedSuperellipseBorder _groupedRowShape(bool first, bool last) {
+  const outer = Radius.circular(AppRadius.card);
+  const inner = Radius.circular(AppRadius.groupInner);
+  return g2Border(BorderRadius.vertical(top: first ? outer : inner, bottom: last ? outer : inner));
+}
+
 /// Monochrome provider attribution badge shown on remote hits and lyric
 /// matches. Uses only Zinc/Graphite surface tokens — no hardcoded colors.
 class ProviderBadge extends StatelessWidget {
@@ -24,11 +30,11 @@ class ProviderBadge extends StatelessWidget {
       label: s.providerBadge(providerName),
       child: DecoratedBox(
         decoration: ShapeDecoration(
-          color: colors.surfaceContainerHigh,
+          color: colors.surfaceContainerHighest,
           shape: g2Border(BorderRadius.circular(AppRadius.badge)),
         ),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
           child: Text(
             providerName,
             style: text.labelSmall?.copyWith(color: colors.onSurfaceVariant),
@@ -56,6 +62,8 @@ class SearchHitTile extends StatelessWidget {
     this.onPlayRemote,
     this.onOpenRemote,
     this.onHitSaved,
+    this.first = true,
+    this.last = true,
   });
 
   final SearchHitItem hit;
@@ -64,6 +72,8 @@ class SearchHitTile extends StatelessWidget {
   final ValueChanged<SearchHitItem>? onPlayRemote;
   final ValueChanged<SearchHitItem>? onOpenRemote;
   final ValueChanged<String>? onHitSaved;
+  final bool first;
+  final bool last;
 
   static String _formatDuration(int ms) {
     final totalSeconds = ms ~/ 1000;
@@ -164,13 +174,15 @@ class SearchHitTile extends StatelessWidget {
       ],
     );
 
+    final shape = _groupedRowShape(first, last);
     final tile = Material(
       key: ValueKey('search-hit-${hit.hitKey}'),
       color: colors.surface,
-      shape: g2Border(BorderRadius.circular(AppRadius.card)),
+      shape: shape,
+      clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(AppRadius.card),
+        customBorder: shape,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           child: content,
@@ -238,16 +250,16 @@ class _SaveButton extends StatelessWidget {
             ? SizedBox(
                 width: 20,
                 height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2.2, color: colors.onPrimary),
+                child: CircularProgressIndicator(strokeWidth: 2.2, color: colors.onSurfaceVariant),
               )
-            : Icon(Icons.add_rounded, size: 24, color: colors.onPrimary),
+            : Icon(Icons.add_rounded, size: 22, color: colors.onSurface),
         onPressed: saving ? null : onSave,
         actionIdentity: ('search-save', hit.hitKey, false),
         size: const Size.square(48),
-        background: colors.primary,
-        foreground: colors.onPrimary,
-        disabledBackground: colors.primary.withValues(alpha: 0.5),
-        disabledForeground: colors.onPrimary.withValues(alpha: 0.6),
+        background: colors.surfaceContainerHigh,
+        foreground: colors.onSurface,
+        disabledBackground: colors.surfaceContainerHigh.withValues(alpha: 0.6),
+        disabledForeground: colors.onSurfaceVariant,
         restingRadius: AppRadius.pill,
         pressedRadius: AppRadius.pressed,
       ),
@@ -257,10 +269,18 @@ class _SaveButton extends StatelessWidget {
 
 /// A lyrics match row with provider attribution badge.
 class SearchLyricTile extends StatelessWidget {
-  const SearchLyricTile({super.key, required this.match, this.index});
+  const SearchLyricTile({
+    super.key,
+    required this.match,
+    this.index,
+    this.first = true,
+    this.last = true,
+  });
 
   final SearchLyricMatch match;
   final int? index;
+  final bool first;
+  final bool last;
 
   @override
   Widget build(BuildContext context) {
@@ -272,6 +292,7 @@ class SearchLyricTile extends StatelessWidget {
     ];
     final subtitle = subtitleParts.join(' · ');
     final keySuffix = index != null ? '#$index' : '';
+    final shape = _groupedRowShape(first, last);
     return RepaintBoundary(
       child: Semantics(
         container: true,
@@ -279,7 +300,8 @@ class SearchLyricTile extends StatelessWidget {
         child: Material(
           key: ValueKey('search-lyric-${match.pluginId}/${match.providerId}$keySuffix'),
           color: colors.surface,
-          shape: g2Border(BorderRadius.circular(AppRadius.card)),
+          shape: shape,
+          clipBehavior: Clip.antiAlias,
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             child: Row(

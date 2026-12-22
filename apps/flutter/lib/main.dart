@@ -204,19 +204,9 @@ class _VehicouleAppState extends State<VehicouleApp> {
 
   @override
   Widget build(BuildContext context) {
-    var scopedHome = widget.home;
-    if (_plugins != null) {
-      scopedHome = PluginsScope(controller: _plugins!, child: scopedHome);
-    }
-    if (_artwork != null) {
-      scopedHome = ArtworkScope(key: ValueKey(_artwork), store: _artwork!, child: scopedHome);
-    }
-    if (_search != null) {
-      scopedHome = SearchScope(backend: _search!, child: scopedHome);
-    }
     return ListenableBuilder(
       listenable: _settings,
-      child: AppSettingsScope(controller: _settings, child: scopedHome),
+      child: AppSettingsScope(controller: _settings, child: widget.home),
       builder: (context, child) => MaterialApp(
         title: 'Vehicoule',
         debugShowCheckedModeBanner: false,
@@ -227,6 +217,21 @@ class _VehicouleAppState extends State<VehicouleApp> {
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
         supportedLocales: const [Locale('en'), Locale('fr')],
         home: child,
+        // Mount plugin/artwork/search scopes above the root Navigator so
+        // pushed routes and modal sheets can always resolve them.
+        builder: (context, navigator) {
+          var scoped = navigator!;
+          if (_search != null) {
+            scoped = SearchScope(backend: _search!, child: scoped);
+          }
+          if (_artwork != null) {
+            scoped = ArtworkScope(key: ValueKey(_artwork), store: _artwork!, child: scoped);
+          }
+          if (_plugins != null) {
+            scoped = PluginsScope(controller: _plugins!, child: scoped);
+          }
+          return scoped;
+        },
       ),
     );
   }

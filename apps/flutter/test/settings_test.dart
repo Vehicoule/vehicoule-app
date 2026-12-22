@@ -672,6 +672,100 @@ void main() {
       expect(saved.last.language, AppLanguageMode.en);
     });
   });
+
+  group('SettingsPage Sources & Plugins subtitle', () {
+    Widget settingsApp({
+      int pendingPluginUpdates = 0,
+      int installedPluginCount = 0,
+      int activePluginCount = 0,
+      Locale locale = const Locale('en'),
+    }) {
+      final controller = AppSettingsController(
+        initial: AppSettings(
+          theme: AppThemeMode.system,
+          language: locale.languageCode == 'fr' ? AppLanguageMode.fr : AppLanguageMode.en,
+        ),
+      );
+      return MaterialApp(
+        theme: playerTheme(Brightness.light),
+        locale: locale,
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        supportedLocales: const [Locale('en'), Locale('fr')],
+        home: Scaffold(
+          body: SettingsPage(
+            scroll: ScrollController(),
+            header: 0,
+            controller: controller,
+            pendingPluginUpdates: pendingPluginUpdates,
+            installedPluginCount: installedPluginCount,
+            activePluginCount: activePluginCount,
+          ),
+        ),
+      );
+    }
+
+    testWidgets('shows default offline subtitle when no plugins are installed', (tester) async {
+      await tester.pumpWidget(settingsApp());
+      await tester.pumpAndSettle();
+      expect(find.text('No plugins installed · Offline mode'), findsOneWidget);
+    });
+
+    testWidgets('shows active source count when plugins are active', (tester) async {
+      await tester.pumpWidget(settingsApp(installedPluginCount: 1, activePluginCount: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('1 active source'), findsOneWidget);
+
+      await tester.pumpWidget(settingsApp(installedPluginCount: 3, activePluginCount: 2));
+      await tester.pumpAndSettle();
+      expect(find.text('2 active sources'), findsOneWidget);
+    });
+
+    testWidgets('shows installed-but-inactive count when plugins exist but none active', (
+      tester,
+    ) async {
+      await tester.pumpWidget(settingsApp(installedPluginCount: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('1 plugin installed · Inactive'), findsOneWidget);
+
+      await tester.pumpWidget(settingsApp(installedPluginCount: 3));
+      await tester.pumpAndSettle();
+      expect(find.text('3 plugins installed · Inactive'), findsOneWidget);
+    });
+
+    testWidgets('pending updates take priority over active and installed counts', (tester) async {
+      await tester.pumpWidget(
+        settingsApp(pendingPluginUpdates: 2, installedPluginCount: 3, activePluginCount: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2 updates need consent'), findsOneWidget);
+    });
+
+    testWidgets('renders French subtitles for all states', (tester) async {
+      await tester.pumpWidget(settingsApp(locale: const Locale('fr')));
+      await tester.pumpAndSettle();
+      expect(find.text('Aucun plugin installé · Mode hors ligne'), findsOneWidget);
+
+      await tester.pumpWidget(
+        settingsApp(locale: const Locale('fr'), installedPluginCount: 1, activePluginCount: 1),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1 source active'), findsOneWidget);
+
+      await tester.pumpWidget(
+        settingsApp(locale: const Locale('fr'), installedPluginCount: 2, activePluginCount: 2),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2 sources actives'), findsOneWidget);
+
+      await tester.pumpWidget(settingsApp(locale: const Locale('fr'), installedPluginCount: 1));
+      await tester.pumpAndSettle();
+      expect(find.text('1 plugin installé · Inactif'), findsOneWidget);
+
+      await tester.pumpWidget(settingsApp(locale: const Locale('fr'), installedPluginCount: 3));
+      await tester.pumpAndSettle();
+      expect(find.text('3 plugins installés · Inactifs'), findsOneWidget);
+    });
+  });
 }
 
 class _StatefulHomeProbe extends StatefulWidget {

@@ -8,7 +8,11 @@ import 'package:vehicoule/home/banner_progress.dart';
 import 'package:vehicoule/home/home_controller.dart';
 import 'package:vehicoule/home/home_models.dart';
 import 'package:vehicoule/home/music_home.dart';
+import 'package:vehicoule/home/remote_detail_view.dart';
 import 'package:vehicoule/home/shelf_detail_page.dart';
+import 'package:vehicoule/music/destination_detail.dart';
+import 'package:vehicoule/music/weighted_card_carousel.dart';
+import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
 
 import 'player_test_support.dart';
@@ -60,6 +64,7 @@ HomeShelfItem _item(
   String title = 'Neon palms',
   String? subtitle = 'Lina Mora',
   bool explicit = false,
+  String? artworkAsset,
 }) => HomeShelfItem(
   pluginId: 'plugin-soundwave',
   providerId: id,
@@ -67,23 +72,27 @@ HomeShelfItem _item(
   title: title,
   subtitle: subtitle,
   explicit: explicit,
+  artworkAsset: artworkAsset,
 );
 
-AttributedHomeShelf _shelf({String id = 'shelf-late-night', List<HomeShelfItem>? items}) =>
-    AttributedHomeShelf(
-      id: id,
-      pluginId: 'plugin-soundwave',
-      providerName: 'Soundwave',
-      title: 'Late night drives',
-      subtitle: 'Synthwave picks',
-      items:
-          items ??
-          [
-            _item('t1'),
-            _item('t2', title: 'Chrome sunset'),
-            _item('t3', title: 'Midnight drive', explicit: true),
-          ],
-    );
+AttributedHomeShelf _shelf({
+  String id = 'shelf-late-night',
+  String title = 'Late night drives',
+  List<HomeShelfItem>? items,
+}) => AttributedHomeShelf(
+  id: id,
+  pluginId: 'plugin-soundwave',
+  providerName: 'Soundwave',
+  title: title,
+  subtitle: 'Synthwave picks',
+  items:
+      items ??
+      [
+        _item('t1'),
+        _item('t2', title: 'Chrome sunset'),
+        _item('t3', title: 'Midnight drive', explicit: true),
+      ],
+);
 
 HomeSnapshotData _snapshot(int version, {List<AttributedHomeShelf> shelves = const []}) =>
     HomeSnapshotData(version: version, shelves: shelves);
@@ -594,6 +603,160 @@ void main() {
         expect(retry.width >= 48, isTrue);
         expect(retry.height >= 48, isTrue);
       });
+
+      testWidgets('HomeStudy D multi-shelf live catalog: $theme $language, 2.0x scale', (
+        tester,
+      ) async {
+        final shelves = [
+          _shelf(
+            id: 'shelf-playlists',
+            title: 'Featured Playlists',
+            items: [
+              _item(
+                'pl-1',
+                kind: HomeItemKind.playlist,
+                title: 'Midnight Pulse',
+                subtitle: '42 tracks',
+              ),
+              _item(
+                'pl-2',
+                kind: HomeItemKind.playlist,
+                title: 'Concrete Jazz',
+                subtitle: '18 tracks',
+              ),
+              _item(
+                'pl-3',
+                kind: HomeItemKind.playlist,
+                title: 'Night Drive',
+                subtitle: '24 tracks',
+              ),
+            ],
+          ),
+          _shelf(
+            id: 'shelf-tracks',
+            title: 'Quick Picks',
+            items: [
+              _item(
+                'tr-1',
+                kind: HomeItemKind.track,
+                title: 'Chrome Horizon',
+                subtitle: 'Kavinsky',
+              ),
+              _item('tr-2', kind: HomeItemKind.track, title: 'Solstice', subtitle: 'Rone'),
+            ],
+          ),
+          _shelf(
+            id: 'shelf-artists',
+            title: 'Artists for You',
+            items: [_item('ar-1', kind: HomeItemKind.artist, title: 'Air', subtitle: 'Electronic')],
+          ),
+        ];
+        final lead = MusicHome.resolveBannerLead(const [], shelves);
+        expect(lead, isNotNull);
+        expect(lead!.title, 'Midnight Pulse');
+
+        await _pumpHome(
+          tester,
+          shelves: shelves,
+          brightness: brightness,
+          language: language,
+          scale: 2.0,
+        );
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        expect(find.byType(WeightedCardCarousel), findsOneWidget);
+        expect(find.text('Featured Playlists'), findsOneWidget);
+      });
+
+      testWidgets('RemoteDetailFlow: $theme $language, inline top bar and 2.0x scale', (
+        tester,
+      ) async {
+        final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(_detail());
+        await tester.binding.setSurfaceSize(const Size(360, 640));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await loadPlayerFonts(tester);
+        var exited = false;
+        await tester.pumpWidget(
+          _app(
+            RemoteDetailFlow(
+              request: const RemoteDetailRequest(
+                pluginId: 'plug.soundwave',
+                providerId: 'alb-1',
+                kind: HomeItemKind.album,
+                title: 'City Lights',
+                subtitle: 'Solstice',
+                providerName: 'Soundwave',
+              ),
+              gateway: gateway,
+              header: 64,
+              current: null,
+              playing: false,
+              localTracks: const [],
+              favoriteLocal: (_) => null,
+              onExit: () => exited = true,
+              showInlineTopBar: true,
+              builder: (page, _) => page ?? const SizedBox.shrink(),
+            ),
+            brightness: brightness,
+            language: language,
+            scale: 2.0,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(BackdropFilter), findsNothing);
+        expect(find.byType(DestinationDetail), findsOneWidget);
+        expect(find.text('Midnight drive'), findsOneWidget);
+        await tester.tap(find.text('Midnight drive'));
+        await tester.pumpAndSettle();
+        expect(gateway.ingested.length, 1);
+        expect(gateway.ingested.first.providerId, 't1');
+        expect(exited, isFalse);
+      });
     }
+
+    test('resolveBannerLead skips remote items already present in local On repeat tracks', () {
+      final shelves = [
+        _shelf(
+          id: 'shelf-picks',
+          title: 'Quick picks',
+          items: [
+            _item(
+              'tr-1',
+              kind: HomeItemKind.track,
+              title: 'Midnight Pulse',
+              subtitle: 'Kavinsky',
+              artworkAsset: 'media:remote:0123456789abcdef0123456789abcdef',
+            ),
+            _item(
+              'tr-2',
+              kind: HomeItemKind.track,
+              title: 'Solstice',
+              subtitle: 'Rone',
+              artworkAsset: 'media:remote:fedcba9876543210fedcba9876543210',
+            ),
+          ],
+        ),
+        _shelf(
+          id: 'shelf-albums',
+          title: 'Albums',
+          items: [
+            _item(
+              'alb-1',
+              kind: HomeItemKind.album,
+              title: 'Neon Nights',
+              subtitle: 'Lina Mora',
+              artworkAsset: 'media:remote:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            ),
+          ],
+        ),
+      ];
+      final local = [
+        Track(id: 'local-1', title: 'Midnight Pulse', artist: 'Kavinsky', liked: false),
+      ];
+      final lead = MusicHome.resolveBannerLead(local, shelves);
+      expect(lead, isNotNull);
+      expect(lead!.title, 'Solstice');
+    });
   });
 }
