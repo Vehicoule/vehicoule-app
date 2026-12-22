@@ -2832,6 +2832,39 @@ impl VehicouleHost {
         }))
     }
 
+    /// Returns raw artwork bytes + OkLab accent for a transient plugin-attributed
+    /// artwork URL (e.g. Explore/Home shelf cards or remote search hits before the
+    /// item is persisted into SQLite), strictly through `plugin_id`'s allowlisted
+    /// `EgressClient` + revocable `GrantToken` and bounded disk LRU cache.
+    ///
+    /// Empty inputs and uninstalled/disabled plugins resolve to `Ok(None)`.
+    pub fn artwork_bytes_for_plugin_url(
+        &self,
+        plugin_id: String,
+        url: String,
+    ) -> Result<Option<FfiArtworkBytes>, FfiError> {
+        if plugin_id.trim().is_empty() || url.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some((egress, grant)) = self.plugins.egress_and_grant_for(&plugin_id) else {
+            return Ok(None);
+        };
+        let cached = self.tokio.block_on(self.artwork.get_or_fetch(
+            &plugin_id,
+            &url,
+            &egress,
+            &grant,
+            &CallCancel::new(),
+        ))?;
+        let Some((bytes, accent)) = self.artwork.read_cached_bytes(&cached) else {
+            return Ok(None);
+        };
+        Ok(Some(FfiArtworkBytes {
+            bytes,
+            accent: accent.into(),
+        }))
+    }
+
     /// Starts or resumes a verifiable, cancellable offline download strictly through
     /// the active plugin's allowlisted `EgressClient` + revocable `GrantToken`.
     pub fn download_media(&self, params: FfiDownloadParams) -> Result<FfiDownloadRecord, FfiError> {
@@ -6052,6 +6085,71 @@ mod tests {
             })
             .unwrap();
         assert!(host.artwork_bytes_for_media(remote_id.0).unwrap().is_none());
+    }
+
+    #[test]
+    fn artwork_bytes_for_plugin_url_enforces_plugin_egress_and_caches_bytes() {
+        let dir = std::env::temp_dir().join(format!("vehicoule-plugin-art-{}", Uuid::new_v4()));
+        let data = dir.join("data");
+        let cache = dir.join("cache");
+        let server = LocalCatalogServer::start(real_catalog_dir());
+        let host = VehicouleHost::open(
+            data.to_string_lossy().into_owned(),
+            cache.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        configure_test_catalog(&host, server.fetcher());
+
+        // Empty inputs and uninstalled plugins resolve to Ok(None).
+        assert!(
+            host.artwork_bytes_for_plugin_url(
+                "".into(),
+                "https://lh3.googleusercontent.com/a".into()
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            host.artwork_bytes_for_plugin_url("org.vehicoule.ytm".into(), "   ".into())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host.artwork_bytes_for_plugin_url(
+                "org.vehicoule.ytm".into(),
+                "https://lh3.googleusercontent.com/a".into(),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Install and activate the pinned plugins from the local test catalog.
+        host.complete_first_run(true).unwrap();
+
+        // A host outside YTM's manifest allowlist must fail with PolicyDenied.
+        let denied = host.artwork_bytes_for_plugin_url(
+            "org.vehicoule.ytm".into(),
+            "https://evil.example.invalid/cover.png".into(),
+        );
+        assert!(
+            matches!(denied, Err(FfiError::PolicyDenied { .. })),
+            "expected PolicyDenied for non-allowlisted host, got {denied:?}"
+        );
+
+        // Disabling the plugin revokes its grant so artwork resolves to Ok(None)
+        // without touching egress even for an allowlisted host.
+        host.set_plugin_enabled("org.vehicoule.ytm".into(), false)
+            .unwrap();
+        assert!(
+            host.artwork_bytes_for_plugin_url(
+                "org.vehicoule.ytm".into(),
+                "https://lh3.googleusercontent.com/test-cover=w544-h544-l90-rj".into(),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -156,6 +156,7 @@ class Feed extends StatelessWidget {
     this.top,
     this.bottom = AppSpace.feedBottom,
     this.onOffset,
+    this.physics,
   });
 
   final ScrollController scroll;
@@ -163,6 +164,7 @@ class Feed extends StatelessWidget {
   final double? top;
   final ValueChanged<double>? onOffset;
   final List<Widget> slivers;
+  final ScrollPhysics? physics;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
@@ -176,6 +178,7 @@ class Feed extends StatelessWidget {
       child: ScrollNotificationObserver(
         child: CustomScrollView(
           controller: scroll,
+          physics: physics,
           slivers: [
             if ((top ?? header) > 0) SliverToBoxAdapter(child: SizedBox(height: top ?? header)),
             ...slivers,

@@ -1063,6 +1063,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     }
     return MusicLibraryScope(
       notifier: _library,
+      playCatalogTrack: _playCatalogTrack,
       command: (reader, action, item) async {
         if (player == null ||
             inputEpoch != _inputEpoch ||

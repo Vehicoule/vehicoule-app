@@ -10,12 +10,14 @@ import org.vehicoule.ffi.FfiException
 // read or plugin fetch cannot stall Media3 commands. Raw file paths and source
 // URLs never cross into Dart; only opaque bytes + accent seed are returned.
 //
-// Genuine misses (unknown media ID, detached bridge, FfiException.NotFound)
+// Genuine misses (unknown media ID, detached bridge, FfiException.NotFound, or
+// permanent remote rejection such as PolicyDenied/Revoked/NotInstalled/HttpStatus)
 // return null and may be negatively cached by Flutter. Transient host errors
 // (Offline, Storage, UpstreamTimeout, etc.) propagate so Flutter renders the
 // fallback placeholder without pinning a permanent negative cache entry.
 internal class ArtworkBridge(
     private val runtime: PlaybackRuntime,
+    private val remoteArtwork: RemoteArtworkRegistry = RemoteArtworkRegistry(),
 ) : ArtworkApi {
     @Volatile private var attached = false
 
@@ -34,7 +36,12 @@ internal class ArtworkBridge(
         return withContext(runtime.io) {
             if (!attached) return@withContext null
             try {
-                val result = runtime.host.artworkBytesForMedia(mediaId) ?: return@withContext null
+                val result = if (RemoteArtworkRegistry.isRemoteToken(mediaId)) {
+                    val target = remoteArtwork.resolve(mediaId) ?: return@withContext null
+                    runtime.host.artworkBytesForPluginUrl(target.pluginId, target.url)
+                } else {
+                    runtime.host.artworkBytesForMedia(mediaId)
+                } ?: return@withContext null
                 if (!attached) return@withContext null
                 ArtworkBytes(
                     bytes = result.bytes,
@@ -45,11 +52,23 @@ internal class ArtworkBridge(
                 )
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (_: FfiException.NotFound) {
-                null
+            } catch (e: FfiException) {
+                if (e.isPermanentArtworkMiss()) null else throw e
             } catch (e: IllegalStateException) {
                 if (!attached) null else throw e
             }
         }
     }
+}
+
+private fun FfiException.isPermanentArtworkMiss(): Boolean = when (this) {
+    is FfiException.NotFound,
+    is FfiException.PolicyDenied,
+    is FfiException.Revoked,
+    is FfiException.NotInstalled,
+    is FfiException.HttpStatus,
+    is FfiException.ResponseTooLarge,
+    is FfiException.InvalidArgument,
+    -> true
+    else -> false
 }

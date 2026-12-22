@@ -126,6 +126,7 @@ final class ExploreCurrent {
     String? cardId,
     this.providerName,
   }) : id = cardId ?? album.id,
+       albumId = album.id,
        title = album.title,
        subtitle = album.artist,
        categoryId = album.categoryId,
@@ -134,6 +135,7 @@ final class ExploreCurrent {
        artworkAsset = album.artworkAsset;
 
   final String id;
+  final String albumId;
   final String title;
   final String subtitle;
   final ExploreBadge badge;

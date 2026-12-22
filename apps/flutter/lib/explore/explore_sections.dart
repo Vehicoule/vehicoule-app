@@ -102,21 +102,33 @@ Widget exploreHighlights(
   Key? key,
   required Key carouselKey,
   required Object Function(String) scope,
+  ValueChanged<ExploreCurrent>? onOpenCurrent,
 }) => SliverToBoxAdapter(
   child: WeightedCardCarousel(
     key: key,
     carouselKey: carouselKey,
     items: [
       for (final item in items)
-        playableMediaCard(
-          actions,
-          item.leadTrack,
-          scope: scope(item.id),
-          title: item.title,
-          subtitle: item.subtitle,
-          artworkAsset: item.artworkAsset,
-          badge: s.currentBadgeLabel(item.badge.name),
-        ),
+        if (item.leadTrack == null && onOpenCurrent != null)
+          MediaCardItem(
+            title: item.title,
+            subtitle: item.subtitle,
+            artworkAsset: item.artworkAsset,
+            badge: s.currentBadgeLabel(item.badge.name),
+            onTapHint: s.exploreOpenAlbum,
+            pressIdentity: scope(item.id),
+            onTap: () => onOpenCurrent(item),
+          )
+        else
+          playableMediaCard(
+            actions,
+            item.leadTrack,
+            scope: scope(item.id),
+            title: item.title,
+            subtitle: item.subtitle,
+            artworkAsset: item.artworkAsset,
+            badge: s.currentBadgeLabel(item.badge.name),
+          ),
     ],
   ),
 );

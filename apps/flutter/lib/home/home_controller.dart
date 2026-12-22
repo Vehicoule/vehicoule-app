@@ -32,6 +32,7 @@ class HomeController extends ChangeNotifier {
   final HomeCatalogGateway _gateway;
 
   HomeSnapshotData? _snapshot;
+  bool _loaded = false;
   bool _refreshing = false;
   HomeProblem? _problem;
   int _generation = 0;
@@ -39,6 +40,7 @@ class HomeController extends ChangeNotifier {
   bool _disposed = false;
 
   HomeSnapshotData? get snapshot => _snapshot;
+  bool get loaded => _loaded;
   List<AttributedHomeShelf> get shelves => _snapshot?.shelves ?? const [];
   List<Track> get resumeItems => _snapshot?.resumeItems ?? const [];
   Track? get randomPick => _snapshot?.randomPick;
@@ -101,6 +103,7 @@ class HomeController extends ChangeNotifier {
   }
 
   void _apply(HomeSnapshotData? result, HomeProblem? caught, {required bool fromRefresh}) {
+    _loaded = true;
     if (caught != null) {
       _problem = caught;
       return;

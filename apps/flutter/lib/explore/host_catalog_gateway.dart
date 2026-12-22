@@ -8,6 +8,9 @@ typedef HostPluginId = String;
 /// streaming service account or catalog endpoint).
 typedef HostProviderId = String;
 
+/// Kind of catalog item supplied by a remote provider plugin.
+enum HostCatalogItemKind { track, album, artist, playlist }
+
 /// A single playable or browsable entry within a [HostCatalogShelf].
 ///
 /// All fields are opaque: `artworkAsset` is an asset key resolved through
@@ -19,6 +22,7 @@ final class HostCatalogItem {
     required this.providerId,
     required this.providerName,
     required this.title,
+    this.kind = HostCatalogItemKind.track,
     this.subtitle,
     this.artworkAsset,
     this.explicit = false,
@@ -29,6 +33,7 @@ final class HostCatalogItem {
   final HostProviderId providerId;
   final String providerName;
   final String title;
+  final HostCatalogItemKind kind;
   final String? subtitle;
   final String? artworkAsset;
   final bool explicit;

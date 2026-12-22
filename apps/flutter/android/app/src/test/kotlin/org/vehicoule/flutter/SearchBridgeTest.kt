@@ -207,7 +207,8 @@ class SearchBridgeTest {
                     failedProviders = listOf(FfiFailedProvider("org.vehicoule.bad", "Offline Radio")),
                 )
             }
-            val bridge = SearchBridge(runtime)
+            val remoteArtwork = RemoteArtworkRegistry()
+            val bridge = SearchBridge(runtime, remoteArtwork = remoteArtwork)
             bridge.attach(dummyMessenger())
 
             val results = bridge.searchUnified(
@@ -223,8 +224,15 @@ class SearchBridgeTest {
             assertEquals(1, results.localHits.size)
             assertEquals("media:local-1", results.localHits.single().artworkAsset)
             assertEquals(1, results.remoteHits.size)
-            // Security invariant: raw artworkUrl / previewUrl never cross into Dart.
-            assertNull(results.remoteHits.single().artworkAsset)
+            // Security invariant: raw artworkUrl / previewUrl never cross into Dart;
+            // remote hits emit opaque media:remote:<hex> refs resolved host-side.
+            val remoteArt = results.remoteHits.single().artworkAsset
+            assertTrue("expected opaque remote ref, got $remoteArt", remoteArt?.startsWith("media:remote:") == true)
+            assertTrue("raw URL leaked: $remoteArt", remoteArt?.contains("secret.example") != true)
+            assertEquals(
+                RemoteArtworkTarget(pluginId = "org.vehicoule.ytm", url = "https://secret.example/art.jpg"),
+                remoteArtwork.resolve(remoteArt!!.removePrefix("media:")),
+            )
             assertEquals("YouTube Music", results.remoteHits.single().providerName)
             assertEquals(listOf("Offline Radio"), results.failedProviders)
             assertEquals("LRCLIB", results.lyricMatches.single().providerName)

@@ -19,6 +19,8 @@ final class HomeStrings {
 
   String get pullToRefresh => _fr ? 'Tirez pour actualiser' : 'Pull to refresh';
 
+  String get refresh => _fr ? 'Actualiser' : 'Refresh';
+
   String get offlineEmptyHint => _fr
       ? 'Aucun catalogue à afficher. Installez une source ou réessayez plus tard.'
       : 'No catalog to show. Install a source or try again later.';

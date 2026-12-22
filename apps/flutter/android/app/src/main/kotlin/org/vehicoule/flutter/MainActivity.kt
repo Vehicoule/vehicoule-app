@@ -356,6 +356,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var artworkBridge: ArtworkBridge? = null
     private var searchBridge: SearchBridge? = null
     private var catalogBridge: CatalogBridge? = null
+    private var remoteArtwork: RemoteArtworkRegistry? = null
 
     override suspend fun pickAudio(): AudioImportResult {
         val outcome = picker.pick(
@@ -416,6 +417,9 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         val app = application as FlutterPlaybackApplication
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         val runtime = AppPlaybackRuntime(app)
+        remoteArtwork?.clear()
+        val artworkRegistry = RemoteArtworkRegistry()
+        remoteArtwork = artworkRegistry
         folderImport?.cancelActive()
         folderImport = FolderImportManager(
             store = HostFolderStore(app.host),
@@ -432,15 +436,15 @@ class MainActivity : FlutterActivity(), AudioImportApi {
             it.attach(messenger)
         }
         artworkBridge?.detach(messenger)
-        artworkBridge = ArtworkBridge(runtime).also {
+        artworkBridge = ArtworkBridge(runtime, artworkRegistry).also {
             it.attach(messenger)
         }
         searchBridge?.detach(messenger)
-        searchBridge = SearchBridge(runtime).also {
+        searchBridge = SearchBridge(runtime, remoteArtwork = artworkRegistry).also {
             it.attach(messenger)
         }
         catalogBridge?.detach(messenger)
-        catalogBridge = CatalogBridge(runtime).also {
+        catalogBridge = CatalogBridge(runtime, artworkRegistry).also {
             it.attach(messenger)
         }
     }
@@ -461,6 +465,8 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         searchBridge = null
         catalogBridge?.detach(messenger)
         catalogBridge = null
+        remoteArtwork?.clear()
+        remoteArtwork = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 

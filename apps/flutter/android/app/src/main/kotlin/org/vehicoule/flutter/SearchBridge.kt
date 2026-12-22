@@ -15,13 +15,13 @@ import org.vehicoule.ffi.FfiUniverse
 //
 // Security invariant: raw remote URLs (artwork_url, preview_url) and local file
 // paths NEVER cross Pigeon into Dart. Local hits emit opaque `media:<id>` refs
-// via `artworkRefFor`, while transient remote hits are held in a bounded
-// host-side LRU cache keyed by opaque `(pluginId, providerId)` so `saveSearchHit`
-// passes the authoritative FfiRemoteSearchHit back to Rust without exposing any
-// raw URL to Dart.
+// via `artworkRefFor`, while transient remote hits emit opaque
+// `media:remote:<token>` refs via `RemoteArtworkRegistry` and are held in a
+// bounded host-side LRU cache keyed by opaque `(pluginId, providerId)`.
 internal class SearchBridge(
     private val runtime: PlaybackRuntime,
     private val resultLimit: UInt = DEFAULT_SEARCH_LIMIT,
+    private val remoteArtwork: RemoteArtworkRegistry = RemoteArtworkRegistry(),
 ) : SearchApi {
     private data class RemoteHitKey(val pluginId: String, val providerId: String)
 
@@ -104,7 +104,7 @@ internal class SearchBridge(
                         problem = null,
                     )
                 } else {
-                    results.toPigeon()
+                    results.toPigeon(remoteArtwork)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -283,7 +283,9 @@ private fun FfiMediaItem.toLocalSearchHit(): HostSearchHit = HostSearchHit(
     isLocal = true,
 )
 
-private fun FfiRemoteSearchHit.toPigeon(): HostSearchHit = HostSearchHit(
+private fun FfiRemoteSearchHit.toPigeon(
+    remoteArtwork: RemoteArtworkRegistry,
+): HostSearchHit = HostSearchHit(
     id = "",
     providerId = providerId,
     pluginId = pluginId,
@@ -294,9 +296,9 @@ private fun FfiRemoteSearchHit.toPigeon(): HostSearchHit = HostSearchHit(
     artists = item.artists.joinToString(", "),
     album = item.album,
     durationMs = item.durationMs?.toLong(),
-    // Transient remote items are not yet persisted in SQLite, so they have no
-    // opaque `media:<id>` artwork ref until saved. Never leak raw artworkUrl.
-    artworkAsset = null,
+    // Security invariant: register raw artworkUrl behind an opaque
+    // `media:remote:<token>` ref so raw URLs never cross Pigeon.
+    artworkAsset = remoteArtwork.register(pluginId, item.artworkUrl),
     explicit = item.explicit,
     isLocal = false,
 )
@@ -311,10 +313,12 @@ private fun FfiLyricMatch.toPigeon(): HostLyricMatch = HostLyricMatch(
     durationMs = durationMs?.toLong(),
 )
 
-private fun FfiUnifiedSearchResults.toPigeon(): HostSearchResults = HostSearchResults(
+private fun FfiUnifiedSearchResults.toPigeon(
+    remoteArtwork: RemoteArtworkRegistry,
+): HostSearchResults = HostSearchResults(
     query = query,
     localHits = localItems.map { it.toLocalSearchHit() },
-    remoteHits = remoteItems.map { it.toPigeon() },
+    remoteHits = remoteItems.map { it.toPigeon(remoteArtwork) },
     lyricMatches = lyricMatches.map { it.toPigeon() },
     failedProviders = failedProviders.map { it.name.ifBlank { it.pluginId } },
     problem = null,

@@ -122,6 +122,7 @@ class ReleasesPage extends StatelessWidget {
             key: ValueKey(('releases-featured-scope', region, filter)),
             carouselKey: ValueKey(('releases-featured', region, filter)),
             scope: (id) => ('releases-featured', region, filter, id),
+            onOpenCurrent: onOpenAlbum == null ? null : (item) => onOpenAlbum!(item.albumId),
           ),
         ],
         if (singles.isNotEmpty) ...[

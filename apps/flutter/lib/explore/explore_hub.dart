@@ -284,6 +284,46 @@ class ExploreErrorState extends StatelessWidget {
   }
 }
 
+/// Calm loading state shown while an active remote catalog plugin fetches
+/// initial Explore shelves so the offline empty state never flashes first.
+class ExploreLoadingState extends StatelessWidget {
+  const ExploreLoadingState({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final exploreStrings = ExploreStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    final gutter = FeedScope.of(context).gutter;
+    return SliverPadding(
+      padding: EdgeInsets.fromLTRB(gutter + 6, 48, gutter + 6, 32),
+      sliver: SliverToBoxAdapter(
+        child: Semantics(
+          key: const ValueKey('explore-loading'),
+          label: exploreStrings.loading,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: 28,
+                height: 28,
+                child: CircularProgressIndicator(strokeWidth: 2.5, color: colors.onSurfaceVariant),
+              ),
+              const SizedBox(height: 16),
+              Text(
+                exploreStrings.loading,
+                textAlign: TextAlign.center,
+                style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// Calm, duplication-free M3E Explore hub pairing connected top shortcuts,
 /// hero weighted discover carousel, monochrome moods, square releases,
 /// trending tracks, and grouped artwork genre tiles.
@@ -303,6 +343,7 @@ class ExploreHub extends StatelessWidget {
     this.region,
     this.onRegionChanged,
     this.onOpenSources,
+    this.loading = false,
     this.failed = false,
     this.onRetry,
   });
@@ -325,6 +366,11 @@ class ExploreHub extends StatelessWidget {
   /// call-to-action pill is rendered instead of the generic empty message.
   final VoidCallback? onOpenSources;
 
+  /// Whether an active remote catalog plugin is still fetching initial
+  /// Explore shelves. Renders [ExploreLoadingState] instead of flashing
+  /// [ExploreOfflineEmptyState].
+  final bool loading;
+
   /// Whether the active remote catalog load failed. When `true` and the
   /// catalog is empty, renders [ExploreErrorState] with [onRetry].
   final bool failed;
@@ -336,19 +382,23 @@ class ExploreHub extends StatelessWidget {
     final view = catalog.forRegion(this.region);
     final region = view.region;
 
+    bool hasContent(ExploreCategory category) =>
+        category.tracks.isNotEmpty || category.albums.isNotEmpty || category.artists.isNotEmpty;
+
     final moods = [
       for (final mood in view.moods)
-        if (mood.tracks.isNotEmpty) mood,
+        if (hasContent(mood)) mood,
     ];
-    final topGenres = view
-        .orderedGenres(rankedGenres)
-        .where((genre) => genre.tracks.isNotEmpty)
-        .take(6)
-        .toList();
+    final topGenres = view.orderedGenres(rankedGenres).where(hasContent).take(6).toList();
 
     final discoverItems = view.discover;
     final releaseAlbums = view.albums;
     final trendingTracks = <Track>[for (final entry in view.topTracks.take(9)) entry.track];
+    final catalogEmpty =
+        catalog.tracks.isEmpty &&
+        catalog.newAlbums.isEmpty &&
+        catalog.discoverCarousel.isEmpty &&
+        !catalog.categories.any(hasContent);
 
     // Provider attribution for section headings (docs/PLAN.md §2: "Catalog
     // shelves keep their provider attribution").
@@ -389,8 +439,10 @@ class ExploreHub extends StatelessWidget {
             ),
           ),
         ),
-        if (catalog.tracks.isEmpty)
-          failed && onRetry != null
+        if (catalogEmpty)
+          loading
+              ? const ExploreLoadingState()
+              : failed && onRetry != null
               ? ExploreErrorState(onRetry: onRetry!)
               : onOpenSources != null
               ? ExploreOfflineEmptyState(onOpenSources: onOpenSources)
@@ -409,6 +461,7 @@ class ExploreHub extends StatelessWidget {
               s,
               carouselKey: const ValueKey('explore-discover-carousel'),
               scope: (id) => ('explore-discover', region, id),
+              onOpenCurrent: onOpenAlbum == null ? null : (item) => onOpenAlbum!(item.albumId),
             ),
           ] else if (regionChip != null)
             FeedInset(
