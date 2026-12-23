@@ -524,7 +524,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final coverFallback = ColoredBox(color: colors.outline);
     final coverImage = track.artworkAsset == null
         ? null
-        : Cover.resolveImage(context, track.artworkAsset!, math.max(m.width, m.height));
+        : Cover.resolveImage(context, track.artworkAsset!, m.width, height: m.height);
     final coverChild = trackChange(
       SizedBox.expand(
         child: coverImage == null
@@ -532,6 +532,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
             : Image(
                 image: coverImage,
                 fit: BoxFit.cover,
+                filterQuality: FilterQuality.medium,
                 gaplessPlayback: true,
                 excludeFromSemantics: true,
                 errorBuilder: (context, error, stackTrace) => coverFallback,

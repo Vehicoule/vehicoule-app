@@ -1241,8 +1241,39 @@ mod tests {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vehicoule-plugins/catalog");
         let keys = fs::read(catalog.join("keys.json")).unwrap();
         let index = fs::read(catalog.join("index.json")).unwrap();
-        let lrclib_wasm = fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+        let index_str = std::str::from_utf8(&index).unwrap();
+        let lrclib_url = index_str
+            .split("\"id\": \"org.vehicoule.lrclib\"")
+            .nth(1)
+            .unwrap()
+            .split("\"url\": \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let lrclib_wasm = fs::read(catalog.join(lrclib_url)).unwrap();
+        let ts = index_str
+            .split("\"generatedAt\": \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let now = OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(
+                ts[0..4].parse().unwrap(),
+                time::Month::try_from(ts[5..7].parse::<u8>().unwrap()).unwrap(),
+                ts[8..10].parse().unwrap(),
+            )
+            .unwrap(),
+            time::Time::from_hms(
+                ts[11..13].parse().unwrap(),
+                ts[14..16].parse().unwrap(),
+                ts[17..19].parse().unwrap(),
+            )
+            .unwrap(),
+        ) + time::Duration::hours(1);
 
         let manifest = host
             .install_signed_plugin_at(

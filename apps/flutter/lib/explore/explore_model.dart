@@ -200,6 +200,8 @@ final class ExploreCategory {
   /// badge on the shelf heading per docs/PLAN.md §2.
   final String? providerName;
 
+  bool get hasContent => tracks.isNotEmpty || albums.isNotEmpty || artists.isNotEmpty;
+
   String displayTitle(String Function(String key) localize) =>
       title != null && title!.isNotEmpty ? title! : localize(labelKey);
 }

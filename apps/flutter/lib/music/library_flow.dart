@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import '../cover.dart';
 import '../downloads/downloads_flow.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
@@ -103,9 +104,6 @@ class LibraryFlowState extends State<LibraryFlow> {
   MusicLibrary? _library;
   final _tracks = <Track>[];
   int? _total;
-  bool _hasHistory = false;
-  bool _hasAlbums = false;
-  bool _hasArtists = false;
 
   _LibrarySection? _section;
   ListeningView? _view;
@@ -1023,9 +1021,6 @@ class LibraryFlowState extends State<LibraryFlow> {
       // Preserve route and active filters/disc selection for reattachment while
       // clearing cached items and invalidating stale closures/in-flight reads.
       _visit++;
-      _hasHistory = false;
-      _hasAlbums = false;
-      _hasArtists = false;
       _removed = null;
       _artistIndexReader = null;
       _detailDiscsReader = null;
@@ -1081,11 +1076,6 @@ class LibraryFlowState extends State<LibraryFlow> {
       }
       // A removal can reach SQLite before the new revision reaches the shell.
       _total = page.tracks.isEmpty ? _tracks.length : count;
-      if (page.overview case final overview?) {
-        _hasHistory = overview.hasHistory == true;
-        _hasAlbums = overview.hasAlbums == true;
-        _hasArtists = overview.hasArtists == true;
-      }
       _tracks.addAll(page.tracks);
       if (_removed != null && page.tracks.any((item) => item.id == _removed!.id)) {
         _removed = null;
@@ -1218,6 +1208,7 @@ class LibraryFlowState extends State<LibraryFlow> {
       int? column,
       required Object identity,
       String? subtitle,
+      String? artworkAsset,
     }) => TileMediaRow(
       first: first,
       last: last,
@@ -1228,6 +1219,7 @@ class LibraryFlowState extends State<LibraryFlow> {
         key: key,
         title: title,
         subtitle: subtitle,
+        artworkAsset: artworkAsset,
         semanticLabel: subtitle == null ? title : '$title, $subtitle',
         icon: icon,
         pressIdentity: identity,
@@ -1238,45 +1230,104 @@ class LibraryFlowState extends State<LibraryFlow> {
     bool validVisit() =>
         mounted && widget.isActive() && visit == _visit && identical(reader, _reader);
 
-    final firstUseEmpty =
-        total == 0 &&
-        !_hasHistory &&
-        !_hasAlbums &&
-        !_hasArtists &&
-        widget.tracks.every((t) => t.imported != true);
+    final likedArtwork = (total ?? 0) > 0
+        ? _tracks
+                  .where((t) => t.artworkAsset != null && t.artworkAsset!.isNotEmpty)
+                  .firstOrNull
+                  ?.artworkAsset ??
+              widget.tracks
+                  .where((t) => t.liked && t.artworkAsset != null && t.artworkAsset!.isNotEmpty)
+                  .firstOrNull
+                  ?.artworkAsset
+        : null;
+
+    final distinctArtwork = <String>[];
+    void addArtwork(String? asset) {
+      if (asset != null && asset.isNotEmpty && !distinctArtwork.contains(asset)) {
+        distinctArtwork.add(asset);
+      }
+    }
+
+    for (final track in _tracks) {
+      addArtwork(track.artworkAsset);
+    }
+    for (final track in widget.tracks) {
+      addArtwork(track.artworkAsset);
+    }
+
+    final importedArtwork = <String>[];
+    for (final track in [...widget.tracks, ..._tracks]) {
+      final asset = track.artworkAsset;
+      if (track.imported == true &&
+          asset != null &&
+          asset.isNotEmpty &&
+          !importedArtwork.contains(asset)) {
+        importedArtwork.add(asset);
+      }
+    }
+
+    final collectionPool = <String>[
+      for (final asset in distinctArtwork)
+        if (asset != likedArtwork) asset,
+      if (likedArtwork != null && distinctArtwork.contains(likedArtwork)) likedArtwork,
+    ];
+    final String? playlistsArtwork = collectionPool.length >= 2 ? collectionPool[0] : null;
+    final String? albumsArtwork = collectionPool.length >= 2
+        ? collectionPool[1]
+        : collectionPool.firstOrNull;
+    final String? artistsArtwork = collectionPool.length >= 3 ? collectionPool[2] : null;
+    final usedCollection = <String>{?playlistsArtwork, ?albumsArtwork, ?artistsArtwork};
+    final String? localFilesArtwork =
+        importedArtwork.where((a) => !usedCollection.contains(a)).firstOrNull ??
+        importedArtwork.firstOrNull;
 
     Widget buildCollectionsSection() {
       final items =
-          <({Key key, String title, IconData icon, _LibrarySection section, VoidCallback onTap})>[
+          <
+            ({
+              Key key,
+              String title,
+              IconData icon,
+              String? artworkAsset,
+              _LibrarySection section,
+              VoidCallback onTap,
+            })
+          >[
             (
               key: const ValueKey('library-open-playlists'),
               title: s.libraryPlaylists,
               icon: Icons.queue_music_rounded,
+              artworkAsset: playlistsArtwork,
               section: _LibrarySection.playlists,
               onTap: () {
                 if (validVisit()) _openPlaylists();
               },
             ),
-            if (_hasAlbums)
-              (
-                key: const ValueKey('library-open-albums'),
-                title: s.libraryAlbums,
-                icon: Icons.album_rounded,
-                section: _LibrarySection.albums,
-                onTap: () => _openDirectory(_LibrarySection.albums),
-              ),
-            if (_hasArtists)
-              (
-                key: const ValueKey('library-open-artists'),
-                title: s.artists,
-                icon: Icons.person_rounded,
-                section: _LibrarySection.artists,
-                onTap: () => _openDirectory(_LibrarySection.artists),
-              ),
+            (
+              key: const ValueKey('library-open-albums'),
+              title: s.libraryAlbums,
+              icon: Icons.album_rounded,
+              artworkAsset: albumsArtwork,
+              section: _LibrarySection.albums,
+              onTap: () {
+                if (validVisit()) _openDirectory(_LibrarySection.albums);
+              },
+            ),
+            (
+              key: const ValueKey('library-open-artists'),
+              title: s.artists,
+              icon: Icons.person_rounded,
+              artworkAsset: artistsArtwork,
+              section: _LibrarySection.artists,
+              onTap: () {
+                if (validVisit()) _openDirectory(_LibrarySection.artists);
+              },
+            ),
             (
               key: const ValueKey('library-open-local-files'),
               title: s.libraryLocalFiles,
               icon: Icons.folder_rounded,
+              artworkAsset: localFilesArtwork,
               section: _LibrarySection.localFiles,
               onTap: () {
                 if (validVisit()) _openLocalFiles();
@@ -1319,7 +1370,7 @@ class LibraryFlowState extends State<LibraryFlow> {
             builder: (context) {
               final feedWidth = FeedScope.maybeOf(context)?.width ?? 360.0;
               final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-              final paired = items.length >= 2 && feedWidth >= 320 && scale <= 1.6;
+              final paired = items.length >= 2 && feedWidth >= 320 && scale <= 1.35;
               if (!paired) {
                 return Column(
                   children: [
@@ -1332,6 +1383,7 @@ class LibraryFlowState extends State<LibraryFlow> {
                         key: items[i].key,
                         first: i == 0,
                         last: i == items.length - 1,
+                        artworkAsset: items[i].artworkAsset,
                         identity: ('library', items[i].section, reader),
                       ),
                     ],
@@ -1358,6 +1410,7 @@ class LibraryFlowState extends State<LibraryFlow> {
                                 first: r == 0,
                                 last: r == rowCount - 1,
                                 column: 0,
+                                artworkAsset: items[r * 2].artworkAsset,
                                 identity: ('library', items[r * 2].section, reader),
                               ),
                             ),
@@ -1370,6 +1423,7 @@ class LibraryFlowState extends State<LibraryFlow> {
                                 first: r == 0,
                                 last: r == rowCount - 1,
                                 column: 1,
+                                artworkAsset: items[r * 2 + 1].artworkAsset,
                                 identity: ('library', items[r * 2 + 1].section, reader),
                               ),
                             ),
@@ -1384,6 +1438,7 @@ class LibraryFlowState extends State<LibraryFlow> {
                         key: items[r * 2].key,
                         first: r == 0,
                         last: r == rowCount - 1,
+                        artworkAsset: items[r * 2].artworkAsset,
                         identity: ('library', items[r * 2].section, reader),
                       ),
                   ],
@@ -1395,61 +1450,225 @@ class LibraryFlowState extends State<LibraryFlow> {
       );
     }
 
-    Widget downloadsRow({required bool first, required bool last}) => hubLink(
-      s.downloads,
-      Icons.download_rounded,
-      () {
-        if (validVisit()) _openDownloads();
-      },
-      key: const ValueKey('library-open-downloads'),
-      first: first,
-      last: last,
-      identity: ('library', _LibrarySection.downloads, reader),
-    );
+    Widget buildLikedHeroCard(
+      BuildContext context, {
+      required int likedTotal,
+      required bool paired,
+      required double decodeWidth,
+    }) {
+      final cardRadius = BorderRadius.circular(AppRadius.card);
+      final shape = g2Border(cardRadius);
+      void onTap() {
+        if (validVisit()) _open(null);
+      }
+
+      final likedImage = likedArtwork == null
+          ? null
+          : Cover.resolveImage(context, likedArtwork, decodeWidth, height: paired ? 200 : 120);
+      final hasArtwork = likedImage != null;
+      final badgeShape = g2Border(BorderRadius.circular(AppRadius.concentric(AppRadius.card, 14)));
+      final Widget heartBadge = hasArtwork
+          ? DecoratedBox(
+              decoration: ShapeDecoration(
+                color: Colors.black.withValues(alpha: 0.48),
+                shape: badgeShape,
+              ),
+              child: const SizedBox.square(
+                dimension: 38,
+                child: Icon(Icons.favorite_rounded, size: 20, color: Colors.white),
+              ),
+            )
+          : DecoratedBox(
+              decoration: ShapeDecoration(color: colors.surfaceContainerHigh, shape: badgeShape),
+              child: SizedBox.square(
+                dimension: 44,
+                child: Icon(Icons.favorite_rounded, size: 22, color: colors.onSurface),
+              ),
+            );
+      final titleStyle = hasArtwork
+          ? theme.textTheme.titleMedium?.copyWith(color: Colors.white, fontWeight: FontWeight.w700)
+          : theme.textTheme.titleMedium?.copyWith(color: colors.onSurface);
+      final countStyle = hasArtwork
+          ? theme.textTheme.bodySmall?.copyWith(color: Colors.white.withValues(alpha: 0.85))
+          : theme.textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant);
+      final labels = Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(s.likedTracks, style: titleStyle, maxLines: 2, overflow: TextOverflow.ellipsis),
+          const SizedBox(height: 2),
+          Text(
+            s.trackCount(likedTotal),
+            style: countStyle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ],
+      );
+
+      return EdgeActions(
+        kind: EdgeKind.card,
+        radius: AppRadius.card,
+        borderRadius: cardRadius,
+        child: Semantics(
+          button: true,
+          enabled: true,
+          label: '${s.likedTracks}, ${s.trackCount(likedTotal)}',
+          onTap: onTap,
+          excludeSemantics: true,
+          child: Material(
+            key: const ValueKey('library-open-liked'),
+            color: colors.surface,
+            shape: shape,
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.passthrough,
+              children: [
+                if (hasArtwork) ...[
+                  Positioned.fill(
+                    child: Image(
+                      key: ValueKey(likedArtwork),
+                      image: likedImage,
+                      fit: BoxFit.cover,
+                      filterQuality: FilterQuality.medium,
+                      gaplessPlayback: true,
+                      excludeFromSemantics: true,
+                      errorBuilder: (context, error, stackTrace) =>
+                          const ColoredBox(color: Colors.black87),
+                    ),
+                  ),
+                  const Positioned.fill(
+                    child: DecoratedBox(decoration: BoxDecoration(gradient: cardPhotoScrim)),
+                  ),
+                ],
+                Material(
+                  type: MaterialType.transparency,
+                  child: PressGuard(
+                    identity: ('library', null, reader),
+                    child: InkWell(
+                      customBorder: shape,
+                      onTap: onTap,
+                      child: ConstrainedBox(
+                        constraints: BoxConstraints(minHeight: paired ? 0 : 84),
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            mainAxisSize: paired ? MainAxisSize.max : MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 12),
+                                child: heartBadge,
+                              ),
+                              labels,
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget buildTopHubBlock(int likedTotal) {
+      final groupedRows = Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          hubLink(
+            s.downloads,
+            Icons.download_rounded,
+            () {
+              if (validVisit()) _openDownloads();
+            },
+            key: const ValueKey('library-open-downloads'),
+            first: true,
+            last: false,
+            identity: ('library', _LibrarySection.downloads, reader),
+          ),
+          const SizedBox(height: AppSpace.groupGap),
+          hubLink(
+            s.listeningHistory,
+            Icons.history_rounded,
+            () {
+              if (validVisit()) _open(ListeningView.history);
+            },
+            key: const ValueKey('library-open-history'),
+            first: false,
+            last: false,
+            identity: ('library', ListeningView.history, reader),
+          ),
+          const SizedBox(height: AppSpace.groupGap),
+          hubLink(
+            s.myTop,
+            Icons.leaderboard_rounded,
+            () {
+              if (validVisit()) _open(ListeningView.days30);
+            },
+            key: const ValueKey('library-open-top'),
+            first: false,
+            last: true,
+            identity: ('library', ListeningView.days30, reader),
+          ),
+        ],
+      );
+
+      return Builder(
+        builder: (context) {
+          final feed = FeedScope.maybeOf(context);
+          final feedWidth = feed?.width ?? 360.0;
+          final contentWidth = feed?.contentWidth ?? feedWidth;
+          final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
+          final paired = feedWidth >= 320 && scale <= 1.35;
+          if (!paired) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                buildLikedHeroCard(
+                  context,
+                  likedTotal: likedTotal,
+                  paired: false,
+                  decodeWidth: contentWidth,
+                ),
+                const SizedBox(height: AppSpace.chipGap),
+                groupedRows,
+              ],
+            );
+          }
+          final heroDecodeWidth = math.max(120.0, (contentWidth - AppSpace.chipGap) * (5 / 11));
+          return IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: AppSpace.chipGap,
+              children: [
+                Expanded(
+                  flex: 5,
+                  child: buildLikedHeroCard(
+                    context,
+                    likedTotal: likedTotal,
+                    paired: true,
+                    decodeWidth: heroDecodeWidth,
+                  ),
+                ),
+                Expanded(flex: 6, child: groupedRows),
+              ],
+            ),
+          );
+        },
+      );
+    }
 
     final entry = total == null
         ? status
-        : firstUseEmpty
-        ? Column(
-            children: [
-              downloadsRow(first: true, last: true),
-              const SizedBox(height: 16),
-              buildCollectionsSection(),
-            ],
-          )
         : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              hubLink(
-                s.likedTracks,
-                Icons.favorite_rounded,
-                () => _open(null),
-                first: true,
-                last: true,
-                identity: ('library', null, reader),
-                subtitle: s.trackCount(total),
-              ),
-              const SizedBox(height: AppSpace.chipGap),
-              downloadsRow(first: true, last: !_hasHistory),
-              if (_hasHistory) ...[
-                const SizedBox(height: AppSpace.groupGap),
-                hubLink(
-                  s.listeningHistory,
-                  Icons.history_rounded,
-                  () => _open(ListeningView.history),
-                  first: false,
-                  last: false,
-                  identity: ('library', ListeningView.history, reader),
-                ),
-                const SizedBox(height: AppSpace.groupGap),
-                hubLink(
-                  s.myTop,
-                  Icons.leaderboard_rounded,
-                  () => _open(ListeningView.days30),
-                  first: false,
-                  last: true,
-                  identity: ('library', ListeningView.days30, reader),
-                ),
-              ],
+              buildTopHubBlock(total),
               const SizedBox(height: 16),
               buildCollectionsSection(),
             ],

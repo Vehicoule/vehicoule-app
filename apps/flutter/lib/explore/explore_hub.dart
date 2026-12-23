@@ -15,9 +15,8 @@ import 'explore_model.dart';
 import 'explore_sections.dart';
 import 'explore_strings.dart';
 
-/// Subtle monochrome provider attribution badge rendered beside a shelf
-/// heading when the shelf content comes from a remote provider plugin.
-/// Uses Zinc/Graphite tokens only — zero hardcoded colors, zero BackdropFilter.
+/// Subtle monochrome provider attribution badge kept for API compatibility.
+/// Not rendered in [ExploreHub] or [ExploreSectionHeading].
 class ExploreProviderBadge extends StatelessWidget {
   const ExploreProviderBadge({super.key, required this.providerName});
 
@@ -66,17 +65,9 @@ String? exploreCommonProvider(Iterable<String?> providerNames) {
   return common;
 }
 
-/// Section heading with an optional provider attribution caption, matching
-/// the layout behavior of [SliverFeedHeading] (stacks trailing content at
-/// large text scales or narrow widths). Reads [FeedScope] during build so it
-/// must be instantiated inside the [Feed] subtree. When no badge is needed,
-/// falls back to [MediaCollection.heading] so existing layouts are unchanged.
-///
-/// The provider attribution never shares the primary row with the headline:
-/// the title keeps the full row breathing room just like M2
-/// [MediaCollection.heading], and the quiet [ExploreProviderBadge] renders
-/// directly below the title with a 4 dp gap, so the headline never
-/// truncates at 1.0x or 2.0x text scale on 360 dp widths.
+/// Section heading delegating directly to M2 [MediaCollection.heading].
+/// [providerName] is accepted for API compatibility and intentionally not
+/// rendered visually.
 class ExploreSectionHeading extends StatelessWidget {
   const ExploreSectionHeading({
     super.key,
@@ -98,102 +89,14 @@ class ExploreSectionHeading extends StatelessWidget {
   final String? providerName;
 
   @override
-  Widget build(BuildContext context) {
-    final hasBadge = providerName != null && providerName!.isNotEmpty;
-    if (!hasBadge) {
-      return MediaCollection.heading(
-        title: title,
-        top: top,
-        actionLabel: actionLabel,
-        onAction: onAction,
-        actionKey: actionKey,
-        trailing: trailing,
-      );
-    }
-    final colors = Theme.of(context).colorScheme;
-    final s = Strings.of(context);
-    final gutter = FeedScope.of(context).gutter;
-    final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
-    final tooltip = (actionLabel != null && actionLabel!.isNotEmpty) ? actionLabel! : s.seeAll;
-
-    Widget actionButton() => EdgeActions(
-      kind: EdgeKind.label,
-      child: ExpressiveIconButton(
-        key: actionKey,
-        tooltip: tooltip,
-        icon: const Icon(Icons.arrow_forward_rounded),
-        iconSize: 22,
-        size: const Size.square(48),
-        background: Colors.transparent,
-        foreground: colors.onSurfaceVariant,
-        onPressed: onAction,
-      ),
-    );
-
-    return SliverPadding(
-      padding: EdgeInsets.fromLTRB(gutter + 6, top, gutter + 6, AppSpace.headingBottom),
-      sliver: SliverToBoxAdapter(
-        child: LayoutBuilder(
-          builder: (context, bounds) {
-            final stack = scale > 1.3 || bounds.maxWidth < 320;
-            final heading = Semantics(
-              header: true,
-              child: Text(
-                title,
-                style: Theme.of(context).textTheme.headlineSmall,
-                // Zero truncation: the headline wraps to as many lines as the
-                // active text scale requires instead of ellipsizing, so long
-                // EN/FR titles stay fully readable at 1.0x and 2.0x on 360 dp.
-                maxLines: null,
-              ),
-            );
-            // Quiet provider attribution tucked directly below the title so
-            // it never squeezes the headline out of the primary row.
-            final badge = Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: ExploreProviderBadge(providerName: providerName!),
-            );
-            final hasActions = trailing != null || onAction != null;
-            final actionsRow = Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ?trailing,
-                if (onAction != null) ...[
-                  if (trailing != null) const SizedBox(width: 8),
-                  actionButton(),
-                ],
-              ],
-            );
-            if (stack) {
-              return Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  heading,
-                  badge,
-                  if (hasActions) ...[const SizedBox(height: 10), actionsRow],
-                ],
-              );
-            }
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    Expanded(child: heading),
-                    if (hasActions) ...[const SizedBox(width: 12), actionsRow],
-                  ],
-                ),
-                badge,
-              ],
-            );
-          },
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => MediaCollection.heading(
+    title: title,
+    top: top,
+    actionLabel: actionLabel,
+    onAction: onAction,
+    actionKey: actionKey,
+    trailing: trailing,
+  );
 }
 
 /// Offline/no-plugins empty state with EN+FR explanation and a ≥ 48 dp
@@ -406,14 +309,11 @@ class ExploreHub extends StatelessWidget {
     final view = catalog.forRegion(this.region);
     final region = view.region;
 
-    bool hasContent(ExploreCategory category) =>
-        category.tracks.isNotEmpty || category.albums.isNotEmpty || category.artists.isNotEmpty;
-
     final moods = [
       for (final mood in view.moods)
-        if (hasContent(mood)) mood,
+        if (mood.hasContent) mood,
     ];
-    final topGenres = view.orderedGenres(rankedGenres).where(hasContent).take(6).toList();
+    final topGenres = view.orderedGenres(rankedGenres).where((g) => g.hasContent).take(6).toList();
 
     final discoverItems = view.discover;
     final releaseAlbums = view.albums;
@@ -422,14 +322,7 @@ class ExploreHub extends StatelessWidget {
         catalog.tracks.isEmpty &&
         catalog.newAlbums.isEmpty &&
         catalog.discoverCarousel.isEmpty &&
-        !catalog.categories.any(hasContent);
-
-    // Provider attribution for section headings (docs/PLAN.md §2: "Catalog
-    // shelves keep their provider attribution").
-    final discoverProvider = exploreCommonProvider(discoverItems.map((c) => c.providerName));
-    final releasesProvider = exploreCommonProvider(releaseAlbums.map((a) => a.providerName));
-    final moodsProvider = exploreCommonProvider(moods.map((m) => m.providerName));
-    final genresProvider = exploreCommonProvider(topGenres.map((g) => g.providerName));
+        !catalog.categories.any((c) => c.hasContent);
 
     return ExploreFeed(
       scroll: scroll,
@@ -473,12 +366,7 @@ class ExploreHub extends StatelessWidget {
               : MediaCollection.empty(message: s.exploreEmpty)
         else ...[
           if (discoverItems.isNotEmpty) ...[
-            ExploreSectionHeading(
-              title: s.discover,
-              top: 20,
-              trailing: regionChip,
-              providerName: discoverProvider,
-            ),
+            MediaCollection.heading(title: s.discover, top: 20, trailing: regionChip),
             exploreHighlights(
               discoverItems,
               actions,
@@ -495,12 +383,11 @@ class ExploreHub extends StatelessWidget {
               ),
             ),
           if (moods.isNotEmpty) ...[
-            ExploreSectionHeading(
+            MediaCollection.heading(
               title: s.moodsAndMoments,
               actionLabel: s.seeAllMoodsGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-open-moods-genres'),
-              providerName: moodsProvider,
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('moods'),
@@ -518,12 +405,11 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (releaseAlbums.isNotEmpty) ...[
-            ExploreSectionHeading(
+            MediaCollection.heading(
               title: s.newAlbumsAndSingles,
               actionLabel: s.seeAllNewReleases,
               onAction: onOpenReleases,
               actionKey: const ValueKey('explore-see-all-releases'),
-              providerName: releasesProvider,
             ),
             SliverToBoxAdapter(
               key: const PageStorageKey('releases'),
@@ -534,7 +420,7 @@ class ExploreHub extends StatelessWidget {
                     onOpenAlbum != null
                         ? MediaCardItem(
                             title: album.title,
-                            subtitle: album.artist,
+                            subtitle: album.artist.isEmpty ? null : album.artist,
                             artworkAsset: album.artworkAsset,
                             onTapHint: s.exploreOpenAlbum,
                             pressIdentity: ('explore-release', region, album.id),
@@ -545,7 +431,7 @@ class ExploreHub extends StatelessWidget {
                             album.leadTrack,
                             scope: ('explore-release', region, album.id),
                             title: album.title,
-                            subtitle: album.artist,
+                            subtitle: album.artist.isEmpty ? null : album.artist,
                             artworkAsset: album.artworkAsset,
                           ),
                 ],
@@ -569,12 +455,11 @@ class ExploreHub extends StatelessWidget {
             ),
           ],
           if (topGenres.isNotEmpty) ...[
-            ExploreSectionHeading(
+            MediaCollection.heading(
               title: s.genresHeading,
               actionLabel: s.seeAllGenres,
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-see-all-moods-genres'),
-              providerName: genresProvider,
             ),
             MediaCollection.tiles(
               items: categoryCards(

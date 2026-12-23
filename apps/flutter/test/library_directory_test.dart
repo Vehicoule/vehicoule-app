@@ -930,11 +930,17 @@ void main() {
             ),
           );
 
-          // Track-only revision: no Albums or Artists hub entries yet.
+          // Track-only revision: full M2 hub and 2x2 Collections grid remain visible even when empty.
           library.attach(1);
           await tester.pumpAndSettle();
-          expect(find.byKey(const ValueKey('library-open-albums')), findsNothing);
-          expect(find.byKey(const ValueKey('library-open-artists')), findsNothing);
+          expect(find.byKey(const ValueKey('library-open-liked')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-downloads')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-history')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-top')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-playlists')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-albums')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-artists')), findsOneWidget);
+          expect(find.byKey(const ValueKey('library-open-local-files')), findsOneWidget);
 
           // Revision 2: Albums and Artists available on hub.
           hasAlbums = true;
@@ -1212,9 +1218,9 @@ void main() {
       library.attach(1);
       await tester.pumpAndSettle();
 
-      // Only Albums hub tile shown when hasAlbums == true && hasArtists == false.
+      // Both Albums and Artists remain visible in the 2x2 Collections grid even when Artists is empty.
       expect(find.byKey(const ValueKey('library-open-albums')), findsOneWidget);
-      expect(find.byKey(const ValueKey('library-open-artists')), findsNothing);
+      expect(find.byKey(const ValueKey('library-open-artists')), findsOneWidget);
 
       // Open Albums: 'All' read is held in flight; immediately switch to 'Favorites'.
       await tester.tap(find.byKey(const ValueKey('library-open-albums')));

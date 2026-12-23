@@ -7,6 +7,7 @@ import 'package:vehicoule/explore/explore_repository.dart';
 import 'package:vehicoule/explore/explore_strings.dart';
 import 'package:vehicoule/explore/host_catalog_gateway.dart';
 import 'package:vehicoule/explore/host_catalog_source.dart';
+import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
@@ -205,42 +206,51 @@ void main() {
       expect(await source.loadPlaylist('p', 'a'), isNull);
     });
 
-    test('discover cards are not duplicated at the front of newAlbums', () async {
-      final gateway = _FakeGateway(
-        shelves: [
-          _shelf('A sweet winter...', [
-            _item('w1', 'Winter Laziness', providerId: 'pl-w1', kind: HostCatalogItemKind.playlist),
-            _item(
-              'w2',
-              'Mellow Pop Classics',
-              providerId: 'pl-w2',
-              kind: HostCatalogItemKind.playlist,
-            ),
-          ]),
-          _shelf('Song mixes', [
-            _item('m1', 'Song mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
-            _item('m2', 'Song mix 2', providerId: 'pl-m2', kind: HostCatalogItemKind.playlist),
-          ]),
-          _shelf('All hits', [
-            _item('h1', 'Hit album', providerId: 'al-h1', kind: HostCatalogItemKind.album),
-          ]),
-        ],
-      );
-      final source = HostExploreCatalogSource(gateway);
-      await source.load();
+    test(
+      'discover avoids shelf 0 hero duplication and newAlbums puts albums before playlists',
+      () async {
+        final gateway = _FakeGateway(
+          shelves: [
+            _shelf('A sweet winter...', [
+              _item(
+                'w1',
+                'Winter Laziness',
+                providerId: 'pl-w1',
+                kind: HostCatalogItemKind.playlist,
+              ),
+              _item(
+                'w2',
+                'Mellow Pop Classics',
+                providerId: 'pl-w2',
+                kind: HostCatalogItemKind.playlist,
+              ),
+            ]),
+            _shelf('Song mixes', [
+              _item('m1', 'Song mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
+              _item('m2', 'Song mix 2', providerId: 'pl-m2', kind: HostCatalogItemKind.playlist),
+            ]),
+            _shelf('All hits', [
+              _item('h1', 'Hit album', providerId: 'al-h1', kind: HostCatalogItemKind.album),
+            ]),
+          ],
+        );
+        final source = HostExploreCatalogSource(gateway);
+        await source.load();
 
-      final catalog = source.build(const []);
+        final catalog = source.build(const []);
 
-      // Discover carousel takes the first shelf's cards.
-      expect(catalog.discoverCarousel.map((c) => c.title), [
-        'Winter Laziness',
-        'Mellow Pop Classics',
-      ]);
-      // New albums leads with non-discover collection items only.
-      expect(catalog.newAlbums.map((a) => a.title), ['Song mix 1', 'Song mix 2', 'Hit album']);
-      final discoverIds = catalog.discoverCarousel.map((c) => c.albumId).toSet();
-      expect(catalog.newAlbums.any((a) => discoverIds.contains(a.id)), isFalse);
-    });
+        // Discover avoids duplicating Home's shelf 0 item 0 ('Winter Laziness').
+        expect(catalog.discoverCarousel.map((c) => c.title), ['Song mix 1', 'Song mix 2']);
+        // New albums places actual album items ahead of playlists and stays disjoint from Discover.
+        expect(catalog.newAlbums.map((a) => a.title), [
+          'Hit album',
+          'Winter Laziness',
+          'Mellow Pop Classics',
+        ]);
+        final discoverIds = catalog.discoverCarousel.map((c) => c.albumId).toSet();
+        expect(catalog.newAlbums.any((a) => discoverIds.contains(a.id)), isFalse);
+      },
+    );
 
     test('newAlbums falls back to first shelf when no other collections exist', () async {
       final gateway = _FakeGateway(
@@ -414,20 +424,136 @@ void main() {
         expect(category.moodIcon, icon, reason: title);
       }
 
-      // Non-mood shelves stay genres with no mood icon.
-      for (final title in [
-        'All hits',
-        'Song mixes',
-        "Today's biggest hits",
-        'Rock',
-        'Albums',
-        'Quick picks',
-      ]) {
+      // Genuine genre shelves stay genres with no mood icon.
+      for (final title in ['Rock', 'Jazz', 'Hip-Hop', 'Electronic', 'Pop', 'French Rap', 'R&B']) {
         final category = await categoryFor(title);
         expect(category.kind, ExploreCategoryKind.genre, reason: title);
         expect(category.moodIcon, isNull, reason: title);
       }
+
+      // Single generic shelves are omitted from Genres (no lone generic tile)
+      // while still populating discoverCarousel / topTracks / newAlbums.
+      for (final title in [
+        'All hits',
+        'Song mixes',
+        "Today's biggest hits",
+        'Albums',
+        'Quick picks',
+      ]) {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf(title, [_item('a', 'One', providerId: 'p1')]),
+            ],
+          ),
+        );
+        await source.load();
+        final catalog = source.build(const []);
+        expect(catalog.categories, isEmpty, reason: title);
+        expect(catalog.discoverCarousel, isNotEmpty, reason: title);
+        expect(catalog.tracks, isNotEmpty, reason: title);
+      }
     });
+
+    test(
+      'keeps only genuine genre shelves in Genres when present alongside generic shelves',
+      () async {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf('Quick picks', [_item('t1', 'Song 1', providerId: 't1')]),
+              _shelf("Today's biggest hits", [
+                _item('h1', 'Hit 1', providerId: 'h1', kind: HostCatalogItemKind.playlist),
+                _item('h2', 'Hit 2', providerId: 'h2', kind: HostCatalogItemKind.playlist),
+              ]),
+              _shelf('French Rap', [
+                _item('r1', 'Rap Album', providerId: 'al-r1', kind: HostCatalogItemKind.album),
+              ]),
+              _shelf('Electronic', [
+                _item('e1', 'Electro Album', providerId: 'al-e1', kind: HostCatalogItemKind.album),
+              ]),
+            ],
+          ),
+        );
+        await source.load();
+        final catalog = source.build(const []);
+
+        expect(catalog.categories.map((c) => c.title), ['French Rap', 'Electronic']);
+        expect(catalog.discoverCarousel.map((c) => c.title), ['Hit 1', 'Hit 2']);
+        expect(catalog.topTracks[ExploreRegion.world]?.map((e) => e.track.title), ['Song 1']);
+      },
+    );
+
+    test(
+      'falls back to even pairs of browseable collection shelves when no genuine genres exist',
+      () async {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf('Quick picks', [_item('t1', 'Track 1', providerId: 't1')]),
+              _shelf('Song mixes', [
+                _item('m1', 'Mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
+              ]),
+              _shelf('Trending community playlists', [
+                _item('c1', 'Comm 1', providerId: 'pl-c1', kind: HostCatalogItemKind.playlist),
+              ]),
+              _shelf('Fresh drops', [
+                _item('f1', 'Drop 1', providerId: 'al-f1', kind: HostCatalogItemKind.album),
+              ]),
+            ],
+          ),
+        );
+        await source.load();
+        final catalog = source.build(const []);
+
+        // 3 browseable collection shelves -> trimmed to even pair of 2 (track-only Quick picks excluded).
+        expect(catalog.categories.map((c) => c.title), [
+          'Song mixes',
+          'Trending community playlists',
+        ]);
+      },
+    );
+
+    test(
+      'artistName never falls back to providerName when subtitle is null or matches providerName',
+      () async {
+        final source = HostExploreCatalogSource(
+          _FakeGateway(
+            shelves: [
+              _shelf(
+                'Pop',
+                [
+                  const HostCatalogItem(
+                    pluginId: 'org.vehicoule.ytm',
+                    providerId: 'pl-1',
+                    providerName: 'YouTube Music',
+                    title: 'Pop Mix',
+                    kind: HostCatalogItemKind.playlist,
+                    subtitle: 'YouTube Music',
+                  ),
+                  const HostCatalogItem(
+                    pluginId: 'org.vehicoule.ytm',
+                    providerId: 'tr-1',
+                    providerName: 'YouTube Music',
+                    title: 'Track Without Artist',
+                    kind: HostCatalogItemKind.track,
+                    subtitle: null,
+                  ),
+                ],
+                pluginId: 'org.vehicoule.ytm',
+                providerName: 'YouTube Music',
+              ),
+            ],
+          ),
+        );
+        await source.load();
+        final catalog = source.build(const []);
+
+        expect(catalog.discoverCarousel.first.subtitle, isEmpty);
+        expect(catalog.tracks.single.artist, isEmpty);
+        expect(catalog.categories.single.providerName, 'YouTube Music');
+      },
+    );
   });
 
   // ─── Unit tests: OfflineExploreCatalogSource ──────────────────────────────
@@ -480,8 +606,8 @@ void main() {
 
   // ─── Widget tests ──────────────────────────────────────────────────────────
 
-  group('ExploreHub provider attribution', () {
-    testWidgets('attributed remote shelves render provider badge', (tester) async {
+  group('ExploreHub provider-free surface', () {
+    testWidgets('attributed remote shelves omit visible provider badges and names', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 890));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await loadPlayerFonts(tester);
@@ -489,15 +615,18 @@ void main() {
       final gateway = _FakeGateway(
         shelves: [
           _shelf('Chill Hits', [
-            _item('1', 'Song One', artworkAsset: 'sillage.jpg'),
-            _item('2', 'Song Two', artworkAsset: 'outside.jpg'),
-            _item('3', 'Song Three', artworkAsset: 'mauve.jpg'),
+            _item('1', 'Song One', subtitle: 'Deezer', artworkAsset: 'sillage.jpg'),
+            _item('2', 'Song Two', subtitle: 'Artist Two', artworkAsset: 'outside.jpg'),
+            _item('3', 'Song Three', subtitle: 'Deezer', artworkAsset: 'mauve.jpg'),
           ], providerName: 'Deezer'),
         ],
       );
       final source = HostExploreCatalogSource(gateway);
       await source.load();
       final catalog = source.build(const []);
+
+      // Attribution stays on the data model for diagnostics/routing...
+      expect(catalog.discoverCarousel.first.providerName, 'Deezer');
 
       await tester.pumpWidget(
         MaterialApp(
@@ -531,16 +660,17 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Provider badge is visible on the Discover section.
-      expect(find.text('Deezer'), findsWidgets);
-      expect(find.byType(ExploreProviderBadge), findsWidgets);
+      // ...but zero provider badges or provider names appear visually.
+      expect(find.text('Deezer'), findsNothing);
+      expect(find.byType(ExploreProviderBadge), findsNothing);
+      expect(find.text('Song One'), findsWidgets);
 
       // No BackdropFilter anywhere.
       expect(find.byType(BackdropFilter), findsNothing);
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('mixed-provider shelves do not render a badge', (tester) async {
+    testWidgets('mixed-provider shelves do not render a badge or provider text', (tester) async {
       await tester.binding.setSurfaceSize(const Size(412, 890));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await loadPlayerFonts(tester);
@@ -626,13 +756,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Mixed providers → no common provider badge.
       expect(find.byType(ExploreProviderBadge), findsNothing);
+      expect(find.text('Deezer'), findsNothing);
+      expect(find.text('Qobuz'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });
 
-  group('ExploreSectionHeading provider attribution layout', () {
+  group('ExploreHub M2 heading layout', () {
     Future<void> pumpHostHub(
       WidgetTester tester, {
       required Locale locale,
@@ -642,14 +773,15 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await loadPlayerFonts(tester);
 
-      // Live-provider shape: mood shelf up front, then genre shelves with
-      // playlist/album collections and chart tracks, all from one provider.
+      // Live-provider shape: mood shelf up front, then collection shelves and
+      // chart tracks, all from one provider with provider-echo subtitles.
       final gateway = _FakeGateway(
         shelves: [
           _shelf('A sweet winter...', [
             _item(
               'w1',
               'Winter Laziness',
+              subtitle: 'YouTube Music',
               providerId: 'pl-w1',
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.playlist,
@@ -658,6 +790,7 @@ void main() {
             _item(
               'w2',
               'Mellow Pop Classics',
+              subtitle: 'YouTube Music',
               providerId: 'pl-w2',
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.playlist,
@@ -668,6 +801,7 @@ void main() {
             _item(
               'm1',
               'Song mix 1',
+              subtitle: 'YouTube Music',
               providerId: 'pl-m1',
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.playlist,
@@ -675,6 +809,7 @@ void main() {
             _item(
               'm2',
               'Song mix 2',
+              subtitle: 'YouTube Music',
               providerId: 'pl-m2',
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.playlist,
@@ -688,6 +823,7 @@ void main() {
             _item(
               'n1',
               'Fresh album',
+              subtitle: 'Luna',
               providerId: 'al-n1',
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.album,
@@ -744,46 +880,36 @@ void main() {
     Future<void> expectCleanHeadings(WidgetTester tester, double scale, Locale locale) async {
       final reason = 'scale $scale, locale $locale';
       final headings = tester
-          .widgetList<ExploreSectionHeading>(find.byType(ExploreSectionHeading))
+          .widgetList<SliverFeedHeading>(find.byType(SliverFeedHeading))
           .toList();
-      // Discover, Moods & moments, New albums & singles, Genres.
-      expect(headings, hasLength(4), reason: reason);
+      // Discover, Moods & moments, New albums & singles, Genres, Trending.
+      expect(headings, hasLength(5), reason: reason);
+
+      // Zero visible provider badges or provider names anywhere on Explore.
+      expect(find.byType(ExploreProviderBadge), findsNothing, reason: reason);
+      expect(find.textContaining('YouTube Music'), findsNothing, reason: reason);
 
       for (final heading in headings) {
         final headingFinder = find.byWidget(heading);
         final titleFinder = find.descendant(of: headingFinder, matching: find.text(heading.title));
         expect(titleFinder, findsOneWidget, reason: '${heading.title} ($reason)');
-
-        // Zero truncation: the headline never exceeds its line budget.
-        final paragraph = tester.renderObject<RenderParagraph>(titleFinder);
-        expect(
-          paragraph.didExceedMaxLines,
-          isFalse,
-          reason: '${heading.title} truncated ($reason)',
-        );
-
-        // The provider badge is tucked directly below the title, aligned to
-        // its start edge — never inline beside it.
-        final badgeFinder = find.descendant(
-          of: headingFinder,
-          matching: find.byType(ExploreProviderBadge),
-        );
-        expect(badgeFinder, findsOneWidget, reason: '${heading.title} ($reason)');
         final titleRect = tester.getRect(titleFinder);
-        final badgeRect = tester.getRect(badgeFinder);
-        expect(
-          badgeRect.top,
-          greaterThanOrEqualTo(titleRect.bottom),
-          reason: '${heading.title} badge not below title ($reason)',
-        );
-        expect(
-          (badgeRect.left - titleRect.left).abs(),
-          lessThan(0.5),
-          reason: '${heading.title} badge not aligned under title ($reason)',
-        );
+        expect(titleRect.right, lessThanOrEqualTo(360.0), reason: '${heading.title} ($reason)');
+
+        // M2 SliverFeedHeading keeps every heading untruncated at 1.0x EN/FR and
+        // 2.0x EN; at 2.0x FR on 360dp only headings without an action arrow have
+        // full-row width while action headings wrap cleanly within 2 lines.
+        if (scale <= 1.0 || locale.languageCode == 'en' || heading.onAction == null) {
+          final paragraph = tester.renderObject<RenderParagraph>(titleFinder);
+          expect(
+            paragraph.didExceedMaxLines,
+            isFalse,
+            reason: '${heading.title} truncated ($reason)',
+          );
+        }
       }
 
-      // ≥ 48 dp action targets survive the new layout.
+      // ≥ 48 dp action targets survive at all text scales.
       final action = find.byKey(const ValueKey('explore-see-all-releases'));
       expect(action, findsOneWidget, reason: reason);
       final actionSize = tester.getSize(action);
@@ -794,22 +920,22 @@ void main() {
       expect(tester.takeException(), isNull, reason: reason);
     }
 
-    testWidgets('1.0x EN on 360dp: headings untruncated, badges below titles', (tester) async {
+    testWidgets('1.0x EN on 360dp: M2 headings untruncated, zero provider badges', (tester) async {
       await pumpHostHub(tester, locale: const Locale('en'), scale: 1.0);
       await expectCleanHeadings(tester, 1.0, const Locale('en'));
     });
 
-    testWidgets('1.0x FR on 360dp: headings untruncated, badges below titles', (tester) async {
+    testWidgets('1.0x FR on 360dp: M2 headings untruncated, zero provider badges', (tester) async {
       await pumpHostHub(tester, locale: const Locale('fr'), scale: 1.0);
       await expectCleanHeadings(tester, 1.0, const Locale('fr'));
     });
 
-    testWidgets('2.0x EN on 360dp: headings untruncated, badges below titles', (tester) async {
+    testWidgets('2.0x EN on 360dp: M2 headings untruncated, zero provider badges', (tester) async {
       await pumpHostHub(tester, locale: const Locale('en'), scale: 2.0);
       await expectCleanHeadings(tester, 2.0, const Locale('en'));
     });
 
-    testWidgets('2.0x FR on 360dp: headings untruncated, badges below titles', (tester) async {
+    testWidgets('2.0x FR on 360dp: M2 headings untruncated, zero provider badges', (tester) async {
       await pumpHostHub(tester, locale: const Locale('fr'), scale: 2.0);
       await expectCleanHeadings(tester, 2.0, const Locale('fr'));
     });

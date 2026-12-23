@@ -119,24 +119,24 @@ class _AudioImportState extends State<AudioImport> {
             sliver: SliverToBoxAdapter(
               child: Material(
                 color: colors.surface,
-                shape: g2Border(BorderRadius.circular(AppRadius.hero)),
+                shape: g2Border(BorderRadius.circular(AppRadius.card)),
                 child: Padding(
-                  padding: const EdgeInsets.all(20),
+                  padding: const EdgeInsets.all(16),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       Align(
                         alignment: AlignmentDirectional.centerStart,
-                        child: Icon(Icons.library_music_rounded, size: 36, color: colors.onSurface),
+                        child: Icon(Icons.library_music_rounded, size: 28, color: colors.onSurface),
                       ),
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 12),
                       Text(s.localAudio, style: theme.textTheme.titleLarge),
-                      const SizedBox(height: 6),
+                      const SizedBox(height: 4),
                       Text(
                         s.localFirstUseCopy,
                         style: theme.textTheme.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
                       ),
-                      const SizedBox(height: 18),
+                      const SizedBox(height: 12),
                       LayoutBuilder(
                         builder: (context, bounds) {
                           final trackFolderButton = ExpressivePillButton(

@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/search/pigeon_search_backend.dart';
+import 'package:vehicoule/search/search_hit_tile.dart';
 import 'package:vehicoule/search/search_models.dart';
 import 'package:vehicoule/search/search_page.dart';
 import 'package:vehicoule/shell/compact_shell.dart';
@@ -190,7 +191,9 @@ void main() {
       expect(api.unifiedCalls, hasLength(1));
       expect(find.text('Local Midnight'), findsOneWidget);
       expect(find.text('Remote Midnight'), findsOneWidget);
-      expect(find.text('YouTube Music'), findsOneWidget);
+      expect(find.byType(ProviderBadge), findsNothing);
+      expect(find.text('YouTube Music'), findsNothing);
+      expect(find.text('LRCLIB'), findsNothing);
 
       // Tap local hit -> triggers play callback.
       await tester.tap(find.text('Local Midnight'));

@@ -239,6 +239,7 @@ void main() {
         expect(catalogApi.refreshHomeCalls, 1);
         expect(find.text('Quick picks'), findsOneWidget);
         expect(find.text('Around the World'), findsOneWidget);
+        expect(find.textContaining('YouTube Music'), findsNothing);
         expect(find.byKey(const ValueKey('home-empty-state')), findsNothing);
       },
     );
@@ -474,6 +475,8 @@ void main() {
         expect(find.byType(ExploreLoadingState), findsNothing);
         expect(find.byType(ExploreOfflineEmptyState), findsNothing);
         expect(find.text('French Touch Essentials'), findsWidgets);
+        expect(find.byType(ExploreProviderBadge), findsNothing);
+        expect(find.textContaining('YouTube Music'), findsNothing);
 
         // Tap the playlist card -> opens DestinationDetail and loads real tracks via catalogDetail.
         await tester.tap(find.text('French Touch Essentials').first, warnIfMissed: false);
@@ -507,6 +510,7 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(find.text('Veridis Quo'), findsOneWidget);
+        expect(find.textContaining('YouTube Music'), findsNothing);
 
         // Tap the loaded track inside DestinationDetail -> ingests exact (pluginId, providerId) and plays.
         await tester.tap(find.text('Veridis Quo'));

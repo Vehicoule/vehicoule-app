@@ -233,12 +233,19 @@ class ExploreFlowState extends State<ExploreFlow> {
     );
   }
 
+  static String _cleanSubtitle(String? subtitle, String providerName) {
+    final trimmed = subtitle?.trim();
+    if (trimmed == null || trimmed.isEmpty) return '';
+    if (trimmed.toLowerCase() == providerName.trim().toLowerCase()) return '';
+    return trimmed;
+  }
+
   static List<Track> _tracksFromDetail(HostCatalogDetail detail) => [
     for (final item in detail.tracks)
       Track(
         id: '${item.pluginId}:${item.providerId}',
         title: item.title,
-        artist: item.subtitle ?? item.providerName,
+        artist: _cleanSubtitle(item.subtitle, item.providerName),
         liked: false,
         artworkAsset: item.artworkAsset ?? detail.artworkAsset,
       ),
@@ -833,13 +840,19 @@ class ExploreFlowState extends State<ExploreFlow> {
         final unavailable = !loading && failed && tracks.isEmpty;
         final discs = unavailable ? const <int>[] : _albumDiscs(tracks);
         final selectedDisc = unavailable ? null : _effectiveSelectedDisc(entry, discs);
+        final cleanDetailSubtitle = remoteDetail != null
+            ? _cleanSubtitle(remoteDetail.subtitle, remoteDetail.providerName)
+            : '';
+        final fallbackAlbumArtist = album?.artist ?? '';
         final destination = remoteDetail != null
             ? MusicDestination(
                 id: albumId,
                 title: remoteDetail.title,
                 artist: false,
                 liked: false,
-                subtitle: remoteDetail.subtitle ?? album?.artist,
+                subtitle: cleanDetailSubtitle.isNotEmpty
+                    ? cleanDetailSubtitle
+                    : (fallbackAlbumArtist.isNotEmpty ? fallbackAlbumArtist : null),
                 artworkAsset: remoteDetail.artworkAsset ?? album?.artworkAsset,
               )
             : album != null
@@ -888,13 +901,16 @@ class ExploreFlowState extends State<ExploreFlow> {
         final loading = remoteState?.loading ?? false;
         final failed = remoteRef != null ? (remoteState?.failed ?? false) : artist == null;
         final unavailable = !loading && failed && tracks.isEmpty;
+        final cleanArtistSubtitle = remoteDetail != null
+            ? _cleanSubtitle(remoteDetail.subtitle, remoteDetail.providerName)
+            : '';
         final destination = remoteDetail != null
             ? MusicDestination(
                 id: artistId,
                 title: remoteDetail.title,
                 artist: true,
                 liked: false,
-                subtitle: remoteDetail.subtitle,
+                subtitle: cleanArtistSubtitle.isNotEmpty ? cleanArtistSubtitle : null,
                 artworkAsset: remoteDetail.artworkAsset ?? artist?.artworkAsset,
               )
             : artist != null

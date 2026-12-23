@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:vehicoule/search/search_controller.dart';
+import 'package:vehicoule/search/search_hit_tile.dart';
 import 'package:vehicoule/search/search_models.dart';
 import 'package:vehicoule/search/search_page.dart';
 import 'package:vehicoule/theme.dart';
@@ -644,11 +645,12 @@ void main() {
       expect(find.text('Local Track'), findsOneWidget);
     });
 
-    testWidgets('provider badge visible on remote hits', (tester) async {
+    testWidgets('provider badges are not rendered on remote hits or lyric matches', (tester) async {
       final backend = FakeSearchBackend();
       backend.unifiedResponder = (query, kind) => SearchResponse(
         query: query,
         remoteHits: [_remoteHit(providerName: 'StreamCo')],
+        lyricMatches: [_lyricMatch(providerName: 'LyricFind')],
       );
       final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
       addTearDown(controller.dispose);
@@ -658,7 +660,11 @@ void main() {
       controller.setQuery('test');
       await tester.pumpAndSettle();
 
-      expect(find.text('StreamCo'), findsOneWidget);
+      expect(controller.remoteHits.single.providerName, 'StreamCo');
+      expect(controller.lyricMatches.single.providerName, 'LyricFind');
+      expect(find.byType(ProviderBadge), findsNothing);
+      expect(find.text('StreamCo'), findsNothing);
+      expect(find.text('LyricFind'), findsNothing);
     });
 
     testWidgets('Save button calls saveSearchHit and flips to Saved', (tester) async {

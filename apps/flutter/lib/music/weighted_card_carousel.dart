@@ -130,7 +130,12 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
         child: EdgeActions(
           kind: EdgeKind.card,
           radius: AppRadius.hero,
-          child: _WeightedCard(item: item, heroWidth: cardWidth, useReveal: false),
+          child: _WeightedCard(
+            item: item,
+            heroWidth: cardWidth,
+            heroHeight: effectiveHeight,
+            useReveal: false,
+          ),
         ),
       );
       return RepaintBoundary(
@@ -199,6 +204,7 @@ class _WeightedCardCarouselState extends State<WeightedCardCarousel> {
                             child: _WeightedCard(
                               item: items[i],
                               heroWidth: heroWidth,
+                              heroHeight: effectiveHeight,
                               hero: _heroes[i],
                               onFocus: () => _focusItem(i),
                               useReveal: true,
@@ -689,6 +695,7 @@ class _WeightedCard extends StatelessWidget {
   const _WeightedCard({
     required this.item,
     required this.heroWidth,
+    required this.heroHeight,
     required this.useReveal,
     this.hero,
     this.onFocus,
@@ -702,6 +709,7 @@ class _WeightedCard extends StatelessWidget {
 
   final MediaCardItem item;
   final double heroWidth;
+  final double heroHeight;
   final bool useReveal;
   final ValueListenable<bool>? hero;
   final VoidCallback? onFocus;
@@ -758,7 +766,11 @@ class _WeightedCard extends StatelessWidget {
     final visuals = Stack(
       fit: StackFit.expand,
       children: [
-        CoverBackdrop(artworkAsset: item.artworkAsset, decodeWidth: heroWidth),
+        CoverBackdrop(
+          artworkAsset: item.artworkAsset,
+          decodeWidth: heroWidth,
+          decodeHeight: heroHeight,
+        ),
         if (item.active) ActiveEqualizer(card: true),
         if (useReveal)
           _WidthRevealOpacity(

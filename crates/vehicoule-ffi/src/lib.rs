@@ -3017,6 +3017,41 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../vehicoule-plugins/catalog")
     }
 
+    fn catalog_valid_now(catalog: &Path) -> OffsetDateTime {
+        let raw = std::fs::read_to_string(catalog.join("index.json")).unwrap();
+        let ts = raw
+            .split("\"generatedAt\": \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let y: i32 = ts[0..4].parse().unwrap();
+        let mo = time::Month::try_from(ts[5..7].parse::<u8>().unwrap()).unwrap();
+        let d: u8 = ts[8..10].parse().unwrap();
+        let h: u8 = ts[11..13].parse().unwrap();
+        let mi: u8 = ts[14..16].parse().unwrap();
+        let s: u8 = ts[17..19].parse().unwrap();
+        OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(y, mo, d).unwrap(),
+            time::Time::from_hms(h, mi, s).unwrap(),
+        ) + time::Duration::hours(1)
+    }
+
+    fn catalog_plugin_wasm_path(catalog: &Path, plugin_id: &str) -> PathBuf {
+        let raw = std::fs::read_to_string(catalog.join("index.json")).unwrap();
+        let needle = format!("\"id\": \"{plugin_id}\"");
+        let after_id = raw.split(&needle).nth(1).unwrap();
+        let url = after_id
+            .split("\"url\": \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        catalog.join(url)
+    }
+
     fn sample_ffi_item(id: &str, title: &str) -> FfiMediaItem {
         FfiMediaItem {
             id: id.into(),
@@ -3123,9 +3158,9 @@ mod tests {
         host.activate_signed_plugin(
             &[&std::fs::read(catalog.join("keys.json")).unwrap()],
             &std::fs::read(catalog.join("index.json")).unwrap(),
-            OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap(),
+            catalog_valid_now(&catalog),
             plugin,
-            &std::fs::read(catalog.join("dist/org.vehicoule.ytm-0.4.0.wasm")).unwrap(),
+            &std::fs::read(catalog_plugin_wasm_path(&catalog, plugin)).unwrap(),
         )
         .unwrap();
         let hit = |title| FfiRemoteSearchHit {
@@ -3923,9 +3958,9 @@ mod tests {
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
-            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
+            std::fs::read(catalog_plugin_wasm_path(&catalog, "org.vehicoule.lrclib")).unwrap();
         // 2026-12-01T12:00:00Z (within catalog validity 2026-11-26..2026-12-26).
-        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+        let now = catalog_valid_now(&catalog);
 
         let summary = host
             .activate_signed_plugin(
@@ -4695,8 +4730,8 @@ mod tests {
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
-            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+            std::fs::read(catalog_plugin_wasm_path(&catalog, "org.vehicoule.lrclib")).unwrap();
+        let now = catalog_valid_now(&catalog);
 
         {
             let host = VehicouleHost::open(
@@ -4866,8 +4901,8 @@ mod tests {
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
-            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now = OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+            std::fs::read(catalog_plugin_wasm_path(&catalog, "org.vehicoule.lrclib")).unwrap();
+        let now = catalog_valid_now(&catalog);
 
         host.activate_signed_plugin(
             &[keys.as_bytes()],
@@ -5604,8 +5639,8 @@ mod tests {
         let keys = std::fs::read_to_string(catalog.join("keys.json")).unwrap();
         let index = std::fs::read_to_string(catalog.join("index.json")).unwrap();
         let lrclib_wasm =
-            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
-        let now = time::OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap();
+            std::fs::read(catalog_plugin_wasm_path(&catalog, "org.vehicoule.lrclib")).unwrap();
+        let now = catalog_valid_now(&catalog);
 
         host.activate_signed_plugin(
             &[keys.as_bytes()],
@@ -7297,7 +7332,7 @@ mod tests {
 
         // Activating/deactivating a signed plugin updates `can_retry` and publishes a Library revision.
         let catalog = catalog_dir();
-        let wasm_path = catalog.join("dist/org.vehicoule.ytm-0.4.0.wasm");
+        let wasm_path = catalog_plugin_wasm_path(&catalog, "org.vehicoule.ytm");
         if wasm_path.exists() {
             let saved_dl_id = vehicoule_core::downloads::saved_track_download_id(
                 &MediaId("l8-track".into()),
@@ -7349,7 +7384,7 @@ mod tests {
             host.activate_signed_plugin(
                 &[&std::fs::read(catalog.join("keys.json")).unwrap()],
                 &std::fs::read(catalog.join("index.json")).unwrap(),
-                OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap(),
+                catalog_valid_now(&catalog),
                 "org.vehicoule.ytm",
                 &std::fs::read(&wasm_path).unwrap(),
             )
@@ -7577,12 +7612,12 @@ mod tests {
         assert!(repeat.downloads.is_empty());
 
         let catalog = catalog_dir();
-        let wasm_path = catalog.join("dist/org.vehicoule.ytm-0.4.0.wasm");
+        let wasm_path = catalog_plugin_wasm_path(&catalog, "org.vehicoule.ytm");
         if wasm_path.exists() {
             host.activate_signed_plugin(
                 &[&std::fs::read(catalog.join("keys.json")).unwrap()],
                 &std::fs::read(catalog.join("index.json")).unwrap(),
-                OffsetDateTime::from_unix_timestamp(1_796_126_400).unwrap(),
+                catalog_valid_now(&catalog),
                 "org.vehicoule.ytm",
                 &std::fs::read(&wasm_path).unwrap(),
             )
@@ -7800,9 +7835,7 @@ mod tests {
 
     fn configure_test_catalog(host: &VehicouleHost, fetcher: CatalogFetcher) {
         *host.test_catalog_fetcher.lock().unwrap() = Some(fetcher);
-        let date = time::Date::from_calendar_date(2026, time::Month::December, 1).unwrap();
-        let time = time::Time::from_hms(12, 0, 0).unwrap();
-        *host.test_clock.lock().unwrap() = Some(OffsetDateTime::new_utc(date, time));
+        *host.test_clock.lock().unwrap() = Some(catalog_valid_now(&real_catalog_dir()));
     }
 
     #[test]

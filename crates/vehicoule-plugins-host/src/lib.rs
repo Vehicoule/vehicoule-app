@@ -170,6 +170,22 @@ mod tests {
         }
     }
 
+    fn catalog_valid_now(catalog: &std::path::Path) -> time::OffsetDateTime {
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(catalog.join("index.json")).unwrap()).unwrap();
+        let ts = raw["signed"]["generatedAt"].as_str().unwrap();
+        let y: i32 = ts[0..4].parse().unwrap();
+        let mo = time::Month::try_from(ts[5..7].parse::<u8>().unwrap()).unwrap();
+        let d: u8 = ts[8..10].parse().unwrap();
+        let h: u8 = ts[11..13].parse().unwrap();
+        let mi: u8 = ts[14..16].parse().unwrap();
+        let s: u8 = ts[17..19].parse().unwrap();
+        time::OffsetDateTime::new_utc(
+            time::Date::from_calendar_date(y, mo, d).unwrap(),
+            time::Time::from_hms(h, mi, s).unwrap(),
+        ) + time::Duration::hours(1)
+    }
+
     #[test]
     fn real_signed_catalog_activates_lrclib_and_ytm_and_runs_recorded_calls() {
         let repo = plugins_repo();
@@ -180,8 +196,7 @@ mod tests {
         let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
         let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
         let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
-        // Fixed timestamp inside catalog validity window (generated 2026-11-26, expires 2026-12-26).
-        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let now = catalog_valid_now(&catalog);
         let (_new_state, verified) =
             verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
 
@@ -197,8 +212,13 @@ mod tests {
         assert_eq!(runtime.active_entries().len(), 2);
 
         // 3. Tampered artifact bytes are rejected by vehicoule-trust before preflight.
-        let mut tampered =
-            std::fs::read(catalog.join("dist/org.vehicoule.lrclib-0.3.0.wasm")).unwrap();
+        let lrclib_entry = verified
+            .payload()
+            .plugins
+            .iter()
+            .find(|p| p.id == "org.vehicoule.lrclib")
+            .unwrap();
+        let mut tampered = std::fs::read(catalog.join(&lrclib_entry.url)).unwrap();
         tampered[0] ^= 0xff;
         assert!(matches!(
             runtime.activate(&verified, "org.vehicoule.lrclib", &tampered),
@@ -896,7 +916,7 @@ mod tests {
         let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
         let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
         let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
-        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let now = catalog_valid_now(&catalog);
         let (_new_state, verified) =
             verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
 
@@ -947,7 +967,7 @@ mod tests {
         let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
         let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
         let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
-        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let now = catalog_valid_now(&catalog);
         let (_new_state, verified) =
             verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
 
@@ -1177,7 +1197,7 @@ mod tests {
         let keys_bytes = std::fs::read(catalog.join("keys.json")).unwrap();
         let index_bytes = std::fs::read(catalog.join("index.json")).unwrap();
         let state = TrustState::from_anchor(&anchor_bytes, "team").unwrap();
-        let now = time::macros::datetime!(2026-12-01 12:00:00 UTC);
+        let now = catalog_valid_now(&catalog);
         let (_new_state, verified) =
             verify_catalog(&state, &[keys_bytes.as_slice()], &index_bytes, now).unwrap();
 

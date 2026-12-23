@@ -405,14 +405,17 @@ void main() {
   });
 
   group('MusicHome remote shelves', () {
-    testWidgets('renders attributed remote shelves with provider badge and tap', (tester) async {
+    testWidgets('renders remote shelves cleanly without provider badge and handles tap', (
+      tester,
+    ) async {
       final semantics = tester.ensureSemantics();
       HomeShelfItem? tapped;
       await _pumpHome(tester, shelves: [_shelf()], onShelfItemTap: (item) => tapped = item);
       expect(find.byType(AttributedShelfSection), findsOneWidget);
       expect(find.text('Late night drives'), findsOneWidget);
-      expect(find.text('Soundwave'), findsOneWidget);
-      expect(find.bySemanticsLabel('Provided by Soundwave'), findsOneWidget);
+      expect(find.byType(ProviderBadge), findsNothing);
+      expect(find.text('Soundwave'), findsNothing);
+      expect(find.bySemanticsLabel('Provided by Soundwave'), findsNothing);
       expect(find.text('Neon palms'), findsOneWidget);
       await tester.tap(find.text('Neon palms'));
       await tester.pump(const Duration(milliseconds: 300));
@@ -444,7 +447,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('French copy renders on remote shelves', (tester) async {
+    testWidgets('French copy renders on remote shelves without provider badge', (tester) async {
       final semantics = tester.ensureSemantics();
       await _pumpHome(
         tester,
@@ -455,21 +458,26 @@ void main() {
       expect(find.text('Gérer les sources'), findsOneWidget);
       expect(find.text('Tirez pour actualiser'), findsOneWidget);
       expect(find.textContaining('Aucun catalogue'), findsOneWidget);
-      expect(find.bySemanticsLabel('Fourni par Soundwave'), findsOneWidget);
+      expect(find.byType(ProviderBadge), findsNothing);
+      expect(find.text('Soundwave'), findsNothing);
+      expect(find.bySemanticsLabel('Fourni par Soundwave'), findsNothing);
       expect(tester.takeException(), isNull);
       semantics.dispose();
     });
   });
 
   group('ShelfDetailPage', () {
-    testWidgets('loads and displays tracks, track tap ingests and plays', (tester) async {
+    testWidgets('loads and displays tracks without provider header, track tap ingests and plays', (
+      tester,
+    ) async {
       final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(_detail());
       await _pumpDetail(tester, gateway);
       expect(gateway.detailLoads, 1);
       expect(find.text('Tracks'), findsOneWidget);
       expect(find.text('Midnight drive'), findsOneWidget);
       expect(find.text('Chrome sunset'), findsOneWidget);
-      expect(find.text('Provided by Soundwave'), findsOneWidget);
+      expect(find.text('Provided by Soundwave'), findsNothing);
+      expect(find.text('Soundwave'), findsNothing);
       await tester.tap(find.byKey(const ValueKey('shelf-track-t1')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
@@ -525,7 +533,7 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('French copy renders on the detail page', (tester) async {
+    testWidgets('French copy renders on the detail page without provider header', (tester) async {
       final gateway = FakeGateway()..onDetail = (_, _, _) => Future.value(null);
       await _pumpDetail(tester, gateway, language: 'fr');
       expect(find.text('Impossible de charger cette sélection.'), findsOneWidget);
@@ -536,7 +544,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('Titres'), findsOneWidget);
       expect(find.text('Lire'), findsOneWidget);
-      expect(find.text('Fourni par Soundwave'), findsOneWidget);
+      expect(find.text('Fourni par Soundwave'), findsNothing);
+      expect(find.text('Soundwave'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });
@@ -654,6 +663,7 @@ void main() {
         final lead = MusicHome.resolveBannerLead(const [], shelves);
         expect(lead, isNotNull);
         expect(lead!.title, 'Midnight Pulse');
+        expect(lead.providerName, 'Soundwave');
 
         await _pumpHome(
           tester,
@@ -664,6 +674,17 @@ void main() {
         );
         expect(tester.takeException(), isNull);
         expect(find.byType(BackdropFilter), findsNothing);
+        expect(find.byType(ProviderBadge), findsNothing);
+        expect(find.textContaining('Soundwave'), findsNothing);
+        expect(find.textContaining('SOUNDWAVE'), findsNothing);
+        expect(find.text('Quick Picks'), findsOneWidget);
+
+        // Scroll past the 2.0x banner + Quick Picks track rows to reveal the carousel.
+        await tester.drag(find.byType(CustomScrollView), const Offset(0, -450));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.byType(ProviderBadge), findsNothing);
+        expect(find.textContaining('Soundwave'), findsNothing);
         expect(find.byType(WeightedCardCarousel), findsOneWidget);
         expect(find.text('Featured Playlists'), findsOneWidget);
       });
@@ -705,6 +726,8 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         expect(find.byType(BackdropFilter), findsNothing);
+        expect(find.textContaining('Soundwave'), findsNothing);
+        expect(find.textContaining('SOUNDWAVE'), findsNothing);
         expect(find.byType(DestinationDetail), findsOneWidget);
         expect(find.text('Midnight drive'), findsOneWidget);
         await tester.tap(find.text('Midnight drive'));
@@ -758,5 +781,163 @@ void main() {
       expect(lead, isNotNull);
       expect(lead!.title, 'Solstice');
     });
+
+    test('resolveBannerLead never falls back to providerName for subtitle', () {
+      final shelves = [
+        AttributedHomeShelf(
+          id: 'shelf-1',
+          pluginId: 'org.vehicoule.ytm',
+          providerName: 'YouTube Music',
+          title: 'Featured Playlists',
+          items: [
+            const HomeShelfItem(
+              pluginId: 'org.vehicoule.ytm',
+              providerId: 'pl-1',
+              kind: HomeItemKind.playlist,
+              title: 'Winter Mix',
+              subtitle: 'YouTube Music',
+            ),
+            const HomeShelfItem(
+              pluginId: 'org.vehicoule.ytm',
+              providerId: 'pl-2',
+              kind: HomeItemKind.playlist,
+              title: 'Summer Mix',
+              subtitle: null,
+            ),
+          ],
+        ),
+        AttributedHomeShelf(
+          id: 'shelf-2',
+          pluginId: 'org.vehicoule.ytm',
+          providerName: 'YouTube Music',
+          title: 'Quick Picks',
+          items: [
+            const HomeShelfItem(
+              pluginId: 'org.vehicoule.ytm',
+              providerId: 'tr-1',
+              kind: HomeItemKind.track,
+              title: 'Song A',
+              subtitle: null,
+            ),
+          ],
+        ),
+      ];
+      final lead = MusicHome.resolveBannerLead(const [], shelves);
+      expect(lead, isNotNull);
+      expect(lead!.subtitle, isEmpty);
+      expect(lead.providerName, 'YouTube Music');
+    });
+
+    testWidgets(
+      'remoteFeatured deduplicates local On repeat tracks, hides provider mentions, and clears Listen pill',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(400, 1200));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await loadPlayerFonts(tester);
+
+        const longSubtitle =
+            'Daft Punk, Pharrell Williams, Nile Rodgers · Random Access Memories Deluxe';
+        final shelves = [
+          AttributedHomeShelf(
+            id: 'shelf-playlists',
+            pluginId: 'org.vehicoule.ytm',
+            providerName: 'YouTube Music',
+            title: 'For You Mixes',
+            items: const [
+              HomeShelfItem(
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'pl-hero',
+                kind: HomeItemKind.playlist,
+                title: 'Late Night Synth',
+                subtitle: longSubtitle,
+              ),
+              HomeShelfItem(
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'pl-2',
+                kind: HomeItemKind.playlist,
+                title: 'Concrete Jazz',
+                subtitle: 'YouTube Music',
+              ),
+              HomeShelfItem(
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'pl-3',
+                kind: HomeItemKind.playlist,
+                title: 'Velvet Mornings',
+                subtitle: 'Curated',
+              ),
+            ],
+          ),
+          AttributedHomeShelf(
+            id: 'shelf-tracks',
+            pluginId: 'org.vehicoule.ytm',
+            providerName: 'YouTube Music',
+            title: 'Quick Picks',
+            items: const [
+              HomeShelfItem(
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'tr-dup',
+                kind: HomeItemKind.track,
+                title: 'Midnight Pulse',
+                subtitle: 'Kavinsky',
+              ),
+              HomeShelfItem(
+                pluginId: 'org.vehicoule.ytm',
+                providerId: 'tr-fresh',
+                kind: HomeItemKind.track,
+                title: 'Solstice',
+                subtitle: null,
+              ),
+            ],
+          ),
+        ];
+
+        final localTracks = [
+          Track(id: 'local-1', title: 'Midnight Pulse', artist: 'Kavinsky', liked: false),
+        ];
+
+        final scroll = ScrollController();
+        final progress = BannerProgress(const AlwaysStoppedAnimation(0.0), featured: true);
+        addTearDown(() {
+          scroll.dispose();
+          progress.dispose();
+        });
+
+        await tester.pumpWidget(
+          _app(
+            MusicHome(
+              scroll: scroll,
+              progress: progress,
+              header: 64,
+              bannerHeight: 320,
+              tracks: localTracks,
+              current: null,
+              playing: false,
+              play: (_) => () {},
+              favorite: (_) => () {},
+              remoteShelves: shelves,
+              onShelfItemTap: (_) {},
+            ),
+            size: const Size(400, 1200),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Zero provider mentions or badges anywhere on Home.
+        expect(find.byType(ProviderBadge), findsNothing);
+        expect(find.textContaining('YouTube Music'), findsNothing);
+        expect(find.textContaining('YOUTUBE MUSIC'), findsNothing);
+        expect(find.text('A NEW FIND'), findsOneWidget);
+
+        // Local track in On repeat is NOT duplicated in Quick Picks below.
+        expect(find.text('Midnight Pulse'), findsOneWidget);
+        expect(find.text('Solstice'), findsOneWidget);
+
+        // Long banner subtitle stays strictly left of the floating Listen pill.
+        final subtitleRect = tester.getRect(find.text(longSubtitle));
+        final listenRect = tester.getRect(find.text('Listen'));
+        expect(subtitleRect.right, lessThan(listenRect.left));
+        expect(tester.takeException(), isNull);
+      },
+    );
   });
 }

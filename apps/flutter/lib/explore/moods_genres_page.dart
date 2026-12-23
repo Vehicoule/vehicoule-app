@@ -35,11 +35,11 @@ class MoodsGenresPage extends StatelessWidget {
     final region = view.region;
     final moods = [
       for (final mood in view.moods)
-        if (mood.tracks.isNotEmpty) mood,
+        if (mood.hasContent) mood,
     ];
     final orderedGenres = [
       for (final genre in view.orderedGenres(rankedGenreIds))
-        if (genre.tracks.isNotEmpty) genre,
+        if (genre.hasContent) genre,
     ];
 
     return ExploreFeed(

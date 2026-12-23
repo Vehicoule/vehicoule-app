@@ -20,7 +20,7 @@ env:
   RUST_BACKTRACE: "1"
   CARGO_TERM_COLOR: always
   # Must match `VEHICOULE_PLUGINS_REV` at repository root (verified in `lint-and-security`).
-  VEHICOULE_PLUGINS_REV: "27ee36bd27667d50c0db5f7a0fbeaf7f88a90bba"
+  VEHICOULE_PLUGINS_REV: "5e7bdd44eca1660825f5667f61e96e9dc7473852"
 
 jobs:
   classify:

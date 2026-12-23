@@ -852,6 +852,7 @@ class _DestinationHeroDelegate extends SliverPersistentHeaderDelegate {
                           onFavorite: onFavorite,
                           header: header,
                           width: width,
+                          height: maxExtent,
                           gutter: gutter,
                           contentWidth: contentWidth,
                           scale: scale,
@@ -911,6 +912,7 @@ class _ExpandedHero extends StatelessWidget {
     required this.onFavorite,
     required this.header,
     required this.width,
+    required this.height,
     required this.gutter,
     required this.contentWidth,
     required this.scale,
@@ -923,6 +925,7 @@ class _ExpandedHero extends StatelessWidget {
   final VoidCallback? onFavorite;
   final double header;
   final double width;
+  final double height;
   final double gutter;
   final double contentWidth;
   final double scale;
@@ -1086,6 +1089,7 @@ class _ExpandedHero extends StatelessWidget {
                 artworkAsset: destination.artworkAsset,
                 banner: true,
                 decodeWidth: width,
+                decodeHeight: height,
               ),
             )
           else

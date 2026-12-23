@@ -145,9 +145,7 @@ class MusicHome extends StatelessWidget {
     }
     if (pick == null) return null;
     final (shelf, item) = pick;
-    final sub = (item.subtitle != null && item.subtitle!.trim().isNotEmpty)
-        ? item.subtitle!.trim()
-        : shelf.providerName;
+    final sub = _cleanSubtitle(item.subtitle, shelf.providerName);
     return HomeBannerLead(
       id: '${item.pluginId}:${item.providerId}',
       title: item.title,
@@ -155,6 +153,46 @@ class MusicHome extends StatelessWidget {
       artworkAsset: item.artworkAsset,
       providerName: shelf.providerName,
       remoteItem: item,
+    );
+  }
+
+  static String _cleanSubtitle(String? subtitle, String providerName) {
+    final trimmed = subtitle?.trim();
+    if (trimmed == null || trimmed.isEmpty) return '';
+    if (trimmed.toLowerCase() == providerName.trim().toLowerCase()) return '';
+    return trimmed;
+  }
+
+  static AttributedHomeShelf _sanitizeShelf(AttributedHomeShelf shelf) {
+    final provider = shelf.providerName.trim().toLowerCase();
+    if (provider.isEmpty) return shelf;
+    final cleanShelfSub = _cleanSubtitle(shelf.subtitle, shelf.providerName);
+    final shelfSubChanged = (shelf.subtitle?.trim().isNotEmpty ?? false) && cleanShelfSub.isEmpty;
+    final anyItemChanged = shelf.items.any(
+      (item) => (item.subtitle?.trim().toLowerCase() ?? '') == provider,
+    );
+    if (!shelfSubChanged && !anyItemChanged) return shelf;
+    return AttributedHomeShelf(
+      id: shelf.id,
+      pluginId: shelf.pluginId,
+      providerName: shelf.providerName,
+      title: shelf.title,
+      subtitle: shelfSubChanged ? null : shelf.subtitle,
+      items: [
+        for (final item in shelf.items)
+          if ((item.subtitle?.trim().toLowerCase() ?? '') == provider)
+            HomeShelfItem(
+              pluginId: item.pluginId,
+              providerId: item.providerId,
+              kind: item.kind,
+              title: item.title,
+              subtitle: null,
+              artworkAsset: item.artworkAsset,
+              explicit: item.explicit,
+            )
+          else
+            item,
+      ],
     );
   }
 
@@ -166,21 +204,15 @@ class MusicHome extends StatelessWidget {
     Strings s,
     TextTheme text,
     HomeBannerLead lead,
-  ) {
-    final provider = lead.providerName?.trim();
-    final kicker = (provider != null && provider.isNotEmpty)
-        ? '${s.discovery.toUpperCase()} · ${provider.toUpperCase()}'
-        : s.discovery.toUpperCase();
-    return [
-      (kicker, text.labelSmall!.copyWith(color: Colors.white), 2),
-      (lead.title, text.displayMedium!.copyWith(color: Colors.white), 2),
-      (
-        lead.subtitle,
-        text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500),
-        1,
-      ),
-    ];
-  }
+  ) => [
+    (s.discovery.toUpperCase(), text.labelSmall!.copyWith(color: Colors.white), 2),
+    (lead.title, text.displayMedium!.copyWith(color: Colors.white), 2),
+    (
+      lead.subtitle,
+      text.titleMedium!.copyWith(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w500),
+      1,
+    ),
+  ];
 
   /// Partitions the non-lead tracks into disjoint featured sections so no track
   /// is repeated across the banner, On repeat, For you, Quick picks, or Off the
@@ -296,18 +328,21 @@ class MusicHome extends StatelessWidget {
       HomeShelfItem item, {
       bool artist = false,
       int? index,
-    }) => MediaCardItem(
-      key: index != null ? ValueKey('shelf-card-${shelf.id}-$index') : null,
-      title: item.title,
-      subtitle: artist ? null : item.subtitle,
-      artworkAsset: item.artworkAsset,
-      pressIdentity: ('remote', shelf.id, item.pluginId, item.providerId),
-      onTap: onShelfItemTap == null ? null : () => onShelfItemTap!(item),
-      onTapHint: item.kind == HomeItemKind.track
-          ? hs.playTrack(item.title)
-          : hs.openShelf(item.title),
-      semanticLabel: artist ? item.title : null,
-    );
+    }) {
+      final cleanSub = _cleanSubtitle(item.subtitle, shelf.providerName);
+      return MediaCardItem(
+        key: index != null ? ValueKey('shelf-card-${shelf.id}-$index') : null,
+        title: item.title,
+        subtitle: artist || cleanSub.isEmpty ? null : cleanSub,
+        artworkAsset: item.artworkAsset,
+        pressIdentity: ('remote', shelf.id, item.pluginId, item.providerId),
+        onTap: onShelfItemTap == null ? null : () => onShelfItemTap!(item),
+        onTapHint: item.kind == HomeItemKind.track
+            ? hs.playTrack(item.title)
+            : hs.openShelf(item.title),
+        semanticLabel: artist ? item.title : null,
+      );
+    }
 
     final seenArtists = <String>{};
     final artists = tracks.length >= 6
@@ -378,7 +413,7 @@ class MusicHome extends StatelessWidget {
               padding: const EdgeInsets.only(top: AppSpace.sectionGap),
               child: AttributedShelfSection(
                 key: ValueKey('remote-shelf-${shelf.id}'),
-                shelf: shelf,
+                shelf: _sanitizeShelf(shelf),
                 onItemTap: onShelfItemTap,
                 onManageSources: onManageSources,
               ),
@@ -401,156 +436,219 @@ class MusicHome extends StatelessWidget {
           ),
         ),
       );
+      final seenTrackTitles = <String>{};
+      if (leadItem.kind == HomeItemKind.track) {
+        final leadTitle = leadItem.title.trim().toLowerCase();
+        if (leadTitle.isNotEmpty) seenTrackTitles.add(leadTitle);
+      }
+
       var isFirstSection = true;
       if (tracks.isNotEmpty) {
+        final repeatTracks = tracks.take(3).toList();
         slivers.add(MediaCollection.heading(title: s.repeat, top: 0));
-        slivers.add(MediaCollection.rows(tracks: tracks, actions: actions));
+        slivers.add(MediaCollection.rows(tracks: repeatTracks, actions: actions));
+        for (final track in repeatTracks) {
+          final title = track.title.trim().toLowerCase();
+          if (title.isNotEmpty) seenTrackTitles.add(title);
+        }
         isFirstSection = false;
         endsWithRows = true;
       }
 
-      var usedCarousel = false;
-      var usedTrackRows = false;
+      final prepared =
+          <
+            ({
+              AttributedHomeShelf shelf,
+              List<HomeShelfItem> items,
+              bool predominantlyTracks,
+              bool predominantlyArtists,
+            })
+          >[];
       for (final shelf in remoteShelves) {
-        final filtered = shelf.items.length >= 2
-            ? [
-                for (final item in shelf.items)
-                  if (!(item.pluginId == leadItem.pluginId &&
-                      item.providerId == leadItem.providerId &&
-                      item.kind == leadItem.kind))
-                    item,
-              ]
-            : shelf.items;
-        final items = filtered.isNotEmpty ? filtered : shelf.items;
-        final topGap = isFirstSection ? 0.0 : AppSpace.sectionGap;
-
-        if (items.isEmpty) {
-          slivers.add(
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.only(top: topGap),
-                child: AttributedShelfSection(
-                  key: ValueKey('remote-shelf-${shelf.id}'),
-                  shelf: shelf,
-                  onItemTap: onShelfItemTap,
-                  onManageSources: onManageSources,
-                ),
-              ),
-            ),
-          );
-          isFirstSection = false;
-          endsWithRows = false;
+        if (shelf.items.isEmpty) {
+          prepared.add((
+            shelf: shelf,
+            items: const [],
+            predominantlyTracks: false,
+            predominantlyArtists: false,
+          ));
           continue;
         }
+        final filtered = [
+          for (final item in shelf.items)
+            if (!(item.pluginId == leadItem.pluginId &&
+                item.providerId == leadItem.providerId &&
+                item.kind == leadItem.kind))
+              item,
+        ];
+        if (filtered.isEmpty) continue;
+        final trackCount = filtered.where((item) => item.kind == HomeItemKind.track).length;
+        final artistCount = filtered.where((item) => item.kind == HomeItemKind.artist).length;
+        prepared.add((
+          shelf: shelf,
+          items: filtered,
+          predominantlyTracks: trackCount * 2 >= filtered.length,
+          predominantlyArtists: artistCount * 2 >= filtered.length,
+        ));
+      }
 
-        final trackCount = items.where((item) => item.kind == HomeItemKind.track).length;
-        final artistCount = items.where((item) => item.kind == HomeItemKind.artist).length;
-        final predominantlyTracks = trackCount * 2 >= items.length;
-        final predominantlyArtists = artistCount * 2 >= items.length;
+      final consumed = <int>{};
 
-        slivers.add(
-          MediaCollection.heading(
-            title: shelf.title,
-            top: topGap,
-            trailing: ProviderBadge(provider: shelf.providerName),
-          ),
-        );
-
-        if (predominantlyTracks && !usedTrackRows) {
-          usedTrackRows = true;
-          final byId = <String, HomeShelfItem>{};
-          final shelfTracks = <Track>[];
-          for (final item in items) {
-            final id = '${item.pluginId}:${item.providerId}';
-            byId[id] = item;
-            shelfTracks.add(
-              Track(
-                id: id,
-                title: item.title,
-                artist: (item.subtitle != null && item.subtitle!.isNotEmpty)
-                    ? item.subtitle!
-                    : shelf.providerName,
-                liked: false,
-                artworkAsset: item.artworkAsset,
-              ),
-            );
-          }
-          final remoteTrackActions = TrackActions(
-            current: current,
-            playbackIdentity: playbackIdentity,
-            playing: playing,
-            play: (track) {
-              final item = byId[track.id];
-              if (item == null || onShelfItemTap == null) return null;
-              return () => onShelfItemTap!(item);
-            },
-            favorite: (_) => null,
+      void emitTrackShelf(int index) {
+        consumed.add(index);
+        final entry = prepared[index];
+        final shelf = entry.shelf;
+        final byId = <String, HomeShelfItem>{};
+        final shelfTracks = <Track>[];
+        for (final item in entry.items) {
+          final titleKey = item.title.trim().toLowerCase();
+          if (titleKey.isNotEmpty && !seenTrackTitles.add(titleKey)) continue;
+          final id = '${item.pluginId}:${item.providerId}';
+          byId[id] = item;
+          shelfTracks.add(
+            Track(
+              id: id,
+              title: item.title,
+              artist: _cleanSubtitle(item.subtitle, shelf.providerName),
+              liked: false,
+              artworkAsset: item.artworkAsset,
+            ),
           );
-          if (shelfTracks.length <= 4) {
-            slivers.add(
-              MediaCollection.rows(
+        }
+        if (shelfTracks.isEmpty) return;
+
+        final topGap = isFirstSection ? 0.0 : AppSpace.sectionGap;
+        slivers.add(MediaCollection.heading(title: shelf.title, top: topGap));
+        final remoteTrackActions = TrackActions(
+          current: current,
+          playbackIdentity: playbackIdentity,
+          playing: playing,
+          play: (track) {
+            final item = byId[track.id];
+            if (item == null || onShelfItemTap == null) return null;
+            return () => onShelfItemTap!(item);
+          },
+          favorite: (_) => null,
+        );
+        if (shelfTracks.length <= 4) {
+          slivers.add(
+            MediaCollection.rows(
+              tracks: shelfTracks,
+              actions: remoteTrackActions,
+              scope: ('remote-shelf', shelf.id),
+            ),
+          );
+          endsWithRows = true;
+        } else {
+          slivers.add(
+            SliverToBoxAdapter(
+              child: MediaCollection.columns(
+                listKey: ValueKey('remote-columns-${shelf.id}'),
                 tracks: shelfTracks,
                 actions: remoteTrackActions,
                 scope: ('remote-shelf', shelf.id),
+                rowsPerColumn: 3,
               ),
-            );
-            endsWithRows = true;
-          } else {
-            slivers.add(
-              SliverToBoxAdapter(
-                child: MediaCollection.columns(
-                  listKey: ValueKey('remote-columns-${shelf.id}'),
-                  tracks: shelfTracks,
-                  actions: remoteTrackActions,
-                  scope: ('remote-shelf', shelf.id),
-                  rowsPerColumn: 3,
-                ),
-              ),
-            );
-            endsWithRows = false;
+            ),
+          );
+          endsWithRows = false;
+        }
+        isFirstSection = false;
+      }
+
+      // M2 HomeStudy D rhythm:
+      // 1. On repeat (local tracks above, or first remote track shelf when local is empty)
+      if (tracks.isEmpty) {
+        for (var i = 0; i < prepared.length; i++) {
+          if (prepared[i].predominantlyTracks && prepared[i].items.isNotEmpty) {
+            emitTrackShelf(i);
+            break;
           }
-        } else if (!predominantlyArtists && !usedCarousel && items.length >= 2) {
-          usedCarousel = true;
-          final carouselItems = items.length > 6 ? items.sublist(0, 6) : items;
+        }
+      }
+
+      // 2. For you / first collection shelf as WeightedCardCarousel (7:3 hero pair)
+      for (var i = 0; i < prepared.length; i++) {
+        if (consumed.contains(i)) continue;
+        final entry = prepared[i];
+        if (!entry.predominantlyTracks && !entry.predominantlyArtists && entry.items.length >= 2) {
+          consumed.add(i);
+          final shelf = entry.shelf;
+          final carouselItems = entry.items.length > 6 ? entry.items.sublist(0, 6) : entry.items;
+          final topGap = isFirstSection ? 0.0 : AppSpace.sectionGap;
+          slivers.add(MediaCollection.heading(title: shelf.title, top: topGap));
           slivers.add(
             SliverToBoxAdapter(
               child: WeightedCardCarousel(
                 carouselKey: ValueKey('remote-carousel-${shelf.id}'),
                 items: [
-                  for (var i = 0; i < carouselItems.length; i++)
-                    remoteCard(shelf, carouselItems[i], index: i),
+                  for (var j = 0; j < carouselItems.length; j++)
+                    remoteCard(shelf, carouselItems[j], index: j),
                 ],
               ),
             ),
           );
           endsWithRows = false;
-        } else if (predominantlyArtists) {
-          slivers.add(
-            SliverToBoxAdapter(
-              child: MediaCollection.shelf(
-                listKey: ValueKey('remote-shelf-${shelf.id}'),
-                artistCards: true,
-                items: [
-                  for (var i = 0; i < items.length; i++)
-                    remoteCard(shelf, items[i], artist: true, index: i),
-                ],
-              ),
-            ),
-          );
-          endsWithRows = false;
-        } else {
-          slivers.add(
-            SliverToBoxAdapter(
-              child: MediaCollection.shelf(
-                listKey: ValueKey('remote-shelf-${shelf.id}'),
-                items: [
-                  for (var i = 0; i < items.length; i++) remoteCard(shelf, items[i], index: i),
-                ],
-              ),
-            ),
-          );
-          endsWithRows = false;
+          isFirstSection = false;
+          break;
         }
+      }
+
+      // 3. Predominantly-track shelves as deduplicated grouped rows / 3-row columns
+      for (var i = 0; i < prepared.length; i++) {
+        if (consumed.contains(i)) continue;
+        if (prepared[i].predominantlyTracks && prepared[i].items.isNotEmpty) {
+          emitTrackShelf(i);
+        }
+      }
+
+      // 4. Artist shelves (circular portraits), then square album/playlist shelves
+      for (final artistsPass in const [true, false]) {
+        for (var i = 0; i < prepared.length; i++) {
+          if (consumed.contains(i)) continue;
+          final entry = prepared[i];
+          if (entry.items.isEmpty) continue;
+          if (entry.predominantlyArtists != artistsPass) continue;
+          consumed.add(i);
+          final shelf = entry.shelf;
+          final topGap = isFirstSection ? 0.0 : AppSpace.sectionGap;
+          slivers.add(MediaCollection.heading(title: shelf.title, top: topGap));
+          slivers.add(
+            SliverToBoxAdapter(
+              child: MediaCollection.shelf(
+                listKey: ValueKey('remote-shelf-${shelf.id}'),
+                artistCards: artistsPass,
+                items: [
+                  for (var j = 0; j < entry.items.length; j++)
+                    remoteCard(shelf, entry.items[j], artist: artistsPass, index: j),
+                ],
+              ),
+            ),
+          );
+          endsWithRows = false;
+          isFirstSection = false;
+        }
+      }
+
+      // 5. Any explicitly empty shelves (offline/manage-sources hint)
+      for (var i = 0; i < prepared.length; i++) {
+        if (consumed.contains(i)) continue;
+        final shelf = prepared[i].shelf;
+        final topGap = isFirstSection ? 0.0 : AppSpace.sectionGap;
+        slivers.add(
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: EdgeInsets.only(top: topGap),
+              child: AttributedShelfSection(
+                key: ValueKey('remote-shelf-${shelf.id}'),
+                shelf: _sanitizeShelf(shelf),
+                onItemTap: onShelfItemTap,
+                onManageSources: onManageSources,
+              ),
+            ),
+          ),
+        );
+        endsWithRows = false;
         isFirstSection = false;
       }
     } else {
@@ -564,7 +662,7 @@ class MusicHome extends StatelessWidget {
               padding: const EdgeInsets.only(top: AppSpace.sectionGap),
               child: AttributedShelfSection(
                 key: ValueKey('remote-shelf-${shelf.id}'),
-                shelf: shelf,
+                shelf: _sanitizeShelf(shelf),
                 onItemTap: onShelfItemTap,
                 onManageSources: onManageSources,
               ),
@@ -724,7 +822,13 @@ class _Banner extends StatelessWidget {
     final canvas = theme.scaffoldBackgroundColor;
     final s = Strings.of(context);
     final lines = MusicHome._bannerLines(s, theme.textTheme, lead);
-    final bottom = MusicHome._bannerBottom(MediaQuery.textScalerOf(context));
+    final scaler = MediaQuery.textScalerOf(context);
+    final bottom = MusicHome._bannerBottom(scaler);
+    final copyWidth = math.max(0.0, feed.width - (feed.gutter + 8) - (feed.gutter + 6));
+    // Reserve horizontal clearance for the bottom-right Listen pill + halo so
+    // long subtitles ellipsize cleanly without colliding with the pill.
+    final pillClearance = math.max(144.0, 68.0 + scaler.scale(76.0));
+    final subtitleEndInset = math.max(0.0, math.min(pillClearance, copyWidth - 88.0));
 
     return SizedBox(
       height: bannerHeight,
@@ -741,6 +845,7 @@ class _Banner extends StatelessWidget {
                   artworkAsset: lead.artworkAsset,
                   banner: true,
                   decodeWidth: feed.width,
+                  decodeHeight: bannerHeight - 28,
                 ),
               ),
             ),
@@ -769,7 +874,11 @@ class _Banner extends StatelessWidget {
                   ellipsizedText(lines[0].$1, lines[0].$2, maxLines: lines[0].$3),
                   const SizedBox(height: 3),
                   Flexible(child: ellipsizedText(lines[1].$1, lines[1].$2, maxLines: lines[1].$3)),
-                  ellipsizedText(lines[2].$1, lines[2].$2, maxLines: lines[2].$3),
+                  if (lines[2].$1.isNotEmpty)
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(end: subtitleEndInset),
+                      child: ellipsizedText(lines[2].$1, lines[2].$2, maxLines: lines[2].$3),
+                    ),
                 ],
               ),
             ),
