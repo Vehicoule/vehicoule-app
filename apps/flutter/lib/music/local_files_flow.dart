@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../blood/local_audio_import.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -793,6 +794,7 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
   Future<void> _pickAudio() async {
     if (_actionBusy || !mounted || !_open || !widget.isTabActive() || _reader == null) return;
     final reader = _reader;
+    final injectedPick = LocalAudioImportScope.maybeOf(context);
     widget.onCancelPointers?.call();
     cancelPointers();
     setState(() {
@@ -801,7 +803,7 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
     });
     AudioImportResult result;
     try {
-      result = await AudioImportApi().pickAudio();
+      result = injectedPick != null ? await injectedPick() : await AudioImportApi().pickAudio();
     } on PlatformException {
       result = AudioImportResult.failed;
     } catch (_) {

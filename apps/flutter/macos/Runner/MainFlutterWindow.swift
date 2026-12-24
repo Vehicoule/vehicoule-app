@@ -1,9 +1,11 @@
 import AVFoundation
 import Cocoa
+import CommonCrypto
 import CoreMedia
 import FlutterMacOS
 import ImageIO
 import MediaPlayer
+import UniformTypeIdentifiers
 
 enum NowPlayingArtwork {
   static let maximumEncodedByteCount = 8 * 1024 * 1024
@@ -62,10 +64,243 @@ enum NowPlayingArtwork {
   }
 }
 
-/// Runner window hosting the Flutter view controller and the native macOS audio
-/// bridge (`org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events`).
+/// App-private support directory shared with the Dart Blood host
+/// (`_resolveSupportDirectory` in `lib/blood/blood_host.dart`): the
+/// `VEHICOULE_BLOOD_DATA_DIR` override when set and non-empty, otherwise
+/// `$HOME/Library/Application Support/org.vehicoule.vehicoule`.
+enum BloodSupportDirectory {
+  static let defaultRelativePath = "Library/Application Support/org.vehicoule.vehicoule"
+
+  static func resolve(
+    environment: [String: String] = ProcessInfo.processInfo.environment
+  ) -> URL? {
+    if let override = environment["VEHICOULE_BLOOD_DATA_DIR"], !override.isEmpty {
+      return URL(fileURLWithPath: override, isDirectory: true)
+    }
+    guard let home = environment["HOME"], !home.isEmpty else { return nil }
+    return URL(fileURLWithPath: home, isDirectory: true)
+      .appendingPathComponent(defaultRelativePath, isDirectory: true)
+  }
+}
+
+/// App-private offline layout consumed by the Dart `OfflineStore`:
+/// `supportDir/offline-v1/incoming/<UUID>.part` for import staging and
+/// `supportDir/offline-v1/files/<id>.bin` for verified publications.
+enum BloodOfflineLayout {
+  static let rootName = "offline-v1"
+  static let incomingName = "incoming"
+  static let filesName = "files"
+
+  static func root(in supportDir: URL) -> URL {
+    supportDir.appendingPathComponent(rootName, isDirectory: true)
+  }
+
+  static func incoming(in supportDir: URL) -> URL {
+    root(in: supportDir).appendingPathComponent(incomingName, isDirectory: true)
+  }
+
+  static func files(in supportDir: URL) -> URL {
+    root(in: supportDir).appendingPathComponent(filesName, isDirectory: true)
+  }
+}
+
+/// Strict resolver for verified local playback files. A `localFileId` is a
+/// canonical u64 decimal string identifying `files/<id>.bin`; only regular
+/// files owned by the current user directly under that root resolve, so
+/// traversal, symlinks, directories and missing files are all rejected.
+enum BloodLocalFileResolver {
+  /// Parses a canonical u64 decimal string: ASCII digits only, no sign, no
+  /// leading zeros and no overflow (the `String(value) == raw` round-trip
+  /// rejects every non-canonical spelling).
+  static func parseCanonicalID(_ raw: String) -> UInt64? {
+    guard let value = UInt64(raw), String(value) == raw else { return nil }
+    return value
+  }
+
+  static func resolve(id raw: String, supportDir: URL) -> URL? {
+    guard let id = parseCanonicalID(raw) else { return nil }
+    let filesRoot = BloodOfflineLayout.files(in: supportDir).standardizedFileURL
+    let candidate = filesRoot.appendingPathComponent("\(id).bin", isDirectory: false)
+    guard candidate.deletingLastPathComponent().standardizedFileURL.path == filesRoot.path else {
+      return nil
+    }
+    var info = stat()
+    guard lstat(candidate.path, &info) == 0 else { return nil }
+    // lstat never follows symlinks: a link, directory or any other
+    // non-regular node fails the type check, and the file must be owned by
+    // the current user.
+    guard Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG) else { return nil }
+    guard info.st_uid == getuid() else { return nil }
+    return candidate
+  }
+}
+
+/// User-selected single audio import for the Blood host. Validates the picked
+/// file with AVFoundation (at least one audio track, positive finite
+/// duration), copies it in bounded chunks into the app-private staging area
+/// and computes the SHA-256 digest incrementally with the platform
+/// CommonCrypto implementation. The returned map never contains external
+/// paths or URLs: only the staging basename, metadata and measurements.
+enum BloodLocalAudioImport {
+  static let maxBytes: Int64 = 256 * 1024 * 1024
+  static let chunkBytes = 1024 * 1024
+
+  enum ImportError: Error {
+    case invalidAudio(String)
+    case failed(String)
+  }
+
+  /// Imports one user-selected audio file into
+  /// `supportDir/offline-v1/incoming/<UUID>.part`. Runs off the main thread;
+  /// the caller holds any security-scoped access for the source URL for the
+  /// whole call.
+  static func importAudio(
+    sourceURL: URL,
+    supportDir: URL
+  ) async -> Result<[String: Any], ImportError> {
+    // Reject non-regular or out-of-bounds sources before touching
+    // AVFoundation. lstat refuses symlinks and directories.
+    var info = stat()
+    guard lstat(sourceURL.path, &info) == 0 else {
+      return .failure(.invalidAudio("source is not readable"))
+    }
+    guard Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG) else {
+      return .failure(.invalidAudio("source is not a regular file"))
+    }
+    let sourceSize = Int64(info.st_size)
+    guard sourceSize > 0, sourceSize <= maxBytes else {
+      return .failure(.invalidAudio("source size out of bounds"))
+    }
+
+    // AVFoundation validation: at least one audio track and a positive,
+    // finite duration. Undecodable containers fail as invalid audio.
+    let asset = AVURLAsset(url: sourceURL, options: nil)
+    let duration: CMTime
+    let metadata: [AVMetadataItem]
+    let audioTracks: [AVAssetTrack]
+    do {
+      duration = try await asset.load(.duration)
+      metadata = try await asset.load(.commonMetadata)
+      audioTracks = try await asset.loadTracks(withMediaType: .audio)
+    } catch {
+      return .failure(.invalidAudio("source is not a decodable audio asset"))
+    }
+    guard !audioTracks.isEmpty else {
+      return .failure(.invalidAudio("no audio track"))
+    }
+    guard duration.isValid, duration.isNumeric else {
+      return .failure(.invalidAudio("invalid duration"))
+    }
+    let seconds = CMTimeGetSeconds(duration)
+    guard seconds.isFinite, seconds > 0 else {
+      return .failure(.invalidAudio("invalid duration"))
+    }
+    let durationMs = Int64(seconds * 1000)
+    guard durationMs > 0 else {
+      return .failure(.invalidAudio("invalid duration"))
+    }
+
+    func metadataString(_ key: AVMetadataKey) -> String? {
+      guard let value = metadata.first(where: { $0.commonKey == key })?.stringValue,
+            !value.isEmpty else {
+        return nil
+      }
+      return value
+    }
+    // The title falls back to the source basename; artist and album default
+    // to empty strings when the container carries no such metadata.
+    let title = metadataString(.commonKeyTitle) ?? sourceURL.lastPathComponent
+    let artist = metadataString(.commonKeyArtist) ?? ""
+    let album = metadataString(.commonKeyAlbumName) ?? ""
+
+    // Bounded chunked copy into the app-private staging area with an
+    // incremental platform digest.
+    let incomingDir = BloodOfflineLayout.incoming(in: supportDir)
+    do {
+      try FileManager.default.createDirectory(at: incomingDir, withIntermediateDirectories: true)
+    } catch {
+      return .failure(.failed("cannot create the staging directory"))
+    }
+    let fileName = UUID().uuidString.lowercased() + ".part"
+    let stagingURL = incomingDir.appendingPathComponent(fileName, isDirectory: false)
+
+    var context = CC_SHA256_CTX()
+    guard CC_SHA256_Init(&context) == 1 else {
+      return .failure(.failed("digest initialization failed"))
+    }
+
+    let input: FileHandle
+    let output: FileHandle
+    do {
+      input = try FileHandle(forReadingFrom: sourceURL)
+      guard FileManager.default.createFile(atPath: stagingURL.path, contents: nil) else {
+        return .failure(.failed("cannot create the staging file"))
+      }
+      output = try FileHandle(forWritingTo: stagingURL)
+    } catch {
+      return .failure(.failed("cannot open the import files"))
+    }
+    defer {
+      try? input.close()
+      try? output.close()
+    }
+
+    var total: Int64 = 0
+    while true {
+      let chunk: Data
+      do {
+        chunk = try input.read(upToCount: chunkBytes) ?? Data()
+      } catch {
+        try? FileManager.default.removeItem(at: stagingURL)
+        return .failure(.failed("source read failed"))
+      }
+      if chunk.isEmpty { break }
+      do {
+        try output.write(contentsOf: chunk)
+      } catch {
+        try? FileManager.default.removeItem(at: stagingURL)
+        return .failure(.failed("staging write failed"))
+      }
+      _ = chunk.withUnsafeBytes { bytes in
+        CC_SHA256_Update(&context, bytes.baseAddress, CC_LONG(chunk.count))
+      }
+      total += Int64(chunk.count)
+      if total > maxBytes {
+        // The source grew past the cap while copying.
+        try? FileManager.default.removeItem(at: stagingURL)
+        return .failure(.invalidAudio("source exceeds the 256 MiB cap"))
+      }
+    }
+    do {
+      try output.synchronize()
+    } catch {
+      try? FileManager.default.removeItem(at: stagingURL)
+      return .failure(.failed("staging flush failed"))
+    }
+
+    var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+    CC_SHA256_Final(&digest, &context)
+    let sha256 = digest.map { String(format: "%02x", $0) }.joined()
+
+    return .success([
+      "fileName": fileName,
+      "title": title,
+      "artist": artist,
+      "album": album,
+      "durationMs": NSNumber(value: durationMs),
+      "size": NSNumber(value: total),
+      "sha256": sha256,
+    ])
+  }
+}
+
+/// Runner window hosting the Flutter view controller, the native macOS audio
+/// bridge (`org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events`)
+/// and the user-selected local audio import bridge
+/// (`org.vehicoule/blood_local_audio`).
 class MainFlutterWindow: NSWindow {
   private var audioBridge: BloodAudioBridge?
+  private var localAudioBridge: BloodLocalAudioBridge?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -76,6 +311,10 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     audioBridge = BloodAudioBridge(messenger: flutterViewController.engine.binaryMessenger)
+    localAudioBridge = BloodLocalAudioBridge(
+      messenger: flutterViewController.engine.binaryMessenger,
+      window: self
+    )
 
     super.awakeFromNib()
   }
@@ -83,6 +322,8 @@ class MainFlutterWindow: NSWindow {
   override func close() {
     audioBridge?.release()
     audioBridge = nil
+    localAudioBridge?.release()
+    localAudioBridge = nil
     super.close()
   }
 }
@@ -230,8 +471,28 @@ private final class BloodAudioBridge: NSObject, FlutterStreamHandler {
 
   // MARK: - Method implementations (main thread)
 
-  private func doPlay(_ args: [String: Any]?) -> [String: Any] {
-    let mediaSpec = resolveMediaURL(from: args)
+  private func doPlay(_ args: [String: Any]?) -> Any {
+    // Optional verified local file. A local request resolves strictly under
+    // the app-private offline root and never falls back to remote or fixture
+    // playback: an unresolvable id rejects the call before any playback
+    // state changes.
+    var localMediaURL: URL?
+    if let rawLocalID = args?["localFileId"] {
+      guard let localID = rawLocalID as? String,
+            let supportDir = BloodSupportDirectory.resolve(),
+            let resolved = BloodLocalFileResolver.resolve(id: localID, supportDir: supportDir)
+      else {
+        return FlutterError(
+          code: "invalid_local_file",
+          message: "localFileId must be a canonical u64 decimal string naming a regular owned file under the offline files root",
+          details: nil
+        )
+      }
+      localMediaURL = resolved
+    }
+    let mediaSpec = localMediaURL != nil
+      ? (specified: true, url: localMediaURL)
+      : resolveMediaURL(from: args)
     // Play supplies the complete artwork value for the track. Missing or
     // invalid bytes clear the previous cover instead of leaving a stale one.
     nowPlayingArtwork = NowPlayingArtwork.makeArtwork(from: args?["artworkBytes"])
@@ -879,5 +1140,103 @@ private final class BloodAudioBridge: NSObject, FlutterStreamHandler {
       command.isEnabled = false
     }
     remoteCommandTargets.removeAll()
+  }
+}
+
+/// Dedicated native host for user-selected single audio import on
+/// `org.vehicoule/blood_local_audio`. `pickAudio` takes no arguments and is
+/// only meaningful as a direct user action: it presents an open panel,
+/// validates the selection with AVFoundation, copies it in bounded chunks off
+/// the main thread into the app-private staging area and returns metadata
+/// plus the platform SHA-256 digest. Cancel returns null, invalid audio
+/// reports `invalid_audio` and any other failure reports `failed`. External
+/// paths and URLs never cross the channel; Dart validates and consumes the
+/// staging file through `OfflineStore` and deletes it afterwards.
+private final class BloodLocalAudioBridge: NSObject {
+  static let methodChannelName = "org.vehicoule/blood_local_audio"
+
+  private let methodChannel: FlutterMethodChannel
+  private weak var window: NSWindow?
+  private var released = false
+
+  init(messenger: FlutterBinaryMessenger, window: NSWindow) {
+    methodChannel = FlutterMethodChannel(
+      name: BloodLocalAudioBridge.methodChannelName,
+      binaryMessenger: messenger
+    )
+    self.window = window
+    super.init()
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self, !self.released else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handle(call, result: result)
+    }
+  }
+
+  func release() {
+    released = true
+    methodChannel.setMethodCallHandler(nil)
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    guard call.method == "pickAudio" else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    pickAudio(result: result)
+  }
+
+  /// Main thread only: presents the panel as a sheet on the Flutter window.
+  private func pickAudio(result: @escaping FlutterResult) {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = false
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowedContentTypes = [.audio]
+
+    let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+      guard let self = self else { return }
+      guard response == .OK, let sourceURL = panel.url else {
+        // User cancelled: null result, no error.
+        result(nil)
+        return
+      }
+      self.importPickedAudio(at: sourceURL, result: result)
+    }
+    if let window = window {
+      panel.beginSheetModal(for: window, completionHandler: completion)
+    } else {
+      completion(panel.runModal())
+    }
+  }
+
+  private func importPickedAudio(at sourceURL: URL, result: @escaping FlutterResult) {
+    guard let supportDir = BloodSupportDirectory.resolve() else {
+      result(FlutterError(code: "failed", message: "no app support directory", details: nil))
+      return
+    }
+    Task.detached {
+      // Security-scoped access covers validation and the whole copy.
+      let accessed = sourceURL.startAccessingSecurityScopedResource()
+      defer {
+        if accessed { sourceURL.stopAccessingSecurityScopedResource() }
+      }
+      let outcome = await BloodLocalAudioImport.importAudio(
+        sourceURL: sourceURL,
+        supportDir: supportDir
+      )
+      DispatchQueue.main.async {
+        switch outcome {
+        case .success(let map):
+          result(map)
+        case .failure(.invalidAudio(let message)):
+          result(FlutterError(code: "invalid_audio", message: message, details: nil))
+        case .failure(.failed(let message)):
+          result(FlutterError(code: "failed", message: message, details: nil))
+        }
+      }
+    }
   }
 }

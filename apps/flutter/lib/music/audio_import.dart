@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../blood/local_audio_import.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/feed.dart';
@@ -43,6 +44,7 @@ class _AudioImportState extends State<AudioImport> {
 
   Future<void> _pickAudio() async {
     if (_isBusy || !(widget.isActive?.call() ?? true)) return;
+    final injectedPick = LocalAudioImportScope.maybeOf(context);
     setState(() {
       _busy = _ImportBusy.audio;
       _audioResult = null;
@@ -50,7 +52,7 @@ class _AudioImportState extends State<AudioImport> {
     });
     AudioImportResult result;
     try {
-      result = await AudioImportApi().pickAudio();
+      result = injectedPick != null ? await injectedPick() : await AudioImportApi().pickAudio();
     } on PlatformException {
       result = AudioImportResult.failed;
     } catch (_) {

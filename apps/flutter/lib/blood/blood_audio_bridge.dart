@@ -27,6 +27,22 @@ const int bloodAudioMaxArtworkBytes = 8 * 1024 * 1024;
 /// references are ignored without touching the artwork store.
 const int bloodAudioMaxArtworkAssetLength = 1024;
 
+final BigInt _bloodAudioMaxU64 = BigInt.parse('18446744073709551615');
+
+void _validateLocalFileId(String value) {
+  if (value.isEmpty ||
+      (value.length > 1 && value.startsWith('0')) ||
+      value.length > 20 ||
+      value.codeUnits.any((unit) => unit < 48 || unit > 57) ||
+      BigInt.parse(value) > _bloodAudioMaxU64) {
+    throw ArgumentError.value(
+      value,
+      'localFileId',
+      'must be a canonical unsigned 64-bit decimal string',
+    );
+  }
+}
+
 /// OS remote transport command emitted by `MPRemoteCommandCenter` or
 /// playback completion on the native audio bridge.
 enum BloodAudioRemoteAction { play, pause, seek, skipNext, skipPrevious, ended }
@@ -159,13 +175,28 @@ abstract interface class BloodAudioPort {
   Future<void> dispose();
 }
 
-/// Platform-channel [BloodAudioPort] wired to `org.vehicoule/blood_audio` and
-/// `org.vehicoule/blood_audio_events` in `MainFlutterWindow.swift` (macOS) and
-/// `BloodAudioBridge.kt` (Android).
+/// Optional local-file playback capability, separate from [BloodAudioPort].
+///
+/// Implementations receive only the canonical local file identity and track
+/// metadata; provider identities, paths and URLs never cross this port.
+abstract interface class LocalAudioPort {
+  Future<BloodAudioStatus?> playLocal({
+    required String localFileId,
+    required String title,
+    required String artist,
+    required int durationMs,
+    required int positionMs,
+    String? artworkAsset,
+  });
+}
+
+/// Platform-channel [BloodAudioPort] and [LocalAudioPort] wired to
+/// `org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events` in
+/// `MainFlutterWindow.swift` (macOS) and `BloodAudioBridge.kt` (Android).
 ///
 /// Degrades cleanly when the native channel is unavailable (e.g. headless test
 /// environments).
-final class BloodAudioBridge implements BloodAudioPort {
+final class BloodAudioBridge implements BloodAudioPort, LocalAudioPort {
   BloodAudioBridge({
     MethodChannel? methodChannel,
     EventChannel? eventChannel,
@@ -278,6 +309,29 @@ final class BloodAudioBridge implements BloodAudioPort {
       'pluginId': ?pluginId,
       'providerId': ?providerId,
       'providerHandle': ?providerHandle,
+      if (artworkAsset != null) 'artworkBytes': artworkBytes,
+    });
+    return map == null ? null : BloodAudioStatus.fromMap(map);
+  }
+
+  @override
+  Future<BloodAudioStatus?> playLocal({
+    required String localFileId,
+    required String title,
+    required String artist,
+    required int durationMs,
+    required int positionMs,
+    String? artworkAsset,
+  }) async {
+    if (_disposed) return null;
+    _validateLocalFileId(localFileId);
+    final artworkBytes = await _resolveArtworkBytes(artworkAsset);
+    final map = await _invokeMap('play', <String, Object?>{
+      'localFileId': localFileId,
+      'title': title,
+      'artist': artist,
+      'durationMs': durationMs,
+      'positionMs': positionMs,
       if (artworkAsset != null) 'artworkBytes': artworkBytes,
     });
     return map == null ? null : BloodAudioStatus.fromMap(map);

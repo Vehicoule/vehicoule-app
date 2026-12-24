@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.AudioAttributes
@@ -15,6 +16,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.sun.jna.Library
@@ -26,6 +28,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -180,6 +183,8 @@ class BloodAudioBridge(
         private const val RESOLVE_INITIAL_CAPACITY = 8192L
         private const val RESOLVE_MAX_CAPACITY = 262_144L
         private const val DEFAULT_USER_AGENT = "Vehicoule/1.0 (Android; Media3)"
+        private const val LOCAL_FILE_ERROR = "invalid_local_file"
+        private const val LOCAL_PLAYBACK_ERROR = "local_playback_error"
 
         private const val STATE_STOPPED = PlaybackState.STATE_STOPPED
         private const val STATE_PAUSED = PlaybackState.STATE_PAUSED
@@ -244,6 +249,7 @@ class BloodAudioBridge(
     private var sessionActive = false
     private var serviceStarted = false
     private var released = false
+    private var localPlayback = false
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -274,7 +280,11 @@ class BloodAudioBridge(
 
         override fun onPlayerError(error: PlaybackException) {
             if (released) return
-            lastError = error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+            lastError = if (localPlayback) {
+                LOCAL_PLAYBACK_ERROR
+            } else {
+                error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+            }
             desiredPlaying = false
             updatePlaybackState()
             stopForegroundService()
@@ -688,7 +698,15 @@ class BloodAudioBridge(
 
     private fun doPlay(args: Map<*, *>?): Map<String, Any?> {
         if (released) return statusMap()
+        val localFileRequested = args?.containsKey("localFileId") == true
+        val rawLocalFileId = args?.get("localFileId")
+        localPlayback = localFileRequested
         applyTrackMetadata(args)
+        if (localFileRequested) {
+            currentPluginId = null
+            currentProviderId = null
+            currentProviderHandle = 0L
+        }
         val requestedPos = (args?.get("positionMs") as? Number)?.toLong()?.coerceAtLeast(0L)
         val pluginId = currentPluginId
         val providerId = currentProviderId
@@ -698,9 +716,14 @@ class BloodAudioBridge(
         } else {
             null
         }
+        val localTrackKey = canonicalBloodLocalFileId(rawLocalFileId)?.let { "local:$it" }
         handleArtworkArgs(
             args,
-            trackKey ?: "meta:$currentTitle\u0000$currentArtist\u0000$currentDurationMs",
+            if (localFileRequested) {
+                localTrackKey ?: "local:invalid"
+            } else {
+                trackKey ?: "meta:$currentTitle\u0000$currentArtist\u0000$currentDurationMs"
+            },
         )
 
         lastError = null
@@ -712,6 +735,10 @@ class BloodAudioBridge(
         updateMetadata()
 
         val exo = ensurePlayer()
+
+        if (localFileRequested) {
+            return doPlayLocal(rawLocalFileId, requestedPos, exo)
+        }
 
         // Same stream already prepared: resume cleanly without re-resolving.
         if (trackKey != null && trackKey == lastLoadedKey && exo.mediaItemCount > 0) {
@@ -797,6 +824,74 @@ class BloodAudioBridge(
                         "error" to (lastError ?: "stream_resolve_failed"),
                     ),
                 )
+            }
+        }
+        return statusMap()
+    }
+
+    private fun failLocalPlay(exo: ExoPlayer, message: String): Map<String, Any?> {
+        desiredPlaying = false
+        lastError = message
+        exo.playWhenReady = false
+        exo.pause()
+        exo.stop()
+        exo.clearMediaItems()
+        lastLoadedKey = null
+        updatePlaybackState()
+        stopForegroundService()
+        sendEvent(mapOf("action" to "pause", "error" to message))
+        return statusMap()
+    }
+
+    private fun doPlayLocal(
+        rawId: Any?,
+        requestedPos: Long?,
+        exo: ExoPlayer,
+    ): Map<String, Any?> {
+        val id = canonicalBloodLocalFileId(rawId)
+        resolveJob?.cancel()
+        resolveJob = null
+        val gen = loadGeneration.incrementAndGet()
+        exo.pause()
+        exo.stop()
+        exo.clearMediaItems()
+        lastLoadedKey = null
+        if (id == null) return failLocalPlay(exo, LOCAL_FILE_ERROR)
+        updatePlaybackState()
+
+        resolveJob = scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    resolveBloodLocalAudioFile(appContext.noBackupFilesDir, id)
+                }
+                if (released || gen != loadGeneration.get() || !desiredPlaying) {
+                    return@launch
+                }
+                if (file == null) {
+                    failLocalPlay(ensurePlayer(), LOCAL_FILE_ERROR)
+                    return@launch
+                }
+                val mediaItem = MediaItem.Builder()
+                    .setUri(Uri.fromFile(file))
+                    .build()
+                val mediaSource = DefaultMediaSourceFactory(FileDataSource.Factory())
+                    .createMediaSource(mediaItem)
+                val currentExo = ensurePlayer()
+                currentExo.setMediaSource(mediaSource, requestedPos ?: 0L)
+                currentExo.volume = currentGain
+                currentExo.prepare()
+                currentExo.playWhenReady = true
+                lastLoadedKey = "local:$id"
+                lastError = null
+                updatePlaybackState()
+                startForegroundService()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                if (released || gen != loadGeneration.get() || !desiredPlaying) {
+                    return@launch
+                }
+                failLocalPlay(ensurePlayer(), LOCAL_PLAYBACK_ERROR)
             }
         }
         return statusMap()

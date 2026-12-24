@@ -9,6 +9,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -359,12 +360,65 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var catalogBridge: CatalogBridge? = null
     private var remoteArtwork: RemoteArtworkRegistry? = null
     private var bloodAudioBridge: BloodAudioBridge? = null
+    private var bloodLocalAudioChannel: MethodChannel? = null
+    private var bloodLocalAudioJob: Job? = null
 
     private val isBloodMode: Boolean by lazy {
         packageManager
             .getApplicationInfo(packageName, PackageManager.GET_META_DATA)
             .metaData
             ?.getBoolean(BLOOD_MODE_META_DATA, false) == true
+    }
+
+    private fun detachBloodLocalAudio() {
+        bloodLocalAudioJob?.cancel()
+        bloodLocalAudioJob = null
+        bloodLocalAudioChannel?.setMethodCallHandler(null)
+        bloodLocalAudioChannel = null
+    }
+
+    private fun attachBloodLocalAudio(messenger: BinaryMessenger) {
+        detachBloodLocalAudio()
+        val channel = MethodChannel(messenger, BLOOD_LOCAL_AUDIO_CHANNEL)
+        bloodLocalAudioChannel = channel
+        channel.setMethodCallHandler { call, result ->
+            if (call.method != "pickAudio") {
+                result.notImplemented()
+            } else if (!isBloodMode || call.arguments != null || bloodLocalAudioJob?.isActive == true) {
+                result.error("failed", null, null)
+            } else {
+                bloodLocalAudioJob = lifecycleScope.launch {
+                    try {
+                        val outcome = picker.pick(
+                            request = PickerRequest.AUDIO,
+                            canLaunch = {
+                                !isFinishing && !isDestroyed &&
+                                    lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                            },
+                            launch = { request ->
+                                startActivityForResult(audioPickerIntent(), request.code)
+                            },
+                        )
+                        when (outcome) {
+                            PickerOutcome.Cancelled -> result.success(null)
+                            PickerOutcome.Failed -> result.error("failed", null, null)
+                            is PickerOutcome.Selected -> {
+                                val imported = withContext(Dispatchers.IO) {
+                                    importBloodLocalAudio(applicationContext, outcome.value)
+                                }
+                                result.success(imported.toMap())
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: InvalidBloodLocalAudioException) {
+                        result.error("invalid_audio", null, null)
+                    } catch (_: Throwable) {
+                        result.error("failed", null, null)
+                    }
+                }
+            }
+        }
     }
 
     override suspend fun pickAudio(): AudioImportResult {
@@ -425,6 +479,11 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        if (isBloodMode) {
+            attachBloodLocalAudio(messenger)
+        } else {
+            detachBloodLocalAudio()
+        }
         if (!isBloodMode) {
             val app = application as FlutterPlaybackApplication
             val runtime = AppPlaybackRuntime(app)
@@ -467,6 +526,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         picker.cancel()
+        detachBloodLocalAudio()
         folderImport?.cancelActive()
         folderImport = null
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -490,6 +550,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
 
     override fun onDestroy() {
         picker.cancel()
+        detachBloodLocalAudio()
         folderImport?.cancelActive()
         folderImport = null
         bloodAudioBridge?.release()
