@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ChangeNotifier, ValueListenable, VoidCallback;
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, ValueListenable, VoidCallback, visibleForTesting;
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsBindingObserver;
 
 import 'playback.g.dart';
 
@@ -49,11 +51,19 @@ enum _Phase { anchored, coasted, stalled }
 /// [TickerProvider], and the coarse timer callback checks [Ticker.muted]
 /// before every advance so zero frames fire while muted.
 ///
+/// The clock also parks on background app lifecycle states (hidden, paused,
+/// detached): the coarse timer and ticker are stopped so a backgrounded app
+/// performs zero playback-clock wakeups, host samples are ignored while
+/// parked, and the latest sample is re-evaluated on resume so the playhead
+/// resyncs onto the host position before the cadence restarts.
+///
 /// The coarse timer derives elapsed time from its fire count, which is exact
 /// under the fake async clock in widget tests. Switching between ticker and
 /// timer cadences mid-flight rebases the interpolation onto the current
 /// playhead so the time base change is seamless.
-class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
+class PlaybackClock extends ChangeNotifier
+    with WidgetsBindingObserver
+    implements ValueListenable<double> {
   PlaybackClock({
     required TickerProvider vsync,
     required this._progress,
@@ -63,6 +73,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }) {
     _ticker = vsync.createTicker(_tick);
     _progress.addListener(_onSample);
+    final binding = WidgetsBinding.instance;
+    _backgrounded = _isBackgroundState(binding.lifecycleState);
+    binding.addObserver(this);
     _onSample();
   }
 
@@ -109,12 +122,17 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   int _continuousCount = 0;
   bool _notifyScheduled = false;
   bool _disposed = false;
+  bool _backgrounded = false;
 
   @override
   double get value => _durationMs > 0 ? _playheadMs / _durationMs : 0.0;
 
   double get positionMs => _playheadMs;
   bool get hasPendingSeek => _pending != null;
+
+  @visibleForTesting
+  bool get isAdvancing => _isAdvancing;
+
   bool get _canAdvance => !_reduced && _active;
   bool get _isAdvancing => _ticker.isActive || _coarseTimer != null;
 
@@ -210,6 +228,9 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
   }
 
   void _startAdvancing() {
+    // Parked while the app is backgrounded: nothing may start a timer or
+    // ticker until the resume resync re-evaluates the latest host sample.
+    if (_backgrounded) return;
     if (_continuousCount > 0) {
       _ticker.start();
     } else {
@@ -247,7 +268,7 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     final prev = value;
     if (durationMs != null) _durationMs = durationMs;
     _playheadMs = ms.clamp(0.0, _durationMs.toDouble());
-    if (value == prev || _disposed || !hasListeners) return;
+    if (value == prev || _disposed || _backgrounded || !hasListeners) return;
     if (SchedulerBinding.instance.schedulerPhase != SchedulerPhase.persistentCallbacks) {
       return notifyListeners();
     }
@@ -359,6 +380,10 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
 
   void _onSample() {
     if (_disposed) return;
+    // While parked in the background, samples are ignored; the resume
+    // resync re-evaluates the latest sample so no timer or notification
+    // fires while the app renders no frames.
+    if (_backgrounded) return;
     final sample = _sample;
     if (sample == null || !_sameLoad(sample)) return _reset(sample, stopTicker: false);
 
@@ -445,11 +470,34 @@ class PlaybackClock extends ChangeNotifier implements ValueListenable<double> {
     }
   }
 
+  static bool _isBackgroundState(AppLifecycleState? state) =>
+      state == AppLifecycleState.hidden ||
+      state == AppLifecycleState.paused ||
+      state == AppLifecycleState.detached;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final backgrounded = _isBackgroundState(state);
+    if (backgrounded == _backgrounded) return;
+    _backgrounded = backgrounded;
+    if (_disposed) return;
+    if (backgrounded) {
+      // A backgrounded app renders no frames, so the coarse timer and ticker
+      // would wake the isolate for zero visual output. Park the clock; host
+      // samples are ignored while parked and re-evaluated on resume.
+      _stopAdvancing();
+    } else {
+      // Resync onto the latest host sample, then restart the listener cadence.
+      _onSample();
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
     _cancelSeek();
     _progress.removeListener(_onSample);
+    WidgetsBinding.instance.removeObserver(this);
     _coarseTimer?.cancel();
     _coarseTimer = null;
     _ticker.dispose();

@@ -73,6 +73,17 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   final Map<String, ({String pluginId, String providerId})> _detailTrackRefs = {};
   final Map<String, HostCollectionRef> _collectionRefs = {};
 
+  /// Refs registered by [categoryFromPage] drill-down pages. Kept separate
+  /// from [_trackRefs] and [_collectionRefs] because [build] clears those on
+  /// every catalog rebuild (the repository re-runs it whenever the track list
+  /// changes, e.g. after a drilled track is ingested into the library).
+  /// Drilled refs must survive rebuilds so drilled track cards stay playable
+  /// and real drilled collection rows keep their exact provider refs. They
+  /// live as long as this source instance, mirroring the drill-down state the
+  /// Explore flow clears only when the source instance changes.
+  final Map<String, ({String pluginId, String providerId})> _categoryTrackRefs = {};
+  final Map<String, HostCollectionRef> _categoryCollectionRefs = {};
+
   /// The most recent gateway error, or `null` after a successful [load].
   Object? lastError;
 
@@ -85,16 +96,20 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   bool _loaded = false;
 
   /// Returns the exact `(pluginId, providerId)` for a remote catalog track
-  /// produced by [build] or loaded via a remote detail page, or `null` if
-  /// [trackId] is not a remote track from this source. Avoids fragile delimiter
-  /// splitting when IDs contain `:`.
+  /// produced by [build], loaded via a remote detail page, or surfaced by a
+  /// [categoryFromPage] drill-down page, or `null` if [trackId] is not a
+  /// remote track from this source. Avoids fragile delimiter splitting when
+  /// IDs contain `:`.
   ({String pluginId, String providerId})? remoteRefForTrack(String trackId) =>
-      _trackRefs[trackId] ?? _detailTrackRefs[trackId];
+      _trackRefs[trackId] ?? _detailTrackRefs[trackId] ?? _categoryTrackRefs[trackId];
 
   /// Returns the exact remote collection reference for an album, playlist, or
-  /// artist card produced by [build], or `null` if [id] is not a remote
-  /// collection.
-  HostCollectionRef? remoteRefForCollection(String id) => _collectionRefs[id];
+  /// artist row produced by [build] or by a [categoryFromPage] drill-down
+  /// page, or `null` if [id] is not a remote collection. Synthetic rows
+  /// (track cards, display-name artists) are never registered here, so a
+  /// track ID or display name can never resolve as a collection browse ID.
+  HostCollectionRef? remoteRefForCollection(String id) =>
+      _collectionRefs[id] ?? _categoryCollectionRefs[id];
 
   /// Registers tracks returned by a remote [HostCatalogDetail] load so tapping
   /// any track inside an album, playlist, or artist detail page resolves its
@@ -186,7 +201,13 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     final allTracks = <Track>[];
     final shelfAlbums = <ExploreAlbum>[];
     final shelfArtists = <ExploreArtist>[];
-    final seenArtists = <String>{};
+    // Artist rows dedup by display name, but synthetic track-subtitle rows
+    // and real provider artist rows are tracked separately so a real row is
+    // never dropped (or shadowed) by a synthetic one: a real row replaces a
+    // same-name synthetic row in place, keeping list completeness while
+    // preserving the actual provider ref.
+    final syntheticArtistIndexByName = <String, int>{};
+    final realArtistNames = <String>{};
     final primaryByTrackId = <String, String>{};
 
     for (final shelf in page.shelves) {
@@ -195,7 +216,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
         final artistName = _cleanSubtitle(item.subtitle, item.providerName);
 
         if (item.kind == HostCatalogItemKind.track) {
-          _trackRefs[itemId] = (pluginId: item.pluginId, providerId: item.providerId);
+          _categoryTrackRefs[itemId] = (pluginId: item.pluginId, providerId: item.providerId);
           final track = Track(
             id: itemId,
             title: item.title,
@@ -206,10 +227,13 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
           allTracks.add(track);
           primaryByTrackId[itemId] = categoryId;
 
-          if (artistName.isNotEmpty && seenArtists.add(artistName)) {
+          if (artistName.isNotEmpty &&
+              !realArtistNames.contains(artistName) &&
+              !syntheticArtistIndexByName.containsKey(artistName)) {
+            syntheticArtistIndexByName[artistName] = shelfArtists.length;
             shelfArtists.add(
               ExploreArtist(
-                id: '${item.pluginId}:artist:$artistName',
+                id: _syntheticArtistId(item.pluginId, artistName),
                 name: artistName,
                 followed: false,
                 tracks: [track],
@@ -234,7 +258,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
           continue;
         }
 
-        _collectionRefs[itemId] = (
+        _categoryCollectionRefs[itemId] = (
           pluginId: item.pluginId,
           providerId: item.providerId,
           kind: item.kind,
@@ -242,17 +266,21 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
         );
 
         if (item.kind == HostCatalogItemKind.artist) {
-          if (seenArtists.add(item.title)) {
-            shelfArtists.add(
-              ExploreArtist(
-                id: itemId,
-                name: item.title,
-                followed: false,
-                tracks: const [],
-                artworkAsset: item.artworkAsset,
-                providerName: item.providerName,
-              ),
+          if (realArtistNames.add(item.title)) {
+            final realArtist = ExploreArtist(
+              id: itemId,
+              name: item.title,
+              followed: false,
+              tracks: const [],
+              artworkAsset: item.artworkAsset,
+              providerName: item.providerName,
             );
+            final syntheticIndex = syntheticArtistIndexByName.remove(item.title);
+            if (syntheticIndex != null) {
+              shelfArtists[syntheticIndex] = realArtist;
+            } else {
+              shelfArtists.add(realArtist);
+            }
           }
           continue;
         }
@@ -315,6 +343,16 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     return trimmed;
   }
 
+  /// Synthetic identity for an artist row derived from a track subtitle when
+  /// the provider supplied no real artist row for that name.
+  ///
+  /// Deliberately namespaced under `synthetic-artist:` instead of the
+  /// `pluginId:providerId` shape real rows use, and never registered in the
+  /// collection ref registries: a display name must never be mistaken for (or
+  /// sent as) a real parent collection browse ID.
+  static String _syntheticArtistId(String pluginId, String artistName) =>
+      'synthetic-artist:$pluginId:$artistName';
+
   @override
   ExploreCatalog build(List<Track> tracks) {
     _trackRefs.clear();
@@ -351,7 +389,11 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       final shelfTracks = <Track>[];
       final shelfAlbums = <ExploreAlbum>[];
       final shelfArtists = <ExploreArtist>[];
-      final seenArtists = <String>{};
+      // Per-shelf artist dedup: synthetic track-subtitle rows and real
+      // provider artist rows are tracked separately so a real row is never
+      // dropped by a same-name synthetic row (it replaces it in place).
+      final syntheticArtistIndexByName = <String, int>{};
+      final realArtistNames = <String>{};
       final collectionEntries = <_CollectionEntry>[];
       final fallbackCards = <ExploreAlbum>[];
 
@@ -382,10 +424,13 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
             );
           }
 
-          if (artistName.isNotEmpty && seenArtists.add(artistName)) {
+          if (artistName.isNotEmpty &&
+              !realArtistNames.contains(artistName) &&
+              !syntheticArtistIndexByName.containsKey(artistName)) {
+            syntheticArtistIndexByName[artistName] = shelfArtists.length;
             shelfArtists.add(
               ExploreArtist(
-                id: '${item.pluginId}:artist:$artistName',
+                id: _syntheticArtistId(item.pluginId, artistName),
                 name: artistName,
                 followed: false,
                 tracks: [track],
@@ -421,17 +466,21 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
         );
 
         if (item.kind == HostCatalogItemKind.artist) {
-          if (seenArtists.add(item.title)) {
-            shelfArtists.add(
-              ExploreArtist(
-                id: itemId,
-                name: item.title,
-                followed: false,
-                tracks: const [],
-                artworkAsset: item.artworkAsset,
-                providerName: item.providerName,
-              ),
+          if (realArtistNames.add(item.title)) {
+            final realArtist = ExploreArtist(
+              id: itemId,
+              name: item.title,
+              followed: false,
+              tracks: const [],
+              artworkAsset: item.artworkAsset,
+              providerName: item.providerName,
             );
+            final syntheticIndex = syntheticArtistIndexByName.remove(item.title);
+            if (syntheticIndex != null) {
+              shelfArtists[syntheticIndex] = realArtist;
+            } else {
+              shelfArtists.add(realArtist);
+            }
           }
           fallbackCards.add(
             ExploreAlbum(
