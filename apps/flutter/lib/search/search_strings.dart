@@ -96,9 +96,8 @@ final class SearchStrings {
 
   String get searchFieldLabel => _fr ? 'Champ de recherche' : 'Search field';
   String get clearSearchLabel => _fr ? 'Effacer la recherche' : 'Clear search';
-  String removeHistoryLabel(String query) => _fr
-      ? 'Supprimer « $query » de l’historique'
-      : 'Remove “$query” from history';
+  String removeHistoryLabel(String query) =>
+      _fr ? 'Supprimer « $query » de l’historique' : 'Remove “$query” from history';
   String saveSemantics(String title) =>
       _fr ? 'Enregistrer $title dans la bibliothèque' : 'Save $title to your library';
   String savedSemantics(String title) =>

@@ -116,7 +116,10 @@ Future<void> _mountFlow(
         child: Scaffold(
           body: ExploreFlow(
             builder: (navigator, bar) => Column(
-              children: [if (bar != null) Text('topbar'), Expanded(child: navigator)],
+              children: [
+                if (bar != null) Text('topbar'),
+                Expanded(child: navigator),
+              ],
             ),
             header: 0,
             isActive: () => true,
@@ -354,10 +357,7 @@ void main() {
         await tester.pump(); // Start the load, don't settle
 
         // Loading state should be visible
-        expect(
-          find.byKey(const ValueKey('category-drill-down-loading')),
-          findsOneWidget,
-        );
+        expect(find.byKey(const ValueKey('category-drill-down-loading')), findsOneWidget);
 
         // Complete the load
         gateway.categoryCompleter.complete(
@@ -477,9 +477,7 @@ void main() {
       }
     });
 
-    testWidgets('rapid navigation between categories guards against stale results', (
-      tester,
-    ) async {
+    testWidgets('rapid navigation between categories guards against stale results', (tester) async {
       final gateway = _FakeV12Gateway()
         ..moodsGenres = [
           _navShelf('Moods', [

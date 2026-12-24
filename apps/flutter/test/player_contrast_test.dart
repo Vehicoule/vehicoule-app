@@ -84,10 +84,7 @@ void main() {
           expect(button.size, const Size.square(48));
         }
       }
-      final capsule = Color.alphaBlend(
-        chrome.capsuleOverHero.withValues(alpha: .92),
-        Colors.white,
-      );
+      final capsule = Color.alphaBlend(chrome.capsuleOverHero.withValues(alpha: .92), Colors.white);
       expect(contrast(chrome.capsuleInk, capsule), greaterThanOrEqualTo(4.5));
       LinearGradient scrim() =>
           t

@@ -144,9 +144,7 @@ _VcpJsonCallResult _isolateCallVcpJsonDetailed(
   /// correlated with [code] so a stale detail is never misattributed.
   (String?, String?, int?) fetchLastError(int code) {
     try {
-      final le = lib.lookupFunction<_VcpLastErrorNativeFn, _VcpLastErrorDartFn>(
-        'vcp_last_error',
-      );
+      final le = lib.lookupFunction<_VcpLastErrorNativeFn, _VcpLastErrorDartFn>('vcp_last_error');
       final required = le(handle, nullptr, 0);
       if (required <= 0) return (null, null, null);
       final buf = _hostMalloc(required);
@@ -154,9 +152,9 @@ _VcpJsonCallResult _isolateCallVcpJsonDetailed(
       try {
         final written = le(handle, buf, required);
         if (written <= 0) return (null, null, null);
-        final detail =
-            jsonDecode(utf8.decode(buf.asTypedList(written), allowMalformed: true))
-                as Map<String, Object?>;
+        final detail = jsonDecode(
+          utf8.decode(buf.asTypedList(written), allowMalformed: true),
+        ) as Map<String, Object?>;
         if ((detail['code'] as num?)?.toInt() != code) return (null, null, null);
         return (
           detail['error_code'] as String?,
@@ -316,13 +314,7 @@ extension _BloodCatalogFetch on BloodCoreHost {
     Map<String, Object?> payload,
   ) async {
     final result = await Isolate.run(
-      () => _isolateCallVcpJsonDetailed(
-        libPath,
-        handle,
-        symbol,
-        pluginId,
-        jsonEncode(payload),
-      ),
+      () => _isolateCallVcpJsonDetailed(libPath, handle, symbol, pluginId, jsonEncode(payload)),
     );
     if (result.json case final json?) {
       final decoded = jsonDecode(json);
@@ -644,4 +636,3 @@ final class _BloodArtworkSource implements ArtworkByteSource {
     }
   }
 }
-

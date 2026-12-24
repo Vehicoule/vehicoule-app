@@ -83,8 +83,7 @@ class GenrePage extends StatelessWidget {
     // an empty page until the catalogCategory page arrives.
     final isEmpty = tracks.isEmpty && albums.isEmpty && artists.isEmpty && highlights.isEmpty;
     final showDrillDownLoading = drillDownLoading && isEmpty;
-    final showDrillDownError =
-        !showDrillDownLoading && drillDownErrorKind != null && isEmpty;
+    final showDrillDownError = !showDrillDownLoading && drillDownErrorKind != null && isEmpty;
 
     String drillDownErrorDetail() => switch (drillDownErrorKind) {
       ExploreCategoryErrorKind.rateLimited => exploreStrings.categoryRateLimited,
@@ -215,10 +214,7 @@ class _DrillDownLoadingState extends StatelessWidget {
               SizedBox(
                 width: 28,
                 height: 28,
-                child: CircularProgressIndicator(
-                  strokeWidth: 2.5,
-                  color: colors.onSurfaceVariant,
-                ),
+                child: CircularProgressIndicator(strokeWidth: 2.5, color: colors.onSurfaceVariant),
               ),
               const SizedBox(height: 16),
               Text(

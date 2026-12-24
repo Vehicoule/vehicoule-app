@@ -67,14 +67,7 @@ class MoodsGenresPage extends StatelessWidget {
               )
             else
               MediaCollection.icons(
-                items: categoryCards(
-                  moods,
-                  s,
-                  region,
-                  'moods-genres',
-                  onOpenCategory,
-                  icons: true,
-                ),
+                items: categoryCards(moods, s, region, 'moods-genres', onOpenCategory, icons: true),
               ),
           ],
           if (orderedGenres.isNotEmpty) ...[

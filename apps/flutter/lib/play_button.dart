@@ -163,9 +163,7 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
     // Explicit role tokens: never rely on material_ui's state-dependent
     // IconButton.filled defaults, so Play and Pause always render the same
     // crisp primary/onPrimary contrast as the sheet's other black pills.
-    final foreground = enabled
-        ? colors.onPrimary
-        : colors.onSurface.withValues(alpha: .38);
+    final foreground = enabled ? colors.onPrimary : colors.onSurface.withValues(alpha: .38);
     return _cachedButton = scope.button(
       0,
       tooltip: widget.playing ? strings.pause : strings.play,

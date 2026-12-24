@@ -10,8 +10,7 @@ import 'mood_icons.dart';
 
 /// Converts a wire-1.2 ARGB int (from YTM `solid.leftStripeColor`) to a
 /// [Color], or `null` when the provider supplied no accent color.
-Color? exploreAccentColor(int? colorArgb) =>
-    colorArgb == null ? null : Color(colorArgb);
+Color? exploreAccentColor(int? colorArgb) => colorArgb == null ? null : Color(colorArgb);
 
 /// Whether any category in [categories] carries a real YTM `colorArgb`
 /// accent. When `false`, callers should use the existing theme-palette
@@ -23,9 +22,7 @@ bool exploreHasAnyAccent(Iterable<ExploreCategory> categories) =>
 /// using WCAG relative luminance, so label text stays legible on any YTM
 /// stripe color.
 Color exploreAccentForeground(Color background) =>
-    background.computeLuminance() > 0.4
-        ? const Color(0xFF1A1A1A)
-        : const Color(0xFFFFFFFF);
+    background.computeLuminance() > 0.4 ? const Color(0xFF1A1A1A) : const Color(0xFFFFFFFF);
 
 /// Vertical layout variant for [ExploreAccentCategoryTile].
 enum ExploreAccentTileVariant {
@@ -72,12 +69,8 @@ class ExploreAccentCategoryTile extends StatelessWidget {
     final text = theme.textTheme;
     final accent = exploreAccentColor(category.colorArgb);
     final background = accent ?? colors.surfaceContainerHigh;
-    final foreground = accent != null
-        ? exploreAccentForeground(accent)
-        : colors.onSurface;
-    final iconForeground = accent != null
-        ? foreground
-        : colors.onSurfaceVariant;
+    final foreground = accent != null ? exploreAccentForeground(accent) : colors.onSurface;
+    final iconForeground = accent != null ? foreground : colors.onSurfaceVariant;
 
     final shape = g2Border(
       BorderRadius.circular(
@@ -102,22 +95,13 @@ class ExploreAccentCategoryTile extends StatelessWidget {
         shape: shape,
         child: PressGuard(
           identity: pressIdentity,
-          child: InkWell(
-            customBorder: shape,
-            onTap: onTap,
-            child: content,
-          ),
+          child: InkWell(customBorder: shape, onTap: onTap, child: content),
         ),
       ),
     );
   }
 
-  Widget _buildChip(
-    BuildContext context,
-    TextTheme text,
-    Color foreground,
-    Color iconForeground,
-  ) {
+  Widget _buildChip(BuildContext context, TextTheme text, Color foreground, Color iconForeground) {
     final icon = category.moodIcon != null ? moodIconData(category.moodIcon!) : null;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -139,12 +123,7 @@ class ExploreAccentCategoryTile extends StatelessWidget {
     );
   }
 
-  Widget _buildTile(
-    BuildContext context,
-    TextTheme text,
-    Color foreground,
-    Color iconForeground,
-  ) {
+  Widget _buildTile(BuildContext context, TextTheme text, Color foreground, Color iconForeground) {
     final artworkAsset = category.artworkAsset;
     return ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 62),
@@ -169,11 +148,7 @@ class ExploreAccentCategoryTile extends StatelessWidget {
                           color: iconForeground.withValues(alpha: 0.12),
                           borderRadius: BorderRadius.circular(AppRadius.thumbInner),
                         ),
-                        child: Icon(
-                          Icons.music_note_rounded,
-                          size: 20,
-                          color: iconForeground,
-                        ),
+                        child: Icon(Icons.music_note_rounded, size: 20, color: iconForeground),
                       ),
               ),
             ),
@@ -192,15 +167,8 @@ class ExploreAccentCategoryTile extends StatelessWidget {
     );
   }
 
-  Widget _buildIcon(
-    BuildContext context,
-    TextTheme text,
-    Color foreground,
-    Color iconForeground,
-  ) {
-    final icon = category.moodIcon != null
-        ? moodIconData(category.moodIcon!)
-        : Icons.mood_rounded;
+  Widget _buildIcon(BuildContext context, TextTheme text, Color foreground, Color iconForeground) {
+    final icon = category.moodIcon != null ? moodIconData(category.moodIcon!) : Icons.mood_rounded;
     return Padding(
       padding: const EdgeInsets.all(8),
       child: Row(
@@ -295,9 +263,7 @@ Widget exploreAccentTileGrid({
         final rowCategories = categories.sublist(i, end);
         rows.add(
           Padding(
-            padding: EdgeInsets.only(
-              bottom: end < categories.length ? AppSpace.groupGap : 0,
-            ),
+            padding: EdgeInsets.only(bottom: end < categories.length ? AppSpace.groupGap : 0),
             child: Row(
               spacing: AppSpace.groupGap,
               children: [
@@ -344,9 +310,7 @@ Widget exploreAccentIconGrid({
         final rowCategories = categories.sublist(i, end);
         rows.add(
           Padding(
-            padding: EdgeInsets.only(
-              bottom: end < categories.length ? AppSpace.chipGap : 0,
-            ),
+            padding: EdgeInsets.only(bottom: end < categories.length ? AppSpace.chipGap : 0),
             child: Row(
               spacing: AppSpace.chipGap,
               children: [

@@ -121,12 +121,7 @@ final class PigeonSearchBackend implements SearchBackend {
 /// Exposes the host [SearchBackend] to descendants and notifies subscribers
 /// if the host engine reconnects with a fresh backend instance.
 class SearchScope extends InheritedWidget {
-  const SearchScope({
-    super.key,
-    required this.backend,
-    this.history,
-    required super.child,
-  });
+  const SearchScope({super.key, required this.backend, this.history, required super.child});
 
   final SearchBackend backend;
   final SearchHistoryStore? history;

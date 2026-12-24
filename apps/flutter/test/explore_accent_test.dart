@@ -161,10 +161,7 @@ void main() {
 
       final tile = find.byType(ExploreAccentCategoryTile);
       final text = find.descendant(of: tile, matching: find.byType(Text)).first;
-      expect(
-        tester.widget<Text>(text).style?.color?.computeLuminance(),
-        greaterThan(0.5),
-      );
+      expect(tester.widget<Text>(text).style?.color?.computeLuminance(), greaterThan(0.5));
     });
 
     testWidgets('renders dark foreground on light accent background', (tester) async {
@@ -175,10 +172,7 @@ void main() {
 
       final tile = find.byType(ExploreAccentCategoryTile);
       final text = find.descendant(of: tile, matching: find.byType(Text)).first;
-      expect(
-        tester.widget<Text>(text).style?.color?.computeLuminance(),
-        lessThan(0.5),
-      );
+      expect(tester.widget<Text>(text).style?.color?.computeLuminance(), lessThan(0.5));
     });
 
     testWidgets('chip variant renders icon + label', (tester) async {
@@ -208,7 +202,12 @@ void main() {
     });
 
     testWidgets('tile variant renders thumbnail + label', (tester) async {
-      final category = _category('pop', 'Pop', kind: ExploreCategoryKind.genre, colorArgb: 4278190286);
+      final category = _category(
+        'pop',
+        'Pop',
+        kind: ExploreCategoryKind.genre,
+        colorArgb: 4278190286,
+      );
       await pumpTile(tester, category, variant: ExploreAccentTileVariant.tile);
 
       expect(find.text('Pop'), findsOneWidget);

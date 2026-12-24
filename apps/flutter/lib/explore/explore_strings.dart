@@ -45,9 +45,8 @@ final class ExploreStrings {
   String get loadingCategory => _fr ? 'Chargement de la catégorie…' : 'Loading category…';
 
   /// Error copy shown when a category drill-down load fails.
-  String get categoryLoadFailed => _fr
-      ? 'Impossible de charger cette catégorie.'
-      : 'Could not load this category.';
+  String get categoryLoadFailed =>
+      _fr ? 'Impossible de charger cette catégorie.' : 'Could not load this category.';
 
   /// Detail copy shown when the provider rate-limits a category drill-down.
   String get categoryRateLimited => _fr
