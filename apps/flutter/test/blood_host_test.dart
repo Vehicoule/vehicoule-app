@@ -807,6 +807,32 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
     );
   }
 
+  // --- lyricsSearch test controls ---
+  ProviderHostException? lyricsSearchError;
+  List<ProviderLyricsSearchCandidate> lyricsSearchCandidates = const [];
+  final List<String> recordedLyricsSearchQueries = <String>[];
+
+  @override
+  ProviderLyricsSearchResult lyricsSearch(
+    String pluginId, {
+    required String lyricQuery,
+    int limit = 20,
+  }) {
+    recordedLyricsSearchQueries.add(lyricQuery);
+    if (lyricsSearchError != null) throw lyricsSearchError!;
+    if (!ytmActive && pluginId == ProviderHost.ytmPluginId) {
+      throw const ProviderHostException(ProviderHostException.notActive, 'lyricsSearch');
+    }
+    if (!lrclibActive && pluginId == ProviderHost.lrclibPluginId) {
+      throw const ProviderHostException(ProviderHostException.notActive, 'lyricsSearch');
+    }
+    return ProviderLyricsSearchResult(
+      query: lyricQuery,
+      pluginId: pluginId,
+      candidates: lyricsSearchCandidates,
+    );
+  }
+
   @override
   bool close() {
     closed = true;
@@ -1322,6 +1348,153 @@ void main() {
         'pause',
         'stop',
       ]);
+    });
+
+    // --- Wave 3P6: typed provider error details + lyricsSearch wiring ---
+
+    test('SearchKind.lyrics calls lyricsSearch when available and maps candidates', () async {
+      // host.start() auto-activates both plugins; deactivate LRCLIB so only
+      // YTM contributes lyricsSearch results.
+      providers.deactivate(ProviderHost.lrclibPluginId);
+      providers.ytmActive = true;
+      providers.lyricsSearchCandidates = [
+        const ProviderLyricsSearchCandidate(
+          providerId: 'BSTsnWoslP4',
+          pluginId: ProviderHost.ytmPluginId,
+          title: 'Bohemian Rhapsody',
+          artists: ['Queen'],
+          album: 'A Night At The Opera',
+          durationMs: 354000,
+        ),
+      ];
+
+      final res = await host.searchBackend.searchUnified(
+        'is this the real life',
+        SearchUniverse.music,
+        SearchKind.lyrics,
+        false,
+      );
+
+      // lyricsSearch was called with the raw query.
+      expect(providers.recordedLyricsSearchQueries, contains('is this the real life'));
+      // Candidates are mapped to lyricMatches.
+      expect(res.lyricMatches, hasLength(1));
+      expect(res.lyricMatches.first.title, 'Bohemian Rhapsody');
+      expect(res.lyricMatches.first.artists, 'Queen');
+      expect(res.lyricMatches.first.pluginId, ProviderHost.ytmPluginId);
+      expect(res.failedProviders, isEmpty);
+    });
+
+    test('SearchKind.lyrics falls back to lyrics() on unsupported_format errorCode', () async {
+      // Only LRCLIB active; YTM deactivated to keep the assertion focused.
+      providers.deactivate(ProviderHost.ytmPluginId);
+      providers.lrclibActive = true;
+      providers.lyricsSearchError = const ProviderHostException(
+        ProviderHostException.unsupported,
+        'lyricsSearch',
+        'format not supported',
+        null,
+        null,
+        'unsupported_format',
+      );
+
+      final res = await host.searchBackend.searchUnified(
+        'Bohemian Rhapsody',
+        SearchUniverse.music,
+        SearchKind.lyrics,
+        false,
+      );
+
+      // Fell back to legacy lyrics() fetch which returns a match.
+      expect(res.lyricMatches, hasLength(1));
+      expect(res.lyricMatches.first.title, 'Bohemian Rhapsody');
+      // unsupported_format is a capability gap, not a provider failure.
+      expect(res.failedProviders, isEmpty);
+    });
+
+    test('SearchKind.lyrics falls back gracefully when symbol is unavailable (older .so)', () async {
+      providers.deactivate(ProviderHost.ytmPluginId);
+      providers.lrclibActive = true;
+      // Simulates older dylib: vcp_lyrics_search symbol not exported.
+      providers.lyricsSearchError = const ProviderHostException(
+        ProviderHostException.unsupported,
+        'lyricsSearch',
+        'vcp_lyrics_search is not exported by this provider host library',
+      );
+
+      final res = await host.searchBackend.searchUnified(
+        'Bohemian Rhapsody',
+        SearchUniverse.music,
+        SearchKind.lyrics,
+        false,
+      );
+
+      // Fell back to legacy lyrics() fetch.
+      expect(res.lyricMatches, hasLength(1));
+      expect(res.failedProviders, isEmpty);
+    });
+
+    test('rate_limited + retryAfterMs preserved, not flattened into empty results', () async {
+      providers.deactivate(ProviderHost.lrclibPluginId);
+      providers.ytmActive = true;
+      providers.lyricsSearchError = const ProviderHostException(
+        ProviderHostException.rateLimited,
+        'lyricsSearch',
+        'upstream rate limited',
+        'HTTP_429',
+        5000,
+        'rate_limited',
+      );
+
+      final res = await host.searchBackend.searchUnified(
+        'some lyrics',
+        SearchUniverse.music,
+        SearchKind.lyrics,
+        false,
+      );
+
+      // rate_limited is surfaced as a failed provider, NOT silently swallowed.
+      expect(res.failedProviders, contains('YouTube Music'));
+      expect(res.lyricMatches, isEmpty);
+    });
+
+    test('no_match errorCode is NOT treated as a provider failure', () async {
+      providers.deactivate(ProviderHost.lrclibPluginId);
+      providers.ytmActive = true;
+      providers.lyricsSearchError = const ProviderHostException(
+        ProviderHostException.hostError,
+        'lyricsSearch',
+        'no matching tracks found',
+        'TrackNotFound',
+        null,
+        'no_match',
+      );
+
+      final res = await host.searchBackend.searchUnified(
+        'obscure lyrics nothing matches',
+        SearchUniverse.music,
+        SearchKind.lyrics,
+        false,
+      );
+
+      // no_match is a legitimate empty result, not a provider outage.
+      expect(res.failedProviders, isEmpty);
+      expect(res.lyricMatches, isEmpty);
+    });
+
+    test('ProviderHostException.toString() includes typed error detail fields', () {
+      const e = ProviderHostException(
+        ProviderHostException.rateLimited,
+        'search',
+        'upstream rate limited',
+        'HTTP_429',
+        3000,
+        'rate_limited',
+      );
+      final s = e.toString();
+      expect(s, contains('errorCode=rate_limited'));
+      expect(s, contains('providerCode=HTTP_429'));
+      expect(s, contains('retryAfterMs=3000'));
     });
   });
 

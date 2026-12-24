@@ -35,6 +35,9 @@ typedef _VcpOpenDart = int Function(Pointer<Uint8>, int, bool);
 typedef _VcpStatusNative = Int64 Function(Uint64, Pointer<Uint8>, Size);
 typedef _VcpStatusDart = int Function(int, Pointer<Uint8>, int);
 
+typedef _VcpLastErrorNative = Int64 Function(Uint64, Pointer<Uint8>, Size);
+typedef _VcpLastErrorDart = int Function(int, Pointer<Uint8>, int);
+
 typedef _VcpPluginOpNative = Int32 Function(Uint64, Pointer<Uint8>, Size);
 typedef _VcpPluginOpDart = int Function(int, Pointer<Uint8>, int);
 
@@ -73,8 +76,14 @@ typedef _VcpCloseDart = bool Function(int);
 
 /// Exception thrown when a `vcp_*` provider host call fails.
 class ProviderHostException implements Exception {
-  const ProviderHostException(this.code, this.operation, [String? message])
-    : message = message ?? '';
+  const ProviderHostException(
+    this.code,
+    this.operation, [
+    String? message,
+    this.providerCode,
+    this.retryAfterMs,
+    this.errorCode,
+  ]) : message = message ?? '';
 
   /// Invalid arguments, null pointer, invalid UTF-8/JSON, or unknown handle.
   static const int invalidArgs = -1;
@@ -127,6 +136,17 @@ class ProviderHostException implements Exception {
   /// Optional contextual error detail.
   final String message;
 
+  /// Vetted upstream provider code (e.g. `HTTP_429`, `TrackNotFound`) preserved
+  /// by the host for this failure via `vcp_last_error`, when available.
+  final String? providerCode;
+
+  /// Upstream `Retry-After` hint in milliseconds, when present.
+  final int? retryAfterMs;
+
+  /// Contract error code (`rate_limited`, `no_match`, `unsupported_format`, ...)
+  /// when the failure carried a typed domain error.
+  final String? errorCode;
+
   bool get isInvalidArgs => code == invalidArgs;
   bool get isNotActive => code == notActive;
   bool get isRevoked => code == revoked;
@@ -173,7 +193,11 @@ class ProviderHostException implements Exception {
   @override
   String toString() {
     final detail = message.isNotEmpty ? message : describeCode(code);
-    return 'ProviderHostException($operation, code=$code): $detail';
+    final buffer = StringBuffer('ProviderHostException($operation, code=$code): $detail');
+    if (errorCode != null) buffer.write(' errorCode=$errorCode');
+    if (providerCode != null) buffer.write(' providerCode=$providerCode');
+    if (retryAfterMs != null) buffer.write(' retryAfterMs=$retryAfterMs');
+    return buffer.toString();
   }
 }
 
@@ -387,6 +411,77 @@ class ProviderLyricsResult {
 
   bool get hasSyncedLyrics => syncedLyrics != null && syncedLyrics!.isNotEmpty;
   bool get hasPlainLyrics => plainLyrics != null && plainLyrics!.isNotEmpty;
+}
+
+/// Sanitized lyrics-search candidate returned by `vcp_lyrics_search` (zero raw
+/// URLs; opaque `artworkAsset`).
+class ProviderLyricsSearchCandidate {
+  const ProviderLyricsSearchCandidate({
+    required this.providerId,
+    required this.pluginId,
+    required this.title,
+    required this.artists,
+    this.album,
+    this.durationMs,
+    this.isrc,
+    this.explicit,
+    this.artworkAsset,
+  });
+
+  factory ProviderLyricsSearchCandidate.fromJson(Map<String, Object?> json) {
+    final rawArtists = json['artists'];
+    return ProviderLyricsSearchCandidate(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      title: json['title'] as String,
+      artists: rawArtists is List
+          ? rawArtists.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      album: json['album'] as String?,
+      durationMs: (json['duration_ms'] as num?)?.toInt(),
+      isrc: json['isrc'] as String?,
+      explicit: json['explicit'] as bool?,
+      artworkAsset: json['artwork_asset'] as String?,
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String title;
+  final List<String> artists;
+  final String? album;
+  final int? durationMs;
+  final String? isrc;
+  final bool? explicit;
+  final String? artworkAsset;
+}
+
+/// Sanitized lyrics-search response returned by `vcp_lyrics_search`.
+class ProviderLyricsSearchResult {
+  const ProviderLyricsSearchResult({
+    required this.query,
+    required this.pluginId,
+    required this.candidates,
+  });
+
+  factory ProviderLyricsSearchResult.fromJson(Map<String, Object?> json) {
+    final rawCandidates = json['candidates'] as List<Object?>? ?? const [];
+    return ProviderLyricsSearchResult(
+      query: json['query'] as String,
+      pluginId: json['plugin_id'] as String,
+      candidates: rawCandidates
+          .map(
+            (e) => ProviderLyricsSearchCandidate.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String query;
+  final String pluginId;
+  final List<ProviderLyricsSearchCandidate> candidates;
 }
 
 /// Opaque artwork bytes and accent header returned by `vcp_artwork`.
@@ -725,6 +820,7 @@ class ProviderHost {
       _vcpLyrics = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
         'vcp_lyrics',
       ),
+      _vcpLyricsSearch = _lookupOptionalInvoke(lib, 'vcp_lyrics_search'),
       _vcpCatalogHome = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
         'vcp_catalog_home',
       ),
@@ -742,7 +838,43 @@ class ProviderHost {
       ),
       _vcpClose = lib.lookupFunction<_VcpCloseNative, _VcpCloseDart>(
         'vcp_close',
-      );
+      ),
+      _vcpLastError = _lookupOptionalLastError(lib, 'vcp_last_error');
+
+  /// Looks up an optional `vcp_*` invoke symbol, returning null (instead of
+  /// throwing) when the loaded library predates it so older host dylibs keep
+  /// working with this SDK.
+  ///
+  /// Note: `DynamicLibrary.lookup` throws `ArgumentError` on missing symbols
+  /// in current Dart/Flutter versions (rather than returning nullptr), so the
+  /// lookup is wrapped in try/catch for graceful degradation.
+  static _VcpInvokeDart? _lookupOptionalInvoke(
+    DynamicLibrary lib,
+    String symbol,
+  ) {
+    try {
+      final pointer = lib.lookup<NativeFunction<_VcpInvokeNative>>(symbol);
+      if (pointer == nullptr) return null;
+      return pointer.asFunction<_VcpInvokeDart>();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Looks up the optional `vcp_last_error` symbol; null when the loaded
+  /// library predates structured error details.
+  static _VcpLastErrorDart? _lookupOptionalLastError(
+    DynamicLibrary lib,
+    String symbol,
+  ) {
+    try {
+      final pointer = lib.lookup<NativeFunction<_VcpLastErrorNative>>(symbol);
+      if (pointer == nullptr) return null;
+      return pointer.asFunction<_VcpLastErrorDart>();
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Opens a provider host session from an already-loaded [DynamicLibrary].
   ///
@@ -803,12 +935,14 @@ class ProviderHost {
   final _VcpInvokeDart _vcpSearch;
   final _VcpInvokeDart _vcpResolve;
   final _VcpInvokeDart _vcpLyrics;
+  final _VcpInvokeDart? _vcpLyricsSearch;
   final _VcpInvokeDart _vcpCatalogHome;
   final _VcpInvokeDart _vcpCatalogAlbum;
   final _VcpInvokeDart _vcpCatalogArtist;
   final _VcpInvokeDart _vcpCatalogPlaylist;
   final _VcpArtworkDart _vcpArtwork;
   final _VcpCloseDart _vcpClose;
+  final _VcpLastErrorDart? _vcpLastError;
 
   int get handle => _handle;
 
@@ -961,6 +1095,38 @@ class ProviderHost {
     return ProviderLyricsResult.fromJson(decoded);
   }
 
+  /// Searches for candidate tracks matching a lyric line via `vcp_lyrics_search`
+  /// (providers with the `lyrics-search` capability, e.g. `org.vehicoule.ytm`).
+  /// Returns sanitized candidates with opaque artwork tokens and zero raw URLs.
+  ProviderLyricsSearchResult lyricsSearch(
+    String pluginId, {
+    required String lyricQuery,
+    int limit = 20,
+  }) {
+    _ensureOpen('lyricsSearch');
+    final fn = _vcpLyricsSearch;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'lyricsSearch',
+        'vcp_lyrics_search is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{
+      'lyric_query': lyricQuery,
+      'limit': limit,
+    };
+    final raw = _invokeJson(
+      'lyricsSearch',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 16384,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderLyricsSearchResult.fromJson(decoded);
+  }
+
   /// Fetches Home/Explore shelves via `vcp_catalog_home` with opaque artwork tokens.
   ProviderCatalogHomeResult catalogHome(
     String pluginId, {
@@ -1100,23 +1266,94 @@ class ProviderHost {
     _VcpInvokeDart fn, {
     required int initialCapacity,
   }) {
-    return _withUtf8Bytes(pluginId, (pluginPtr, pluginLen) {
-      return _withUtf8Bytes(inputJson, (inputPtr, inputLen) {
-        return _callWithProbedBuffer(
-          operation,
-          initialCapacity: initialCapacity,
-          invoke: (outPtr, outLen) => fn(
-            _handle,
-            pluginPtr,
-            pluginLen,
-            inputPtr,
-            inputLen,
-            outPtr,
-            outLen,
-          ),
-        );
+    try {
+      return _withUtf8Bytes(pluginId, (pluginPtr, pluginLen) {
+        return _withUtf8Bytes(inputJson, (inputPtr, inputLen) {
+          return _callWithProbedBuffer(
+            operation,
+            initialCapacity: initialCapacity,
+            invoke: (outPtr, outLen) => fn(
+              _handle,
+              pluginPtr,
+              pluginLen,
+              inputPtr,
+              inputLen,
+              outPtr,
+              outLen,
+            ),
+          );
+        });
       });
-    });
+    } on ProviderHostException catch (e) {
+      throw _withErrorDetail(e);
+    }
+  }
+
+  /// Rethrows [e] enriched with the typed error detail recorded by the host for
+  /// the failed plugin invocation (`providerCode`, `retryAfterMs`, `errorCode`)
+  /// when `vcp_last_error` is available and the recorded detail correlates with
+  /// [e]'s code. Best-effort: any lookup or fetch failure returns [e] unchanged.
+  ProviderHostException _withErrorDetail(ProviderHostException e) {
+    final fn = _vcpLastError;
+    if (fn == null || _closed || _handle == 0) {
+      return e;
+    }
+    final Map<String, Object?> detail;
+    try {
+      final fetched = _fetchLastError(fn);
+      if (fetched == null) {
+        return e;
+      }
+      detail = fetched;
+    } catch (_) {
+      return e;
+    }
+    // Correlate with this failure's code so a stale detail from an earlier
+    // call is never misattributed to this exception.
+    if ((detail['code'] as num?)?.toInt() != e.code) {
+      return e;
+    }
+    return ProviderHostException(
+      e.code,
+      e.operation,
+      e.message,
+      detail['provider_code'] as String?,
+      (detail['retry_after_ms'] as num?)?.toInt(),
+      detail['error_code'] as String?,
+    );
+  }
+
+  /// Fetches the host-recorded error detail JSON via `vcp_last_error`, or null
+  /// when the host has no detail recorded for this session.
+  Map<String, Object?>? _fetchLastError(_VcpLastErrorDart fn) {
+    final required = fn(_handle, nullptr, 0);
+    if (required < 0) {
+      throw ProviderHostException(required, 'lastError');
+    }
+    if (required == 0) {
+      return null;
+    }
+    final buf = _malloc(required);
+    if (buf == nullptr) {
+      throw const ProviderHostException(
+        ProviderHostException.hostError,
+        'lastError',
+        'native buffer allocation failed',
+      );
+    }
+    try {
+      final written = fn(_handle, buf, required);
+      if (written < 0) {
+        throw ProviderHostException(written, 'lastError');
+      }
+      if (written == 0) {
+        return null;
+      }
+      return jsonDecode(utf8.decode(buf.asTypedList(written)))
+          as Map<String, Object?>;
+    } finally {
+      _free(buf);
+    }
   }
 
   static Uint8List _callWithProbedBytes(

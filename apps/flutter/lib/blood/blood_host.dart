@@ -94,6 +94,18 @@ abstract interface class BloodProviderAdapter {
     String? isrc,
   });
 
+  /// Searches for candidate tracks matching a lyric line via `vcp_lyrics_search`.
+  ///
+  /// Throws [ProviderHostException] with `code == unsupported` when the loaded
+  /// dylib predates the symbol or the plugin lacks the capability, and with
+  /// `errorCode == 'unsupported_format'` when the provider rejects the query
+  /// shape. Callers fall back to [lyrics] only in those two cases.
+  ProviderLyricsSearchResult lyricsSearch(
+    String pluginId, {
+    required String lyricQuery,
+    int limit = 20,
+  });
+
   ProviderCatalogHomeResult? catalogHome(
     String pluginId, {
     String? universe,
@@ -188,6 +200,13 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
     durationMs: durationMs,
     isrc: isrc,
   );
+
+  @override
+  ProviderLyricsSearchResult lyricsSearch(
+    String pluginId, {
+    required String lyricQuery,
+    int limit = 20,
+  }) => host.lyricsSearch(pluginId, lyricQuery: lyricQuery, limit: limit);
 
   @override
   ProviderCatalogHomeResult catalogHome(
@@ -1727,10 +1746,31 @@ final class BloodCoreHost {
       return error.code == 'storage' ? PlaybackProblem.storage : PlaybackProblem.failed;
     }
     if (error is ProviderHostException) {
+      _logProviderErrorDetail('playback', error.operation, error);
       if (error.code == ProviderHostException.offline) return PlaybackProblem.offline;
+      if (error.isRateLimited || error.isCoolingDown) return PlaybackProblem.unavailable;
       if (error.isNotActive || error.isRevoked) return PlaybackProblem.unavailable;
     }
     return PlaybackProblem.failed;
+  }
+
+  /// Logs a [ProviderHostException] with full typed detail (`errorCode`,
+  /// `providerCode`, `retryAfterMs`) for diagnostics. Shared across search,
+  /// lyrics, and playback error paths so `rate_limited` + `retryAfterMs` are
+  /// always visible in logs, never flattened into opaque errors.
+  static void _logProviderErrorDetail(
+    String context,
+    String operation,
+    ProviderHostException e,
+  ) {
+    final buffer = StringBuffer(
+      '[BloodProvider] $context/$operation failed: code=${e.code}',
+    );
+    if (e.errorCode != null) buffer.write(' errorCode=${e.errorCode}');
+    if (e.providerCode != null) buffer.write(' providerCode=${e.providerCode}');
+    if (e.retryAfterMs != null) buffer.write(' retryAfterMs=${e.retryAfterMs}');
+    if (e.message.isNotEmpty) buffer.write(' message=${e.message}');
+    debugPrint(buffer.toString());
   }
 
   static PluginProblem _mapPluginProblem(Object error) {
@@ -2325,8 +2365,17 @@ final class _BloodPlaybackApi implements PlaybackApi {
         }
         return LyricsResult(status: LyricsStatus.unavailable);
       } on ProviderHostException catch (error) {
+        // Surface typed error detail in diagnostics; never flatten rate_limited
+        // + retryAfterMs into a generic failure silently.
+        BloodCoreHost._logProviderErrorDetail('fetchLyrics', error.operation, error);
         if (error.code == ProviderHostException.offline) {
           return LyricsResult(status: LyricsStatus.offline);
+        }
+        if (error.errorCode == 'no_match') {
+          return LyricsResult(status: LyricsStatus.unavailable);
+        }
+        if (error.isRateLimited || error.isCoolingDown) {
+          return LyricsResult(status: LyricsStatus.failed);
         }
         if (error.isNotActive ||
             error.isRevoked ||
@@ -2335,7 +2384,8 @@ final class _BloodPlaybackApi implements PlaybackApi {
           return LyricsResult(status: LyricsStatus.unavailable);
         }
         return LyricsResult(status: LyricsStatus.failed);
-      } catch (_) {
+      } catch (e) {
+        debugPrint('[BloodLyrics] fetchLyrics unexpected error: $e');
         return LyricsResult(status: LyricsStatus.failed);
       }
     });
@@ -2523,14 +2573,105 @@ final class _BloodSearchBackend implements SearchBackend {
                 searchKind != 'tracks';
             if (!isKindGap) {
               failedProviders.add(plugin.name);
+              BloodCoreHost._logProviderErrorDetail('search', plugin.id, e);
             }
-          } catch (_) {
+          } catch (e) {
             failedProviders.add(plugin.name);
+            debugPrint('[BloodSearch] provider ${plugin.id} search unexpected error: $e');
           }
         }
       }
 
-      if (includeLyrics || kind == SearchKind.lyrics) {
+      // --- Lyrics kind: dedicated lyricsSearch ABI with graceful fallback ---
+      if (kind == SearchKind.lyrics) {
+        for (final plugin in status.plugins) {
+          if (epoch != _searchEpoch) return SearchResponse(query: query);
+          if (!plugin.active) continue;
+
+          // Prefer `vcp_lyrics_search` (find tracks by lyric line) on every
+          // active plugin — the native host rejects unsupported ones. Fall back
+          // to legacy `vcp_lyrics` fetch ONLY when the symbol is missing from
+          // an older dylib or the provider reports `unsupported_format`.
+          var handled = false;
+          try {
+            final res = providers.lyricsSearch(
+              plugin.id,
+              lyricQuery: trimmed,
+              limit: 20,
+            );
+            for (final candidate in res.candidates) {
+              final artistLine = candidate.artists.isEmpty
+                  ? plugin.name
+                  : candidate.artists.join(', ');
+              lyricMatches.add(
+                SearchLyricMatch(
+                  pluginId: plugin.id,
+                  providerName: plugin.name,
+                  providerId: candidate.providerId,
+                  title: candidate.title,
+                  artists: artistLine,
+                  album: candidate.album ?? '',
+                  durationMs: candidate.durationMs,
+                ),
+              );
+            }
+            handled = true;
+          } on ProviderHostException catch (e) {
+            final symbolMissing =
+                e.code == ProviderHostException.unsupported &&
+                e.operation == 'lyricsSearch';
+            final unsupportedFormat = e.errorCode == 'unsupported_format';
+            if (!symbolMissing && !unsupportedFormat) {
+              // Real failure (rate_limited, offline, …): surface it, never
+              // silently swallow into an empty result.
+              if (!_isNoMatch(e)) {
+                failedProviders.add(plugin.name);
+              }
+              BloodCoreHost._logProviderErrorDetail('lyricsSearch', plugin.id, e);
+              continue;
+            }
+            BloodCoreHost._logProviderErrorDetail('lyricsSearch(fallback)', plugin.id, e);
+            // Fall through to legacy lyrics() fetch below.
+          } catch (e) {
+            failedProviders.add(plugin.name);
+            debugPrint('[BloodSearch] provider ${plugin.id} lyricsSearch unexpected: $e');
+            continue;
+          }
+          if (handled) continue;
+
+          // Fallback: legacy per-track lyrics fetch (older dylib or
+          // unsupported_format from lyricsSearch).
+          if (!plugin.capabilities.contains('lyrics')) continue;
+          try {
+            final res = providers.lyrics(
+              plugin.id,
+              title: trimmed,
+              artist: trimmed,
+            );
+            if (!res.instrumental && (res.hasSyncedLyrics || res.hasPlainLyrics)) {
+              lyricMatches.add(
+                SearchLyricMatch(
+                  pluginId: plugin.id,
+                  providerName: plugin.name,
+                  providerId: res.providerId,
+                  title: res.trackName.isNotEmpty ? res.trackName : trimmed,
+                  artists: res.artistName.isNotEmpty ? res.artistName : trimmed,
+                  album: res.albumName ?? '',
+                  durationMs: res.durationMs,
+                ),
+              );
+            }
+          } on ProviderHostException catch (e) {
+            if (!_isNoMatch(e)) {
+              failedProviders.add(plugin.name);
+            }
+            BloodCoreHost._logProviderErrorDetail('lyrics', plugin.id, e);
+          } catch (e) {
+            debugPrint('[BloodSearch] provider ${plugin.id} lyrics unexpected: $e');
+          }
+        }
+      } else if (includeLyrics) {
+        // --- Lyrics enrichment for non-lyrics kinds: legacy fetch only ---
         for (final plugin in status.plugins) {
           if (epoch != _searchEpoch) return SearchResponse(query: query);
           if (!plugin.active || !plugin.capabilities.contains('lyrics')) continue;
@@ -2560,10 +2701,15 @@ final class _BloodSearchBackend implements SearchBackend {
                 ),
               );
             }
-          } on ProviderHostException {
-            // Lyrics enrichment is optional; omit on miss/offline.
-          } catch (_) {
-            // Omit on unexpected lyrics error.
+          } on ProviderHostException catch (e) {
+            // Lyrics enrichment is optional; omit on no_match, but surface
+            // rate_limited/offline so the user sees why results are missing.
+            if (!_isNoMatch(e)) {
+              failedProviders.add(plugin.name);
+            }
+            BloodCoreHost._logProviderErrorDetail('lyrics', plugin.id, e);
+          } catch (e) {
+            debugPrint('[BloodSearch] provider ${plugin.id} lyrics unexpected: $e');
           }
         }
       }
@@ -2728,6 +2874,11 @@ final class _BloodSearchBackend implements SearchBackend {
     'playlist' || 'playlists' => SearchKind.playlists,
     _ => SearchKind.tracks,
   };
+
+  /// Returns true when [e] represents a legitimate "no results" domain response
+  /// (`no_match` errorCode) rather than a provider failure. These must not be
+  /// surfaced as provider outages in [SearchResponse.failedProviders].
+  static bool _isNoMatch(ProviderHostException e) => e.errorCode == 'no_match';
 }
 
 // -----------------------------------------------------------------------------
