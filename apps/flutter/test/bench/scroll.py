@@ -129,6 +129,13 @@ def stage(root, *, source, run=subprocess.run, offline=False):
         "dev_dependencies:",
         "dev_dependencies:\n  integration_test:\n    sdk: flutter",
     )
+    # The temporary copy sits outside the sibling checkout layout; point the
+    # Blood SDK path dependency at the resolved sibling used by this checkout.
+    pubspec = app / "pubspec.yaml"
+    blood_path = "path: ../../../vehicoule-blood/sdk"
+    if blood_path in pubspec.read_text():
+        sdk_root = (APP.parents[2] / "vehicoule-blood" / "sdk").resolve()
+        replace(pubspec, blood_path, f"path: {sdk_root}")
     android = app / "android"
     gradle = android / "app/build.gradle.kts"
     replace(
