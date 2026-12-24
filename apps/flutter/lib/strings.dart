@@ -34,6 +34,12 @@ final class Strings {
       ? 'Touche le cœur d’un titre pour le retrouver ici.'
       : 'Tap the heart on a track to find it here.';
   String get retry => _fr ? 'Réessayer' : 'Try again';
+  String get bloodHostUnavailableTitle =>
+      _fr ? 'Hôte Blood indisponible' : 'Blood Core Host Unavailable';
+  String get bloodHostUnavailableGuidance => _fr
+      ? 'Installe le SDK Blood natif avec `sh tool/stage_blood_sdk.sh macos` ou définis `VEHICOULE_BLOOD_SDK_DIR`.'
+      : 'Stage the native Blood SDK with `sh tool/stage_blood_sdk.sh macos` or set `VEHICOULE_BLOOD_SDK_DIR`.';
+  String get bloodHostRetry => _fr ? 'Réessayer' : 'Retry';
   String get moreLikes => _fr ? 'Afficher la suite' : 'Show more';
   String get undo => _fr ? 'Annuler' : 'Undo';
   String removedLike(String title) =>

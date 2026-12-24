@@ -274,38 +274,7 @@ class _BloodHostAppState extends State<BloodHostApp> {
     final error = _startupError;
     if (error != null) {
       return VehicouleApp(
-        home: Scaffold(
-          body: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 480),
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.error_outline_rounded, size: 48),
-                    const SizedBox(height: 16),
-                    const Text(
-                      'Blood Core Host Unavailable',
-                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 12),
-                    Text(error, textAlign: TextAlign.center),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Stage the native Blood SDK with '
-                      '`sh tool/stage_blood_sdk.sh macos` or set `VEHICOULE_BLOOD_SDK_DIR`.',
-                      textAlign: TextAlign.center,
-                    ),
-                    const SizedBox(height: 20),
-                    FilledButton(onPressed: _retry, child: const Text('Retry')),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
+        home: _BloodHostUnavailableScreen(error: error, onRetry: _retry),
       );
     }
 
@@ -513,6 +482,47 @@ class _VehicouleAppState extends State<VehicouleApp> {
           }
           return scoped;
         },
+      ),
+    );
+  }
+}
+
+/// Localized startup failure screen shown when the Blood host cannot open.
+class _BloodHostUnavailableScreen extends StatelessWidget {
+  const _BloodHostUnavailableScreen({required this.error, required this.onRetry});
+
+  final String error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Strings.of(context);
+    return Scaffold(
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.error_outline_rounded, size: 48),
+                const SizedBox(height: 16),
+                Text(
+                  s.bloodHostUnavailableTitle,
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 12),
+                Text(error, textAlign: TextAlign.center),
+                const SizedBox(height: 12),
+                Text(s.bloodHostUnavailableGuidance, textAlign: TextAlign.center),
+                const SizedBox(height: 20),
+                FilledButton(onPressed: onRetry, child: Text(s.bloodHostRetry)),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
