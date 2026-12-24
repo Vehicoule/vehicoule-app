@@ -534,6 +534,38 @@ class ProviderCatalogItem {
   final bool? explicit;
 }
 
+/// Sanitized catalog navigation button returned on wire-1.2 shelves
+/// (`CatalogNavButton`, from YTM `musicNavigationButtonRenderer` with
+/// `clickCommand.browseEndpoint` and `solid.leftStripeColor`).
+///
+/// Carries the real display label, the YTM ARGB stripe color, the target
+/// browse ID, and the Innertube browse `params` token used for
+/// `catalogCategory` drill-down. No raw URLs ever cross the FFI boundary.
+class ProviderCatalogNavButton {
+  const ProviderCatalogNavButton({
+    required this.label,
+    this.colorArgb,
+    required this.browseId,
+    this.params,
+  });
+
+  factory ProviderCatalogNavButton.fromJson(Map<String, Object?> json) {
+    return ProviderCatalogNavButton(
+      label: json['label'] as String,
+      // Accept both the camelCase wire name and the snake_case sanitized
+      // host name so older/newer host libraries both parse cleanly.
+      colorArgb: ((json['colorArgb'] ?? json['color_argb']) as num?)?.toInt(),
+      browseId: (json['browseId'] ?? json['browse_id']) as String,
+      params: json['params'] as String?,
+    );
+  }
+
+  final String label;
+  final int? colorArgb;
+  final String browseId;
+  final String? params;
+}
+
 /// Sanitized catalog shelf returned by `vcp_catalog_home` / `vcp_catalog_artist`.
 class ProviderCatalogShelf {
   const ProviderCatalogShelf({
@@ -541,10 +573,12 @@ class ProviderCatalogShelf {
     required this.title,
     this.subtitle,
     required this.items,
+    this.buttons = const [],
   });
 
   factory ProviderCatalogShelf.fromJson(Map<String, Object?> json) {
     final rawItems = json['items'] as List<Object?>? ?? const [];
+    final rawButtons = json['buttons'] as List<Object?>? ?? const [];
     return ProviderCatalogShelf(
       id: json['id'] as String?,
       title: json['title'] as String,
@@ -556,6 +590,13 @@ class ProviderCatalogShelf {
             ),
           )
           .toList(growable: false),
+      buttons: rawButtons
+          .map(
+            (e) => ProviderCatalogNavButton.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
     );
   }
 
@@ -563,6 +604,10 @@ class ProviderCatalogShelf {
   final String title;
   final String? subtitle;
   final List<ProviderCatalogItem> items;
+
+  /// Real navigation buttons on this shelf (wire 1.2+). Empty when the
+  /// plugin or host library predates wire 1.2.
+  final List<ProviderCatalogNavButton> buttons;
 }
 
 /// Sanitized catalog track returned by album, artist, or playlist detail endpoints.
@@ -640,6 +685,94 @@ class ProviderCatalogHomeResult {
   }
 
   final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+  final String? continuation;
+}
+
+/// Sanitized Explore page result returned by `vcp_catalog_explore` (wire 1.2+).
+///
+/// Shelves may carry real navigation `buttons` (moods & genres entry points)
+/// alongside or instead of items.
+class ProviderCatalogExploreResult {
+  const ProviderCatalogExploreResult({
+    required this.pluginId,
+    required this.shelves,
+  });
+
+  factory ProviderCatalogExploreResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogExploreResult(
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+}
+
+/// Sanitized Moods & Genres result returned by `vcp_catalog_moods_genres`
+/// (wire 1.2+). Typically two button-only shelves ("Moods" and "Genres")
+/// whose `buttons` carry the real category labels, ARGB colors, and
+/// drill-down `params`.
+class ProviderCatalogMoodsGenresResult {
+  const ProviderCatalogMoodsGenresResult({
+    required this.pluginId,
+    required this.shelves,
+  });
+
+  factory ProviderCatalogMoodsGenresResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogMoodsGenresResult(
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+    );
+  }
+
+  final String pluginId;
+  final List<ProviderCatalogShelf> shelves;
+}
+
+/// Sanitized category page result returned by `vcp_catalog_category`
+/// (wire 1.2+): the drill-down target of a `ProviderCatalogNavButton`.
+class ProviderCatalogCategoryResult {
+  const ProviderCatalogCategoryResult({
+    required this.pluginId,
+    required this.title,
+    required this.shelves,
+    this.continuation,
+  });
+
+  factory ProviderCatalogCategoryResult.fromJson(Map<String, Object?> json) {
+    final rawShelves = json['shelves'] as List<Object?>? ?? const [];
+    return ProviderCatalogCategoryResult(
+      pluginId: (json['plugin_id'] ?? json['pluginId']) as String? ?? '',
+      title: json['title'] as String? ?? '',
+      shelves: rawShelves
+          .map(
+            (e) => ProviderCatalogShelf.fromJson(
+              (e as Map).cast<String, Object?>(),
+            ),
+          )
+          .toList(growable: false),
+      continuation: json['continuation'] as String?,
+    );
+  }
+
+  final String pluginId;
+  final String title;
   final List<ProviderCatalogShelf> shelves;
   final String? continuation;
 }
@@ -833,6 +966,9 @@ class ProviderHost {
       _vcpCatalogPlaylist = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>(
         'vcp_catalog_playlist',
       ),
+      _vcpCatalogExplore = _lookupOptionalInvoke(lib, 'vcp_catalog_explore'),
+      _vcpCatalogMoodsGenres = _lookupOptionalInvoke(lib, 'vcp_catalog_moods_genres'),
+      _vcpCatalogCategory = _lookupOptionalInvoke(lib, 'vcp_catalog_category'),
       _vcpArtwork = lib.lookupFunction<_VcpArtworkNative, _VcpArtworkDart>(
         'vcp_artwork',
       ),
@@ -940,6 +1076,9 @@ class ProviderHost {
   final _VcpInvokeDart _vcpCatalogAlbum;
   final _VcpInvokeDart _vcpCatalogArtist;
   final _VcpInvokeDart _vcpCatalogPlaylist;
+  final _VcpInvokeDart? _vcpCatalogExplore;
+  final _VcpInvokeDart? _vcpCatalogMoodsGenres;
+  final _VcpInvokeDart? _vcpCatalogCategory;
   final _VcpArtworkDart _vcpArtwork;
   final _VcpCloseDart _vcpClose;
   final _VcpLastErrorDart? _vcpLastError;
@@ -1217,6 +1356,118 @@ class ProviderHost {
     );
     final decoded = jsonDecode(raw) as Map<String, Object?>;
     return ProviderCatalogPlaylistResult.fromJson(decoded);
+  }
+
+  /// Fetches the Explore page (`FEmusic_explore`) via `vcp_catalog_explore`
+  /// (wire 1.2+), including real `musicNavigationButtonRenderer` nav buttons.
+  ///
+  /// Throws [ProviderHostException] with `code == unsupported` when the loaded
+  /// library predates the symbol, and with `errorCode == 'unsupported_format'`
+  /// when the plugin negotiated a wire version below 1.2. Callers treat both
+  /// as a graceful empty result; `rate_limited` and other domain errors
+  /// propagate with their typed detail intact.
+  ProviderCatalogExploreResult catalogExplore(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) {
+    _ensureOpen('catalogExplore');
+    final fn = _vcpCatalogExplore;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogExplore',
+        'vcp_catalog_explore is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{'hl': ?hl, 'gl': ?gl};
+    final raw = _invokeJson(
+      'catalogExplore',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogExploreResult.fromJson(decoded);
+  }
+
+  /// Fetches the Moods & Genres page (`FEmusic_moods_and_genres`) via
+  /// `vcp_catalog_moods_genres` (wire 1.2+). Returns button-only shelves
+  /// whose nav buttons carry the real category labels, ARGB colors, and
+  /// drill-down `params`.
+  ///
+  /// Error semantics match [catalogExplore].
+  ProviderCatalogMoodsGenresResult catalogMoodsGenres(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) {
+    _ensureOpen('catalogMoodsGenres');
+    final fn = _vcpCatalogMoodsGenres;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogMoodsGenres',
+        'vcp_catalog_moods_genres is not exported by this provider host library',
+      );
+    }
+    final payload = <String, Object?>{'hl': ?hl, 'gl': ?gl};
+    final raw = _invokeJson(
+      'catalogMoodsGenres',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogMoodsGenresResult.fromJson(decoded);
+  }
+
+  /// Fetches a single Moods & Genres category page via `vcp_catalog_category`
+  /// (wire 1.2+), drilling down with the [params] token from the originating
+  /// `ProviderCatalogNavButton`.
+  ///
+  /// Error semantics match [catalogExplore]; a missing/empty [params] throws
+  /// [ProviderHostException.invalidArgs] locally before any native call.
+  ProviderCatalogCategoryResult catalogCategory(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  }) {
+    _ensureOpen('catalogCategory');
+    final fn = _vcpCatalogCategory;
+    if (fn == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogCategory',
+        'vcp_catalog_category is not exported by this provider host library',
+      );
+    }
+    if (params.isEmpty) {
+      throw const ProviderHostException(
+        ProviderHostException.invalidArgs,
+        'catalogCategory',
+        'catalogCategory requires a non-empty params token',
+      );
+    }
+    final payload = <String, Object?>{
+      'params': params,
+      'hl': ?hl,
+      'gl': ?gl,
+      'continuation': ?continuation,
+    };
+    final raw = _invokeJson(
+      'catalogCategory',
+      pluginId,
+      jsonEncode(payload),
+      fn,
+      initialCapacity: 32768,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderCatalogCategoryResult.fromJson(decoded);
   }
 
   /// Fetches HD artwork bytes for an opaque token (`"media:remote:<hex>"` or

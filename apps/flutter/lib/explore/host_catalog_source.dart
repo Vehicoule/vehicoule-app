@@ -29,12 +29,28 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   final HostExploreGateway _gateway;
 
   List<HostCatalogShelf> _shelves = const [];
+
+  /// Wire-1.2 Explore / Moods & Genres shelves whose real navigation
+  /// `buttons` become authentic mood/genre category tiles. Kept separate
+  /// from [_shelves] so pre-1.2 home catalog behavior is unchanged.
+  List<HostCatalogShelf> _navShelves = const [];
+
+  /// The optional wire-1.2 extension of the gateway, or `null` when the
+  /// gateway predates it (e.g. Pigeon mode): explore/moods/category then
+  /// degrade gracefully to empty.
+  HostExploreCatalogGateway? get _catalogGateway =>
+      _gateway is HostExploreCatalogGateway ? _gateway : null;
+
   final Map<String, ({String pluginId, String providerId})> _trackRefs = {};
   final Map<String, ({String pluginId, String providerId})> _detailTrackRefs = {};
   final Map<String, HostCollectionRef> _collectionRefs = {};
 
   /// The most recent gateway error, or `null` after a successful [load].
   Object? lastError;
+
+  /// The most recent category drill-down error, or `null` after a successful
+  /// [loadCategory].
+  Object? lastCategoryError;
 
   /// Whether [load] has completed at least once (successfully or not).
   bool get isLoaded => _loaded;
@@ -64,16 +80,61 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
 
   /// Fetches home catalog shelves from the gateway and caches them.
   /// Errors are captured in [lastError] rather than thrown.
+  ///
+  /// When the gateway implements the wire-1.2 [HostExploreCatalogGateway]
+  /// extension, Explore and Moods & Genres shelves are fetched alongside and
+  /// cached for navigation-button categories. Gateways without the extension
+  /// (or plugins/dylibs without wire-1.2 support, which the gateway absorbs
+  /// as empty) leave the nav shelves empty — never fake fallback content.
   Future<void> load() async {
     _detailTrackRefs.clear();
     try {
-      _shelves = await _gateway.loadCatalogHome();
+      final home = await _gateway.loadCatalogHome();
+      var nav = const <HostCatalogShelf>[];
+      final catalogGateway = _catalogGateway;
+      if (catalogGateway != null) {
+        final explore = await catalogGateway.loadCatalogExplore();
+        final moodsGenres = await catalogGateway.loadCatalogMoodsGenres();
+        nav = [...explore, ...moodsGenres];
+      }
+      _shelves = home;
+      _navShelves = nav;
       lastError = null;
     } catch (error) {
       _shelves = const [];
+      _navShelves = const [];
       lastError = error;
     }
     _loaded = true;
+  }
+
+  /// Loads a wire-1.2 category page (mood/genre drill-down) for the [params]
+  /// token of an originating navigation button, or `null` when the gateway
+  /// predates wire 1.2, [params] is empty, or the plugin absorbed the
+  /// request as unsupported.
+  ///
+  /// Surfaced domain errors (`rate_limited`, `transient`/`BROWSE_TOO_LARGE`)
+  /// are captured in [lastCategoryError] and yield `null` rather than
+  /// throwing, so drill-down UI can show a clean retry state.
+  Future<HostCatalogCategoryPage?> loadCategory(
+    String pluginId,
+    String params, {
+    String? continuation,
+  }) async {
+    final catalogGateway = _catalogGateway;
+    if (catalogGateway == null || params.isEmpty) return null;
+    try {
+      final page = await catalogGateway.loadCatalogCategory(
+        pluginId,
+        params,
+        continuation: continuation,
+      );
+      lastCategoryError = null;
+      return page;
+    } catch (error) {
+      lastCategoryError = error;
+      return null;
+    }
   }
 
   /// Fetches detail metadata for a single album, or `null` when unavailable.
@@ -99,7 +160,7 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
   ExploreCatalog build(List<Track> tracks) {
     _trackRefs.clear();
     _collectionRefs.clear();
-    if (_shelves.isEmpty) {
+    if (_shelves.isEmpty && _navShelves.isEmpty) {
       return ExploreCatalog(
         tracks: const [],
         categories: const [],
@@ -406,6 +467,45 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       }
     }
 
+    // Wire-1.2 navigation buttons (real YTM musicNavigationButtonRenderer
+    // tiles): each classifiable button becomes an authentic mood/genre
+    // category carrying the real provider label (EN/FR), the real YTM ARGB
+    // color, and the browseId/params preserved for catalogCategory
+    // drill-down. Buttons that classify as neither mood nor genre (hub
+    // links, ambiguous labels) are skipped entirely — never disguised as
+    // fake categories.
+    final navShelfList = [..._shelves, ..._navShelves];
+    for (final (shelfIndex, shelf) in navShelfList.indexed) {
+      if (shelf.buttons.isEmpty) continue;
+      final shelfKind = _navShelfKind(shelf.title);
+      for (final (buttonIndex, button) in shelf.buttons.indexed) {
+        final kind = _classifyNavButton(shelfKind: shelfKind, label: button.label);
+        if (kind == null) continue;
+        categories.add(
+          ExploreCategory(
+            id: 'host-nav-$shelfIndex-$buttonIndex',
+            kind: kind,
+            labelKey: button.label,
+            title: button.label,
+            moodIcon: kind == ExploreCategoryKind.mood
+                ? (_moodIconForShelf(button.label) ?? _moodIconForShelf(shelf.title))
+                : null,
+            artworkAsset: null,
+            tracks: const [],
+            highlights: const [],
+            albums: const [],
+            artists: const [],
+            relatedCategoryIds: const [],
+            providerName: shelf.providerName,
+            colorArgb: button.colorArgb,
+            browseId: button.browseId,
+            params: button.params,
+            pluginId: shelf.pluginId,
+          ),
+        );
+      }
+    }
+
     final regionList = regions.isEmpty ? [ExploreRegion.world] : regions.toList();
     return ExploreCatalog(
       tracks: allTracks,
@@ -664,6 +764,48 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     for (final (keywords, icon) in _moodKeywordGroups) {
       if (_matchesAnyKeyword(words, keywords)) return icon;
     }
+    return null;
+  }
+
+  /// Whether [title] explicitly names moods (EN/FR), e.g. "Moods",
+  /// "Moods & moments", "Humeurs". Used to classify wire-1.2 navigation
+  /// buttons under an unambiguous shelf title.
+  static bool _isMoodTitleWords(String title) =>
+      _matchesAnyKeyword(_titleWords(title), const ['mood', 'humeur', 'ambiance']);
+
+  /// Whether [title] explicitly names genres (EN/FR), e.g. "Genres".
+  static bool _isGenreTitleWords(String title) =>
+      _matchesAnyKeyword(_titleWords(title), const ['genre']);
+
+  /// The unambiguous category kind implied by a shelf title, or `null` when
+  /// the title names both (e.g. "Moods & genres") or neither.
+  static ExploreCategoryKind? _navShelfKind(String title) {
+    final mood = _isMoodTitleWords(title);
+    final genre = _isGenreTitleWords(title);
+    if (mood && !genre) return ExploreCategoryKind.mood;
+    if (genre && !mood) return ExploreCategoryKind.genre;
+    return null;
+  }
+
+  /// Classifies a wire-1.2 navigation button into an authentic mood/genre
+  /// category kind, or `null` when it must not become a category.
+  ///
+  /// An unambiguous shelf title wins ("Moods" shelf → all its buttons are
+  /// moods, "Genres" shelf → all genres) because the provider's page
+  /// structure is authoritative. Otherwise the button label must classify
+  /// unambiguously via the existing EN/FR keyword classifiers; hub-style
+  /// labels naming both moods and genres ("Moods & genres") or matching
+  /// neither are skipped so no pseudo-category is ever fabricated.
+  static ExploreCategoryKind? _classifyNavButton({
+    required ExploreCategoryKind? shelfKind,
+    required String label,
+  }) {
+    if (shelfKind != null) return shelfKind;
+    if (_isMoodTitleWords(label) && _isGenreTitleWords(label)) return null;
+    final mood = _moodIconForShelf(label);
+    final genre = _isGenuineGenreShelf(label);
+    if (mood != null && !genre) return ExploreCategoryKind.mood;
+    if (genre && mood == null) return ExploreCategoryKind.genre;
     return null;
   }
 

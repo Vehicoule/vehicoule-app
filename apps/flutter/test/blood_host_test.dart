@@ -673,6 +673,49 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
     String? continuation,
   }) => null;
 
+  // --- wire-1.2 explore test controls (default: pre-1.2 dylib behavior) ---
+  ProviderHostException? catalogExploreError;
+  ProviderHostException? catalogMoodsGenresError;
+  ProviderHostException? catalogCategoryError;
+  ProviderCatalogExploreResult catalogExploreResult = const ProviderCatalogExploreResult(
+    pluginId: ProviderHost.ytmPluginId,
+    shelves: [],
+  );
+  ProviderCatalogMoodsGenresResult catalogMoodsGenresResult =
+      const ProviderCatalogMoodsGenresResult(pluginId: ProviderHost.ytmPluginId, shelves: []);
+  ProviderCatalogCategoryResult? catalogCategoryResult;
+  final List<String> recordedCategoryParams = <String>[];
+
+  @override
+  ProviderCatalogExploreResult catalogExplore(String pluginId, {String? hl, String? gl}) {
+    if (catalogExploreError case final error?) throw error;
+    return catalogExploreResult;
+  }
+
+  @override
+  ProviderCatalogMoodsGenresResult catalogMoodsGenres(String pluginId, {String? hl, String? gl}) {
+    if (catalogMoodsGenresError case final error?) throw error;
+    return catalogMoodsGenresResult;
+  }
+
+  @override
+  ProviderCatalogCategoryResult catalogCategory(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  }) {
+    recordedCategoryParams.add(params);
+    if (catalogCategoryError case final error?) throw error;
+    return catalogCategoryResult ??
+        const ProviderCatalogCategoryResult(
+          pluginId: ProviderHost.ytmPluginId,
+          title: '',
+          shelves: [],
+        );
+  }
+
   @override
   ProviderArtworkBytes? fetchArtwork(String token) => null;
 

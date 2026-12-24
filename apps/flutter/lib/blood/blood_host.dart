@@ -132,6 +132,29 @@ abstract interface class BloodProviderAdapter {
     String? continuation,
   });
 
+  /// Fetches the Explore page via `vcp_catalog_explore` (wire 1.2+).
+  ///
+  /// Throws [ProviderHostException] with `code == unsupported` when the
+  /// loaded dylib predates the symbol or the plugin negotiated below wire
+  /// 1.2 (`errorCode == 'unsupported_format'`). Callers absorb both as a
+  /// graceful empty result; `rate_limited` and other domain errors propagate.
+  ProviderCatalogExploreResult catalogExplore(String pluginId, {String? hl, String? gl});
+
+  /// Fetches the Moods & Genres page via `vcp_catalog_moods_genres` (wire 1.2+).
+  /// Error semantics match [catalogExplore].
+  ProviderCatalogMoodsGenresResult catalogMoodsGenres(String pluginId, {String? hl, String? gl});
+
+  /// Fetches a single category page via `vcp_catalog_category` (wire 1.2+),
+  /// drilling down with the [params] token from an originating nav button.
+  /// Error semantics match [catalogExplore].
+  ProviderCatalogCategoryResult catalogCategory(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  });
+
   ProviderArtworkBytes? fetchArtwork(String token);
 
   bool close();
@@ -245,6 +268,29 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
 
   @override
   ProviderArtworkBytes fetchArtwork(String token) => host.fetchArtwork(token);
+
+  @override
+  ProviderCatalogExploreResult catalogExplore(String pluginId, {String? hl, String? gl}) =>
+      host.catalogExplore(pluginId, hl: hl, gl: gl);
+
+  @override
+  ProviderCatalogMoodsGenresResult catalogMoodsGenres(String pluginId, {String? hl, String? gl}) =>
+      host.catalogMoodsGenres(pluginId, hl: hl, gl: gl);
+
+  @override
+  ProviderCatalogCategoryResult catalogCategory(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  }) => host.catalogCategory(
+    pluginId,
+    params: params,
+    hl: hl,
+    gl: gl,
+    continuation: continuation,
+  );
 
   @override
   bool close() => host.close();
@@ -3073,7 +3119,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
   }
 }
 
-final class _BloodExploreGateway implements HostExploreGateway {
+final class _BloodExploreGateway implements HostExploreCatalogGateway {
   _BloodExploreGateway(this._host);
 
   final BloodCoreHost _host;
@@ -3155,6 +3201,127 @@ final class _BloodExploreGateway implements HostExploreGateway {
     }
     return List<HostCatalogShelf>.unmodifiable(shelves);
   }
+
+  @override
+  Future<List<HostCatalogShelf>> loadCatalogExplore() => _loadNavShelves(
+    (pluginId) async => (await _host._fetchCatalogExploreAsync(pluginId)).shelves,
+  );
+
+  @override
+  Future<List<HostCatalogShelf>> loadCatalogMoodsGenres() => _loadNavShelves(
+    (pluginId) async => (await _host._fetchCatalogMoodsGenresAsync(pluginId)).shelves,
+  );
+
+  /// Fetches wire-1.2 browse shelves (Explore or Moods & Genres) from every
+  /// active plugin, preserving real navigation buttons on the mapped shelves.
+  ///
+  /// Plugins or dylibs without wire-1.2 support (optional symbol missing →
+  /// `unsupported`, or plugin-emitted `unsupported_format`) are absorbed
+  /// silently and contribute no shelves — never fake fallback content.
+  /// `rate_limited` and other domain errors propagate with typed detail.
+  Future<List<HostCatalogShelf>> _loadNavShelves(
+    Future<List<ProviderCatalogShelf>> Function(String pluginId) fetch,
+  ) async {
+    final providers = _host._providers;
+    if (providers == null) return const <HostCatalogShelf>[];
+    final status = providers.status();
+    final shelves = <HostCatalogShelf>[];
+    for (final plugin in status.plugins) {
+      if (!plugin.active) continue;
+      try {
+        shelves.addAll(_mapNavShelves(plugin, plugin.id, await fetch(plugin.id)));
+      } on ProviderHostException catch (e) {
+        if (_isUnsupportedV12(e)) continue;
+        rethrow;
+      }
+    }
+    return List<HostCatalogShelf>.unmodifiable(shelves);
+  }
+
+  @override
+  Future<HostCatalogCategoryPage?> loadCatalogCategory(
+    String pluginId,
+    String params, {
+    String? continuation,
+  }) async {
+    if (params.isEmpty) return null;
+    final providers = _host._providers;
+    if (providers == null) return null;
+    final plugin = providers.status().pluginById(pluginId);
+    try {
+      final result = await _host._fetchCatalogCategoryAsync(
+        pluginId,
+        params: params,
+        continuation: continuation,
+      );
+      return HostCatalogCategoryPage(
+        pluginId: pluginId,
+        providerName: plugin?.name ?? pluginId,
+        title: result.title,
+        shelves: _mapNavShelves(plugin, pluginId, result.shelves),
+        continuation: result.continuation,
+      );
+    } on ProviderHostException catch (e) {
+      if (_isUnsupportedV12(e)) return null;
+      rethrow;
+    }
+  }
+
+  /// Maps sanitized provider shelves onto [HostCatalogShelf], preserving real
+  /// wire-1.2 navigation buttons (label, ARGB color, browseId, params).
+  /// Button-only shelves (empty `items`) are kept: they are the authentic
+  /// moods & genres tiles, not empty content.
+  List<HostCatalogShelf> _mapNavShelves(
+    ProviderPluginStatus? plugin,
+    String pluginId,
+    List<ProviderCatalogShelf> shelves,
+  ) {
+    final providerName = plugin?.name ?? pluginId;
+    return [
+      for (final (i, shelf) in shelves.indexed)
+        HostCatalogShelf(
+          pluginId: pluginId,
+          providerId: shelf.id ?? 'shelf:$pluginId:nav:$i',
+          providerName: providerName,
+          title: shelf.title,
+          subtitle: shelf.subtitle,
+          items: [
+            for (final item in shelf.items)
+              HostCatalogItem(
+                pluginId: item.pluginId,
+                providerId: item.providerId,
+                providerName: providerName,
+                title: item.title,
+                kind: switch (item.kind) {
+                  'album' => HostCatalogItemKind.album,
+                  'artist' => HostCatalogItemKind.artist,
+                  'playlist' => HostCatalogItemKind.playlist,
+                  _ => HostCatalogItemKind.track,
+                },
+                subtitle: item.subtitle,
+                artworkAsset: item.artworkAsset,
+                explicit: item.explicit ?? false,
+              ),
+          ],
+          buttons: [
+            for (final button in shelf.buttons)
+              HostCatalogNavButton(
+                label: button.label,
+                colorArgb: button.colorArgb,
+                browseId: button.browseId,
+                params: button.params,
+              ),
+          ],
+        ),
+    ];
+  }
+
+  /// Whether [e] means "this plugin or dylib does not support wire 1.2":
+  /// the optional `vcp_catalog_*` symbol is missing from the loaded library
+  /// (`unsupported`), or the plugin answered `unsupported_format` at the
+  /// negotiated wire version.
+  static bool _isUnsupportedV12(ProviderHostException e) =>
+      e.code == ProviderHostException.unsupported || e.errorCode == 'unsupported_format';
 
   @override
   Future<HostCatalogDetail?> loadCatalogAlbum(String pluginId, String providerId) =>
@@ -3371,6 +3538,158 @@ String? _isolateCallVcpJson(
   }
 }
 
+typedef _VcpLastErrorNativeFn = Int64 Function(Uint64, Pointer<Uint8>, Size);
+typedef _VcpLastErrorDartFn = int Function(int, Pointer<Uint8>, int);
+
+/// Outcome of a detailed isolate `vcp_*` JSON invoke: either the raw JSON
+/// payload ([json] non-null) or the structured failure — native [code] plus
+/// the `vcp_last_error` detail (`errorCode`, `providerCode`, `retryAfterMs`)
+/// when the host recorded one. Sendable across isolates.
+typedef _VcpJsonCallResult = ({
+  String? json,
+  int code,
+  String? errorCode,
+  String? providerCode,
+  int? retryAfterMs,
+});
+
+/// Detailed variant of [_isolateCallVcpJson] for optional wire-1.2 symbols.
+///
+/// Unlike [_isolateCallVcpJson], a missing symbol does not throw: it is
+/// reported as `unsupported` so older dylibs degrade gracefully. Native
+/// failures keep their code and fetch the recorded `vcp_last_error` detail
+/// (best-effort) so `rate_limited` / `unsupported_format` / `BROWSE_TOO_LARGE`
+/// survive the isolate boundary with typed fidelity.
+_VcpJsonCallResult _isolateCallVcpJsonDetailed(
+  String libPath,
+  int handle,
+  String symbol,
+  String pluginId,
+  String inputJson,
+) {
+  final lib = DynamicLibrary.open(libPath);
+  final _VcpInvokeDartFn fn;
+  try {
+    fn = lib.lookupFunction<_VcpInvokeNativeFn, _VcpInvokeDartFn>(symbol);
+  } on ArgumentError {
+    // Optional symbol missing from an older dylib: report as unsupported.
+    return (
+      json: null,
+      code: ProviderHostException.unsupported,
+      errorCode: null,
+      providerCode: null,
+      retryAfterMs: null,
+    );
+  }
+  final pluginBytes = utf8.encode(pluginId);
+  final inputBytes = utf8.encode(inputJson);
+  final pluginPtr = _hostMalloc(pluginBytes.isEmpty ? 1 : pluginBytes.length);
+  final inputPtr = _hostMalloc(inputBytes.isEmpty ? 1 : inputBytes.length);
+  if (pluginPtr == nullptr || inputPtr == nullptr) {
+    if (pluginPtr != nullptr) _hostFree(pluginPtr);
+    if (inputPtr != nullptr) _hostFree(inputPtr);
+    return (
+      json: null,
+      code: ProviderHostException.hostError,
+      errorCode: null,
+      providerCode: null,
+      retryAfterMs: null,
+    );
+  }
+
+  /// Best-effort fetch of the host-recorded error detail for this session,
+  /// correlated with [code] so a stale detail is never misattributed.
+  (String?, String?, int?) fetchLastError(int code) {
+    try {
+      final le = lib.lookupFunction<_VcpLastErrorNativeFn, _VcpLastErrorDartFn>(
+        'vcp_last_error',
+      );
+      final required = le(handle, nullptr, 0);
+      if (required <= 0) return (null, null, null);
+      final buf = _hostMalloc(required);
+      if (buf == nullptr) return (null, null, null);
+      try {
+        final written = le(handle, buf, required);
+        if (written <= 0) return (null, null, null);
+        final detail =
+            jsonDecode(utf8.decode(buf.asTypedList(written), allowMalformed: true))
+                as Map<String, Object?>;
+        if ((detail['code'] as num?)?.toInt() != code) return (null, null, null);
+        return (
+          detail['error_code'] as String?,
+          detail['provider_code'] as String?,
+          (detail['retry_after_ms'] as num?)?.toInt(),
+        );
+      } finally {
+        _hostFree(buf);
+      }
+    } catch (_) {
+      return (null, null, null);
+    }
+  }
+
+  try {
+    pluginPtr.asTypedList(pluginBytes.length).setAll(0, pluginBytes);
+    inputPtr.asTypedList(inputBytes.length).setAll(0, inputBytes);
+    var cap = 32768;
+    while (cap <= 4 * 1024 * 1024) {
+      final outPtr = _hostMalloc(cap);
+      if (outPtr == nullptr) {
+        return (
+          json: null,
+          code: ProviderHostException.hostError,
+          errorCode: null,
+          providerCode: null,
+          retryAfterMs: null,
+        );
+      }
+      try {
+        final written = fn(
+          handle,
+          pluginPtr,
+          pluginBytes.length,
+          inputPtr,
+          inputBytes.length,
+          outPtr,
+          cap,
+        );
+        if (written < 0) {
+          final (errorCode, providerCode, retryAfterMs) = fetchLastError(written);
+          return (
+            json: null,
+            code: written,
+            errorCode: errorCode,
+            providerCode: providerCode,
+            retryAfterMs: retryAfterMs,
+          );
+        }
+        if (written <= cap) {
+          return (
+            json: utf8.decode(outPtr.asTypedList(written), allowMalformed: true),
+            code: 0,
+            errorCode: null,
+            providerCode: null,
+            retryAfterMs: null,
+          );
+        }
+        cap = written;
+      } finally {
+        _hostFree(outPtr);
+      }
+    }
+    return (
+      json: null,
+      code: ProviderHostException.bufferTooSmall,
+      errorCode: null,
+      providerCode: null,
+      retryAfterMs: null,
+    );
+  } finally {
+    _hostFree(pluginPtr);
+    _hostFree(inputPtr);
+  }
+}
+
 Uint8List? _isolateCallVcpArtwork(String libPath, int handle, String token) {
   final lib = DynamicLibrary.open(libPath);
   final fn = lib.lookupFunction<_VcpArtworkNativeFn, _VcpArtworkDartFn>('vcp_artwork');
@@ -3438,6 +3757,160 @@ extension _BloodCatalogFetch on BloodCoreHost {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Invokes an optional wire-1.2 `vcp_catalog_*` symbol on a background
+  /// isolate, reconstructing a [ProviderHostException] with full typed detail
+  /// (errorCode / providerCode / retryAfterMs) on failure so the gateway can
+  /// distinguish graceful-empty (`unsupported` / `unsupported_format`) from
+  /// surfaced domain errors (`rate_limited`, `transient`/`BROWSE_TOO_LARGE`).
+  Future<Map<String, Object?>> _invokeCatalogJsonIsolate(
+    String operation,
+    String symbol,
+    String libPath,
+    int handle,
+    String pluginId,
+    Map<String, Object?> payload,
+  ) async {
+    final result = await Isolate.run(
+      () => _isolateCallVcpJsonDetailed(
+        libPath,
+        handle,
+        symbol,
+        pluginId,
+        jsonEncode(payload),
+      ),
+    );
+    if (result.json case final json?) {
+      final decoded = jsonDecode(json);
+      if (decoded is Map<String, Object?>) return decoded;
+      throw ProviderHostException(
+        ProviderHostException.hostError,
+        operation,
+        'malformed $operation response payload',
+      );
+    }
+    throw ProviderHostException(
+      result.code,
+      operation,
+      null,
+      result.providerCode,
+      result.retryAfterMs,
+      result.errorCode,
+    );
+  }
+
+  /// Fetches Explore page shelves via `vcp_catalog_explore` (wire 1.2+).
+  ///
+  /// Throws [ProviderHostException]: `unsupported` / `unsupported_format`
+  /// for pre-1.2 plugins or dylibs (callers absorb as graceful empty),
+  /// other domain errors propagate with typed detail.
+  Future<ProviderCatalogExploreResult> _fetchCatalogExploreAsync(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) async {
+    final providers = _providers;
+    if (providers == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogExplore',
+        'no provider host session',
+      );
+    }
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+    final payload = <String, Object?>{'hl': ?hl, 'gl': ?gl};
+    if (libPath != null && handle != 0) {
+      final json = await _invokeCatalogJsonIsolate(
+        'catalogExplore',
+        'vcp_catalog_explore',
+        libPath,
+        handle,
+        pluginId,
+        payload,
+      );
+      return ProviderCatalogExploreResult.fromJson(json);
+    }
+    return providers.catalogExplore(pluginId, hl: hl, gl: gl);
+  }
+
+  /// Fetches Moods & Genres shelves via `vcp_catalog_moods_genres` (wire 1.2+).
+  /// Error semantics match [_fetchCatalogExploreAsync].
+  Future<ProviderCatalogMoodsGenresResult> _fetchCatalogMoodsGenresAsync(
+    String pluginId, {
+    String? hl,
+    String? gl,
+  }) async {
+    final providers = _providers;
+    if (providers == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogMoodsGenres',
+        'no provider host session',
+      );
+    }
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+    final payload = <String, Object?>{'hl': ?hl, 'gl': ?gl};
+    if (libPath != null && handle != 0) {
+      final json = await _invokeCatalogJsonIsolate(
+        'catalogMoodsGenres',
+        'vcp_catalog_moods_genres',
+        libPath,
+        handle,
+        pluginId,
+        payload,
+      );
+      return ProviderCatalogMoodsGenresResult.fromJson(json);
+    }
+    return providers.catalogMoodsGenres(pluginId, hl: hl, gl: gl);
+  }
+
+  /// Fetches a single category page via `vcp_catalog_category` (wire 1.2+),
+  /// drilling down with the [params] token from an originating nav button.
+  /// Error semantics match [_fetchCatalogExploreAsync].
+  Future<ProviderCatalogCategoryResult> _fetchCatalogCategoryAsync(
+    String pluginId, {
+    required String params,
+    String? hl,
+    String? gl,
+    String? continuation,
+  }) async {
+    final providers = _providers;
+    if (providers == null) {
+      throw const ProviderHostException(
+        ProviderHostException.unsupported,
+        'catalogCategory',
+        'no provider host session',
+      );
+    }
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+    final payload = <String, Object?>{
+      'params': params,
+      'hl': ?hl,
+      'gl': ?gl,
+      'continuation': ?continuation,
+    };
+    if (libPath != null && handle != 0) {
+      final json = await _invokeCatalogJsonIsolate(
+        'catalogCategory',
+        'vcp_catalog_category',
+        libPath,
+        handle,
+        pluginId,
+        payload,
+      );
+      return ProviderCatalogCategoryResult.fromJson(json);
+    }
+    return providers.catalogCategory(
+      pluginId,
+      params: params,
+      hl: hl,
+      gl: gl,
+      continuation: continuation,
+    );
   }
 
   Future<HostCatalogDetail?> _fetchCatalogDetailAsync(

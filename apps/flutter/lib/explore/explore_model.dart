@@ -177,6 +177,10 @@ final class ExploreCategory {
     required List<ExploreArtist> artists,
     required List<String> relatedCategoryIds,
     this.providerName,
+    this.colorArgb,
+    this.browseId,
+    this.params,
+    this.pluginId,
   }) : tracks = List.unmodifiable(tracks),
        highlights = List.unmodifiable(highlights),
        albums = List.unmodifiable(albums),
@@ -200,7 +204,29 @@ final class ExploreCategory {
   /// badge on the shelf heading per docs/PLAN.md §2.
   final String? providerName;
 
-  bool get hasContent => tracks.isNotEmpty || albums.isNotEmpty || artists.isNotEmpty;
+  /// Real YTM ARGB stripe color from the originating `musicNavigationButtonRenderer`
+  /// (wire 1.2 `CatalogNavButton.colorArgb`), or `null` for categories that
+  /// were not built from a provider navigation button.
+  final int? colorArgb;
+
+  /// Target browse ID of the originating navigation button (wire 1.2+),
+  /// preserved for drill-down navigation.
+  final String? browseId;
+
+  /// Innertube browse params token of the originating navigation button
+  /// (wire 1.2+), preserved for `catalogCategory` drill-down.
+  final String? params;
+
+  /// Opaque id of the provider plugin that supplied the navigation button,
+  /// required to route a `catalogCategory` drill-down call.
+  final String? pluginId;
+
+  /// Whether this category can load content on demand through a wire-1.2
+  /// `catalogCategory` drill-down (a real provider navigation button).
+  bool get hasDrillDown => params != null && params!.isNotEmpty;
+
+  bool get hasContent =>
+      tracks.isNotEmpty || albums.isNotEmpty || artists.isNotEmpty || hasDrillDown;
 
   String displayTitle(String Function(String key) localize) =>
       title != null && title!.isNotEmpty ? title! : localize(labelKey);
