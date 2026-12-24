@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'artwork/artwork_scope.dart';
+import 'blood/blood_host.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
 import 'explore/host_catalog_gateway.dart';
@@ -26,6 +27,9 @@ import 'shell/expanded_shell.dart';
 import 'strings.dart';
 import 'theme.dart';
 
+const _hostMode = String.fromEnvironment('VEHICOULE_HOST');
+const _providerLiveMode = bool.fromEnvironment('VEHICOULE_PROVIDER_LIVE');
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   LicenseRegistry.addLicense(() async* {
@@ -34,7 +38,17 @@ Future<void> main() async {
     ], await rootBundle.loadString('fonts/OFL.txt'));
   });
   final android = defaultTargetPlatform == .android;
+  final macos = defaultTargetPlatform == .macOS;
   if (android) SystemChrome.setEnabledSystemUIMode(.edgeToEdge);
+
+  final useBloodHost = (macos && _hostMode != 'pigeon') || (android && _hostMode == 'blood');
+  if (useBloodHost) {
+    runApp(
+      BloodHostApp(openHost: () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode)),
+    );
+    return;
+  }
+
   final api = PlaybackApi();
   AppSettings? initialSettings;
   if (android) {
@@ -60,11 +74,178 @@ Future<void> main() async {
               sendQueue: api.sendQueue,
               readQueue: api.queueSnapshot,
               readLyrics: api.fetchLyrics,
+              playbackApi: api,
               catalogApi: CatalogApi(),
             )
           : const Scaffold(body: Center(child: Text('Vehicoule'))),
     ),
   );
+}
+
+/// Stateful host wrapper managing [BloodCoreHost] startup, hydration, and clean
+/// teardown around the full [VehicouleApp] + [PlaybackShell].
+class BloodHostApp extends StatefulWidget {
+  const BloodHostApp({super.key, this.host, this.openHost, this.ownsHost = true});
+
+  final BloodCoreHost? host;
+  final BloodCoreHost Function()? openHost;
+  final bool ownsHost;
+
+  @override
+  State<BloodHostApp> createState() => _BloodHostAppState();
+}
+
+class _BloodHostAppState extends State<BloodHostApp> {
+  BloodCoreHost? _host;
+  PluginsController? _plugins;
+  PlayerActionsController? _playerActions;
+  AppSettings? _initialSettings;
+  bool _ready = false;
+  String? _startupError;
+  int _attempt = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _boot(fromInit: true);
+  }
+
+  void _boot({bool fromInit = false}) {
+    final attempt = ++_attempt;
+    _ready = false;
+    _startupError = null;
+
+    BloodCoreHost host;
+    try {
+      host = widget.host ?? (widget.openHost ?? BloodCoreHost.openNative)();
+    } catch (error) {
+      _startupError = '$error';
+      if (!fromInit && mounted) setState(() {});
+      return;
+    }
+
+    _host = host;
+    _plugins = host.createPluginsController();
+    _playerActions = host.createPlayerActionsController();
+    if (!fromInit && mounted) setState(() {});
+    unawaited(_startHost(host, attempt));
+  }
+
+  Future<void> _startHost(BloodCoreHost host, int attempt) async {
+    try {
+      await host.start();
+      AppSettings? settings;
+      try {
+        final res = await host.playbackApi.appSettings();
+        if (res?.problem == null) settings = res?.settings;
+      } catch (_) {
+        // VehicouleApp's AppSettingsController handles fallback loading.
+      }
+      if (!mounted || attempt != _attempt) return;
+      unawaited(_plugins?.load());
+      setState(() {
+        _initialSettings = settings;
+        _ready = true;
+      });
+    } catch (error) {
+      if (!mounted || attempt != _attempt) return;
+      setState(() => _startupError = '$error');
+    }
+  }
+
+  void _retry() {
+    final previous = _host;
+    _host = null;
+    _plugins?.dispose();
+    _plugins = null;
+    _playerActions?.dispose();
+    _playerActions = null;
+    if (previous != null && widget.ownsHost && widget.host == null) {
+      unawaited(previous.dispose());
+    }
+    _boot();
+  }
+
+  @override
+  void dispose() {
+    _attempt++;
+    _plugins?.dispose();
+    _playerActions?.dispose();
+    final host = _host;
+    _host = null;
+    if (host != null && widget.ownsHost) {
+      unawaited(host.dispose());
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final error = _startupError;
+    if (error != null) {
+      return VehicouleApp(
+        home: Scaffold(
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 480),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.error_outline_rounded, size: 48),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'Blood Core Host Unavailable',
+                      style: TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(error, textAlign: TextAlign.center),
+                    const SizedBox(height: 12),
+                    const Text(
+                      'Stage the native Blood SDK with '
+                      '`sh tool/stage_blood_sdk.sh macos` or set `VEHICOULE_BLOOD_SDK_DIR`.',
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 20),
+                    FilledButton(onPressed: _retry, child: const Text('Retry')),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final host = _host;
+    if (!_ready || host == null) {
+      return const VehicouleApp(
+        home: Scaffold(body: Center(child: CircularProgressIndicator())),
+      );
+    }
+
+    final api = host.playbackApi;
+    return VehicouleApp(
+      initialSettings: _initialSettings,
+      settingsRead: api.appSettings,
+      settingsWrite: api.updateAppSettings,
+      pluginsController: _plugins,
+      searchBackend: host.searchBackend,
+      home: PlaybackShell(
+        events: host.events,
+        send: api.send,
+        sendQueue: api.sendQueue,
+        readQueue: api.queueSnapshot,
+        readLyrics: api.fetchLyrics,
+        playbackApi: api,
+        homeGateway: host.homeGateway,
+        exploreGateway: host.exploreGateway,
+        playerActionsController: _playerActions,
+      ),
+    );
+  }
 }
 
 class VehicouleApp extends StatefulWidget {
@@ -245,6 +426,7 @@ class PlaybackShell extends StatefulWidget {
     this.sendQueue,
     this.readQueue,
     this.readLyrics,
+    this.playbackApi,
     this.catalogApi,
     this.homeController,
     this.homeGateway,
@@ -257,6 +439,7 @@ class PlaybackShell extends StatefulWidget {
   final Future<PlaybackProblem?> Function(QueueCommand)? sendQueue;
   final Future<QueueSnapshot?> Function(int queueRevision, int libraryRevision)? readQueue;
   final Future<LyricsResult?> Function(String mediaId)? readLyrics;
+  final PlaybackApi? playbackApi;
   final CatalogApi? catalogApi;
   final HomeController? homeController;
   final HomeCatalogGateway? homeGateway;
@@ -271,8 +454,8 @@ class PlaybackShell extends StatefulWidget {
 enum _Link { idle, ready, lost }
 
 class _PlaybackShellState extends State<PlaybackShell> {
-  final _api = PlaybackApi();
-  late final _library = MusicLibrary(_api);
+  late PlaybackApi _api = widget.playbackApi ?? PlaybackApi();
+  late MusicLibrary _library = MusicLibrary(_api);
   final _progress = ValueNotifier<Position?>(null);
   late StreamSubscription<PlaybackEvent> _subscription;
   _Link _link = .idle;
@@ -386,7 +569,19 @@ class _PlaybackShellState extends State<PlaybackShell> {
   @override
   void didUpdateWidget(PlaybackShell oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.catalogApi != oldWidget.catalogApi ||
+    final apiChanged = widget.playbackApi != oldWidget.playbackApi;
+    if (apiChanged) {
+      _api = widget.playbackApi ?? PlaybackApi();
+      final oldLibrary = _library;
+      _library = MusicLibrary(_api);
+      if (_libraryRevision case final revision?
+          when widget.events == oldWidget.events && _link != .lost) {
+        _library.attach(revision);
+      }
+      scheduleMicrotask(oldLibrary.dispose);
+    }
+    if (apiChanged ||
+        widget.catalogApi != oldWidget.catalogApi ||
         widget.homeController != oldWidget.homeController ||
         widget.homeGateway != oldWidget.homeGateway ||
         widget.exploreGateway != oldWidget.exploreGateway ||

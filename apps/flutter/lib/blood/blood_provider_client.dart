@@ -1,0 +1,650 @@
+/// Unified Dart FFI client for the Vehicoule Provider Host C ABI (`vcp_*`).
+///
+/// Wraps `libvehicoule_providers.{dylib,so}` with typed models, caller-owned
+/// buffer size-probing, and structured error reporting. Zero external pub
+/// dependencies (pure `dart:ffi`, `dart:convert`, `dart:typed_data`).
+library;
+
+import 'dart:convert';
+import 'dart:ffi';
+import 'dart:typed_data';
+
+// ---------------------------------------------------------------------------
+// Native libc allocators (macOS / Linux / Android Bionic)
+// ---------------------------------------------------------------------------
+
+final DynamicLibrary _processLib = DynamicLibrary.process();
+
+final Pointer<Uint8> Function(int) _malloc = _processLib
+    .lookupFunction<Pointer<Uint8> Function(Size), Pointer<Uint8> Function(int)>('malloc');
+
+final void Function(Pointer<Uint8>) _free = _processLib
+    .lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>('free');
+
+// ---------------------------------------------------------------------------
+// Native `vcp_*` FFI signatures
+// ---------------------------------------------------------------------------
+
+typedef _VcpOpenNative = Uint64 Function(Pointer<Uint8>, Size, Bool);
+typedef _VcpOpenDart = int Function(Pointer<Uint8>, int, bool);
+
+typedef _VcpStatusNative = Int64 Function(Uint64, Pointer<Uint8>, Size);
+typedef _VcpStatusDart = int Function(int, Pointer<Uint8>, int);
+
+typedef _VcpPluginOpNative = Int32 Function(Uint64, Pointer<Uint8>, Size);
+typedef _VcpPluginOpDart = int Function(int, Pointer<Uint8>, int);
+
+typedef _VcpInvokeNative = Int64 Function(
+  Uint64,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+);
+typedef _VcpInvokeDart = int Function(
+  int,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+);
+
+typedef _VcpCloseNative = Bool Function(Uint64);
+typedef _VcpCloseDart = bool Function(int);
+
+// ---------------------------------------------------------------------------
+// Typed error model
+// ---------------------------------------------------------------------------
+
+/// Exception thrown when a `vcp_*` provider host call fails.
+class ProviderHostException implements Exception {
+  const ProviderHostException(this.code, this.operation, [String? message])
+    : message = message ?? '';
+
+  /// Invalid arguments, null pointer, invalid UTF-8/JSON, or unknown handle.
+  static const int invalidArgs = -1;
+
+  /// Output exceeded maximum ABI payload limit.
+  static const int bufferTooSmall = -2;
+
+  /// Generic host, runtime, serialization, or I/O failure.
+  static const int hostError = -3;
+
+  /// Caught panic across the FFI boundary.
+  static const int panic = -4;
+
+  /// Unsupported mode (e.g. live mode in non-live build) or unknown plugin.
+  static const int unsupported = -5;
+
+  /// Plugin is not installed or not currently active.
+  static const int notActive = -7;
+
+  /// Plugin grant was revoked mid-flight.
+  static const int revoked = -8;
+
+  /// Persisted trust state is missing, corrupt, or evicted.
+  static const int evicted = -9;
+
+  /// Cryptographic signature or digest verification failed.
+  static const int tampered = -10;
+
+  /// Plugin is currently in host-enforced rate-limit cooldown.
+  static const int coolingDown = -11;
+
+  /// Upstream returned HTTP 429 / RateLimited (which also armed cooldown).
+  static const int rateLimited = -12;
+
+  /// Host or transport is offline.
+  static const int offline = -13;
+
+  /// Invocation or upstream transport timed out.
+  static const int timeout = -14;
+
+  /// Security or egress policy denied the request.
+  static const int policyDenied = -15;
+
+  /// Raw negative C ABI error code (or 0 for failed `vcp_open`).
+  final int code;
+
+  /// Logical operation name (e.g. `open`, `activate`, `search`).
+  final String operation;
+
+  /// Optional contextual error detail.
+  final String message;
+
+  bool get isInvalidArgs => code == invalidArgs;
+  bool get isNotActive => code == notActive;
+  bool get isRevoked => code == revoked;
+  bool get isEvicted => code == evicted;
+  bool get isTampered => code == tampered;
+  bool get isCoolingDown => code == coolingDown;
+  bool get isRateLimited => code == rateLimited;
+
+  static String describeCode(int code) {
+    switch (code) {
+      case invalidArgs:
+        return 'invalid arguments or handle';
+      case bufferTooSmall:
+        return 'output exceeds ABI buffer limit';
+      case hostError:
+        return 'host runtime error';
+      case panic:
+        return 'native panic caught at FFI boundary';
+      case unsupported:
+        return 'unsupported mode or unknown plugin';
+      case notActive:
+        return 'plugin is not active';
+      case revoked:
+        return 'plugin grant revoked';
+      case evicted:
+        return 'persisted trust state missing, corrupt, or evicted';
+      case tampered:
+        return 'digest or signature verification failed';
+      case coolingDown:
+        return 'plugin is cooling down after rate limit';
+      case rateLimited:
+        return 'upstream rate limited';
+      case offline:
+        return 'transport offline';
+      case timeout:
+        return 'request timed out';
+      case policyDenied:
+        return 'egress policy denied';
+      default:
+        return 'error code $code';
+    }
+  }
+
+  @override
+  String toString() {
+    final detail = message.isNotEmpty ? message : describeCode(code);
+    return 'ProviderHostException($operation, code=$code): $detail';
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Typed response models
+// ---------------------------------------------------------------------------
+
+/// Status of a single catalogue plugin reported by `vcp_status`.
+class ProviderPluginStatus {
+  const ProviderPluginStatus({
+    required this.id,
+    required this.name,
+    required this.version,
+    required this.installed,
+    required this.active,
+    required this.capabilities,
+    required this.cooldownMs,
+  });
+
+  factory ProviderPluginStatus.fromJson(Map<String, Object?> json) {
+    final rawCaps = json['capabilities'];
+    return ProviderPluginStatus(
+      id: json['id'] as String,
+      name: json['name'] as String,
+      version: json['version'] as String,
+      installed: json['installed'] as bool,
+      active: json['active'] as bool,
+      capabilities: rawCaps is List
+          ? rawCaps.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      cooldownMs: (json['cooldown_ms'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  final String id;
+  final String name;
+  final String version;
+  final bool installed;
+  final bool active;
+  final List<String> capabilities;
+  final int cooldownMs;
+}
+
+/// Session and plugin status snapshot returned by `vcp_status`.
+class ProviderStatus {
+  const ProviderStatus({required this.liveMode, required this.plugins});
+
+  factory ProviderStatus.fromJson(Map<String, Object?> json) {
+    final rawPlugins = json['plugins'] as List<Object?>? ?? const [];
+    return ProviderStatus(
+      liveMode: json['live_mode'] as bool? ?? false,
+      plugins: rawPlugins
+          .map((e) => ProviderPluginStatus.fromJson((e as Map).cast<String, Object?>()))
+          .toList(growable: false),
+    );
+  }
+
+  final bool liveMode;
+  final List<ProviderPluginStatus> plugins;
+
+  ProviderPluginStatus? pluginById(String id) {
+    for (final plugin in plugins) {
+      if (plugin.id == id) return plugin;
+    }
+    return null;
+  }
+}
+
+/// Sanitized search item returned by `vcp_search` (no raw URLs).
+class ProviderSearchItem {
+  const ProviderSearchItem({
+    required this.providerId,
+    required this.pluginId,
+    required this.kind,
+    required this.title,
+    required this.artists,
+    this.album,
+    this.durationMs,
+  });
+
+  factory ProviderSearchItem.fromJson(Map<String, Object?> json) {
+    final rawArtists = json['artists'];
+    return ProviderSearchItem(
+      providerId: json['provider_id'] as String,
+      pluginId: json['plugin_id'] as String,
+      kind: json['kind'] as String,
+      title: json['title'] as String,
+      artists: rawArtists is List
+          ? rawArtists.map((e) => e.toString()).toList(growable: false)
+          : const [],
+      album: json['album'] as String?,
+      durationMs: (json['duration_ms'] as num?)?.toInt(),
+    );
+  }
+
+  final String providerId;
+  final String pluginId;
+  final String kind;
+  final String title;
+  final List<String> artists;
+  final String? album;
+  final int? durationMs;
+}
+
+/// Sanitized search response returned by `vcp_search`.
+class ProviderSearchResult {
+  const ProviderSearchResult({required this.query, required this.pluginId, required this.items});
+
+  factory ProviderSearchResult.fromJson(Map<String, Object?> json) {
+    final rawItems = json['items'] as List<Object?>? ?? const [];
+    return ProviderSearchResult(
+      query: json['query'] as String,
+      pluginId: json['plugin_id'] as String,
+      items: rawItems
+          .map((e) => ProviderSearchItem.fromJson((e as Map).cast<String, Object?>()))
+          .toList(growable: false),
+    );
+  }
+
+  final String query;
+  final String pluginId;
+  final List<ProviderSearchItem> items;
+}
+
+/// Sanitized stream resolution metadata returned by `vcp_resolve`.
+///
+/// Raw stream URLs are validated for HTTPS inside the native host and never
+/// exposed across the FFI boundary.
+class ProviderStreamResult {
+  const ProviderStreamResult({
+    required this.id,
+    required this.pluginId,
+    required this.streamCount,
+    required this.mimeType,
+    this.bitrateKbps,
+    this.expiresAt,
+  });
+
+  factory ProviderStreamResult.fromJson(Map<String, Object?> json) {
+    return ProviderStreamResult(
+      id: json['id'] as String,
+      pluginId: json['plugin_id'] as String,
+      streamCount: (json['stream_count'] as num).toInt(),
+      mimeType: json['mime_type'] as String,
+      bitrateKbps: (json['bitrate_kbps'] as num?)?.toInt(),
+      expiresAt: (json['expires_at'] as num?)?.toInt(),
+    );
+  }
+
+  final String id;
+  final String pluginId;
+  final int streamCount;
+  final String mimeType;
+  final int? bitrateKbps;
+  final int? expiresAt;
+}
+
+/// Lyrics response returned by `vcp_lyrics` (`LyricsOutput` contract JSON).
+class ProviderLyricsResult {
+  const ProviderLyricsResult({
+    required this.providerId,
+    required this.trackName,
+    required this.artistName,
+    this.albumName,
+    this.durationMs,
+    required this.instrumental,
+    this.plainLyrics,
+    this.syncedLyrics,
+    this.hasWordSync,
+  });
+
+  factory ProviderLyricsResult.fromJson(Map<String, Object?> json) {
+    return ProviderLyricsResult(
+      providerId: (json['providerId'] ?? json['provider_id']) as String? ?? '',
+      trackName: (json['trackName'] ?? json['track_name']) as String? ?? '',
+      artistName: (json['artistName'] ?? json['artist_name']) as String? ?? '',
+      albumName: (json['albumName'] ?? json['album_name']) as String?,
+      durationMs: ((json['durationMs'] ?? json['duration_ms']) as num?)?.toInt(),
+      instrumental: json['instrumental'] as bool? ?? false,
+      plainLyrics: (json['plainLyrics'] ?? json['plain_lyrics']) as String?,
+      syncedLyrics: (json['syncedLyrics'] ?? json['synced_lyrics']) as String?,
+      hasWordSync: (json['hasWordSync'] ?? json['has_word_sync']) as bool?,
+    );
+  }
+
+  final String providerId;
+  final String trackName;
+  final String artistName;
+  final String? albumName;
+  final int? durationMs;
+  final bool instrumental;
+  final String? plainLyrics;
+  final String? syncedLyrics;
+  final bool? hasWordSync;
+
+  bool get hasSyncedLyrics => syncedLyrics != null && syncedLyrics!.isNotEmpty;
+  bool get hasPlainLyrics => plainLyrics != null && plainLyrics!.isNotEmpty;
+}
+
+// ---------------------------------------------------------------------------
+// ProviderHost FFI client
+// ---------------------------------------------------------------------------
+
+/// High-level Dart client backed by a `vcp_*` native provider host session.
+class ProviderHost {
+  ProviderHost._(DynamicLibrary lib, this._handle)
+    : _vcpStatus = lib.lookupFunction<_VcpStatusNative, _VcpStatusDart>('vcp_status'),
+      _vcpActivate = lib.lookupFunction<_VcpPluginOpNative, _VcpPluginOpDart>('vcp_activate'),
+      _vcpReactivate = lib.lookupFunction<_VcpPluginOpNative, _VcpPluginOpDart>('vcp_reactivate'),
+      _vcpDeactivate = lib.lookupFunction<_VcpPluginOpNative, _VcpPluginOpDart>('vcp_deactivate'),
+      _vcpSearch = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>('vcp_search'),
+      _vcpResolve = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>('vcp_resolve'),
+      _vcpLyrics = lib.lookupFunction<_VcpInvokeNative, _VcpInvokeDart>('vcp_lyrics'),
+      _vcpClose = lib.lookupFunction<_VcpCloseNative, _VcpCloseDart>('vcp_close');
+
+  /// Opens a provider host session from an already-loaded [DynamicLibrary].
+  ///
+  /// When [trustDir] is omitted or empty, uses ephemeral in-memory trust
+  /// verified from the embedded signed catalogue. When [trustDir] is provided,
+  /// restores persisted trust state if present or verifies and persists trust.
+  factory ProviderHost.open(DynamicLibrary lib, {String? trustDir, bool liveMode = false}) {
+    final openFn = lib.lookupFunction<_VcpOpenNative, _VcpOpenDart>('vcp_open');
+    final int handle;
+    if (trustDir == null || trustDir.isEmpty) {
+      handle = openFn(nullptr, 0, liveMode);
+    } else {
+      handle = _withUtf8Bytes(trustDir, (ptr, len) => openFn(ptr, len, liveMode));
+    }
+    if (handle == 0) {
+      throw ProviderHostException(
+        0,
+        'open',
+        liveMode
+            ? 'failed to open session (live mode may be disabled in this build)'
+            : 'failed to open provider host session',
+      );
+    }
+    return ProviderHost._(lib, handle);
+  }
+
+  /// Opens `libvehicoule_providers.{dylib,so}` at [libraryPath] and opens a session.
+  factory ProviderHost.openPath(String libraryPath, {String? trustDir, bool liveMode = false}) {
+    return ProviderHost.open(
+      DynamicLibrary.open(libraryPath),
+      trustDir: trustDir,
+      liveMode: liveMode,
+    );
+  }
+
+  /// Built-in signed plugin IDs.
+  static const String ytmPluginId = 'org.vehicoule.ytm';
+  static const String lrclibPluginId = 'org.vehicoule.lrclib';
+
+  int _handle;
+  bool _closed = false;
+
+  final _VcpStatusDart _vcpStatus;
+  final _VcpPluginOpDart _vcpActivate;
+  final _VcpPluginOpDart _vcpReactivate;
+  final _VcpPluginOpDart _vcpDeactivate;
+  final _VcpInvokeDart _vcpSearch;
+  final _VcpInvokeDart _vcpResolve;
+  final _VcpInvokeDart _vcpLyrics;
+  final _VcpCloseDart _vcpClose;
+
+  int get handle => _handle;
+  bool get isClosed => _closed;
+
+  void _ensureOpen(String operation) {
+    if (_closed || _handle == 0) {
+      throw ProviderHostException(
+        ProviderHostException.invalidArgs,
+        operation,
+        'provider host session is closed',
+      );
+    }
+  }
+
+  /// Queries session mode and per-plugin activation, installation, capability,
+  /// and cooldown status.
+  ProviderStatus status() {
+    _ensureOpen('status');
+    final raw = _callWithProbedBuffer(
+      'status',
+      initialCapacity: 4096,
+      invoke: (outPtr, outLen) => _vcpStatus(_handle, outPtr, outLen),
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderStatus.fromJson(decoded);
+  }
+
+  /// Activates [pluginId] from the verified catalogue (and persists trust/slot
+  /// metadata when opened with a `trustDir`).
+  void activate(String pluginId) {
+    _ensureOpen('activate');
+    final rc = _withUtf8Bytes(pluginId, (ptr, len) => _vcpActivate(_handle, ptr, len));
+    if (rc != 0) {
+      throw ProviderHostException(rc, 'activate');
+    }
+  }
+
+  /// Reactivates [pluginId] offline from the persisted trust directory.
+  /// Fails closed with [ProviderHostException.evicted] or
+  /// [ProviderHostException.tampered] if persisted state is missing or altered.
+  void reactivate(String pluginId) {
+    _ensureOpen('reactivate');
+    final rc = _withUtf8Bytes(pluginId, (ptr, len) => _vcpReactivate(_handle, ptr, len));
+    if (rc != 0) {
+      throw ProviderHostException(rc, 'reactivate');
+    }
+  }
+
+  /// Deactivates [pluginId] and retires its native egress grant cleanly.
+  void deactivate(String pluginId) {
+    _ensureOpen('deactivate');
+    final rc = _withUtf8Bytes(pluginId, (ptr, len) => _vcpDeactivate(_handle, ptr, len));
+    if (rc != 0) {
+      throw ProviderHostException(rc, 'deactivate');
+    }
+  }
+
+  /// Runs a provider search and returns sanitized results with raw URLs stripped.
+  ProviderSearchResult search(
+    String pluginId, {
+    required String query,
+    String kind = 'tracks',
+    int limit = 20,
+    String? universe,
+    String? locale,
+  }) {
+    _ensureOpen('search');
+    final payload = <String, Object?>{
+      'query': query,
+      'kind': kind,
+      'limit': limit,
+      'universe': ?universe,
+      'locale': ?locale,
+    };
+    final raw = _invokeJson(
+      'search',
+      pluginId,
+      jsonEncode(payload),
+      _vcpSearch,
+      initialCapacity: 16384,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderSearchResult.fromJson(decoded);
+  }
+
+  /// Resolves a track identifier and returns sanitized stream metadata.
+  ProviderStreamResult resolve(String pluginId, {required String id, String? preferredClient}) {
+    _ensureOpen('resolve');
+    final payload = <String, Object?>{'id': id, 'preferred_client': ?preferredClient};
+    final raw = _invokeJson(
+      'resolve',
+      pluginId,
+      jsonEncode(payload),
+      _vcpResolve,
+      initialCapacity: 4096,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderStreamResult.fromJson(decoded);
+  }
+
+  /// Fetches synced/plain lyrics via [pluginId] (e.g. `org.vehicoule.lrclib`).
+  ProviderLyricsResult lyrics(
+    String pluginId, {
+    required String title,
+    required String artist,
+    List<String>? artists,
+    String? album,
+    int? durationMs,
+    String? isrc,
+  }) {
+    _ensureOpen('lyrics');
+    final payload = <String, Object?>{
+      'title': title,
+      'artist': artist,
+      'artists': ?artists,
+      'album': ?album,
+      'duration_ms': ?durationMs,
+      'isrc': ?isrc,
+    };
+    final raw = _invokeJson(
+      'lyrics',
+      pluginId,
+      jsonEncode(payload),
+      _vcpLyrics,
+      initialCapacity: 16384,
+    );
+    final decoded = jsonDecode(raw) as Map<String, Object?>;
+    return ProviderLyricsResult.fromJson(decoded);
+  }
+
+  /// Closes the native session handle and retires any active grants.
+  /// Idempotent: returns `true` on first close, `false` if already closed.
+  bool close() {
+    if (_closed || _handle == 0) {
+      return false;
+    }
+    final h = _handle;
+    _closed = true;
+    _handle = 0;
+    return _vcpClose(h);
+  }
+
+  String _invokeJson(
+    String operation,
+    String pluginId,
+    String inputJson,
+    _VcpInvokeDart fn, {
+    required int initialCapacity,
+  }) {
+    return _withUtf8Bytes(pluginId, (pluginPtr, pluginLen) {
+      return _withUtf8Bytes(inputJson, (inputPtr, inputLen) {
+        return _callWithProbedBuffer(
+          operation,
+          initialCapacity: initialCapacity,
+          invoke: (outPtr, outLen) =>
+              fn(_handle, pluginPtr, pluginLen, inputPtr, inputLen, outPtr, outLen),
+        );
+      });
+    });
+  }
+
+  static String _callWithProbedBuffer(
+    String operation, {
+    required int initialCapacity,
+    required int Function(Pointer<Uint8> outPtr, int outLen) invoke,
+  }) {
+    var capacity = initialCapacity;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final buf = _malloc(capacity);
+      if (buf == nullptr) {
+        throw ProviderHostException(
+          ProviderHostException.hostError,
+          operation,
+          'native buffer allocation failed ($capacity bytes)',
+        );
+      }
+      try {
+        final required = invoke(buf, capacity);
+        if (required < 0) {
+          throw ProviderHostException(required, operation);
+        }
+        if (required == 0) {
+          return '';
+        }
+        if (required <= capacity) {
+          final bytes = Uint8List.fromList(buf.asTypedList(required));
+          return utf8.decode(bytes);
+        }
+        capacity = required;
+      } finally {
+        _free(buf);
+      }
+    }
+    throw ProviderHostException(
+      ProviderHostException.bufferTooSmall,
+      operation,
+      'output size grew across retries',
+    );
+  }
+
+  static T _withUtf8Bytes<T>(String text, T Function(Pointer<Uint8> ptr, int len) body) {
+    final bytes = utf8.encode(text);
+    if (bytes.isEmpty) {
+      return body(nullptr, 0);
+    }
+    final buf = _malloc(bytes.length);
+    if (buf == nullptr) {
+      throw const ProviderHostException(
+        ProviderHostException.hostError,
+        'alloc',
+        'native input buffer allocation failed',
+      );
+    }
+    try {
+      buf.asTypedList(bytes.length).setAll(0, bytes);
+      return body(buf, bytes.length);
+    } finally {
+      _free(buf);
+    }
+  }
+}

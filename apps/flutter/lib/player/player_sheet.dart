@@ -376,7 +376,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           if (cur != null) ExcludeSemantics(key: cur.key, excluding: false, child: cur),
         ],
       ),
-      child: KeyedSubtree(key: ValueKey(track.id), child: child),
+      child: KeyedSubtree(key: ValueKey((track.id, widget.loadId)), child: child),
     );
 
     Widget headerToggle(String tip, Set<String> set, IconData on, IconData off) {

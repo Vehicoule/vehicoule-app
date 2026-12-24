@@ -137,14 +137,14 @@ void main() {
     for (final text in ['Daybreak', 'Vehicoule', 'Rivages', 'Lina Mora']) {
       expect(metadata(text), findsOneWidget);
     }
-    Finder cover(String id) =>
-        find.descendant(of: find.byKey(ValueKey(id)), matching: find.byType(ColoredBox));
-    expect(cover(_mediaId), findsWidgets);
-    expect(cover('next'), findsWidgets);
+    Finder cover(String id, int? loadId) =>
+        find.descendant(of: find.byKey(ValueKey((id, loadId))), matching: find.byType(ColoredBox));
+    expect(cover(_mediaId, 1), findsWidgets);
+    expect(cover('next', 2), findsWidgets);
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump();
-    expect(cover(_mediaId), findsNothing);
-    expect(cover('next'), findsWidgets);
+    expect(cover(_mediaId, 1), findsNothing);
+    expect(cover('next', 2), findsWidgets);
     expect(metadata('Daybreak'), findsNothing);
     expect(metadata('Rivages'), findsOneWidget);
     expect(tester.getTopLeft(nav), top);
