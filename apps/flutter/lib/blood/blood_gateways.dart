@@ -544,16 +544,71 @@ final class _BloodPlayerActionsGateway implements PlayerActionsGateway {
   }
 
   @override
-  Future<PlayerDownloadState> readDownloadState(String mediaId) async => PlayerDownloadState.none;
+  Future<PlayerDownloadState> readDownloadState(String mediaId) async {
+    try {
+      final trackId = _host._canonicalTrackId(mediaId);
+      await _host._ensureDownloadsLoaded();
+      final record = _host._downloadStateRecordForTrack(trackId);
+      if (record == null) return PlayerDownloadState.none;
+      return _host._playerDownloadStateForRecord(record);
+    } catch (_) {
+      return PlayerDownloadState.none;
+    }
+  }
 
   @override
-  Future<PlayerDownloadState> startDownload(String mediaId) async => PlayerDownloadState.none;
+  Future<PlayerDownloadState> startDownload(String mediaId) async {
+    try {
+      final trackId = _host._canonicalTrackId(mediaId);
+      final ok = await _host.startTrackDownload(trackId);
+      if (!ok) {
+        return const PlayerDownloadState(phase: PlayerDownloadPhase.failed);
+      }
+      final record = _host._downloadStateRecordForTrack(trackId);
+      if (record == null) {
+        return const PlayerDownloadState(phase: PlayerDownloadPhase.queued);
+      }
+      return _host._playerDownloadStateForRecord(record);
+    } catch (_) {
+      return const PlayerDownloadState(phase: PlayerDownloadPhase.failed);
+    }
+  }
 
   @override
-  Future<PlayerDownloadState> cancelDownload(String downloadId, int version) async =>
-      PlayerDownloadState.none;
+  Future<PlayerDownloadState> cancelDownload(String downloadId, int version) async {
+    try {
+      await _host._ensureDownloadsLoaded();
+      final record = _host._downloadsByJobId[downloadId];
+      if (record == null) return PlayerDownloadState.none;
+      if (int.tryParse(record.attempt) != version) {
+        // Stale version: report the current state instead of acting on it.
+        return _host._playerDownloadStateForRecord(record);
+      }
+      await _host.cancelTrackDownload(downloadId, record.attempt);
+      final current = _host._downloadsByJobId[downloadId];
+      if (current == null) return PlayerDownloadState.none;
+      return _host._playerDownloadStateForRecord(current);
+    } catch (_) {
+      return PlayerDownloadState.none;
+    }
+  }
 
   @override
-  Future<PlayerDownloadState> removeOfflineCopy(String downloadId, int version) async =>
-      PlayerDownloadState.none;
+  Future<PlayerDownloadState> removeOfflineCopy(String downloadId, int version) async {
+    try {
+      await _host._ensureDownloadsLoaded();
+      final record = _host._downloadsByJobId[downloadId];
+      if (record == null) return PlayerDownloadState.none;
+      if (int.tryParse(record.attempt) != version) {
+        // Stale version: report the current state instead of acting on it.
+        return _host._playerDownloadStateForRecord(record);
+      }
+      await _host.removeTrackDownload(downloadId, record.attempt);
+      final current = _host._downloadsByJobId[downloadId];
+      if (current == null) return PlayerDownloadState.none;
+      return _host._playerDownloadStateForRecord(current);
+    } catch (_) {
+      return PlayerDownloadState.none;
+    }
+  }
 }

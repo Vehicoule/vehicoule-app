@@ -864,7 +864,7 @@ void main() {
     });
   });
 
-  group('manageDownload current stub behavior', () {
+  group('manageDownload behavior', () {
     late _MinimalFakeBloodServer server;
     late BloodCoreHost host;
 
@@ -877,34 +877,34 @@ void main() {
       await host.dispose();
     });
 
-    test('returns PlaybackProblem.unavailable for cancel at matching revision', () async {
+    test('returns PlaybackProblem.failed for cancel of an unknown download', () async {
       final problem = await host.playbackApi.manageDownload(
         host.libraryRevision,
         'dl-1',
         'v1',
         OfflineAction.cancel,
       );
-      expect(problem, PlaybackProblem.unavailable);
+      expect(problem, PlaybackProblem.failed);
     });
 
-    test('returns PlaybackProblem.unavailable for retry at matching revision', () async {
+    test('returns PlaybackProblem.failed for retry of an unknown download', () async {
       final problem = await host.playbackApi.manageDownload(
         host.libraryRevision,
         'dl-1',
         'v1',
         OfflineAction.retry,
       );
-      expect(problem, PlaybackProblem.unavailable);
+      expect(problem, PlaybackProblem.failed);
     });
 
-    test('returns PlaybackProblem.unavailable for remove at matching revision', () async {
+    test('returns PlaybackProblem.failed for remove of an unknown download', () async {
       final problem = await host.playbackApi.manageDownload(
         host.libraryRevision,
         'dl-1',
         'v1',
         OfflineAction.remove,
       );
-      expect(problem, PlaybackProblem.unavailable);
+      expect(problem, PlaybackProblem.failed);
     });
 
     test('returns PlaybackProblem.failed for stale revision', () async {

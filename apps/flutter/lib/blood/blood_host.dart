@@ -19,6 +19,7 @@ import '../search/search_models.dart';
 import 'blood_audio_bridge.dart';
 import 'blood_client.dart';
 import 'continuation_preference.dart';
+import 'download_client.dart';
 import 'local_audio_import.dart';
 import 'offline_store.dart';
 import 'blood_owner.dart';
@@ -384,6 +385,110 @@ final class _LocalAudioRecord {
   }
 }
 
+/// Durable metadata for one host-minted provider download job.
+///
+/// [jobId] and [sourceId] are canonical u64 identities minted by the host and
+/// shared with Blood (`download.*` ops) and the native download adapter;
+/// [attempt] is the current attempt serial every native callback is fenced on
+/// (D34). [phase] mirrors the Blood `DownloadPhase` names minus `idle`. Only
+/// identities, phase and host-measured byte counts are stored — never a URL,
+/// header, filesystem path or credential.
+final class _DownloadRecord {
+  _DownloadRecord({
+    required this.jobId,
+    required this.sourceId,
+    required this.trackId,
+    required this.pluginId,
+    required this.providerId,
+    required this.attempt,
+    required this.phase,
+    required this.bytes,
+    this.totalBytes,
+    this.sha256,
+  });
+
+  final String jobId;
+  final String sourceId;
+  final String trackId;
+  final String pluginId;
+  final String providerId;
+  String attempt;
+  String phase;
+  String bytes;
+  String? totalBytes;
+  String? sha256;
+
+  /// Every phase a catalog record may carry.
+  static const Set<String> phases = <String>{
+    'active',
+    'paused',
+    'verifying',
+    'published',
+    'cancelled',
+    'failed',
+    'revoked',
+  };
+
+  List<Object?> toJson() => <Object?>[
+    jobId,
+    sourceId,
+    trackId,
+    pluginId,
+    providerId,
+    attempt,
+    phase,
+    bytes,
+    totalBytes,
+    sha256,
+  ];
+
+  static bool _isProviderToken(Object? value) {
+    if (value is! String || value.isEmpty) return false;
+    if (utf8.encode(value).length > 256) return false;
+    return !value.codeUnits.any((unit) => unit < 0x20 || unit == 0x7f);
+  }
+
+  static _DownloadRecord? fromJson(Object? raw) {
+    if (raw is! List || raw.length < 8) return null;
+    final jobId = raw[0];
+    final sourceId = raw[1];
+    final trackId = raw[2];
+    final pluginId = raw[3];
+    final providerId = raw[4];
+    final attempt = raw[5];
+    final phase = raw[6];
+    final bytes = raw[7];
+    final totalBytes = raw.length > 8 ? raw[8] : null;
+    final sha256 = raw.length > 9 ? raw[9] : null;
+    if (jobId is! String || !BloodCoreHost._isCanonicalU64(jobId)) return null;
+    if (sourceId is! String || !BloodCoreHost._isCanonicalU64(sourceId)) return null;
+    if (trackId is! String || !BloodCoreHost._isCanonicalU64(trackId)) return null;
+    if (!_isProviderToken(pluginId) || !_isProviderToken(providerId)) return null;
+    if (attempt is! String || !BloodCoreHost._isCanonicalU64(attempt)) return null;
+    if (phase is! String || !phases.contains(phase)) return null;
+    if (bytes is! String || !BloodCoreHost._isCanonicalU64(bytes)) return null;
+    if (totalBytes != null &&
+        (totalBytes is! String || !BloodCoreHost._isCanonicalU64(totalBytes))) {
+      return null;
+    }
+    if (sha256 != null && (sha256 is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256))) {
+      return null;
+    }
+    return _DownloadRecord(
+      jobId: jobId,
+      sourceId: sourceId,
+      trackId: trackId,
+      pluginId: pluginId,
+      providerId: providerId,
+      attempt: attempt,
+      phase: phase,
+      bytes: bytes,
+      totalBytes: totalBytes as String?,
+      sha256: sha256 as String?,
+    );
+  }
+}
+
 /// Unified production Blood Core + Provider + Audio host for Flutter.
 ///
 /// Coordinates a Blood API v1 [BridgeClient] (over [WireOwner] or an
@@ -397,6 +502,7 @@ final class BloodCoreHost {
     required this.sessionId,
     this._providers,
     BloodAudioPort? audioBridge,
+    BloodDownloadClient? downloadClient,
     List<BloodTrackMeta>? seedCatalog,
     String? supportDirectory,
     Duration timeout = const Duration(seconds: 10),
@@ -406,6 +512,8 @@ final class BloodCoreHost {
     this._monotonicNowMs,
     this._nativePositionPolling,
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
+       _downloadClient = downloadClient,
+       _ownsDownloadClient = downloadClient == null,
        includeSeedWhenLibraryEmpty =
            includeSeedWhenLibraryEmpty ?? (seedCatalog?.isNotEmpty ?? false),
        _supportDirectory = supportDirectory {
@@ -690,6 +798,32 @@ final class BloodCoreHost {
   OfflineStore? _offlineStore;
   bool _localAudioLoaded = false;
   Future<void>? _localAudioLoading;
+
+  // Provider download catalog. Durable metadata for host-minted download
+  // jobs; the native adapter owns transfer bytes and the published files
+  // under offline-v1/. Records never carry URLs, headers, paths or
+  // credentials. Writes are atomic (tmp + rename) and serialized through
+  // [_downloadCatalogWriteChain].
+  static const int _maxDownloadCatalogEntries = 2000;
+  final Map<String, _DownloadRecord> _downloadsByJobId = <String, _DownloadRecord>{};
+  final List<String> _downloadOrder = <String>[];
+  bool _downloadsLoaded = false;
+  Future<void>? _downloadsLoading;
+  BloodDownloadClient? _downloadClient;
+  final bool _ownsDownloadClient;
+  StreamSubscription<BloodDownloadEvent>? _downloadEventsSub;
+  Future<void> _downloadCatalogWriteChain = Future<void>.value();
+  final Map<String, int> _downloadLastPumpMs = <String, int>{};
+  final Map<String, int> _downloadLastPublishMs = <String, int>{};
+
+  /// Every job/source identity minted this session or loaded from disk.
+  /// Blood identities are single-use per session, so minted IDs are never
+  /// reused even after their catalog record is removed.
+  final Set<String> _usedDownloadIds = <String>{};
+
+  /// Per-job ordered chain of best-effort Blood `download.event` pumps so
+  /// progress/complete/verified always reach the core in arrival order.
+  final Map<String, Future<void>> _downloadPumpChains = <String, Future<void>>{};
   final Map<String, String> _remoteKeyToTrackId = <String, String>{};
   final Map<String, ProviderSearchItem> _remoteSearchItems = <String, ProviderSearchItem>{};
   final Map<String, bool> _destinationFavorites = <String, bool>{};
@@ -1033,6 +1167,16 @@ final class BloodCoreHost {
       await continuationPreference.load();
       await _rehydrateTrackMetaCatalog();
       await _ensureLocalAudioLoaded();
+      await _ensureDownloadsLoaded();
+      // The platform-channel download client is created lazily: at start only
+      // when a client was injected or the durable catalog holds records to
+      // reconcile (headless tests without native channels never touch real
+      // channels), and otherwise on the first download flow, before any
+      // native job can emit events.
+      if (_downloadClient != null || _downloadsByJobId.isNotEmpty) {
+        _ensureDownloadClient();
+        await _reconcileDownloads();
+      }
       await _syncAllFromAttach(attached);
       if (_transport is WireOwnerBloodTransport) {
         try {
@@ -1099,6 +1243,25 @@ final class BloodCoreHost {
       } catch (_) {
         // Best-effort offline store shutdown.
       }
+    }
+    try {
+      await _downloadEventsSub?.cancel();
+    } catch (_) {
+      // Best-effort download event unsubscription.
+    }
+    _downloadEventsSub = null;
+    if (_ownsDownloadClient) {
+      try {
+        await _downloadClient?.dispose();
+      } catch (_) {
+        // Best-effort download client shutdown.
+      }
+    }
+    _downloadClient = null;
+    try {
+      await _downloadCatalogWriteChain;
+    } catch (_) {
+      // Best-effort catalog flush before teardown.
     }
     _disposed = true;
     continuationPreference.dispose();
@@ -1344,13 +1507,16 @@ final class BloodCoreHost {
   }
 
   /// Plays [meta] through the local-file port when it is a verified local
-  /// import, otherwise through the existing remote audio bridge. Local tracks
-  /// never fall back to provider playback.
-  Future<BloodAudioStatus?> _playTrackAudio(BloodTrackMeta meta, int positionMs) {
+  /// import or a published provider download, otherwise through the existing
+  /// remote audio bridge. Local imports never fall back to provider playback;
+  /// a published download whose native copy is missing or invalid is marked
+  /// revoked in the catalog and falls back to the remote stream when the
+  /// track carries a provider identity.
+  Future<BloodAudioStatus?> _playTrackAudio(BloodTrackMeta meta, int positionMs) async {
     final local = _localAudioByTrackId[meta.id];
     if (local != null) {
       final bridge = _audioBridge;
-      if (bridge is! LocalAudioPort) return Future<BloodAudioStatus?>.value();
+      if (bridge is! LocalAudioPort) return null;
       return (bridge as LocalAudioPort).playLocal(
         localFileId: local.fileId,
         title: meta.title,
@@ -1360,6 +1526,33 @@ final class BloodCoreHost {
         artworkAsset: meta.artworkAsset,
       );
     }
+    final download = _publishedDownloadForTrack(meta.id);
+    final bridge = _audioBridge;
+    if (download != null && bridge is LocalAudioPort) {
+      if (!_publishedDownloadFileExists(download.sourceId)) {
+        // The published copy is gone: revoke the catalog link and fall back.
+        await _markDownloadRevoked(download);
+      } else {
+        final status = await (bridge as LocalAudioPort).playLocal(
+          localFileId: download.sourceId,
+          title: meta.title,
+          artist: meta.artist,
+          durationMs: meta.durationMs,
+          positionMs: positionMs,
+          artworkAsset: meta.artworkAsset,
+        );
+        final engineError = status?.engineError;
+        if (engineError == null || !_isMissingLocalFileError(engineError)) {
+          return status;
+        }
+        // The native resolver refused the copy: revoke and fall back.
+        await _markDownloadRevoked(download);
+      }
+    }
+    return _playRemoteAudio(meta, positionMs);
+  }
+
+  Future<BloodAudioStatus?> _playRemoteAudio(BloodTrackMeta meta, int positionMs) {
     return _audioBridge.play(
       title: meta.title,
       artist: meta.artist,
@@ -1369,6 +1562,1004 @@ final class BloodCoreHost {
       pluginId: meta.pluginId,
       providerId: meta.providerId,
       providerHandle: _providers?.nativeHandle,
+    );
+  }
+
+  static bool _isMissingLocalFileError(String error) =>
+      error.contains('invalid_local_file') || error.contains('missing');
+
+  /// The most recent published download record for [trackId], if any.
+  _DownloadRecord? _publishedDownloadForTrack(String trackId) {
+    _DownloadRecord? found;
+    for (final jobId in _downloadOrder) {
+      final record = _downloadsByJobId[jobId];
+      if (record != null && record.trackId == trackId && record.phase == 'published') {
+        found = record;
+      }
+    }
+    return found;
+  }
+
+  /// Host-side existence check mirroring the strict native resolver: a
+  /// direct, non-symlink regular file under `offline-v1/files/`.
+  bool _publishedDownloadFileExists(String sourceId) {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return false;
+    final path =
+        '$dir${Platform.pathSeparator}offline-v1'
+        '${Platform.pathSeparator}files${Platform.pathSeparator}$sourceId.bin';
+    return FileSystemEntity.typeSync(path, followLinks: false) == FileSystemEntityType.file;
+  }
+
+  Future<void> _markDownloadRevoked(_DownloadRecord record) async {
+    if (record.phase != 'published') return;
+    record.phase = 'revoked';
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Provider downloads: durable catalog, orchestration and event pump
+  // ---------------------------------------------------------------------------
+
+  File? get _downloadsCatalogFile {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return null;
+    return File('$dir${Platform.pathSeparator}downloads_catalog.json');
+  }
+
+  Future<void> _ensureDownloadsLoaded() {
+    if (_downloadsLoaded) return Future<void>.value();
+    return _downloadsLoading ??= _loadDownloadsCatalog().whenComplete(() {
+      _downloadsLoading = null;
+    });
+  }
+
+  /// Loads `downloads_catalog.json` (version 1). Missing or corrupt files are
+  /// tolerated: the catalog starts empty and every record is validated field
+  /// by field so one bad row never breaks the rest.
+  Future<void> _loadDownloadsCatalog() async {
+    final file = _downloadsCatalogFile;
+    final records = <_DownloadRecord>[];
+    if (file != null) {
+      try {
+        if (await file.exists()) {
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map) {
+            final downloads = decoded['downloads'];
+            if (downloads is List) {
+              for (final raw in downloads) {
+                final record = _DownloadRecord.fromJson(raw);
+                if (record != null) records.add(record);
+                if (records.length >= _maxDownloadCatalogEntries) break;
+              }
+            }
+          }
+        }
+      } catch (error) {
+        debugPrint('[BloodHost] downloads catalog rehydrate failed: $error');
+        records.clear();
+      }
+    }
+    for (final record in records) {
+      if (_downloadsByJobId.containsKey(record.jobId)) continue;
+      _putDownloadRecord(record);
+    }
+    _downloadsLoaded = true;
+  }
+
+  /// Atomic (tmp + rename) durable write of the catalog, serialized through
+  /// [_downloadCatalogWriteChain]. Best-effort: failures are logged and never
+  /// propagate. Bounded to the most recent [_maxDownloadCatalogEntries] rows.
+  Future<void> _persistDownloadsCatalog() {
+    final file = _downloadsCatalogFile;
+    if (file == null) return Future<void>.value();
+    _downloadCatalogWriteChain = _downloadCatalogWriteChain.then((_) async {
+      try {
+        final order = _downloadOrder.length > _maxDownloadCatalogEntries
+            ? _downloadOrder.sublist(_downloadOrder.length - _maxDownloadCatalogEntries)
+            : _downloadOrder;
+        final rows = <Object?>[
+          for (final jobId in order)
+            if (_downloadsByJobId[jobId] case final record?) record.toJson(),
+        ];
+        await file.parent.create(recursive: true);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(
+          jsonEncode(<String, Object?>{'v': 1, 'downloads': rows}),
+          flush: true,
+        );
+        await tmp.rename(file.path);
+      } catch (error) {
+        debugPrint('[BloodHost] downloads catalog persist failed: $error');
+      }
+    });
+    return _downloadCatalogWriteChain;
+  }
+
+  void _putDownloadRecord(_DownloadRecord record) {
+    final isNew = !_downloadsByJobId.containsKey(record.jobId);
+    _downloadsByJobId[record.jobId] = record;
+    if (isNew) _downloadOrder.add(record.jobId);
+    _usedDownloadIds.add(record.jobId);
+    _usedDownloadIds.add(record.sourceId);
+  }
+
+  void _deleteDownloadRecord(String jobId) {
+    _downloadsByJobId.remove(jobId);
+    _downloadOrder.remove(jobId);
+    _downloadLastPumpMs.remove(jobId);
+    _downloadLastPublishMs.remove(jobId);
+    _downloadPumpChains.remove(jobId);
+  }
+
+  /// Mints a globally unique (jobId, sourceId) pair: microsecond timestamp
+  /// plus increment, avoiding every catalog identity, local-audio catalog ID,
+  /// session-used identity and native file under `offline-v1/`.
+  ({String jobId, String sourceId}) _mintDownloadIds() {
+    var candidate = DateTime.now().microsecondsSinceEpoch;
+    if (candidate <= 0) candidate = 1;
+    String? jobId;
+    String? sourceId;
+    while (jobId == null || sourceId == null) {
+      final id = '$candidate';
+      candidate += 1;
+      if (!_downloadIdAvailable(id)) continue;
+      if (jobId == null) {
+        jobId = id;
+      } else {
+        sourceId = id;
+      }
+    }
+    _usedDownloadIds.add(jobId);
+    _usedDownloadIds.add(sourceId);
+    return (jobId: jobId, sourceId: sourceId);
+  }
+
+  bool _downloadIdAvailable(String id) {
+    if (_usedDownloadIds.contains(id)) return false;
+    if (_downloadsByJobId.containsKey(id)) return false;
+    for (final record in _downloadsByJobId.values) {
+      if (record.sourceId == id) return false;
+    }
+    for (final record in _localAudioByTrackId.values) {
+      if (record.fileId == id || record.trackId == id) return false;
+    }
+    if (_catalog.containsKey(id)) return false;
+    final dir = _supportDirectory;
+    if (dir != null && dir.isNotEmpty) {
+      final sep = Platform.pathSeparator;
+      if (File('$dir${sep}offline-v1${sep}files$sep$id.bin').existsSync()) return false;
+      if (File('$dir${sep}offline-v1${sep}downloads$sep$id.part').existsSync()) return false;
+      if (File('$dir${sep}offline-v1${sep}downloads$sep$id.json').existsSync()) return false;
+    }
+    return true;
+  }
+
+  /// Returns the download client, creating it lazily and starting native
+  /// event listening on first use. Injected clients (tests) are reused.
+  BloodDownloadClient _ensureDownloadClient() {
+    final existing = _downloadClient;
+    if (existing != null) {
+      _startDownloadEventListening();
+      return existing;
+    }
+    final created = BloodDownloadClient();
+    _downloadClient = created;
+    _startDownloadEventListening();
+    return created;
+  }
+
+  void _startDownloadEventListening() {
+    if (_disposed || _downloadEventsSub != null) return;
+    final client = _downloadClient;
+    if (client == null) return;
+    _downloadEventsSub = client.events.listen(
+      _handleDownloadEvent,
+      onError: (Object error) {
+        if (!_disposed) debugPrint('[BloodHost] download event stream error: $error');
+      },
+    );
+  }
+
+  void _publishDownloadRefresh() {
+    if (_disposed) return;
+    _libraryRevision++;
+    _publishPlayerSnapshot();
+  }
+
+  /// Maps a native error name onto a Blood `download.event` error name.
+  /// Unknown names stay `transfer` so a native failure never loses its
+  /// failure semantics.
+  static String _bloodErrorForNative(String? nativeError) {
+    final error = nativeError ?? '';
+    if (error == 'cancelled') return 'cancelled';
+    if (error == 'digest_mismatch' || error == 'publish_conflict' || error == 'checksum') {
+      return 'corrupted';
+    }
+    if (error == 'unsupported_stream' || error == 'stream_expired' || error == 'invalid_stream') {
+      return 'unsupported';
+    }
+    return 'transfer';
+  }
+
+  static String _bloodErrorForNativeException(BloodDownloadException error) {
+    final token = error.message;
+    if (token != null && token.isNotEmpty && !token.contains(' ')) {
+      return _bloodErrorForNative(token);
+    }
+    return _bloodErrorForNative(error.code);
+  }
+
+  /// Canonical u64 wire identity for a catalogue plugin token. Blood
+  /// validates `plugin_id`/`provider_id` as canonical u64 and discards them
+  /// (app/wire_downloads.blood); the native adapter instead needs the
+  /// catalogue tokens for stream re-resolution. The host derives stable wire
+  /// identities so the same catalogue pair always maps to the same values,
+  /// and persists the catalogue tokens in the catalog record for native
+  /// retry. The plugin numbering matches the settings provider opt-out
+  /// numbering; provider identities use a distinct hash namespace.
+  static String _downloadWirePluginId(String pluginId) => _bloodProviderNumericId(pluginId);
+
+  static String _downloadWireProviderId(String pluginId, String providerId) =>
+      '${500000 + _fnv1a53('provider/$pluginId/$providerId')}';
+
+  /// Enqueues one best-effort Blood pump on the per-job ordered chain so
+  /// terminal transitions always apply after the progress that preceded them.
+  Future<void> _enqueueDownloadPump(String jobId, Future<void> Function() pump) {
+    final previous = _downloadPumpChains[jobId] ?? Future<void>.value();
+    final next = previous.then((_) => pump()).then((_) {}, onError: (Object _) {});
+    _downloadPumpChains[jobId] = next;
+    return next;
+  }
+
+  Future<void> _pumpDownloadProgress(
+    String jobId,
+    String sourceId,
+    String attempt,
+    String bytes,
+  ) async {
+    try {
+      await _client.pumpDownloadEvent(
+        jobId,
+        sourceId,
+        DownloadAttemptRef(jobId, attempt),
+        'progress',
+        bytes: bytes,
+      );
+    } catch (_) {
+      // Best-effort pump: stale attempts and transport errors are ignored.
+    }
+  }
+
+  Future<void> _pumpDownloadComplete(
+    String jobId,
+    String sourceId,
+    String attempt,
+    String bytes,
+  ) async {
+    await _pumpDownloadProgress(jobId, sourceId, attempt, bytes);
+    try {
+      await _client.pumpDownloadEvent(
+        jobId,
+        sourceId,
+        DownloadAttemptRef(jobId, attempt),
+        'complete',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _pumpDownloadVerified(
+    String jobId,
+    String sourceId,
+    String attempt,
+    String bytes,
+  ) async {
+    await _pumpDownloadComplete(jobId, sourceId, attempt, bytes);
+    try {
+      await _client.pumpDownloadEvent(
+        jobId,
+        sourceId,
+        DownloadAttemptRef(jobId, attempt),
+        'verified',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _pumpDownloadFailed(
+    String jobId,
+    String sourceId,
+    String attempt,
+    String error,
+  ) async {
+    try {
+      await _client.pumpDownloadEvent(
+        jobId,
+        sourceId,
+        DownloadAttemptRef(jobId, attempt),
+        'failed',
+        error: error,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _bestEffortBloodPause(String jobId, String sourceId, String attempt) async {
+    try {
+      await _client.pauseDownload(jobId, sourceId, DownloadAttemptRef(jobId, attempt));
+    } catch (_) {
+      // Idempotent best-effort: stale or foreign tickets are ignored.
+    }
+  }
+
+  Future<void> _bestEffortBloodCancel(String jobId, String sourceId, String attempt) async {
+    try {
+      await _client.cancelDownload(jobId, sourceId, DownloadAttemptRef(jobId, attempt));
+    } catch (_) {}
+  }
+
+  /// Handles one validated native transfer event. Unknown jobs and stale
+  /// attempt serials are fenced out (D34); catalog state is updated and
+  /// persisted on every event, Blood pumps are best-effort and ordered, and
+  /// UI refreshes are throttled to at most one per second per job for
+  /// progress.
+  void _handleDownloadEvent(BloodDownloadEvent event) {
+    if (_disposed) return;
+    final record = _downloadsByJobId[event.jobId];
+    if (record == null) return;
+    if (event.attempt != record.attempt) return;
+    final jobId = record.jobId;
+    final sourceId = record.sourceId;
+    final attempt = record.attempt;
+    switch (event.action) {
+      case 'progress':
+        record.bytes = event.bytes;
+        if (event.totalBytes != null) record.totalBytes = event.totalBytes;
+        unawaited(_persistDownloadsCatalog());
+        final now = _monotonicNowMsValue();
+        final lastPump = _downloadLastPumpMs[jobId] ?? 0;
+        if (now - lastPump >= 1000) {
+          _downloadLastPumpMs[jobId] = now;
+          unawaited(
+            _enqueueDownloadPump(
+              jobId,
+              () => _pumpDownloadProgress(jobId, sourceId, attempt, event.bytes),
+            ),
+          );
+        }
+        final lastPublish = _downloadLastPublishMs[jobId] ?? 0;
+        if (now - lastPublish >= 1000) {
+          _downloadLastPublishMs[jobId] = now;
+          _publishDownloadRefresh();
+        }
+      case 'paused':
+        record.phase = 'paused';
+        record.bytes = event.bytes;
+        if (event.totalBytes != null) record.totalBytes = event.totalBytes;
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+        // Spontaneous native pause (e.g. rate_limited): mirror into Blood.
+        unawaited(
+          _enqueueDownloadPump(jobId, () => _bestEffortBloodPause(jobId, sourceId, attempt)),
+        );
+      case 'resumed':
+        record.phase = 'active';
+        record.bytes = event.bytes;
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+      case 'complete':
+        record.phase = 'verifying';
+        record.bytes = event.bytes;
+        if (event.totalBytes != null) record.totalBytes = event.totalBytes;
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+        unawaited(
+          _enqueueDownloadPump(
+            jobId,
+            () => _pumpDownloadComplete(jobId, sourceId, attempt, event.bytes),
+          ),
+        );
+      case 'verified':
+        record.phase = 'published';
+        record.bytes = event.bytes;
+        if (event.totalBytes != null) record.totalBytes = event.totalBytes;
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+        unawaited(
+          _enqueueDownloadPump(jobId, () async {
+            await _pumpDownloadVerified(jobId, sourceId, attempt, event.bytes);
+            await _refreshPublishedDigest(record);
+          }),
+        );
+      case 'failed':
+        record.phase = 'failed';
+        record.bytes = event.bytes;
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+        unawaited(
+          _enqueueDownloadPump(
+            jobId,
+            () => _pumpDownloadFailed(jobId, sourceId, attempt, _bloodErrorForNative(event.error)),
+          ),
+        );
+      case 'cancelled':
+        record.phase = 'cancelled';
+        unawaited(_persistDownloadsCatalog());
+        _publishDownloadRefresh();
+        unawaited(
+          _enqueueDownloadPump(jobId, () => _bestEffortBloodCancel(jobId, sourceId, attempt)),
+        );
+    }
+  }
+
+  /// Best-effort digest/total refresh for a freshly published copy, taken
+  /// from the native `listDownloads` row (the event itself carries no digest).
+  Future<void> _refreshPublishedDigest(_DownloadRecord record) async {
+    final client = _downloadClient;
+    if (client == null || _disposed) return;
+    try {
+      final rows = await client.listDownloads();
+      for (final row in rows) {
+        if (row.jobId != record.jobId) continue;
+        if (row.state == 'published') {
+          if (row.sha256 != null) record.sha256 = row.sha256;
+          if (row.totalBytes != null) record.totalBytes = row.totalBytes;
+          record.bytes = row.bytes;
+          unawaited(_persistDownloadsCatalog());
+        }
+        return;
+      }
+    } catch (_) {
+      // Best-effort digest refresh; the cold-start reconcile re-fetches it.
+    }
+  }
+
+  /// Cold-start reconciliation over the durable catalog and the native
+  /// `listDownloads` snapshot. Published rows the native side re-hashed and
+  /// verified are re-registered through Blood `download.restore`; unfinished
+  /// rows from a prior process expire (D59): their partials are removed
+  /// natively and the catalog marks them failed so a retry restarts fresh
+  /// with new identities. When the native channel is unavailable the catalog
+  /// state is kept unchanged.
+  Future<void> _reconcileDownloads() async {
+    if (_disposed || !_downloadsLoaded || _downloadsByJobId.isEmpty) return;
+    final client = _downloadClient;
+    if (client == null) return;
+    final List<BloodDownloadRow> rows;
+    try {
+      rows = await client.listDownloads();
+    } on BloodDownloadException {
+      // Native adapter unavailable (e.g. headless tests): keep catalog state.
+      return;
+    } catch (error) {
+      debugPrint('[BloodHost] download reconcile list failed: $error');
+      return;
+    }
+    if (_disposed) return;
+    final byJobId = <String, BloodDownloadRow>{for (final row in rows) row.jobId: row};
+    var changed = false;
+    for (final jobId in List<String>.of(_downloadOrder)) {
+      final record = _downloadsByJobId[jobId];
+      if (record == null) continue;
+      final row = byJobId[jobId];
+      switch (record.phase) {
+        case 'published':
+          if (row != null && row.state == 'published') {
+            // Native re-hashed the copy against its sidecar digest.
+            record.bytes = row.bytes;
+            if (row.totalBytes != null) record.totalBytes = row.totalBytes;
+            if (row.sha256 != null) record.sha256 = row.sha256;
+            try {
+              await _withReattach(
+                () => _client.restoreDownload(
+                  record.jobId,
+                  record.sourceId,
+                  ItemRef('track', record.trackId),
+                ),
+              );
+            } on BridgeRefusedException catch (error) {
+              if (error.refusal == 'download_conflict') {
+                // Blood already links this source or item elsewhere.
+                record.phase = 'failed';
+              }
+            } catch (error) {
+              debugPrint(
+                '[BloodHost] download.restore failed: ${_sanitizeEngineError(error.toString())}',
+              );
+            }
+            changed = true;
+          } else {
+            // Missing, tampered or unverifiable copy: revoke the catalog link.
+            record.phase = 'revoked';
+            changed = true;
+          }
+        case 'active' || 'paused' || 'verifying':
+          // D59: live jobs expire on restart; partials restart fresh on retry.
+          try {
+            await client.removeDownload(record.jobId, record.sourceId);
+          } catch (_) {}
+          record.phase = 'failed';
+          changed = true;
+        case 'failed' || 'cancelled' || 'revoked':
+          if (row != null && (row.state == 'downloading' || row.state == 'paused')) {
+            try {
+              await client.removeDownload(record.jobId, record.sourceId);
+            } catch (_) {}
+            changed = true;
+          }
+      }
+    }
+    if (changed && !_disposed) {
+      await _persistDownloadsCatalog();
+      _publishDownloadRefresh();
+    }
+  }
+
+  /// Retires a dead catalog record: Blood `download.remove` (revokes and
+  /// retires the registration), native cleanup, then catalog deletion.
+  Future<void> _retireDownloadRecord(_DownloadRecord record) async {
+    try {
+      await _withReattach(
+        () => _client.removeDownload(
+          record.jobId,
+          record.sourceId,
+          DownloadAttemptRef(record.jobId, record.attempt),
+        ),
+      );
+    } catch (error) {
+      debugPrint(
+        '[BloodHost] download.remove (retire) failed: ${_sanitizeEngineError(error.toString())}',
+      );
+    }
+    final client = _downloadClient;
+    if (client != null) {
+      try {
+        await client.removeDownload(record.jobId, record.sourceId);
+      } catch (_) {}
+    }
+    _deleteDownloadRecord(record.jobId);
+    await _persistDownloadsCatalog();
+  }
+
+  /// Start flow for [trackId]: resolves the provider identity, mints fresh
+  /// job/source identities, registers the job in Blood, then starts the
+  /// native transfer. On native failure the Blood job is pumped `failed` and
+  /// the catalog record marks the job failed.
+  Future<bool> _flowStartDownload(String trackId) async {
+    if (_disposed) return false;
+    final meta = _catalog[trackId];
+    final pluginId = meta?.pluginId;
+    final providerId = meta?.providerId;
+    if (meta == null ||
+        pluginId == null ||
+        pluginId.isEmpty ||
+        providerId == null ||
+        providerId.isEmpty) {
+      return false;
+    }
+    final handle = _providers?.nativeHandle;
+    if (handle == null || handle == 0) return false;
+    await _ensureDownloadsLoaded();
+    if (_disposed) return false;
+    // One live or published registration per track; dead registrations are
+    // retired first because Blood allows one job per item.
+    for (final jobId in List<String>.of(_downloadOrder)) {
+      final existing = _downloadsByJobId[jobId];
+      if (existing == null || existing.trackId != trackId) continue;
+      if (existing.phase == 'active' ||
+          existing.phase == 'paused' ||
+          existing.phase == 'verifying' ||
+          existing.phase == 'published') {
+        return false;
+      }
+      await _retireDownloadRecord(existing);
+    }
+    final client = _ensureDownloadClient();
+    final ids = _mintDownloadIds();
+    final jobId = ids.jobId;
+    final sourceId = ids.sourceId;
+    final DownloadStartResult started;
+    try {
+      started = await _withReattach(
+        () => _client.startDownload(
+          jobId,
+          sourceId,
+          ItemRef('track', trackId),
+          _downloadWirePluginId(pluginId),
+          _downloadWireProviderId(pluginId, providerId),
+        ),
+      );
+    } on BridgeRefusedException catch (error) {
+      debugPrint('[BloodHost] download.start refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.start failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    if (_disposed) return false;
+    final attempt = started.attempt.serial;
+    final record = _DownloadRecord(
+      jobId: jobId,
+      sourceId: sourceId,
+      trackId: trackId,
+      pluginId: pluginId,
+      providerId: providerId,
+      attempt: attempt,
+      phase: 'active',
+      bytes: '0',
+    );
+    _putDownloadRecord(record);
+    await _persistDownloadsCatalog();
+    try {
+      await client.startDownload(
+        jobId: jobId,
+        attempt: attempt,
+        sourceId: sourceId,
+        pluginId: pluginId,
+        providerId: providerId,
+        providerHandle: handle,
+      );
+    } on BloodDownloadException catch (error) {
+      debugPrint('[BloodHost] native startDownload failed: ${error.code}');
+      await _enqueueDownloadPump(
+        jobId,
+        () => _pumpDownloadFailed(jobId, sourceId, attempt, _bloodErrorForNativeException(error)),
+      );
+      record.phase = 'failed';
+      await _persistDownloadsCatalog();
+      _publishDownloadRefresh();
+      return false;
+    }
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Pause flow: native pause first (keeping the partial), then Blood
+  /// `download.pause` on the same attempt ticket.
+  Future<bool> _flowPauseDownload(_DownloadRecord record) async {
+    if (record.phase != 'active') return false;
+    final client = _ensureDownloadClient();
+    try {
+      await client.pauseDownload(record.jobId, record.attempt);
+    } on BloodDownloadException catch (error) {
+      if (error.code != 'channel_unavailable') {
+        debugPrint('[BloodHost] native pauseDownload failed: ${error.code}');
+        return false;
+      }
+    }
+    try {
+      await _withReattach(
+        () => _client.pauseDownload(
+          record.jobId,
+          record.sourceId,
+          DownloadAttemptRef(record.jobId, record.attempt),
+        ),
+      );
+    } on BridgeRefusedException catch (error) {
+      debugPrint('[BloodHost] download.pause refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.pause failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    record.phase = 'paused';
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Resume flow: Blood `download.resume` mints a fresh attempt serial (D34),
+  /// then the native transfer resumes under the new attempt.
+  Future<bool> _flowResumeDownload(_DownloadRecord record) async {
+    if (record.phase != 'paused') return false;
+    final client = _ensureDownloadClient();
+    final DownloadJobState resumed;
+    try {
+      resumed = await _withReattach(
+        () => _client.resumeDownload(
+          record.jobId,
+          record.sourceId,
+          DownloadAttemptRef(record.jobId, record.attempt),
+        ),
+      );
+    } on BridgeRefusedException catch (error) {
+      debugPrint('[BloodHost] download.resume refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.resume failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    final newAttempt = resumed.attempt;
+    if (newAttempt == null) return false;
+    try {
+      await client.resumeDownload(record.jobId, newAttempt.serial);
+    } on BloodDownloadException catch (error) {
+      // Blood already minted the fresh attempt; fail the job on both sides.
+      debugPrint('[BloodHost] native resumeDownload failed: ${error.code}');
+      await _enqueueDownloadPump(
+        record.jobId,
+        () => _pumpDownloadFailed(
+          record.jobId,
+          record.sourceId,
+          newAttempt.serial,
+          _bloodErrorForNativeException(error),
+        ),
+      );
+      record.attempt = newAttempt.serial;
+      record.phase = 'failed';
+      await _persistDownloadsCatalog();
+      _publishDownloadRefresh();
+      return false;
+    }
+    record.attempt = newAttempt.serial;
+    record.phase = 'active';
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Cancel flow: native cancel first (deletes the partial), then Blood
+  /// `download.cancel` on the same attempt ticket.
+  Future<bool> _flowCancelDownload(_DownloadRecord record) async {
+    if (record.phase == 'published' || record.phase == 'cancelled') return false;
+    final client = _ensureDownloadClient();
+    try {
+      await client.cancelDownload(record.jobId, record.attempt);
+    } on BloodDownloadException catch (error) {
+      if (error.code != 'channel_unavailable') {
+        debugPrint('[BloodHost] native cancelDownload failed: ${error.code}');
+        return false;
+      }
+    }
+    try {
+      await _withReattach(
+        () => _client.cancelDownload(
+          record.jobId,
+          record.sourceId,
+          DownloadAttemptRef(record.jobId, record.attempt),
+        ),
+      );
+    } on BridgeRefusedException catch (error) {
+      debugPrint('[BloodHost] download.cancel refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.cancel failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    record.phase = 'cancelled';
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Remove flow: Blood `download.remove` first (revokes a published copy and
+  /// retires the registration), then native `removeDownload` (deletes the
+  /// published copy only when tied to the source), then catalog deletion.
+  Future<bool> _flowRemoveDownload(_DownloadRecord record) async {
+    try {
+      await _withReattach(
+        () => _client.removeDownload(
+          record.jobId,
+          record.sourceId,
+          DownloadAttemptRef(record.jobId, record.attempt),
+        ),
+      );
+    } on BridgeRefusedException catch (error) {
+      debugPrint('[BloodHost] download.remove refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.remove failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    final client = _downloadClient;
+    if (client != null) {
+      try {
+        await client.removeDownload(record.jobId, record.sourceId);
+      } catch (error) {
+        debugPrint('[BloodHost] native removeDownload failed: $error');
+      }
+    }
+    _deleteDownloadRecord(record.jobId);
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Retry flow for a dead job: Blood `download.retry` mints a fresh attempt
+  /// on the same identities, then the native transfer restarts under the new
+  /// attempt with the persisted provider identities. When Blood lost the
+  /// registration (D59 cold restart), the job restarts fresh with new
+  /// identities; minted IDs are never reused.
+  Future<bool> _flowRetryDownload(_DownloadRecord record) async {
+    if (record.phase != 'failed' && record.phase != 'cancelled' && record.phase != 'revoked') {
+      return false;
+    }
+    final DownloadStartResult restarted;
+    try {
+      restarted = await _withReattach(() => _client.retryDownload(record.jobId, record.sourceId));
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal == 'missing_download' ||
+          error.refusal == 'stale_attempt' ||
+          error.refusal == 'download_conflict') {
+        await _retireDownloadRecord(record);
+        return _flowStartDownload(record.trackId);
+      }
+      debugPrint('[BloodHost] download.retry refused: ${error.refusal}');
+      return false;
+    } catch (error) {
+      debugPrint('[BloodHost] download.retry failed: ${_sanitizeEngineError(error.toString())}');
+      return false;
+    }
+    final newAttempt = restarted.attempt.serial;
+    final client = _ensureDownloadClient();
+    // Clear stale native registry state so startDownload is accepted on both
+    // platforms; the fresh attempt restarts the transfer from zero.
+    try {
+      await client.removeDownload(record.jobId, record.sourceId);
+    } catch (_) {}
+    final handle = _providers?.nativeHandle;
+    if (handle == null || handle == 0) {
+      await _enqueueDownloadPump(
+        record.jobId,
+        () => _pumpDownloadFailed(record.jobId, record.sourceId, newAttempt, 'unsupported'),
+      );
+      record.attempt = newAttempt;
+      record.phase = 'failed';
+      await _persistDownloadsCatalog();
+      _publishDownloadRefresh();
+      return false;
+    }
+    try {
+      await client.startDownload(
+        jobId: record.jobId,
+        attempt: newAttempt,
+        sourceId: record.sourceId,
+        pluginId: record.pluginId,
+        providerId: record.providerId,
+        providerHandle: handle,
+      );
+    } on BloodDownloadException catch (error) {
+      debugPrint('[BloodHost] native retry startDownload failed: ${error.code}');
+      await _enqueueDownloadPump(
+        record.jobId,
+        () => _pumpDownloadFailed(
+          record.jobId,
+          record.sourceId,
+          newAttempt,
+          _bloodErrorForNativeException(error),
+        ),
+      );
+      record.attempt = newAttempt;
+      record.phase = 'failed';
+      await _persistDownloadsCatalog();
+      _publishDownloadRefresh();
+      return false;
+    }
+    record.attempt = newAttempt;
+    record.phase = 'active';
+    record.bytes = '0';
+    record.totalBytes = null;
+    record.sha256 = null;
+    await _persistDownloadsCatalog();
+    _publishDownloadRefresh();
+    return true;
+  }
+
+  /// Maps one Pigeon `manageDownload` action onto the orchestrated flows.
+  /// Called inside [_serialized]; the version fence refuses stale entries.
+  Future<bool> _manageDownloadAction(String jobId, String version, OfflineAction action) async {
+    await _ensureDownloadsLoaded();
+    final record = _downloadsByJobId[jobId];
+    if (record == null || record.attempt != version) return false;
+    switch (action) {
+      case OfflineAction.cancel:
+        return _flowCancelDownload(record);
+      case OfflineAction.retry:
+        return _flowRetryDownload(record);
+      case OfflineAction.remove:
+        return _flowRemoveDownload(record);
+    }
+  }
+
+  /// Serialized entry points used by the player-actions gateway.
+  Future<bool> startTrackDownload(String trackId) {
+    return _serialized(() => _flowStartDownload(trackId));
+  }
+
+  Future<bool> cancelTrackDownload(String jobId, String version) {
+    return _serialized(() async {
+      await _ensureDownloadsLoaded();
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.attempt != version) return false;
+      return _flowCancelDownload(record);
+    });
+  }
+
+  Future<bool> removeTrackDownload(String jobId, String version) {
+    return _serialized(() async {
+      await _ensureDownloadsLoaded();
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.attempt != version) return false;
+      return _flowRemoveDownload(record);
+    });
+  }
+
+  Future<bool> retryTrackDownload(String jobId, String version) {
+    return _serialized(() async {
+      await _ensureDownloadsLoaded();
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.attempt != version) return false;
+      return _flowRetryDownload(record);
+    });
+  }
+
+  /// Serialized pause/resume entry points. No Pigeon action exposes them yet
+  /// (OfflineAction carries cancel/retry/remove only); they are wired for the
+  /// future pause/resume UI and exercise the same flows as the event pump.
+  Future<bool> pauseTrackDownload(String jobId, String version) {
+    return _serialized(() async {
+      await _ensureDownloadsLoaded();
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.attempt != version) return false;
+      return _flowPauseDownload(record);
+    });
+  }
+
+  Future<bool> resumeTrackDownload(String jobId, String version) {
+    return _serialized(() async {
+      await _ensureDownloadsLoaded();
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.attempt != version) return false;
+      return _flowResumeDownload(record);
+    });
+  }
+
+  /// Catalog rows for the offline page: `transfers` lists every
+  /// non-published row (unfinished, failed, cancelled, revoked), otherwise
+  /// only published copies. Local imports stay in `localTracks`.
+  List<_DownloadRecord> _downloadRecordsForOfflinePage(bool transfers) {
+    final records = <_DownloadRecord>[];
+    for (final jobId in _downloadOrder) {
+      final record = _downloadsByJobId[jobId];
+      if (record == null) continue;
+      final published = record.phase == 'published';
+      if (transfers == published) continue;
+      records.add(record);
+    }
+    return records;
+  }
+
+  /// The record driving the player download state for [trackId]: a published
+  /// copy wins over newer dead attempts, otherwise the most recent record.
+  _DownloadRecord? _downloadStateRecordForTrack(String trackId) {
+    _DownloadRecord? latest;
+    _DownloadRecord? published;
+    for (final jobId in _downloadOrder) {
+      final record = _downloadsByJobId[jobId];
+      if (record == null || record.trackId != trackId) continue;
+      latest = record;
+      if (record.phase == 'published') published = record;
+    }
+    return published ?? latest;
+  }
+
+  PlayerDownloadState _playerDownloadStateForRecord(_DownloadRecord record) {
+    final phase = switch (record.phase) {
+      'active' || 'verifying' => PlayerDownloadPhase.downloading,
+      'paused' => PlayerDownloadPhase.queued,
+      'published' => PlayerDownloadPhase.completed,
+      'cancelled' => PlayerDownloadPhase.none,
+      _ => PlayerDownloadPhase.failed,
+    };
+    if (phase == PlayerDownloadPhase.none) return PlayerDownloadState.none;
+    final bytes = int.tryParse(record.bytes) ?? 0;
+    final total = record.totalBytes == null ? null : int.tryParse(record.totalBytes!);
+    return PlayerDownloadState(
+      phase: phase,
+      downloadId: record.jobId,
+      version: int.tryParse(record.attempt) ?? 0,
+      bytesDownloaded: bytes,
+      totalBytes: total,
+      reclaimableBytes: phase == PlayerDownloadPhase.completed ? bytes : 0,
     );
   }
 

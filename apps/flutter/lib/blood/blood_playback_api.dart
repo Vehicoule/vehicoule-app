@@ -710,9 +710,54 @@ final class _BloodPlaybackApi implements PlaybackApi {
   }
 
   @override
-  Future<OfflinePage?> offlinePage(int revision, bool transfers, int offset, int limit) async {
-    if (revision != _host._libraryRevision) return null;
-    return OfflinePage(items: const <OfflineEntry>[]);
+  Future<OfflinePage?> offlinePage(int revision, bool transfers, int offset, int limit) {
+    return _host._serialized(() async {
+      if (revision != _host._libraryRevision) return null;
+      await _host._ensureDownloadsLoaded();
+      if (revision != _host._libraryRevision) return null;
+      final records = _host._downloadRecordsForOfflinePage(transfers);
+      final start = offset.clamp(0, records.length);
+      final end = limit <= 0 ? start : (start + limit).clamp(start, records.length);
+      return OfflinePage(items: [for (var i = start; i < end; i++) _buildOfflineEntry(records[i])]);
+    });
+  }
+
+  /// Maps one durable catalog record onto a Pigeon [OfflineEntry].
+  ///
+  /// `id` is the jobId, `version` the attempt serial string, and the item
+  /// track carries `downloadId: jobId` so the Downloads flow stamps it as the
+  /// exclusive playback origin on playable copies. Phases map to statuses:
+  /// active/verifying → downloading, paused → queued, published → completed,
+  /// failed/revoked → failed, cancelled → cancelled.
+  OfflineEntry _buildOfflineEntry(_DownloadRecord record) {
+    final status = switch (record.phase) {
+      'active' || 'verifying' => OfflineStatus.downloading,
+      'paused' => OfflineStatus.queued,
+      'published' => OfflineStatus.completed,
+      'cancelled' => OfflineStatus.cancelled,
+      _ => OfflineStatus.failed,
+    };
+    final published = record.phase == 'published';
+    final downloadedBytes = int.tryParse(record.bytes) ?? 0;
+    final totalBytes = record.totalBytes == null ? null : int.tryParse(record.totalBytes!);
+    final unfinished =
+        record.phase == 'active' || record.phase == 'paused' || record.phase == 'verifying';
+    final dead =
+        record.phase == 'failed' || record.phase == 'cancelled' || record.phase == 'revoked';
+    return OfflineEntry(
+      id: record.jobId,
+      version: record.attempt,
+      item: _host._buildTrack(record.trackId, downloadId: record.jobId),
+      universe: OfflineUniverse.music,
+      status: status,
+      downloadedBytes: downloadedBytes,
+      totalBytes: totalBytes,
+      reclaimableBytes: published ? downloadedBytes : 0,
+      playable: published,
+      canCancel: unfinished,
+      canRetry: dead,
+      canRemove: published || dead,
+    );
   }
 
   @override
@@ -721,8 +766,16 @@ final class _BloodPlaybackApi implements PlaybackApi {
     String id,
     String version,
     OfflineAction action,
-  ) async {
-    if (revision != _host._libraryRevision) return PlaybackProblem.failed;
-    return PlaybackProblem.unavailable;
+  ) {
+    return _host._serialized(() async {
+      if (revision != _host._libraryRevision) return PlaybackProblem.failed;
+      try {
+        final ok = await _host._manageDownloadAction(id, version, action);
+        return ok ? null : PlaybackProblem.failed;
+      } catch (error) {
+        debugPrint('[BloodHost] manageDownload failed: $error');
+        return PlaybackProblem.failed;
+      }
+    });
   }
 }
