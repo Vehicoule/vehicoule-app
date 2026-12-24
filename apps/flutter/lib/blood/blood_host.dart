@@ -21,6 +21,8 @@ import 'blood_client.dart';
 import 'blood_owner.dart';
 import 'blood_provider_client.dart';
 import 'blood_shell_path.dart';
+import 'position_checkpoint.dart';
+import 'queue_context.dart';
 
 part 'blood_playback_api.dart';
 part 'blood_search_backend.dart';
@@ -289,13 +291,7 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
     String? hl,
     String? gl,
     String? continuation,
-  }) => host.catalogCategory(
-    pluginId,
-    params: params,
-    hl: hl,
-    gl: gl,
-    continuation: continuation,
-  );
+  }) => host.catalogCategory(pluginId, params: params, hl: hl, gl: gl, continuation: continuation);
 
   @override
   bool close() => host.close();
@@ -420,6 +416,8 @@ final class BloodCoreHost {
     Duration timeout = const Duration(seconds: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
     this.includeSeedWhenLibraryEmpty = true,
+    this._monotonicNowMs,
+    this._nativePositionPolling,
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
        _supportDirectory = supportDirectory {
     if (sessionId <= 0) {
@@ -437,6 +435,8 @@ final class BloodCoreHost {
     _exploreGateway = _BloodExploreGateway(this);
     if (_providers != null) {
       _artworkStore = ArtworkStore(_BloodArtworkSource(this));
+      final audio = _audioBridge;
+      if (audio is BloodAudioBridge) audio.artworkStore = _artworkStore;
     }
   }
 
@@ -645,6 +645,10 @@ final class BloodCoreHost {
   final BloodAudioPort _audioBridge;
   final Duration? _positionTickInterval;
   final bool includeSeedWhenLibraryEmpty;
+  final int Function()? _monotonicNowMs;
+  final bool? _nativePositionPolling;
+  final Stopwatch _positionStopwatch = Stopwatch()..start();
+  final PositionCheckpoint _positionCheckpoint = PositionCheckpoint();
 
   late final BridgeClient _client;
   late final _BloodPlaybackApi _playbackApi;
@@ -664,6 +668,9 @@ final class BloodCoreHost {
 
   StreamSubscription<BloodAudioRemoteCommand>? _audioRemoteSub;
   Timer? _positionTimer;
+  Future<void>? _positionReportFuture;
+  bool _seekRequestInFlight = false;
+  bool _playbackTransitionInFlight = false;
 
   Future<void> _serialTail = Future<void>.value();
   bool _started = false;
@@ -692,8 +699,11 @@ final class BloodCoreHost {
   int _nextLoadIntId = 1;
 
   List<QueueRow> _queueRows = const <QueueRow>[];
+  final List<String> _pendingContextTrackIds = <String>[];
   LoadRef? _selectedEntry;
   LoadRef? _activeLoad;
+  LoadRef? _lastEndNotificationLoad;
+  bool _endInProgress = false;
   String? _currentTrackId;
   bool _playing = false;
   int _positionMs = 0;
@@ -888,17 +898,22 @@ final class BloodCoreHost {
   }
 
   /// Snapshot of registered metas for persistence, capped at
-  /// [_maxPersistedTrackMetaEntries]. Saved and currently-playing tracks are
-  /// always protected; remaining slots go to the most recently registered.
+  /// [_maxPersistedTrackMetaEntries]. Saved, queued, pending-context, and
+  /// currently-playing tracks are protected; remaining slots go to the most
+  /// recently registered.
   List<BloodTrackMeta> _trackMetaPersistenceSnapshot() {
-    final savedIds = _savedTrackOrder.toSet();
-    final currentId = _currentTrackId;
+    final protectedIds = <String>{
+      ..._savedTrackOrder,
+      for (final row in _queueRows) row.trackId,
+      ..._pendingContextTrackIds,
+      ?_currentTrackId,
+    };
     final protected = <BloodTrackMeta>[];
     final recent = <BloodTrackMeta>[];
     for (final id in _metaLru.reversed) {
       final meta = _catalog[id];
       if (meta == null) continue;
-      if (savedIds.contains(id) || id == currentId) {
+      if (protectedIds.contains(id)) {
         protected.add(meta);
       } else {
         recent.add(meta);
@@ -932,8 +947,7 @@ final class BloodCoreHost {
     _trackMetaWriteChain = _trackMetaWriteChain.then((_) async {
       try {
         final rows = <List<Object?>>[
-          for (final meta in _trackMetaPersistenceSnapshot())
-            _trackMetaToJsonRow(meta),
+          for (final meta in _trackMetaPersistenceSnapshot()) _trackMetaToJsonRow(meta),
         ];
         final payload = jsonEncode(<String, Object?>{'v': 1, 'tracks': rows});
         await file.parent.create(recursive: true);
@@ -1021,6 +1035,7 @@ final class BloodCoreHost {
             artist: meta.artist,
             durationMs: meta.durationMs,
             positionMs: _positionMs,
+            artworkAsset: meta.artworkAsset,
             pluginId: meta.pluginId,
             providerId: meta.providerId,
             providerHandle: _providers?.nativeHandle,
@@ -1049,12 +1064,18 @@ final class BloodCoreHost {
   /// closes the Blood wire client, provider host, and native [WireOwner].
   Future<void> dispose() async {
     if (_disposed) return;
+    _positionTimer?.cancel();
+    _positionTimer = null;
+    // Let adoption and seek transitions finish so their fence cannot suppress
+    // the final position flush.
+    await _serialTail;
+    await _flushPositionCheckpoint();
     // Flush registered track metadata before teardown so a cold restart can
     // rehydrate the catalog (best-effort; never blocks disposal).
     await _flushTrackMetaPersist();
     _disposed = true;
-    _positionTimer?.cancel();
-    _positionTimer = null;
+    _positionCheckpoint.dispose();
+    _positionStopwatch.stop();
     await _audioRemoteSub?.cancel();
     _audioRemoteSub = null;
     try {
@@ -1063,12 +1084,12 @@ final class BloodCoreHost {
       // Best-effort native audio shutdown.
     }
     await _audioBridge.dispose();
-    // Wait for any in-flight serialized command to settle before tearing down.
-    await _serialTail;
     _artworkStore?.dispose();
     _providers?.close();
-    await _client.close();
     _client.detach();
+    final pendingReport = _positionReportFuture;
+    if (pendingReport != null) await pendingReport;
+    await _client.close();
     await _transport.close();
     await _eventController.close();
   }
@@ -1128,11 +1149,113 @@ final class BloodCoreHost {
       return await action();
     } on BridgeRefusedException catch (error) {
       if (error.refusal != 'stale_client') rethrow;
-      await _client.reconnect('$sessionId');
-      final attached = await _client.attach();
-      _applyAttachActive(attached);
-      return action();
+      final previousTransition = _playbackTransitionInFlight;
+      _playbackTransitionInFlight = true;
+      try {
+        await _client.reconnect('$sessionId');
+        final attached = await _client.attach();
+        _applyAttachActive(attached);
+        return await action();
+      } finally {
+        _playbackTransitionInFlight = previousTransition;
+      }
     }
+  }
+
+  int _monotonicNowMsValue() => _monotonicNowMs?.call() ?? _positionStopwatch.elapsedMilliseconds;
+
+  bool get _pollsNativePosition =>
+      _nativePositionPolling ?? (Platform.isAndroid && _audioBridge is BloodAudioBridge);
+
+  void _ensurePositionLoad(LoadRef load) {
+    if (_positionCheckpoint.activeLoad == load) return;
+    _positionCheckpoint.beginLoad(load, nowMs: _monotonicNowMsValue());
+  }
+
+  void _pollPositionCheckpoint() {
+    if (_disposed ||
+        !_started ||
+        !_playing ||
+        _seekRequestInFlight ||
+        _playbackTransitionInFlight ||
+        _endInProgress) {
+      return;
+    }
+    final load = _activeLoad;
+    if (load == null || _positionCheckpoint.activeLoad != load || _positionCheckpoint.seekPending) {
+      return;
+    }
+    final generation = _positionCheckpoint.generation;
+    final report = _positionCheckpoint.poll(
+      generation: generation,
+      nowMs: _monotonicNowMsValue(),
+      positionMs: _positionMs,
+    );
+    if (report != null) {
+      unawaited(_trackPositionReport(report, generation));
+    }
+  }
+
+  Future<void> _trackPositionReport(PositionReport report, int generation) {
+    late final Future<void> tracked;
+    tracked = _sendPositionReport(report, generation).whenComplete(() {
+      if (identical(_positionReportFuture, tracked)) {
+        _positionReportFuture = null;
+      }
+    });
+    _positionReportFuture = tracked;
+    return tracked;
+  }
+
+  Future<void> _sendPositionReport(PositionReport report, int generation) async {
+    try {
+      final result = await _client.reportPosition(
+        report.load,
+        '${report.positionMs}',
+        seekSerial: report.seekSerial,
+      );
+      if (result.changed &&
+          result.load == report.load &&
+          _activeLoad == report.load &&
+          _positionCheckpoint.activeLoad == report.load &&
+          _positionCheckpoint.generation == generation) {
+        _positionCheckpoint.acknowledge(
+          generation: generation,
+          nowMs: _monotonicNowMsValue(),
+          positionMs: report.positionMs,
+        );
+      } else {
+        _positionCheckpoint.release(generation: generation, nowMs: _monotonicNowMsValue());
+      }
+    } catch (error) {
+      _positionCheckpoint.release(generation: generation, nowMs: _monotonicNowMsValue());
+      if (!_disposed) {
+        debugPrint('[BloodHost] position report failed: ${_sanitizeEngineError(error.toString())}');
+      }
+    }
+  }
+
+  Future<void> _flushPositionCheckpoint() async {
+    final load = _activeLoad;
+    if (load == null ||
+        _seekRequestInFlight ||
+        _playbackTransitionInFlight ||
+        _positionCheckpoint.seekPending) {
+      return;
+    }
+    final generation = _positionCheckpoint.generation;
+    final pending = _positionReportFuture;
+    if (pending != null) await pending;
+    if (_disposed ||
+        _activeLoad != load ||
+        _positionCheckpoint.generation != generation ||
+        _seekRequestInFlight ||
+        _playbackTransitionInFlight ||
+        _positionCheckpoint.seekPending) {
+      return;
+    }
+    final report = _positionCheckpoint.flush(generation: generation, positionMs: _positionMs);
+    if (report != null) await _trackPositionReport(report, generation);
   }
 
   Future<void> _syncAllFromAttach(AttachSnapshot attached) async {
@@ -1156,9 +1279,11 @@ final class BloodCoreHost {
       _playing = true;
       _positionMs = int.tryParse(active.positionMs) ?? 0;
       _pausedPositionMs = _positionMs;
+      _ensurePositionLoad(active.load);
     } else {
       _activeLoad = null;
       _playing = false;
+      _positionCheckpoint.clear();
     }
     if (attached.playing case final playing? when playing.kind == 'track') {
       _currentTrackId = playing.id;
@@ -1166,12 +1291,22 @@ final class BloodCoreHost {
   }
 
   Future<void> _refreshQueueFromHost() async {
-    final list = await _withReattach(() => _client.queueList());
+    final list = await _withReattach(() => _client.queueList(includeMode: true));
     _queueRows = list.entries;
     _selectedEntry = list.selected;
+    if (list.shuffle case final shuffle?) {
+      _shuffle = shuffle;
+    }
+    if (list.repeat case final repeat?) {
+      _repeatMode = _repeatFromWire(repeat);
+    }
     if (list.active case final active?) {
+      final loadChanged = _activeLoad != active.load;
       _activeLoad = active.load;
-      _positionMs = int.tryParse(active.positionMs) ?? _positionMs;
+      _ensurePositionLoad(active.load);
+      if (loadChanged) {
+        _positionMs = int.tryParse(active.positionMs) ?? _positionMs;
+      }
     }
     if (_selectedEntry != null) {
       for (final row in _queueRows) {
@@ -1186,6 +1321,7 @@ final class BloodCoreHost {
   }
 
   Future<void> _refreshSavedLibraryFromHost() async {
+    final revision = _libraryRevision;
     final saved = <String>[];
     final favs = <String>{};
     var offset = 0;
@@ -1194,6 +1330,7 @@ final class BloodCoreHost {
       final page = await _withReattach(
         () => _client.savedPage(start: '$offset', limit: '200', revision: rev),
       );
+      if (revision != _libraryRevision) return;
       rev ??= page.revision;
       for (final row in page.rows) {
         if (row.item.kind != 'track') continue;
@@ -1407,8 +1544,17 @@ final class BloodCoreHost {
     if (interval == null || interval <= Duration.zero) return;
     _positionTimer?.cancel();
     _positionTimer = Timer.periodic(interval, (_) {
-      if (_disposed || !_started || !_playing || _currentTrackId == null) return;
-      if (Platform.isAndroid && _audioBridge is BloodAudioBridge) {
+      if (_disposed ||
+          !_started ||
+          !_playing ||
+          _currentTrackId == null ||
+          _seekRequestInFlight ||
+          _playbackTransitionInFlight ||
+          _positionCheckpoint.seekPending ||
+          _endInProgress) {
+        return;
+      }
+      if (_pollsNativePosition) {
         unawaited(_syncPositionFromNative());
         return;
       }
@@ -1421,33 +1567,46 @@ final class BloodCoreHost {
       } else {
         _positionMs = nextPos;
         _publishPositionSnapshot();
+        _pollPositionCheckpoint();
       }
     });
   }
 
   Future<void> _syncPositionFromNative() async {
+    final load = _activeLoad;
+    if (load == null) return;
+    final generation = _positionCheckpoint.generation;
     final st = await _audioBridge.status();
-    if (st == null || _disposed || !_started) return;
+    if (st == null ||
+        _disposed ||
+        !_started ||
+        !_playing ||
+        _seekRequestInFlight ||
+        _playbackTransitionInFlight ||
+        _positionCheckpoint.seekPending ||
+        _endInProgress ||
+        _activeLoad != load ||
+        _positionCheckpoint.activeLoad != load ||
+        _positionCheckpoint.generation != generation) {
+      return;
+    }
     final engineError = st.engineError;
     if (engineError != null) {
       // Delayed engine failure surfaced via status polling: mirror the native
       // stopped state and surface the problem once.
-      if (_playing) {
-        _playing = false;
-        debugPrint(
-          '[BloodHost] audio engine error (status): ${_sanitizeEngineError(engineError)}',
-        );
-        _publishPlayerSnapshot(problem: _playbackProblemForEngineError(engineError));
-        _publishPositionSnapshot();
-      }
+      _playing = false;
+      _positionCheckpoint.clear();
+      debugPrint('[BloodHost] audio engine error (status): ${_sanitizeEngineError(engineError)}');
+      _publishPlayerSnapshot(problem: _playbackProblemForEngineError(engineError));
+      _publishPositionSnapshot();
       return;
     }
-    if (!_playing) return;
     final nextPos = st.positionMs >= 0 ? st.positionMs : _positionMs;
     if (nextPos != _positionMs) {
       _positionMs = nextPos;
       _publishPositionSnapshot();
     }
+    _pollPositionCheckpoint();
   }
 
   /// Inspects the [BloodAudioStatus] returned by `_audioBridge.play`. When the
@@ -1461,6 +1620,7 @@ final class BloodCoreHost {
     if (error == null && status.playing) return null;
     _playing = false;
     _activeLoad = null;
+    _positionCheckpoint.clear();
     debugPrint(
       '[BloodHost] audio play failed: '
       '${error == null ? 'engine did not enter playing state' : _sanitizeEngineError(error)}',
@@ -1497,6 +1657,7 @@ final class BloodCoreHost {
           debugPrint('[BloodHost] audio engine error: ${_sanitizeEngineError(error)}');
           if (_playing) {
             _playing = false;
+            _positionCheckpoint.clear();
             _publishPlayerSnapshot(problem: _playbackProblemForEngineError(error));
             _publishPositionSnapshot();
           }
@@ -1518,32 +1679,82 @@ final class BloodCoreHost {
 
   Future<void> _handleTrackEnded() async {
     if (_disposed || !_started) return;
-    if (_repeatMode == PlaybackRepeatMode.one) {
-      await _seekTo(0);
-      return;
-    }
-    await _serialized(() async {
-      final active = _activeLoad;
-      if (active == null) return;
-      final result = await _withReattach(() => _client.next(active));
-      if (result.changed && result.active != null) {
+    final active = _activeLoad;
+    if (active == null || _endInProgress || active == _lastEndNotificationLoad) return;
+    final generation = _positionCheckpoint.generation;
+    _endInProgress = true;
+    _lastEndNotificationLoad = active;
+    try {
+      await _serialized(() async {
+        if (_disposed || _activeLoad != active || _positionCheckpoint.generation != generation) {
+          return;
+        }
+        final result = await _endCapturedLoad(active);
+        if (result == null ||
+            _disposed ||
+            _activeLoad != active ||
+            _positionCheckpoint.generation != generation ||
+            !result.changed) {
+          return;
+        }
+        if (result.active == null) {
+          _positionCheckpoint.clear();
+          _activeLoad = null;
+          _playing = false;
+          _pausedPositionMs = 0;
+          _positionMs = 0;
+          await _audioBridge.pause(positionMs: 0);
+          _publishPlayerSnapshot();
+          _publishPositionSnapshot();
+          return;
+        }
         await _adoptPlaybackTransition(result);
-      } else {
-        await _withReattach(() => _client.pause(active));
-        _activeLoad = null;
-        _playing = false;
-        _pausedPositionMs = 0;
-        _positionMs = 0;
-        await _audioBridge.pause(positionMs: 0);
-        _publishPlayerSnapshot();
-        _publishPositionSnapshot();
+      });
+    } catch (error) {
+      // A later timer/native notification may retry the same captured load.
+      // Blood still fences a request whose reply was lost after applying it.
+      if (_lastEndNotificationLoad == active) _lastEndNotificationLoad = null;
+      if (!_disposed) {
+        debugPrint('[BloodHost] natural end failed: ${_sanitizeEngineError(error.toString())}');
       }
+    } finally {
+      _endInProgress = false;
+    }
+  }
+
+  /// Ends exactly [active], retrying only a stale client attachment when the
+  /// fresh attach still reports that same load. Stale loads are never retried.
+  Future<PlaybackResult?> _endCapturedLoad(LoadRef active) async {
+    try {
+      return await _client.ended(active);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal == 'stale_load') return null;
+      if (error.refusal != 'stale_client') rethrow;
+    }
+    await _client.reconnect('$sessionId');
+    final attached = await _client.attach();
+    _applyAttachActive(attached);
+    if (_activeLoad != active) return null;
+    try {
+      return await _client.ended(active);
+    } on BridgeRefusedException catch (error) {
+      if (error.refusal == 'stale_load') return null;
+      rethrow;
+    }
+  }
+
+  Future<void> _adoptPlaybackTransition(PlaybackResult result) {
+    final previousTransition = _playbackTransitionInFlight;
+    _playbackTransitionInFlight = true;
+    return _adoptPlaybackTransitionInner(result).whenComplete(() {
+      _playbackTransitionInFlight = previousTransition;
     });
   }
 
-  Future<void> _adoptPlaybackTransition(PlaybackResult result) async {
+  Future<void> _adoptPlaybackTransitionInner(PlaybackResult result) async {
     if (result.active case final active?) {
       _activeLoad = active.load;
+      _ensurePositionLoad(active.load);
       _positionMs = int.tryParse(active.positionMs) ?? 0;
       _pausedPositionMs = _positionMs;
       _playing = true;
@@ -1561,6 +1772,7 @@ final class BloodCoreHost {
         artist: meta.artist,
         durationMs: meta.durationMs,
         positionMs: _positionMs,
+        artworkAsset: meta.artworkAsset,
         pluginId: meta.pluginId,
         providerId: meta.providerId,
         providerHandle: _providers?.nativeHandle,
@@ -1587,7 +1799,7 @@ final class BloodCoreHost {
       try {
         switch (command.action) {
           case PlaybackAction.start:
-            await _startTrackInternal(command.mediaId);
+            await _startTrackInternal(command);
             return null;
           case PlaybackAction.toggle:
             await _togglePlaybackInternal(fallbackMediaId: command.mediaId);
@@ -1605,21 +1817,140 @@ final class BloodCoreHost {
     });
   }
 
-  Future<void> _startTrackInternal(String mediaId) async {
-    final trackId = _canonicalTrackId(mediaId);
-    LoadRef? entry;
-    for (final row in _queueRows) {
-      if (row.trackId == trackId) {
-        entry = row.entry;
-        break;
+  ({List<String> suffix, LoadRef? entry}) _contextPlan(PlaybackCommand command, String trackId) {
+    final received = command.queueIds;
+    if (received == null || received.isEmpty) {
+      return (suffix: const <String>[], entry: null);
+    }
+    final contextIds = <String>[for (final id in received) _canonicalTrackId(id)];
+    final startsAtTapped = contextIds.first == trackId;
+    var tappedIndex = contextIds.indexOf(trackId);
+    if (startsAtTapped) tappedIndex = 0;
+    if (tappedIndex < 0) {
+      return (suffix: const <String>[], entry: null);
+    }
+    final missingMetadata = <String>{
+      for (final id in contextIds)
+        if (!_catalog.containsKey(id)) id,
+    };
+
+    LoadRef? matchedEntry;
+    var matchedLength = 0;
+    if (startsAtTapped && contextIds.length > 1) {
+      var bestLength = 0;
+      var bestIndex = -1;
+      for (var i = 0; i < _queueRows.length; i++) {
+        if (_queueRows[i].trackId != trackId) continue;
+        var length = 1;
+        while (length < contextIds.length &&
+            i + length < _queueRows.length &&
+            _queueRows[i + length].trackId == contextIds[length]) {
+          length++;
+        }
+        if (length > bestLength) {
+          bestLength = length;
+          bestIndex = i;
+        }
+      }
+      if (bestLength >= 2) {
+        matchedLength = bestLength;
+        matchedEntry = _queueRows[bestIndex].entry;
       }
     }
-    if (entry == null) {
-      final enqueued = await _withReattach(() => _client.enqueueTrack(trackId));
-      entry = enqueued.entry;
+    var queuedPrefix = 0;
+    for (var i = 1; i < matchedLength; i++) {
+      if (!missingMetadata.contains(contextIds[i])) queuedPrefix++;
     }
-    final played = await _withReattach(() => _client.play(entry!));
-    await _adoptPlaybackTransition(played);
+    final suffix = computeQueueContextSuffix(
+      contextTrackIds: contextIds,
+      tappedIndex: tappedIndex,
+      existingQueueTrackIds: <String>[
+        for (final row in _queueRows) row.trackId,
+        ..._pendingContextTrackIds,
+      ],
+      unplayableTrackIds: missingMetadata,
+      queuedPrefix: queuedPrefix,
+    );
+    return (suffix: suffix, entry: matchedEntry);
+  }
+
+  Future<void> _startTrackInternal(PlaybackCommand command) async {
+    final trackId = _canonicalTrackId(command.mediaId);
+    final plan = _contextPlan(command, trackId);
+    final contextSuffix = plan.suffix;
+    _pendingContextTrackIds.addAll(contextSuffix);
+    var preserveContextMetadata = false;
+    try {
+      LoadRef? entry = plan.entry;
+      if (entry == null) {
+        final selected = _selectedEntry;
+        if (selected != null) {
+          for (final row in _queueRows) {
+            if (row.entry == selected && row.trackId == trackId) {
+              entry = row.entry;
+              break;
+            }
+          }
+        }
+        if (entry == null) {
+          for (final row in _queueRows) {
+            if (row.trackId == trackId) {
+              entry = row.entry;
+              break;
+            }
+          }
+        }
+      }
+      if (entry == null) {
+        final enqueued = await _withReattach(() => _client.enqueueTrack(trackId));
+        entry = enqueued.entry;
+      }
+      final played = await _withReattach(() => _client.play(entry!));
+      await _adoptPlaybackTransition(played);
+
+      if (contextSuffix.isNotEmpty) {
+        try {
+          await _withReattach(() => _client.enqueueMany(contextSuffix));
+        } catch (error) {
+          if (!_disposed) {
+            debugPrint(
+              '[BloodHost] context enqueue failed: ${_sanitizeEngineError(error.toString())}',
+            );
+          }
+        }
+        try {
+          final previousRows = _queueRows;
+          await _refreshQueueFromHost();
+          var changed = previousRows.length != _queueRows.length;
+          if (!changed) {
+            for (var i = 0; i < previousRows.length; i++) {
+              if (previousRows[i] != _queueRows[i]) {
+                changed = true;
+                break;
+              }
+            }
+          }
+          if (changed) {
+            _queueRevision++;
+            _publishQueueChanged();
+            _publishPlayerSnapshot();
+          }
+        } catch (error) {
+          preserveContextMetadata = true;
+          if (!_disposed) {
+            debugPrint(
+              '[BloodHost] context queue refresh failed: ${_sanitizeEngineError(error.toString())}',
+            );
+          }
+        }
+      }
+    } finally {
+      if (!preserveContextMetadata) {
+        for (final id in contextSuffix) {
+          _pendingContextTrackIds.remove(id);
+        }
+      }
+    }
   }
 
   Future<void> _togglePlayback() => _serialized(() => _togglePlaybackInternal());
@@ -1628,8 +1959,12 @@ final class BloodCoreHost {
     if (_playing && _activeLoad != null) {
       final active = _activeLoad!;
       _pausedPositionMs = _positionMs;
+      await _flushPositionCheckpoint();
+      _pausedPositionMs = _positionMs;
       await _audioBridge.pause(positionMs: _pausedPositionMs);
       await _withReattach(() => _client.pause(active));
+      if (_activeLoad != active) return;
+      _positionCheckpoint.clear();
       _activeLoad = null;
       _playing = false;
       _publishPlayerSnapshot();
@@ -1649,38 +1984,65 @@ final class BloodCoreHost {
     if (target == null) return;
     final played = await _withReattach(() => _client.play(target!));
     if (played.active case final active?) {
-      _activeLoad = active.load;
-      _playing = true;
-      if (played.playing case final playing? when playing.kind == 'track') {
-        _currentTrackId = playing.id;
-      }
-      if (_pausedPositionMs > 0) {
-        await _withReattach(() => _client.seek(active.load, '$_pausedPositionMs'));
-        _positionMs = _pausedPositionMs;
-      } else {
-        _positionMs = int.tryParse(active.positionMs) ?? 0;
-      }
-      await _refreshQueueFromHost();
-      PlaybackProblem? playProblem;
-      if (_currentTrackId case final trackId?) {
-        final meta = metaForTrackId(trackId);
-        final status = await _audioBridge.play(
-          title: meta.title,
-          artist: meta.artist,
-          durationMs: meta.durationMs,
-          positionMs: _positionMs,
-          pluginId: meta.pluginId,
-          providerId: meta.providerId,
-          providerHandle: _providers?.nativeHandle,
-        );
-        playProblem = _audioPlayProblem(status);
-        // Persist promptly so an immediate force-stop keeps the now-playing
-        // track's metadata on disk.
-        await _flushTrackMetaPersist();
-      }
-      _publishPlayerSnapshot(problem: playProblem);
-      _publishPositionSnapshot();
+      final previousTransition = _playbackTransitionInFlight;
+      _playbackTransitionInFlight = true;
+      await _resumePlaybackTransition(played, active).whenComplete(() {
+        _playbackTransitionInFlight = previousTransition;
+      });
+      _pollPositionCheckpoint();
     }
+  }
+
+  Future<void> _resumePlaybackTransition(PlaybackResult played, ActivePlayback active) async {
+    _activeLoad = active.load;
+    _ensurePositionLoad(active.load);
+    _playing = true;
+    if (played.playing case final playing? when playing.kind == 'track') {
+      _currentTrackId = playing.id;
+    }
+    if (_pausedPositionMs > 0) {
+      _seekRequestInFlight = true;
+      _positionCheckpoint.beginSeek();
+      var serialRecorded = false;
+      try {
+        final sought = await _withReattach(() => _client.seek(active.load, '$_pausedPositionMs'));
+        if (_disposed || _activeLoad != active.load) return;
+        _positionCheckpoint.confirmSeek(sought.serial);
+        serialRecorded = true;
+        _positionMs = _pausedPositionMs;
+      } finally {
+        if (!serialRecorded &&
+            _activeLoad == active.load &&
+            _positionCheckpoint.activeLoad == active.load &&
+            _positionCheckpoint.seekPending) {
+          _positionCheckpoint.cancelSeek();
+        }
+        _seekRequestInFlight = false;
+      }
+    } else {
+      _positionMs = int.tryParse(active.positionMs) ?? 0;
+    }
+    await _refreshQueueFromHost();
+    PlaybackProblem? playProblem;
+    if (_currentTrackId case final trackId?) {
+      final meta = metaForTrackId(trackId);
+      final status = await _audioBridge.play(
+        title: meta.title,
+        artist: meta.artist,
+        durationMs: meta.durationMs,
+        positionMs: _positionMs,
+        artworkAsset: meta.artworkAsset,
+        pluginId: meta.pluginId,
+        providerId: meta.providerId,
+        providerHandle: _providers?.nativeHandle,
+      );
+      playProblem = _audioPlayProblem(status);
+      // Persist promptly so an immediate force-stop keeps the now-playing
+      // track's metadata on disk.
+      await _flushTrackMetaPersist();
+    }
+    _publishPlayerSnapshot(problem: playProblem);
+    _publishPositionSnapshot();
   }
 
   Future<void> _setFavoriteInternal(String mediaId, bool target) async {
@@ -1703,22 +2065,58 @@ final class BloodCoreHost {
         ? rawTargetMs.clamp(0, duration)
         : (rawTargetMs < 0 ? 0 : rawTargetMs);
     final active = _activeLoad;
-    if (active != null) {
+    if (active == null) {
+      _positionCheckpoint.clear();
+      _positionMs = clamped;
+      _pausedPositionMs = clamped;
+      await _audioBridge.seek(clamped);
+      _publishPositionSnapshot();
+      return;
+    }
+
+    _ensurePositionLoad(active);
+    _positionCheckpoint.beginSeek();
+    _seekRequestInFlight = true;
+    var serialRecorded = false;
+    var completed = false;
+    var target = active;
+    try {
+      SeekResult sought;
       try {
-        await _withReattach(() => _client.seek(active, '$clamped'));
+        sought = await _withReattach(() => _client.seek(target, '$clamped'));
       } on BridgeRefusedException catch (error) {
         if (error.refusal != 'stale_load') rethrow;
         final attached = await _client.attach();
         _applyAttachActive(attached);
-        if (_activeLoad case final refreshed?) {
-          await _client.seek(refreshed, '$clamped');
+        final refreshed = _activeLoad;
+        if (refreshed == null) return;
+        if (refreshed != target) {
+          target = refreshed;
+          _positionCheckpoint.beginSeek();
+        } else if (!_positionCheckpoint.seekPending) {
+          _positionCheckpoint.beginSeek();
         }
+        sought = await _client.seek(target, '$clamped');
       }
+      if (_disposed || _activeLoad != target) return;
+      _positionCheckpoint.confirmSeek(sought.serial);
+      serialRecorded = true;
+      _positionMs = clamped;
+      _pausedPositionMs = clamped;
+      await _audioBridge.seek(clamped);
+      if (_disposed || _activeLoad != target) return;
+      _publishPositionSnapshot();
+      completed = true;
+    } finally {
+      if (!serialRecorded &&
+          _activeLoad == target &&
+          _positionCheckpoint.activeLoad == target &&
+          _positionCheckpoint.seekPending) {
+        _positionCheckpoint.cancelSeek();
+      }
+      _seekRequestInFlight = false;
     }
-    _positionMs = clamped;
-    _pausedPositionMs = clamped;
-    await _audioBridge.seek(clamped);
-    _publishPositionSnapshot();
+    if (completed) _pollPositionCheckpoint();
   }
 
   Future<PlaybackProblem?> _handleQueueCommand(QueueCommand command) {
@@ -2005,6 +2403,12 @@ final class BloodCoreHost {
     PlaybackRepeatMode.one => 'one',
   };
 
+  static PlaybackRepeatMode _repeatFromWire(String mode) => switch (mode) {
+    'all' => PlaybackRepeatMode.all,
+    'one' => PlaybackRepeatMode.one,
+    _ => PlaybackRepeatMode.off,
+  };
+
   static String _themeToWire(AppThemeMode mode) => switch (mode) {
     AppThemeMode.system => 'system',
     AppThemeMode.zinc => 'zinc',
@@ -2089,14 +2493,8 @@ final class BloodCoreHost {
   /// `providerCode`, `retryAfterMs`) for diagnostics. Shared across search,
   /// lyrics, and playback error paths so `rate_limited` + `retryAfterMs` are
   /// always visible in logs, never flattened into opaque errors.
-  static void _logProviderErrorDetail(
-    String context,
-    String operation,
-    ProviderHostException e,
-  ) {
-    final buffer = StringBuffer(
-      '[BloodProvider] $context/$operation failed: code=${e.code}',
-    );
+  static void _logProviderErrorDetail(String context, String operation, ProviderHostException e) {
+    final buffer = StringBuffer('[BloodProvider] $context/$operation failed: code=${e.code}');
     if (e.errorCode != null) buffer.write(' errorCode=${e.errorCode}');
     if (e.providerCode != null) buffer.write(' providerCode=${e.providerCode}');
     if (e.retryAfterMs != null) buffer.write(' retryAfterMs=${e.retryAfterMs}');

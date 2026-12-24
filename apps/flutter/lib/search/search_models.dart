@@ -122,6 +122,11 @@ final class SaveSearchHitResult {
   final SearchProblem? problem;
 }
 
+/// Optional ordered playback context for a track tapped in search results.
+abstract interface class SearchPlaybackContext {
+  List<String>? contextForTrack(String trackId);
+}
+
 /// Backend contract for unified and local-only search plus hit saving.
 ///
 /// The M3.4 integration commit wires a Pigeon-backed implementation; tests

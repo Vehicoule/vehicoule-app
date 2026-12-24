@@ -256,44 +256,47 @@ class ExploreFlowState extends State<ExploreFlow> {
       _categoryDrillDowns[categoryId] = const _CategoryDrillDownState(loading: true);
     });
     unawaited(
-      source.loadCategory(pluginId, params).then((page) {
-        if (!mounted ||
-            _categoryDrillDownSeq[categoryId] != seq ||
-            !identical(widget.catalogSource, source)) {
-          return;
-        }
-        if (page != null) {
-          final drilled = source.categoryFromPage(
-            page,
-            categoryId: categoryId,
-            kind: category.kind,
-            colorArgb: category.colorArgb,
-            browseId: category.browseId,
-            params: category.params,
-            pluginId: category.pluginId,
-          );
-          setState(() {
-            _categoryDrillDowns[categoryId] = _CategoryDrillDownState(category: drilled);
-          });
-        } else {
-          setState(() {
-            _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
-              errorKind: classifyCategoryError(source.lastCategoryError),
-            );
-          });
-        }
-      }).catchError((Object error) {
-        if (!mounted ||
-            _categoryDrillDownSeq[categoryId] != seq ||
-            !identical(widget.catalogSource, source)) {
-          return;
-        }
-        setState(() {
-          _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
-            errorKind: classifyCategoryError(error),
-          );
-        });
-      }),
+      source
+          .loadCategory(pluginId, params)
+          .then((page) {
+            if (!mounted ||
+                _categoryDrillDownSeq[categoryId] != seq ||
+                !identical(widget.catalogSource, source)) {
+              return;
+            }
+            if (page != null) {
+              final drilled = source.categoryFromPage(
+                page,
+                categoryId: categoryId,
+                kind: category.kind,
+                colorArgb: category.colorArgb,
+                browseId: category.browseId,
+                params: category.params,
+                pluginId: category.pluginId,
+              );
+              setState(() {
+                _categoryDrillDowns[categoryId] = _CategoryDrillDownState(category: drilled);
+              });
+            } else {
+              setState(() {
+                _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
+                  errorKind: classifyCategoryError(source.lastCategoryError),
+                );
+              });
+            }
+          })
+          .catchError((Object error) {
+            if (!mounted ||
+                _categoryDrillDownSeq[categoryId] != seq ||
+                !identical(widget.catalogSource, source)) {
+              return;
+            }
+            setState(() {
+              _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
+                errorKind: classifyCategoryError(error),
+              );
+            });
+          }),
     );
   }
 
@@ -573,16 +576,8 @@ class ExploreFlowState extends State<ExploreFlow> {
       _RouteKind.category => () {
         final categoryId = entry.destination.$2!;
         final drilled = _categoryDrillDowns[categoryId]?.category;
-        final pool =
-            drilled?.tracks ??
-            view.categoriesById[categoryId]?.tracks ??
-            const <Track>[];
-        return _playableTopBar(
-          guard,
-          s,
-          scope: ('category', categoryId, region),
-          pool: pool,
-        );
+        final pool = drilled?.tracks ?? view.categoriesById[categoryId]?.tracks ?? const <Track>[];
+        return _playableTopBar(guard, s, scope: ('category', categoryId, region), pool: pool);
       }(),
       _RouteKind.releases => () {
         final filter = view.resolveFilter(_releaseFilter);
@@ -772,12 +767,36 @@ class ExploreFlowState extends State<ExploreFlow> {
         _loadCategoryDrillDown(category);
       }
     }
+
     final hostSource = _hostSource;
+    final drilledCategory = entry.destination.$1 == _RouteKind.category
+        ? _categoryDrillDowns[entry.destination.$2!]?.category
+        : null;
+
+    ExploreAlbum? drilledAlbum(String id) {
+      final category = drilledCategory;
+      if (category == null) return null;
+      for (final album in category.albums) {
+        if (album.id == id) return album;
+      }
+      return null;
+    }
+
+    ExploreArtist? drilledArtist(String id) {
+      final category = drilledCategory;
+      if (category == null) return null;
+      for (final artist in category.artists) {
+        if (artist.id == id) return artist;
+      }
+      return null;
+    }
 
     void openArtist(String id) {
       if (!guard.valid()) return;
-      final artist = _resolveArtist(view, id);
       final remoteRef = hostSource?.remoteRefForCollection(id);
+      // Drilled rows live outside the root view. Without an exact provider ref,
+      // a synthetic row must not fabricate a parent collection destination.
+      final artist = _resolveArtist(view, id) ?? (remoteRef != null ? drilledArtist(id) : null);
       if (artist == null && remoteRef == null) return;
       final fallback = artist != null
           ? _artistDestination(artist)
@@ -795,8 +814,11 @@ class ExploreFlowState extends State<ExploreFlow> {
         openArtist(id);
         return;
       }
-      final album = _resolveAlbum(view, id);
-      if (hostSource != null && remoteRef == null && hostSource.remoteRefForTrack(id) != null) {
+      final trackRef = hostSource?.remoteRefForTrack(id);
+      final album =
+          _resolveAlbum(view, id) ??
+          (remoteRef != null || trackRef != null ? drilledAlbum(id) : null);
+      if (hostSource != null && remoteRef == null && trackRef != null) {
         final lead = album?.leadTrack;
         if (lead != null) {
           guard.playback(widget.play(lead))?.call();

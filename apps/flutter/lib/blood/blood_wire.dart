@@ -38,7 +38,14 @@ const Set<String> _loadKeys = <String>{'session', 'serial'};
 const Set<String> _seekKeys = <String>{'load', 'target_ms', 'serial'};
 const Set<String> _clientKeys = <String>{'session', 'generation'};
 const Set<String> _attachValueKeys = <String>{'client', 'active', 'playing', 'favorite'};
-const Set<String> _queueListValueKeys = <String>{'entries', 'selected', 'active'};
+const Set<String> _queueListValueKeys = <String>{
+  'entries',
+  'selected',
+  'active',
+  'shuffle',
+  'repeat',
+};
+const Set<String> _queueListValueRequired = <String>{'entries', 'selected', 'active'};
 const Set<String> _queueEntryKeys = <String>{'entry', 'track_id'};
 const Set<String> _savedPageValueKeys = <String>{'revision', 'total', 'has_more', 'rows'};
 const Set<String> _savedRowKeys = <String>{'item', 'favorite'};
@@ -54,7 +61,8 @@ const Set<String> _bookmarkPassageKeys = <String>{
   'section',
   'offset',
 };
-const Set<String> _bookmarkPageKeys = <String>{'id', 'name', 'edition', 'kind', 'page'};
+const Set<String> _bookmarkPageKeys = <String>{'id', 'name', 'edition', 'kind', 'page', 'layout'};
+const Set<String> _bookmarkPageRequired = <String>{'id', 'name', 'edition', 'kind', 'page'};
 const Set<String> _settingsValueKeys = <String>{
   'language',
   'theme',
@@ -343,7 +351,7 @@ void _value(Object? value, String path) {
 }
 
 void _queueListValue(Map<String, Object?> value, String path) {
-  _keys(value, _queueListValueKeys, _queueListValueKeys, path);
+  _keys(value, _queueListValueKeys, _queueListValueRequired, path);
   final entries = value['entries'];
   if (entries is! List) _invalid('$path.entries must be an array');
   for (var i = 0; i < entries.length; i++) {
@@ -356,6 +364,17 @@ void _queueListValue(Map<String, Object?> value, String path) {
   if (selected != null) _load(selected, '$path.selected');
   final active = value['active'];
   if (active != null) _active(active, '$path.active');
+  // Optional queue modes, present when the request carried includeMode.
+  final shuffle = value['shuffle'];
+  if (shuffle != null && shuffle is! bool) {
+    _invalid('$path.shuffle must be a boolean');
+  }
+  final repeat = value['repeat'];
+  if (repeat != null) {
+    if (repeat is! String || !_repeatModes.contains(repeat)) {
+      _invalid('$path.repeat has an unsupported mode');
+    }
+  }
 }
 
 void _playlistListValue(Map<String, Object?> value, String path) {
@@ -408,11 +427,17 @@ void _bookmarkListValue(Map<String, Object?> value, String path) {
         _u64(row['offset'], '$rowPath.offset');
         break;
       case 'page':
-        _keys(row, _bookmarkPageKeys, _bookmarkPageKeys, rowPath);
+        _keys(row, _bookmarkPageKeys, _bookmarkPageRequired, rowPath);
         _u64(row['id'], '$rowPath.id');
         _string(row, 'name', rowPath);
         _u64(row['edition'], '$rowPath.edition');
         _u64(row['page'], '$rowPath.page');
+        // Optional fixed-layout id. Absent means layout zero; the host omits
+        // the key on the default layout and never sends an explicit zero.
+        final layout = row['layout'];
+        if (layout != null && _u64(layout, '$rowPath.layout') == BigInt.zero) {
+          _invalid('$rowPath.layout must be nonzero when present');
+        }
         break;
       default:
         _invalid('unsupported bookmark kind "$kind"');

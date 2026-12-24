@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show listEquals;
 import 'package:material_ui/material_ui.dart';
 
 import '../cover.dart';
+import '../music_library.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/edge_tuck.dart';
@@ -29,6 +30,7 @@ class DestinationDetail extends StatefulWidget {
     required this.destination,
     required this.tracks,
     required this.actions,
+    this.onPlayWithContext,
     required this.header,
     required this.scroll,
     this.topBarSolid,
@@ -46,6 +48,10 @@ class DestinationDetail extends StatefulWidget {
   final MusicDestination destination;
   final List<Track> tracks;
   final TrackActions actions;
+
+  /// Receives the tapped track and its bounded ordered suffix when supplied.
+  final void Function(Track track, List<String> queueIds)? onPlayWithContext;
+
   final double header;
   final ScrollController scroll;
 
@@ -471,7 +477,11 @@ class _DestinationDetailState extends State<DestinationDetail> {
           for (final entry in buckets.entries)
             if (!availableDiscs.contains(entry.key)) (disc: entry.key, tracks: entry.value),
         ];
+        final contextTracks = [for (final group in loadedGroups) ...group.tracks];
+        var contextOffset = 0;
         for (final (index, group) in loadedGroups.indexed) {
+          final groupOffset = contextOffset;
+          contextOffset += group.tracks.length;
           slivers.add(
             MediaCollection.heading(
               title: _discLabel(s, group.disc),
@@ -482,7 +492,10 @@ class _DestinationDetailState extends State<DestinationDetail> {
           slivers.add(
             _DestinationTrackGroup(
               tracks: group.tracks,
+              contextTracks: contextTracks,
+              contextOffset: groupOffset,
               actions: widget.actions,
+              onPlayWithContext: widget.onPlayWithContext,
               destination: destination,
               discScope: group.disc,
             ),
@@ -496,7 +509,10 @@ class _DestinationDetailState extends State<DestinationDetail> {
         slivers.add(
           _DestinationTrackGroup(
             tracks: activeTracks,
+            contextTracks: activeTracks,
+            contextOffset: 0,
             actions: widget.actions,
+            onPlayWithContext: widget.onPlayWithContext,
             destination: destination,
             discScope: selectedDisc,
             top: 14,
@@ -507,7 +523,10 @@ class _DestinationDetailState extends State<DestinationDetail> {
       slivers.add(
         _DestinationTrackGroup(
           tracks: tracks,
+          contextTracks: tracks,
+          contextOffset: 0,
           actions: widget.actions,
+          onPlayWithContext: widget.onPlayWithContext,
           destination: destination,
           discScope: null,
           top: 16,
@@ -670,14 +689,20 @@ class _ErrorFooter extends StatelessWidget {
 class _DestinationTrackGroup extends StatelessWidget {
   const _DestinationTrackGroup({
     required this.tracks,
+    required this.contextTracks,
+    required this.contextOffset,
     required this.actions,
+    required this.onPlayWithContext,
     required this.destination,
     required this.discScope,
     this.top = 0,
   });
 
   final List<Track> tracks;
+  final List<Track> contextTracks;
+  final int contextOffset;
   final TrackActions actions;
+  final void Function(Track track, List<String> queueIds)? onPlayWithContext;
   final MusicDestination destination;
   final int? discScope;
   final double top;
@@ -700,6 +725,14 @@ class _DestinationTrackGroup extends StatelessWidget {
         itemCount: tracks.length,
         itemBuilder: (_, index) {
           final track = tracks[index];
+          VoidCallback? playAction() {
+            final play = actions.play(track);
+            final contextual = onPlayWithContext;
+            if (play == null || contextual == null) return play;
+            final queueIds = queueContextSuffix(contextTracks, contextOffset + index);
+            return () => contextual(track, queueIds);
+          }
+
           final trackNumber =
               !destination.artist && track.trackNumber != null && track.trackNumber! > 0
               ? track.trackNumber
@@ -720,7 +753,7 @@ class _DestinationTrackGroup extends StatelessWidget {
                 discScope,
                 index,
               )),
-              onPlay: actions.play(track),
+              onPlay: playAction(),
               onFavorite: actions.favorite(track),
               rank: trackNumber,
             ),

@@ -53,16 +53,13 @@ Future<void> main() async {
                 return BloodCoreHost.openNative(
                   supportDirectory: supportDir,
                   providerLiveMode: _providerLiveMode,
-                  cleanApp: _providerLiveMode,
+                  cleanApp: true,
                 );
               }
             : null,
         openHost: android
             ? null
-            : () => BloodCoreHost.openNative(
-                providerLiveMode: _providerLiveMode,
-                cleanApp: _providerLiveMode,
-              ),
+            : () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode, cleanApp: true),
       ),
     );
     return;
@@ -835,6 +832,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
           _progress.value = event;
         }
       case Connection(:final ready):
+        if (!ready) _library.value = null;
         _setLink(ready ? .ready : .idle);
       case QueueChanged(:final revision):
         if (_link == .lost) return;
@@ -852,7 +850,9 @@ class _PlaybackShellState extends State<PlaybackShell> {
         final prevLib = _libraryRevision;
         final prevQueueRev = _queueRevision;
         if (event.libraryRevision case final revision?) {
-          _library.attach(revision);
+          if (_libraryRevision != revision || _library.value == null) {
+            _library.attach(revision);
+          }
           _libraryRevision = revision;
         } else if (event.choices != null) {
           _library.value = null;
@@ -974,7 +974,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     };
   }
 
-  Future<String?> _playCatalogTrack(Track track) async {
+  Future<String?> _playCatalogTrack(Track track, {List<String>? queueContext}) async {
     final player = _player;
     if (!mounted || player == null || _link == .lost) {
       return mounted ? Strings.of(context).disconnected : null;
@@ -982,7 +982,14 @@ class _PlaybackShellState extends State<PlaybackShell> {
     final isSameSelected = player.selected && player.track?.id == track.id;
     final ok = isSameSelected
         ? await _send(_session, .toggle, player)
-        : await _send(_session, .start, player, target: track, fromCatalog: true);
+        : await _send(
+            _session,
+            .start,
+            player,
+            target: track,
+            fromCatalog: true,
+            queueContext: queueContext,
+          );
     if (ok || !mounted) return null;
     final strings = Strings.of(context);
     return switch (_failure?.problem) {
@@ -1002,6 +1009,7 @@ class _PlaybackShellState extends State<PlaybackShell> {
     bool library = false,
     bool fromQueue = false,
     bool fromCatalog = false,
+    List<String>? queueContext,
     PlaybackSeek? seek,
   }) async {
     final item = target ?? displayed.track;
@@ -1025,16 +1033,19 @@ class _PlaybackShellState extends State<PlaybackShell> {
     if (seek != null && !seek.admitted) return false;
     final token = previewStart ? Object() : null;
     if (token != null) setState(() => _start = (token: token, awaitingConnection: _link == .idle));
-    final queueIds =
-        action == .start &&
-            !library &&
-            !fromCatalog &&
-            _hasRealQueue &&
-            _choices.length > 1 &&
-            _choices.length <= 500 &&
-            _choices.any((t) => t.id == item.id)
-        ? [for (final t in _choices) t.id]
-        : null;
+    List<String>? queueIds;
+    if (action == .start) {
+      queueIds = queueContext;
+      if (queueIds == null &&
+          !library &&
+          !fromCatalog &&
+          _hasRealQueue &&
+          _choices.length > 1 &&
+          _choices.length <= 500 &&
+          _choices.any((t) => t.id == item.id)) {
+        queueIds = [for (final t in _choices) t.id];
+      }
+    }
     PlaybackProblem? problem;
     try {
       problem = await widget.send(
@@ -1317,21 +1328,37 @@ class _PlaybackShellState extends State<PlaybackShell> {
     if (_homeController case final controller?) {
       sheet = HomeScope(controller: controller, child: sheet);
     }
+    Future<bool> command(
+      MusicReader reader,
+      PlaybackAction action,
+      Track item, [
+      List<String>? queueContext,
+    ]) async {
+      if (player == null ||
+          inputEpoch != _inputEpoch ||
+          !identical(reader, _library.value) ||
+          _hasConflictingOrigins(item)) {
+        return false;
+      }
+      if (action == .start && selected && item.id == track?.id && queueContext == null) {
+        return _send(session, .toggle, player);
+      }
+      return _send(
+        session,
+        action,
+        player,
+        target: item,
+        library: true,
+        queueContext: queueContext,
+      );
+    }
+
     return MusicLibraryScope(
       notifier: _library,
       playCatalogTrack: _playCatalogTrack,
-      command: (reader, action, item) async {
-        if (player == null ||
-            inputEpoch != _inputEpoch ||
-            !identical(reader, _library.value) ||
-            _hasConflictingOrigins(item)) {
-          return false;
-        }
-        if (action == .start && selected && item.id == track?.id) {
-          return _send(session, .toggle, player);
-        }
-        return _send(session, action, player, target: item, library: true);
-      },
+      command: (reader, action, item) => command(reader, action, item),
+      commandWithContext: (reader, action, item, queueIds) =>
+          command(reader, action, item, queueIds),
       child: sheet,
     );
   }

@@ -6,6 +6,7 @@ import '../cover.dart';
 import '../downloads/downloads_flow.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
+import '../search/search_models.dart';
 import '../strings.dart';
 import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
@@ -352,6 +353,60 @@ class LibraryFlowState extends State<LibraryFlow> {
       _selectedDetailDisc = null;
       _resetDetailItems(load: true);
     });
+  }
+
+  /// Opens the library detail page for a local search hit from any state.
+  ///
+  /// Albums and artists enter their directory section and push the
+  /// destination detail in a single transition. Playlists open by library ID.
+  ///
+  /// Returns `true` when the hit kind is handled and the flow is active.
+  bool openLocalSearchHit(SearchHitItem hit) {
+    if (!hit.isLocal || !widget.isActive() || _reader == null || _library == null) return false;
+    switch (hit.kind) {
+      case SearchKind.albums:
+      case SearchKind.artists:
+        final target = hit.kind == SearchKind.albums
+            ? _LibrarySection.albums
+            : _LibrarySection.artists;
+        final destination = MusicDestination(
+          id: hit.id,
+          title: hit.title,
+          artist: hit.kind == SearchKind.artists,
+          liked: false,
+          subtitle: hit.artists.isNotEmpty
+              ? hit.artists
+              : (hit.album.isNotEmpty ? hit.album : null),
+          artworkAsset: hit.artworkAsset,
+        );
+        cancelPointers();
+        _detailTopBarSolid.value = !destination.artist && destination.artworkAsset != null
+            ? 0.0
+            : 1.0;
+        setState(() {
+          _visit++;
+          _favoriteError = false;
+          _removed = null;
+          _section = target;
+          _view = null;
+          _clearDirectory();
+          _resetActivity();
+          _detailDestination = destination;
+          _detailDiscs = null;
+          _detailDiscsReader = null;
+          _selectedDetailDisc = null;
+          _resetDetailItems(load: true);
+        });
+        return true;
+      case SearchKind.playlists:
+        final flow = _playlistFlow.currentState;
+        if (flow == null || hit.id.isEmpty) return false;
+        _openPlaylists();
+        flow.openPlaylistById(hit.id);
+        return true;
+      default:
+        return false;
+    }
   }
 
   void _setDirectoryFavoritesOnly(bool favoritesOnly) {
@@ -1944,6 +1999,13 @@ class LibraryFlowState extends State<LibraryFlow> {
                               destination: detailDestination,
                               tracks: _detailTracks,
                               actions: actions,
+                              onPlayWithContext: reader == null || scope == null
+                                  ? null
+                                  : (item, queueIds) {
+                                      if (validVisit()) {
+                                        scope.commandInContext(reader, .start, item, queueIds);
+                                      }
+                                    },
                               header: widget.header,
                               scroll: _detailScroll,
                               topBarSolid: _detailTopBarSolid,

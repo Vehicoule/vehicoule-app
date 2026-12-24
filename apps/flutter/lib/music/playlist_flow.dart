@@ -392,7 +392,13 @@ class PlaylistFlowState extends State<PlaylistFlow> {
   }
 
   void _openPlaylist(String playlistId) {
-    if (!_active || !_open || _openPlaylistId != null || _reader == null || _library == null) {
+    if (!_open || _openPlaylistId != null) return;
+    openPlaylistById(playlistId);
+  }
+
+  /// Search can enter a playlist directly, even from outside the directory.
+  void openPlaylistById(String playlistId) {
+    if (!_active || playlistId.isEmpty || _reader == null || _library == null) {
       return;
     }
     widget.onCancelPointers?.call();

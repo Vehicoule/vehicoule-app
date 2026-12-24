@@ -1314,17 +1314,27 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     bool validVisit() =>
         mounted && widget.isActive() && visit == _visit && identical(reader, _reader);
 
+    VoidCallback? play(Track item, [int? contextIndex]) {
+      final currentReader = reader;
+      final currentScope = scope;
+      if (currentReader == null || currentScope == null) return null;
+      final queueIds = contextIndex == null ? null : queueContextSuffix(_tracks, contextIndex);
+      return () {
+        if (!validVisit()) return;
+        final target = _withPlaylistId(item);
+        if (queueIds == null) {
+          currentScope.command(currentReader, PlaybackAction.start, target);
+        } else {
+          currentScope.commandInContext(currentReader, PlaybackAction.start, target, queueIds);
+        }
+      };
+    }
+
     final trackActions = TrackActions(
       current: widget.actions.current,
       playing: widget.actions.playing,
       playbackIdentity: widget.actions.playbackIdentity,
-      play: (item) => reader == null || scope == null
-          ? null
-          : () {
-              if (validVisit()) {
-                scope.command(reader, PlaybackAction.start, _withPlaylistId(item));
-              }
-            },
+      play: (item) => play(item),
       favorite: (item) => _favoriting || reader == null || scope == null
           ? null
           : () {
@@ -1358,6 +1368,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
         colors: colors,
         playlist: playlist,
         trackActions: trackActions,
+        playAt: (track, index) => play(track, index),
         busy: busy,
         validVisit: validVisit,
       ),
@@ -1424,6 +1435,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
     required ColorScheme colors,
     required MusicPlaylist? playlist,
     required TrackActions trackActions,
+    required VoidCallback? Function(Track, int) playAt,
     required bool busy,
     required bool Function() validVisit,
   }) {
@@ -1801,7 +1813,7 @@ class PlaylistDetailState extends State<PlaylistDetail> {
                           playlist.version,
                           index,
                         )),
-                        onPlay: trackActions.play(track),
+                        onPlay: playAt(track, index),
                         onFavorite: trackActions.favorite(track),
                       ),
                     );

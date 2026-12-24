@@ -4,26 +4,51 @@ part of 'blood_host.dart';
 // BloodSearchBackend (implements SearchBackend)
 // -----------------------------------------------------------------------------
 
-final class _BloodSearchBackend implements SearchBackend {
+final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext {
   _BloodSearchBackend(this._host);
 
   final BloodCoreHost _host;
   int _searchEpoch = 0;
 
+  /// Upper bound of playable track IDs retained per source (local/remote) for
+  /// the current successful music search context. Matches the 500-track
+  /// context cap the shell applies to `PlaybackCommand.queueIds` in
+  /// `main.dart`, so a tap on any realistically visible result row still
+  /// resolves a context while a huge library match cannot grow this state
+  /// without bound.
+  static const int maxContextIdsPerSource = 500;
+
+  /// Upper bound of IDs returned by [contextForTrack], including the tapped
+  /// track itself: the tapped track plus up to 50 successors, mirroring
+  /// `defaultMaxContextEnqueue` in `queue_context.dart`.
+  static const int maxContextSuffixIds = 51;
+
+  // Ordered playable track IDs of the current successful music search, kept
+  // as two separate lists: local library IDs and remote catalog IDs never mix
+  // inside one context. Cleared when a new search starts (stale fencing) and
+  // only repopulated when that search completes on the current epoch.
+  List<String> _contextLocalTrackIds = const <String>[];
+  List<String> _contextRemoteTrackIds = const <String>[];
+
   @override
   Future<void> cancelSearch() async {
     _searchEpoch++;
+    _clearSearchContext();
   }
 
   @override
   Future<SearchResponse> searchLocal(String query, SearchUniverse universe, SearchKind kind) async {
     final epoch = ++_searchEpoch;
+    // A new search immediately fences the previous context: taps landing while
+    // this search is in flight must never see the previous query's tracks.
+    _clearSearchContext();
     final trimmed = query.trim();
     if (trimmed.isEmpty || universe != SearchUniverse.music) {
       return SearchResponse(query: query);
     }
     final hits = await _matchLocal(trimmed, kind);
     if (epoch != _searchEpoch) return SearchResponse(query: query);
+    _commitMusicSearchContext(localHits: hits, remoteHits: const <SearchHitItem>[]);
     return SearchResponse(query: query, localHits: hits);
   }
 
@@ -35,6 +60,9 @@ final class _BloodSearchBackend implements SearchBackend {
     bool includeLyrics,
   ) async {
     final epoch = ++_searchEpoch;
+    // A new search immediately fences the previous context: taps landing while
+    // this search is in flight must never see the previous query's tracks.
+    _clearSearchContext();
     final trimmed = query.trim();
     if (trimmed.isEmpty) return SearchResponse(query: query);
 
@@ -46,6 +74,16 @@ final class _BloodSearchBackend implements SearchBackend {
     final failedProviders = <String>[];
     final kindGapProviders = <String>[];
 
+    // Primary-operation outcome tracking, used only to distinguish a totally
+    // empty music response caused by timeout/offline/no active provider from a
+    // legitimate zero-hit answer. The optional lyrics enrichment below never
+    // feeds these counters: its failures already surface via failedProviders.
+    var attemptedProviders = 0;
+    var cleanCompletions = 0;
+    var kindGaps = 0;
+    var unexpectedFailures = 0;
+    final failureCodes = <int>[];
+
     final providers = _host._providers;
     if (universe == SearchUniverse.music && providers != null) {
       final status = providers.status();
@@ -54,6 +92,7 @@ final class _BloodSearchBackend implements SearchBackend {
         for (final plugin in status.plugins) {
           if (epoch != _searchEpoch) return SearchResponse(query: query);
           if (!plugin.active || !plugin.capabilities.contains('search')) continue;
+          attemptedProviders++;
           try {
             final res = providers.search(
               plugin.id,
@@ -62,6 +101,9 @@ final class _BloodSearchBackend implements SearchBackend {
               limit: 20,
               universe: 'music',
             );
+            // A completed call is a clean answer even when every returned item
+            // is post-filtered out: the emptiness is then a genuine zero hit.
+            cleanCompletions++;
             for (final item in res.items) {
               final mappedKind = _fromProviderKind(item.kind);
               if (kind != SearchKind.all && kind != SearchKind.lyrics && mappedKind != kind) {
@@ -113,12 +155,15 @@ final class _BloodSearchBackend implements SearchBackend {
                 searchKind != 'tracks';
             if (isKindGap) {
               kindGapProviders.add(plugin.name);
+              kindGaps++;
             } else {
               failedProviders.add(plugin.name);
+              failureCodes.add(e.code);
               BloodCoreHost._logProviderErrorDetail('search', plugin.id, e);
             }
           } catch (e) {
             failedProviders.add(plugin.name);
+            unexpectedFailures++;
             debugPrint('[BloodSearch] provider ${plugin.id} search unexpected error: $e');
           }
         }
@@ -129,6 +174,7 @@ final class _BloodSearchBackend implements SearchBackend {
         for (final plugin in status.plugins) {
           if (epoch != _searchEpoch) return SearchResponse(query: query);
           if (!plugin.active) continue;
+          attemptedProviders++;
 
           // Prefer `vcp_lyrics_search` (find tracks by lyric line) on every
           // active plugin — the native host rejects unsupported ones. Fall back
@@ -136,11 +182,8 @@ final class _BloodSearchBackend implements SearchBackend {
           // an older dylib or the provider reports `unsupported_format`.
           var handled = false;
           try {
-            final res = providers.lyricsSearch(
-              plugin.id,
-              lyricQuery: trimmed,
-              limit: 20,
-            );
+            final res = providers.lyricsSearch(plugin.id, lyricQuery: trimmed, limit: 20);
+            cleanCompletions++;
             for (final candidate in res.candidates) {
               final artistLine = candidate.artists.isEmpty
                   ? plugin.name
@@ -160,14 +203,17 @@ final class _BloodSearchBackend implements SearchBackend {
             handled = true;
           } on ProviderHostException catch (e) {
             final symbolMissing =
-                e.code == ProviderHostException.unsupported &&
-                e.operation == 'lyricsSearch';
+                e.code == ProviderHostException.unsupported && e.operation == 'lyricsSearch';
             final unsupportedFormat = e.errorCode == 'unsupported_format';
             if (!symbolMissing && !unsupportedFormat) {
               // Real failure (rate_limited, offline, …): surface it, never
               // silently swallow into an empty result.
-              if (!_isNoMatch(e)) {
+              if (_isNoMatch(e)) {
+                // Legitimate "no match" domain answer, not an outage.
+                cleanCompletions++;
+              } else {
                 failedProviders.add(plugin.name);
+                failureCodes.add(e.code);
               }
               BloodCoreHost._logProviderErrorDetail('lyricsSearch', plugin.id, e);
               continue;
@@ -176,6 +222,7 @@ final class _BloodSearchBackend implements SearchBackend {
             // Fall through to legacy lyrics() fetch below.
           } catch (e) {
             failedProviders.add(plugin.name);
+            unexpectedFailures++;
             debugPrint('[BloodSearch] provider ${plugin.id} lyricsSearch unexpected: $e');
             continue;
           }
@@ -183,13 +230,15 @@ final class _BloodSearchBackend implements SearchBackend {
 
           // Fallback: legacy per-track lyrics fetch (older dylib or
           // unsupported_format from lyricsSearch).
-          if (!plugin.capabilities.contains('lyrics')) continue;
+          if (!plugin.capabilities.contains('lyrics')) {
+            // Attempted but incapable of lyrics: a capability gap, not an
+            // outage, and not a clean zero-hit answer either.
+            kindGaps++;
+            continue;
+          }
           try {
-            final res = providers.lyrics(
-              plugin.id,
-              title: trimmed,
-              artist: trimmed,
-            );
+            final res = providers.lyrics(plugin.id, title: trimmed, artist: trimmed);
+            cleanCompletions++;
             if (!res.instrumental && (res.hasSyncedLyrics || res.hasPlainLyrics)) {
               lyricMatches.add(
                 SearchLyricMatch(
@@ -204,11 +253,16 @@ final class _BloodSearchBackend implements SearchBackend {
               );
             }
           } on ProviderHostException catch (e) {
-            if (!_isNoMatch(e)) {
+            if (_isNoMatch(e)) {
+              // Legitimate "no match" domain answer, not an outage.
+              cleanCompletions++;
+            } else {
               failedProviders.add(plugin.name);
+              failureCodes.add(e.code);
             }
             BloodCoreHost._logProviderErrorDetail('lyrics', plugin.id, e);
           } catch (e) {
+            unexpectedFailures++;
             debugPrint('[BloodSearch] provider ${plugin.id} lyrics unexpected: $e');
           }
         }
@@ -258,6 +312,9 @@ final class _BloodSearchBackend implements SearchBackend {
     }
 
     if (epoch != _searchEpoch) return SearchResponse(query: query);
+    if (universe == SearchUniverse.music) {
+      _commitMusicSearchContext(localHits: localHits, remoteHits: remoteHits);
+    }
     return SearchResponse(
       query: query,
       localHits: localHits,
@@ -265,6 +322,19 @@ final class _BloodSearchBackend implements SearchBackend {
       lyricMatches: lyricMatches,
       failedProviders: failedProviders,
       kindGapProviders: kindGapProviders,
+      problem: _deriveEmptySearchProblem(
+        universe: universe,
+        localHits: localHits,
+        remoteHits: remoteHits,
+        lyricMatches: lyricMatches,
+        failedProviders: failedProviders,
+        kindGapProviders: kindGapProviders,
+        attemptedProviders: attemptedProviders,
+        cleanCompletions: cleanCompletions,
+        kindGaps: kindGaps,
+        unexpectedFailures: unexpectedFailures,
+        failureCodes: failureCodes,
+      ),
     );
   }
 
@@ -312,6 +382,130 @@ final class _BloodSearchBackend implements SearchBackend {
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Current successful music search context
+  // ---------------------------------------------------------------------------
+
+  /// Returns the bounded suffix of the current successful music search context
+  /// beginning at [trackId], or null when there is no current context or the
+  /// track is not part of it.
+  ///
+  /// Local and remote contexts are separate ordered lists: a tap on a local
+  /// hit returns the following local track IDs only, and a tap on a remote hit
+  /// returns the following remote track IDs only, so transient remote rows are
+  /// never mixed into a library-derived context (or vice versa). When an ID
+  /// appears in both lists the local context wins. The returned list starts
+  /// with [trackId] itself and holds at most [maxContextSuffixIds] IDs.
+  ///
+  /// The context is cleared as soon as a new search starts (including empty
+  /// queries and [cancelSearch]) and is only repopulated when a music search
+  /// completes on the current epoch, so a stale in-flight search can never
+  /// resurrect an older context. Remote IDs are guaranteed to be registered in
+  /// the host catalog. This method is pure: it never starts playback or
+  /// mutates host state.
+  @override
+  List<String>? contextForTrack(String trackId) {
+    final localIndex = _contextLocalTrackIds.indexOf(trackId);
+    if (localIndex >= 0) {
+      return _contextSuffix(_contextLocalTrackIds, localIndex);
+    }
+    final remoteIndex = _contextRemoteTrackIds.indexOf(trackId);
+    if (remoteIndex >= 0) {
+      return _contextSuffix(_contextRemoteTrackIds, remoteIndex);
+    }
+    return null;
+  }
+
+  static List<String> _contextSuffix(List<String> ids, int start) {
+    var end = start + maxContextSuffixIds;
+    if (end > ids.length) end = ids.length;
+    return List<String>.unmodifiable(ids.sublist(start, end));
+  }
+
+  void _clearSearchContext() {
+    _contextLocalTrackIds = const <String>[];
+    _contextRemoteTrackIds = const <String>[];
+  }
+
+  /// Replaces the current context with the playable track IDs of a successful
+  /// music search that completed on the current epoch. Only track-kind rows
+  /// are playable; remote IDs are additionally required to be registered in
+  /// the host catalog so the context never references unknown recordings.
+  void _commitMusicSearchContext({
+    required List<SearchHitItem> localHits,
+    required List<SearchHitItem> remoteHits,
+  }) {
+    final localIds = <String>[];
+    final seenLocal = <String>{};
+    for (final hit in localHits) {
+      if (!hit.isLocal || hit.kind != SearchKind.tracks) continue;
+      if (localIds.length >= maxContextIdsPerSource) break;
+      if (seenLocal.add(hit.id)) localIds.add(hit.id);
+    }
+    final remoteIds = <String>[];
+    final seenRemote = <String>{};
+    for (final hit in remoteHits) {
+      if (hit.isLocal || hit.kind != SearchKind.tracks) continue;
+      if (remoteIds.length >= maxContextIdsPerSource) break;
+      if (!_host._catalog.containsKey(hit.id)) continue;
+      if (seenRemote.add(hit.id)) remoteIds.add(hit.id);
+    }
+    _contextLocalTrackIds = List<String>.unmodifiable(localIds);
+    _contextRemoteTrackIds = List<String>.unmodifiable(remoteIds);
+  }
+
+  /// Distinguishes a totally empty music response caused by an unreachable or
+  /// absent provider layer (timeout / offline / no active provider) from a
+  /// legitimate zero-hit answer, which keeps `problem` null so the UI shows
+  /// its normal "no results" state.
+  ///
+  /// Partial successes always keep `problem` null: any local, remote or lyrics
+  /// hit means the response is delivered as-is with `failedProviders` /
+  /// `kindGapProviders` banners. Capability gaps likewise never become a
+  /// problem — they stay on `kindGapProviders` so an empty kind screen still
+  /// explains itself. Only when every attempted provider failed with the same
+  /// transport code does that code become the response problem; mixed or
+  /// other failures keep surfacing through `failedProviders` alone.
+  static SearchProblem? _deriveEmptySearchProblem({
+    required SearchUniverse universe,
+    required List<SearchHitItem> localHits,
+    required List<SearchHitItem> remoteHits,
+    required List<SearchLyricMatch> lyricMatches,
+    required List<String> failedProviders,
+    required List<String> kindGapProviders,
+    required int attemptedProviders,
+    required int cleanCompletions,
+    required int kindGaps,
+    required int unexpectedFailures,
+    required List<int> failureCodes,
+  }) {
+    if (universe != SearchUniverse.music) return null;
+    if (localHits.isNotEmpty || remoteHits.isNotEmpty || lyricMatches.isNotEmpty) {
+      return null;
+    }
+    if (attemptedProviders == 0) {
+      // No provider was even invoked for the requested kind. Only declare
+      // "no active provider" when no other banner already explains the
+      // emptiness, so surfaced failure/gap detail is never hidden.
+      if (failedProviders.isEmpty && kindGapProviders.isEmpty) {
+        return SearchProblem.noProvider;
+      }
+      return null;
+    }
+    if (cleanCompletions == 0 &&
+        kindGaps == 0 &&
+        unexpectedFailures == 0 &&
+        failureCodes.isNotEmpty) {
+      if (failureCodes.every((code) => code == ProviderHostException.timeout)) {
+        return SearchProblem.timeout;
+      }
+      if (failureCodes.every((code) => code == ProviderHostException.offline)) {
+        return SearchProblem.offline;
+      }
+    }
+    return null;
+  }
+
   Future<List<SearchHitItem>> _matchLocal(String query, SearchKind kind) async {
     final needle = query.toLowerCase();
     final hits = <SearchHitItem>[];
@@ -345,9 +539,9 @@ final class _BloodSearchBackend implements SearchBackend {
         }
       }
       if ((kind == SearchKind.all || kind == SearchKind.albums) &&
-          seenAlbums.add(meta.albumId) &&
           (meta.album.toLowerCase().contains(needle) ||
-              meta.artist.toLowerCase().contains(needle))) {
+              meta.artist.toLowerCase().contains(needle)) &&
+          seenAlbums.add(meta.albumId)) {
         hits.add(
           SearchHitItem(
             id: meta.albumId,
@@ -365,8 +559,8 @@ final class _BloodSearchBackend implements SearchBackend {
         );
       }
       if ((kind == SearchKind.all || kind == SearchKind.artists) &&
-          seenArtists.add(meta.artistId) &&
-          meta.artist.toLowerCase().contains(needle)) {
+          meta.artist.toLowerCase().contains(needle) &&
+          seenArtists.add(meta.artistId)) {
         hits.add(
           SearchHitItem(
             id: meta.artistId,
@@ -426,4 +620,3 @@ final class _BloodSearchBackend implements SearchBackend {
   /// surfaced as provider outages in [SearchResponse.failedProviders].
   static bool _isNoMatch(ProviderHostException e) => e.errorCode == 'no_match';
 }
-

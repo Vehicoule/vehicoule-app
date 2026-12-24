@@ -229,14 +229,15 @@ void main() {
     final pillStart = tester.getCenter(indicator);
     final first = await tester.startGesture(start);
     await tester.pump();
-    await first.moveBy(const Offset(7, 0));
+    // Clear the 18 px system touch slop so the drag starts and the pill tracks the finger.
+    await first.moveBy(const Offset(20, 0));
     await tester.pump();
-    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 7, .01));
+    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 20, .01));
     final other = await tester.startGesture(start + const Offset(80, 0));
     await other.moveBy(const Offset(48, 0));
     await other.up();
     await tester.pump();
-    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 7, .01));
+    expect(tester.getCenter(indicator).dx, closeTo(pillStart.dx + 20, .01));
     await first.cancel();
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
@@ -250,7 +251,8 @@ void main() {
     await mount(t);
     final music = find.widgetWithIcon(TextButton, Icons.music_note_rounded);
     final finger = await t.startGesture(t.getCenter(music));
-    await finger.moveBy(const Offset(7, 0));
+    // Clear the 18 px system touch slop so the drag is active before counting rebuilds.
+    await finger.moveBy(const Offset(20, 0));
     await t.pump();
     var rebuilds = 0;
     final original = debugOnRebuildDirtyWidget;
@@ -306,15 +308,19 @@ void main() {
     final video = find.widgetWithIcon(TextButton, Icons.smart_display_rounded);
     final indicator = find.byKey(const ValueKey('universe-indicator'));
 
-    // Fling right by less than half a button width with brisk velocity -> commits to Video.
-    await tester.fling(music, const Offset(18, 0), 500);
+    // Flick right past the 18 px system touch slop but under half a button width at
+    // 500 px/s -> the velocity projection commits to Video. Few, large moves keep the
+    // velocity tracker's recent window spanning the whole flick; tester.fling splits
+    // it into 50 moves, which shrinks the windowed displacement below the slop and
+    // zeroes the fling velocity.
+    await tester.timedDrag(music, const Offset(20, 0), const Duration(milliseconds: 40));
     await tester.pumpAndSettle();
     expect(_selected(tester, video), isTrue);
     expect(tester.getRect(indicator).left, closeTo(tester.getRect(video).left, .01));
     expect(tester.binding.transientCallbackCount, 0);
 
     // Fling back left briskly -> commits back to Music.
-    await tester.fling(video, const Offset(-18, 0), 500);
+    await tester.timedDrag(video, const Offset(-20, 0), const Duration(milliseconds: 40));
     await tester.pumpAndSettle();
     expect(_selected(tester, music), isTrue);
     expect(tester.getRect(indicator).left, closeTo(tester.getRect(music).left, .01));
@@ -607,7 +613,9 @@ void main() {
       await tester.tap(to);
       await tester.pump(const Duration(milliseconds: 120));
       final gesture = await tester.startGesture(tester.getCenter(to));
-      await gesture.moveBy(const Offset(7, 0));
+      // Above the 18 px system touch slop (a real drag) but under the 24 px commit
+      // threshold, so the release must keep the committed universe.
+      await gesture.moveBy(const Offset(20, 0));
       await tester.pump();
       await gesture.up();
       await tester.pumpAndSettle();
@@ -898,6 +906,9 @@ void main() {
       expect((list.delegate as SliverChildBuilderDelegate).addRepaintBoundaries, isTrue);
 
       // At midpoint between Music and Video (24 px drag), neither label should be visible.
+      // The Music label is hit-testable at rest, so the midpoint check proves the fade
+      // responds to the drag position instead of passing vacuously.
+      expect(find.text('Music').hitTestable(), findsOneWidget);
       final midDrag = await tester.startGesture(tester.getCenter(music));
       await midDrag.moveBy(const Offset(24, 0));
       await tester.pump();
@@ -908,13 +919,18 @@ void main() {
       await tester.pumpAndSettle();
 
       // Grabbing mid-flight while jumping Music -> Books must not teleport the indicator.
+      // The first pump only starts the spring clock, so a second pump puts the pill
+      // genuinely between slots before the grab.
       await tester.tap(books);
+      await tester.pump(const Duration(milliseconds: 64));
       await tester.pump(const Duration(milliseconds: 64));
       final beforeGrab = tester.getRect(indicator).left;
       final grab = await tester.startGesture(tester.getCenter(books));
-      await grab.moveBy(const Offset(-8, 0));
+      // The grab must clear the 18 px system touch slop to win the drag arena; the
+      // pill then tracks the finger one-to-one instead of jumping to a slot.
+      await grab.moveBy(const Offset(-20, 0));
       await tester.pump();
-      expect((tester.getRect(indicator).left - beforeGrab).abs(), lessThan(18.0));
+      expect(tester.getRect(indicator).left, closeTo(beforeGrab - 20, .01));
       await grab.cancel();
       await tester.pumpAndSettle();
     },

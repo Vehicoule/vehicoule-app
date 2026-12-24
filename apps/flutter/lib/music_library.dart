@@ -12,6 +12,25 @@ typedef MusicReader = Future<MusicPage?> Function(
   String? excluded,
 ]);
 
+typedef MusicContextCommand = Future<bool> Function(
+  MusicReader reader,
+  PlaybackAction action,
+  Track track,
+  List<String> queueIds,
+);
+
+const _queueContextFollowLimit = 50;
+
+/// Returns the tapped occurrence and at most 50 following occurrences in display order.
+List<String> queueContextSuffix(List<Track> tracks, int tappedIndex) {
+  if (tappedIndex < 0 || tappedIndex >= tracks.length) {
+    throw ArgumentError.value(tappedIndex, 'tappedIndex', 'must identify an occurrence in tracks');
+  }
+  final remaining = tracks.length - tappedIndex;
+  final count = remaining < _queueContextFollowLimit + 1 ? remaining : _queueContextFollowLimit + 1;
+  return [for (var i = 0; i < count; i++) tracks[tappedIndex + i].id];
+}
+
 class MusicLibrary extends ValueNotifier<MusicReader?> {
   MusicLibrary(this._api) : super(null);
 
@@ -276,6 +295,7 @@ class MusicLibraryScope extends InheritedNotifier<MusicLibrary> {
   const MusicLibraryScope({
     super.key,
     required this.command,
+    this.commandWithContext,
     this.playCatalogTrack,
     required super.notifier,
     required super.child,
@@ -283,10 +303,25 @@ class MusicLibraryScope extends InheritedNotifier<MusicLibrary> {
 
   final Future<bool> Function(MusicReader, PlaybackAction, Track) command;
 
+  /// Optional command variant carrying the ordered suffix from the tapped occurrence.
+  final MusicContextCommand? commandWithContext;
+
+  Future<bool> commandInContext(
+    MusicReader reader,
+    PlaybackAction action,
+    Track track,
+    List<String> queueIds,
+  ) {
+    final contextual = commandWithContext;
+    return contextual == null
+        ? command(reader, action, track)
+        : contextual(reader, action, track, queueIds);
+  }
+
   /// Starts playback of any persisted music track in SQLite (liked or unliked,
   /// local or saved from search/catalog) via `fromCatalog: true`, returning a
   /// localized error message on failure or `null` on success.
-  final Future<String?> Function(Track)? playCatalogTrack;
+  final Future<String?> Function(Track, {List<String>? queueContext})? playCatalogTrack;
 
   static MusicLibraryScope? scopeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MusicLibraryScope>();

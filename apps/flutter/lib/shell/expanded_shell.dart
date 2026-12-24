@@ -691,7 +691,13 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
     final playCatalog = libraryScope?.playCatalogTrack;
     if (playCatalog != null) {
-      final problem = await playCatalog(track);
+      final backend = _searchController?.backend;
+      final problem = await playCatalog(
+        track,
+        queueContext: backend is SearchPlaybackContext
+            ? (backend as SearchPlaybackContext).contextForTrack(track.id)
+            : null,
+      );
       if (!mounted || problem == null || problem.isEmpty) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
       return;
@@ -708,7 +714,11 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     if (!mounted || hit.id.isEmpty || hit.kind != SearchKind.tracks) return;
     for (final existing in widget.tracks) {
       if (existing.id == hit.id) {
-        widget.play(existing)?.call();
+        if (_searchController?.backend is SearchPlaybackContext) {
+          unawaited(_playTrackViaHost(existing));
+        } else {
+          widget.play(existing)?.call();
+        }
         return;
       }
     }
@@ -748,6 +758,14 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     } finally {
       _playingRemoteSearchHits.remove(hit.hitKey);
     }
+  }
+
+  void _openLocalSearchHit(SearchHitItem hit) {
+    if (!mounted || !_searchOpen || _world != 0 || !hit.isLocal || hit.id.isEmpty) return;
+    _selectTab(2);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isLibrary) _library.currentState?.openLocalSearchHit(hit);
+    });
   }
 
   void _openRemoteSearchHit(SearchHitItem hit) {
@@ -1223,6 +1241,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
                       onBack: _exitSearch,
                       onPlayLocal: _playLocalSearchHit,
                       onPlayRemote: _playRemoteSearchHit,
+                      onOpenLocal: _openLocalSearchHit,
                       onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
                       onHitSaved: widget.onSearchHitSaved,
                     ),

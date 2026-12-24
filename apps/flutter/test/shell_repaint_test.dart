@@ -88,7 +88,7 @@ void main() {
       // Cross touch slop so horizontal drag is active before measuring mid-drag frames.
       final finger = await tester.startGesture(tester.getCenter(music));
       await tester.pump();
-      await finger.moveBy(const Offset(8, 0));
+      await finger.moveBy(const Offset(20, 0));
       await tester.pump();
 
       final startCenterX = tester.getCenter(indicator).dx;
@@ -120,7 +120,7 @@ void main() {
 
         // Drag through the 0 -> 1 transition where cover is continuously in (0, 1).
         for (var i = 0; i < 10; i++) {
-          await finger.moveBy(const Offset(4, 0));
+          await finger.moveBy(const Offset(2, 0));
           await tester.pump(const Duration(microseconds: 8333));
         }
       } finally {
@@ -128,7 +128,7 @@ void main() {
       }
 
       expect(forbiddenRebuilds, 0, reason: 'drag must not rebuild icons, transforms or materials');
-      expect(tester.getCenter(indicator).dx, closeTo(startCenterX + 40, .5));
+      expect(tester.getCenter(indicator).dx, closeTo(startCenterX + 20, .5));
       expect(
         _picturesOf(indicatorPillBoundary),
         orderedEquals(beforeIndicatorPill),

@@ -6,8 +6,7 @@ import 'dart:isolate';
 // Capture only the native address, never the owner's NativeCallable.
 Future<int> _join(int address) => Isolate.run(
   () =>
-      Pointer<NativeFunction<Int32 Function()>>.fromAddress(address)
-          .asFunction<int Function()>()(),
+      Pointer<NativeFunction<Int32 Function()>>.fromAddress(address).asFunction<int Function()>()(),
 );
 
 class EnqueueFailure extends StateError {
@@ -27,41 +26,35 @@ class WireOwner {
     String? checkpoint,
     bool cleanApp = false,
   }) {
+    if (session <= 0) {
+      throw ArgumentError.value(session, 'session', 'must be positive');
+    }
     final start = lib
         .lookupFunction<
           Int32 Function(Uint64, Pointer<NativeFunction<_Listener>>),
           int Function(int, Pointer<NativeFunction<_Listener>>)
         >(shell ? 'vca_shell_start' : 'vca_wire_start');
     _send = lib
-        .lookupFunction<
-          Int64 Function(Pointer<Uint8>, Size),
-          int Function(Pointer<Uint8>, int)
-        >('vca_wire_send');
-    _replaceLoad = lib
-        .lookupFunction<Int64 Function(), int Function()>(
-          'vca_wire_replace_load',
+        .lookupFunction<Int64 Function(Pointer<Uint8>, Size), int Function(Pointer<Uint8>, int)>(
+          'vca_wire_send',
         );
-    _setRegion = lib.lookupFunction<
-          Int64 Function(Pointer<Uint8>, Size),
-          int Function(Pointer<Uint8>, int)
-        >('vca_wire_set_region');
-    _setProviderDisabled = lib.lookupFunction<
-          Int64 Function(Uint64, Bool),
-          int Function(int, bool)
-        >('vca_wire_set_provider_disabled');
-    _deviceCheck = lib.lookupFunction<
-          Int64 Function(Uint64, Bool),
-          int Function(int, bool)
-        >('vca_wire_device_check');
-    _setSaved = lib.lookupFunction<Int64 Function(Bool), int Function(bool)>(
-      'vca_wire_set_saved',
+    _replaceLoad = lib.lookupFunction<Int64 Function(), int Function()>('vca_wire_replace_load');
+    _setRegion = lib
+        .lookupFunction<Int64 Function(Pointer<Uint8>, Size), int Function(Pointer<Uint8>, int)>(
+          'vca_wire_set_region',
+        );
+    _setProviderDisabled = lib
+        .lookupFunction<Int64 Function(Uint64, Bool), int Function(int, bool)>(
+          'vca_wire_set_provider_disabled',
+        );
+    _deviceCheck = lib.lookupFunction<Int64 Function(Uint64, Bool), int Function(int, bool)>(
+      'vca_wire_device_check',
     );
+    _setSaved = lib.lookupFunction<Int64 Function(Bool), int Function(bool)>('vca_wire_set_saved');
     _stop = lib.lookup<NativeFunction<Int32 Function()>>('vca_stop').address;
-    _release = lib
-        .lookupFunction<
-          Void Function(Pointer<Uint8>),
-          void Function(Pointer<Uint8>)
-        >('vca_release');
+    _release = lib.lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>(
+      'vca_release',
+    );
     _listener = NativeCallable<_Listener>.listener(_receive);
     late final int code;
     try {
@@ -70,22 +63,11 @@ class WireOwner {
       } else {
         final open = lib
             .lookupFunction<
-              Int32 Function(
-                Uint64,
-                Pointer<NativeFunction<_Listener>>,
-                Pointer<Uint8>,
-                Size,
-              ),
-              int Function(
-                int,
-                Pointer<NativeFunction<_Listener>>,
-                Pointer<Uint8>,
-                int,
-              )
+              Int32 Function(Uint64, Pointer<NativeFunction<_Listener>>, Pointer<Uint8>, Size),
+              int Function(int, Pointer<NativeFunction<_Listener>>, Pointer<Uint8>, int)
             >(cleanApp ? 'vca_app_start' : 'vca_persistent_start');
         final path = utf8.encode(checkpoint);
-        if (path.isEmpty || path.length > 4096)
-          throw ArgumentError('Checkpoint path');
+        if (path.isEmpty || path.length > 4096) throw ArgumentError('Checkpoint path');
         final input = _malloc(path.length);
         if (input == nullptr) throw StateError('Allocation failed');
         try {
@@ -122,16 +104,12 @@ class WireOwner {
   bool _closed = false;
   static const _timeout = Duration(seconds: 10);
   static final _malloc = DynamicLibrary.process()
-      .lookupFunction<
-        Pointer<Uint8> Function(Size),
-        Pointer<Uint8> Function(int)
-      >('malloc');
+      .lookupFunction<Pointer<Uint8> Function(Size), Pointer<Uint8> Function(int)>('malloc');
 
   Future<List<String>> exchange(String command) {
     if (_closed) throw StateError('Owner closed');
     final bytes = utf8.encode(command);
-    if (bytes.isEmpty || bytes.length > 4096)
-      throw ArgumentError('Command size');
+    if (bytes.isEmpty || bytes.length > 4096) throw ArgumentError('Command size');
     final buf = _malloc(bytes.length);
     if (buf == nullptr) throw StateError('Allocation failed');
     try {
@@ -232,10 +210,7 @@ class WireOwner {
   /// Reads the durable device snapshot (region, opt-out, combined permission
   /// for [hostDeclared] and the fixture recording's saved flag) from the
   /// Blood owner thread.
-  Future<Map<String, Object?>> deviceCheck(
-    int providerId,
-    bool hostDeclared,
-  ) async {
+  Future<Map<String, Object?>> deviceCheck(int providerId, bool hostDeclared) async {
     if (_closed) throw StateError('Owner closed');
     final id = _deviceCheck(providerId, hostDeclared);
     if (id <= 0) throw EnqueueFailure(id);

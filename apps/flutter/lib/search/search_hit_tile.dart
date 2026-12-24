@@ -50,15 +50,17 @@ class ProviderBadge extends StatelessWidget {
 /// One search result row: artwork, title, subtitle, optional explicit tag,
 /// and a >= 48 dp Save/Saved button for remote hits.
 ///
-/// Local track rows are tappable to play; remote track rows save-and-play on
-/// tap while remote albums/artists/playlists open detail, alongside the
-/// independent Save/Saved action button.
+/// Local track rows are tappable to play; local albums/artists/playlists open
+/// detail via [onOpenLocal]. Remote track rows save-and-play on tap while
+/// remote albums/artists/playlists open detail via [onOpenRemote], alongside
+/// the independent Save/Saved action button.
 class SearchHitTile extends StatelessWidget {
   const SearchHitTile({
     super.key,
     required this.hit,
     required this.controller,
     this.onPlayLocal,
+    this.onOpenLocal,
     this.onPlayRemote,
     this.onOpenRemote,
     this.onHitSaved,
@@ -69,6 +71,7 @@ class SearchHitTile extends StatelessWidget {
   final SearchHitItem hit;
   final UnifiedSearchController controller;
   final ValueChanged<SearchHitItem>? onPlayLocal;
+  final ValueChanged<SearchHitItem>? onOpenLocal;
   final ValueChanged<SearchHitItem>? onPlayRemote;
   final ValueChanged<SearchHitItem>? onOpenRemote;
   final ValueChanged<String>? onHitSaved;
@@ -89,6 +92,9 @@ class SearchHitTile extends StatelessWidget {
     final text = Theme.of(context).textTheme;
     final VoidCallback? onTap = switch ((hit.isLocal, hit.kind)) {
       (true, SearchKind.tracks) when onPlayLocal != null => () => onPlayLocal!(hit),
+      (true, SearchKind.albums || SearchKind.artists || SearchKind.playlists)
+          when onOpenLocal != null =>
+        () => onOpenLocal!(hit),
       (false, SearchKind.tracks) when onPlayRemote != null => () => onPlayRemote!(hit),
       (false, SearchKind.albums || SearchKind.artists || SearchKind.playlists)
           when onOpenRemote != null =>

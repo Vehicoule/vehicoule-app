@@ -125,8 +125,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
   late final _homeFade = AnimationController(vsync: this, value: 1, duration: Durations.medium2);
   late final _homeCurve = CurvedAnimation(parent: _homeFade, curve: Easing.standard);
   // Material switches ink immediately but fades the old indicator for 100 ms.
-  // Refresh both indicators on touch; keep keyboard focus on the new item.
+  // Refresh both indicators on touch and for reduced motion. Rebuilds that
+  // would drop keyboard focus restore it only to the already-focused destination.
   final _destinationKeys = List<Key>.generate(3, (_) => UniqueKey());
+  final _destinationIconKeys = List.generate(3, (_) => (GlobalKey(), GlobalKey()));
+  var _destinationFocusGeneration = 0;
 
   Object? _bannerKey, _extraKey, _homeKey;
   double _cachedBannerHeight = 0, _cachedExtra = 0;
@@ -534,7 +537,13 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final libraryScope = context.getInheritedWidgetOfExactType<MusicLibraryScope>();
     final playCatalog = libraryScope?.playCatalogTrack;
     if (playCatalog != null) {
-      final problem = await playCatalog(track);
+      final backend = _searchController?.backend;
+      final problem = await playCatalog(
+        track,
+        queueContext: backend is SearchPlaybackContext
+            ? (backend as SearchPlaybackContext).contextForTrack(track.id)
+            : null,
+      );
       if (!mounted || problem == null || problem.isEmpty) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
       return;
@@ -551,7 +560,11 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     if (!mounted || hit.id.isEmpty || hit.kind != SearchKind.tracks) return;
     for (final existing in widget.tracks) {
       if (existing.id == hit.id) {
-        widget.play(existing)?.call();
+        if (_searchController?.backend is SearchPlaybackContext) {
+          unawaited(_playTrackViaHost(existing));
+        } else {
+          widget.play(existing)?.call();
+        }
         return;
       }
     }
@@ -591,6 +604,15 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     } finally {
       _playingRemoteSearchHits.remove(hit.hitKey);
     }
+  }
+
+  void _openLocalSearchHit(SearchHitItem hit) {
+    if (!mounted || !_searchOpen || _world != 0 || !hit.isLocal || hit.id.isEmpty) return;
+    _downloadsOpen[0] = false;
+    _navigate(2);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isLibrary) _library.currentState?.openLocalSearchHit(hit);
+    });
   }
 
   void _openRemoteSearchHit(SearchHitItem hit) {
@@ -674,14 +696,50 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     }
   }
 
+  BuildContext? _destinationIconContext(int index) {
+    final keys = _destinationIconKeys[index];
+    return keys.$1.currentContext ?? keys.$2.currentContext;
+  }
+
+  bool _destinationHasPrimaryFocus(int index) {
+    final context = _destinationIconContext(index);
+    return context != null &&
+        (Focus.maybeOf(context, createDependency: false)?.hasPrimaryFocus ?? false);
+  }
+
+  void _restoreDestinationFocus(int index, int generation) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          generation != _destinationFocusGeneration ||
+          _tab != index ||
+          FocusManager.instance.highlightMode == FocusHighlightMode.touch) {
+        return;
+      }
+      final primary = FocusManager.instance.primaryFocus;
+      if (primary != null &&
+          !identical(primary, FocusManager.instance.rootScope) &&
+          primary.context?.mounted == true) {
+        return;
+      }
+      final context = _destinationIconContext(index);
+      if (context != null) {
+        Focus.maybeOf(context, createDependency: false)?.requestFocus();
+      }
+    });
+  }
+
   void _selectTabState(int index) {
+    final generation = ++_destinationFocusGeneration;
+    final touch = FocusManager.instance.highlightMode == FocusHighlightMode.touch;
+    final restoreFocus = _reduced && !touch && _destinationHasPrimaryFocus(index);
     _destinationKeys[_tab] = UniqueKey();
-    if (FocusManager.instance.highlightMode == FocusHighlightMode.touch) {
+    if (touch || _reduced) {
       _destinationKeys[index] = UniqueKey();
     }
     _tab = index;
     _visitedExplore |= _isExplore;
     if (_isWorldLibrary) _visitedWorldLibrary[_world - 1] = true;
+    if (restoreFocus) _restoreDestinationFocus(index, generation);
   }
 
   void _navigate(int index) {
@@ -1013,6 +1071,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                           onBack: _exitSearch,
                           onPlayLocal: _playLocalSearchHit,
                           onPlayRemote: _playRemoteSearchHit,
+                          onOpenLocal: _openLocalSearchHit,
                           onOpenRemote: homeGateway != null ? _openRemoteSearchHit : null,
                           onHitSaved: widget.onSearchHitSaved,
                         ),
@@ -1174,22 +1233,14 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
                     onDestinationSelected: _navigate,
                     destinations: [
                       for (final (i, (label, icon, selected)) in [
-                        (s.home, const Icon(Icons.home_outlined), const Icon(Icons.home_rounded)),
-                        (
-                          s.explore,
-                          const Icon(Icons.explore_outlined),
-                          const Icon(Icons.explore_rounded),
-                        ),
-                        (
-                          s.library,
-                          const Icon(Icons.library_books_outlined),
-                          const Icon(Icons.library_books_rounded),
-                        ),
+                        (s.home, Icons.home_outlined, Icons.home_rounded),
+                        (s.explore, Icons.explore_outlined, Icons.explore_rounded),
+                        (s.library, Icons.library_books_outlined, Icons.library_books_rounded),
                       ].indexed)
                         NavigationDestination(
                           key: _destinationKeys[i],
-                          icon: icon,
-                          selectedIcon: selected,
+                          icon: Icon(icon, key: _destinationIconKeys[i].$1),
+                          selectedIcon: Icon(selected, key: _destinationIconKeys[i].$2),
                           label: label,
                         ),
                     ],

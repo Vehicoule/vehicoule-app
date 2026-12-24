@@ -14,8 +14,9 @@ import 'search_strings.dart';
 ///
 /// Solid surface header (zero BackdropFilter) with a 48 dp Back button,
 /// a clearable search field, and horizontal kind filter pills. Results
-/// render as sliver sections: local hits (tap to play), remote transient
-/// hits (monochrome provider badge + Save/Saved), and lyrics matches.
+/// render as sliver sections: local hits (tap to play tracks, open detail
+/// for albums/artists/playlists), remote transient hits (monochrome
+/// provider badge + Save/Saved), and lyrics matches.
 ///
 /// Zinc & Graphite tokens only, >= 48 dp touch targets, EN/FR localization,
 /// safe at 2.0x text scale on 360 dp wide screens.
@@ -25,6 +26,7 @@ class SearchPage extends StatefulWidget {
     required this.controller,
     required this.onBack,
     this.onPlayLocal,
+    this.onOpenLocal,
     this.onPlayRemote,
     this.onOpenRemote,
     this.onHitSaved,
@@ -34,6 +36,7 @@ class SearchPage extends StatefulWidget {
   final UnifiedSearchController controller;
   final VoidCallback onBack;
   final ValueChanged<SearchHitItem>? onPlayLocal;
+  final ValueChanged<SearchHitItem>? onOpenLocal;
   final ValueChanged<SearchHitItem>? onPlayRemote;
   final ValueChanged<SearchHitItem>? onOpenRemote;
   final ValueChanged<String>? onHitSaved;
@@ -242,6 +245,7 @@ class _SearchPageState extends State<SearchPage> {
                               hit: localHits[index],
                               controller: controller,
                               onPlayLocal: _wrapTap(widget.onPlayLocal),
+                              onOpenLocal: _wrapTap(widget.onOpenLocal),
                               first: index == 0,
                               last: index == localHits.length - 1,
                             ),
@@ -606,7 +610,6 @@ class _EmptyPrompt extends StatelessWidget {
     );
   }
 }
-
 
 /// Builds a real sliver showing persisted recent queries when the search box is empty.
 Widget _recentSearchesSliver({

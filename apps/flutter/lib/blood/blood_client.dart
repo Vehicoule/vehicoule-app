@@ -189,12 +189,13 @@ class SaveResult {
 }
 
 /// Outcome of a playback transport request (`playback.play`,
-/// `playback.pause`, `playback.next`, `playback.previous`).
+/// `playback.pause`, `playback.next`, `playback.previous`, `playback.ended`).
 class PlaybackResult {
   const PlaybackResult({required this.changed, this.playing, this.active});
 
   /// Whether the host applied a playback transition; false for a boundary
-  /// no-op (`playback.next` / `playback.previous` at the queue edge).
+  /// no-op (`playback.next` / `playback.previous` at the queue edge) or an
+  /// ignored `playback.ended`.
   final bool changed;
 
   /// The now-playing item; null when playback stopped or for a no-op.
@@ -257,8 +258,17 @@ class QueueRow {
 
 /// Outcome of a `queue.list` request.
 class QueueListResult {
-  QueueListResult({required List<QueueRow> entries, required this.selected, required this.active})
-    : entries = List<QueueRow>.unmodifiable(entries);
+  QueueListResult({
+    required List<QueueRow> entries,
+    required this.selected,
+    required this.active,
+    this.shuffle,
+    this.repeat,
+  }) : entries = List<QueueRow>.unmodifiable(entries) {
+    if (repeat != null && !_repeatModes.contains(repeat)) {
+      throw ArgumentError.value(repeat, 'repeat', 'unsupported repeat mode');
+    }
+  }
 
   /// Every queue occurrence in playback order.
   final List<QueueRow> entries;
@@ -268,6 +278,14 @@ class QueueListResult {
 
   /// The active playback load and position, if playing.
   final ActivePlayback? active;
+
+  /// The effective shuffle flag; null when the reply carried no queue modes
+  /// (the request omitted `includeMode` or the host predates them).
+  final bool? shuffle;
+
+  /// The effective repeat mode (`off`, `all`, or `one`); null when the reply
+  /// carried no queue modes.
+  final String? repeat;
 }
 
 /// Outcome of a `queue.enqueue` request.
@@ -522,11 +540,12 @@ class BookmarkRow {
     this.section,
     this.offset,
     this.page,
+    this.layout,
   }) {
     _validateU64(id, 'id');
     _validateU64(edition, 'edition');
     if (kind == 'passage') {
-      if (section == null || offset == null || page != null) {
+      if (section == null || offset == null || page != null || layout != null) {
         throw ArgumentError('passage bookmark requires section and offset only');
       }
       _validateU64(section!, 'section');
@@ -536,6 +555,16 @@ class BookmarkRow {
         throw ArgumentError('page bookmark requires page only');
       }
       _validateU64(page!, 'page');
+      if (layout != null) {
+        _validateU64(layout!, 'layout');
+        if (layout == '0') {
+          throw ArgumentError.value(
+            layout,
+            'layout',
+            'must be nonzero; an absent layout means layout zero',
+          );
+        }
+      }
     } else {
       throw ArgumentError.value(kind, 'kind', 'unsupported bookmark kind');
     }
@@ -549,6 +578,10 @@ class BookmarkRow {
   final String? offset;
   final String? page;
 
+  /// The fixed-layout id of a page bookmark; null means layout zero (the
+  /// default layout, omitted on the wire). Always null for a passage.
+  final String? layout;
+
   bool get isPassage => kind == 'passage';
   bool get isPage => kind == 'page';
 
@@ -561,15 +594,16 @@ class BookmarkRow {
       kind == other.kind &&
       section == other.section &&
       offset == other.offset &&
-      page == other.page;
+      page == other.page &&
+      layout == other.layout;
 
   @override
-  int get hashCode => Object.hash(id, name, edition, kind, section, offset, page);
+  int get hashCode => Object.hash(id, name, edition, kind, section, offset, page, layout);
 
   @override
   String toString() => isPassage
       ? 'BookmarkRow($id, "$name", ed:$edition, passage:$section:$offset)'
-      : 'BookmarkRow($id, "$name", ed:$edition, page:$page)';
+      : 'BookmarkRow($id, "$name", ed:$edition, page:$page${layout == null ? '' : ', layout:$layout'})';
 }
 
 /// Outcome of a `bookmark.list` request.
@@ -904,6 +938,15 @@ class BridgeClient {
     'load': <String, Object?>{'session': load.session, 'serial': load.serial},
   });
 
+  /// Reports that the active load [load] reached its natural end through
+  /// `playback.ended`. The host advances, repeats or stops playback and
+  /// reports the transition; an ignored end returns `changed: false`.
+  /// Requires a prior [attach]; a load that is not the active one is refused
+  /// `stale_load`.
+  Future<PlaybackResult> ended(LoadRef load) => _playbackOp('playback.ended', {
+    'load': <String, Object?>{'session': load.session, 'serial': load.serial},
+  });
+
   Future<PlaybackResult> _playbackOp(String op, Map<String, Object?> args) async {
     final session = _requireSession();
     if (_generation == null) {
@@ -979,7 +1022,11 @@ class BridgeClient {
 
   /// Reads all queue occurrences, the selected entry, and active playback
   /// through API v1 `queue.list`. Read-only; requires a prior [attach].
-  Future<QueueListResult> queueList() async {
+  /// When [includeMode] is enabled the request carries `includeMode: true`
+  /// and the reply may expose the effective shuffle and repeat modes on
+  /// [QueueListResult.shuffle] and [QueueListResult.repeat]; otherwise the
+  /// request args stay empty and both fields are null.
+  Future<QueueListResult> queueList({bool includeMode = false}) async {
     final session = _requireSession();
     if (_generation == null) {
       throw StateError('attach before sending client-scoped commands');
@@ -987,7 +1034,7 @@ class BridgeClient {
     QueueListResult? result;
     await _send(
       'queue.list',
-      <String, Object?>{},
+      <String, Object?>{if (includeMode) 'includeMode': true},
       withClient: true,
       check: (reply, _) {
         result = _checkedQueueListResult(reply, session);
@@ -1014,6 +1061,44 @@ class BridgeClient {
       withClient: true,
       check: (reply, events) {
         result = _checkedQueueEnqueueResult(reply, events, session, trackId);
+      },
+    );
+    return result!;
+  }
+
+  /// Appends every track in [trackIds] to the queue through API v1
+  /// `queue.enqueue_many`. The batch is atomic: the host appends all tracks
+  /// or none. Requires a prior [attach].
+  ///
+  /// [trackIds] must hold 1 to 64 canonical unsigned 64-bit decimal strings.
+  /// The reply change and every `enqueued` event arriving with it carry the
+  /// first appended occurrence, so — exactly like `queue.enqueue` — they are
+  /// validated against the first track id only.
+  Future<QueueEnqueueResult> enqueueMany(List<String> trackIds) async {
+    if (trackIds.isEmpty || trackIds.length > 64) {
+      throw ArgumentError.value(trackIds.length, 'trackIds', 'must contain 1 to 64 track ids');
+    }
+    for (var i = 0; i < trackIds.length; i++) {
+      _validateU64(trackIds[i], 'trackIds[$i]');
+    }
+    final first = trackIds.first;
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    QueueEnqueueResult? result;
+    await _send(
+      'queue.enqueue_many',
+      <String, Object?>{'track_ids': trackIds},
+      withClient: true,
+      check: (reply, events) {
+        result = _checkedQueueEnqueueResult(
+          reply,
+          events,
+          session,
+          first,
+          op: 'queue.enqueue_many',
+        );
       },
     );
     return result!;
@@ -1322,7 +1407,10 @@ class BridgeClient {
   }
 
   /// Adds a passage (`section` + `offset`) or page (`page`) bookmark through
-  /// API v1 `bookmark.add`. Requires a prior [attach].
+  /// API v1 `bookmark.add`. Requires a prior [attach]. A page bookmark may
+  /// carry an optional fixed [layout] id (a canonical decimal string); the
+  /// host treats an absent or zero layout as the default layout. [layout] is
+  /// refused on a passage bookmark.
   Future<BookmarkAddResult> addBookmark({
     required String id,
     required String name,
@@ -1330,6 +1418,7 @@ class BridgeClient {
     String? section,
     String? offset,
     String? page,
+    String? layout,
   }) async {
     _validateU64(id, 'id');
     _validateU64(edition, 'edition');
@@ -1338,7 +1427,11 @@ class BridgeClient {
         throw ArgumentError('addBookmark cannot mix page with section/offset');
       }
       _validateU64(page, 'page');
+      if (layout != null) _validateU64(layout, 'layout');
     } else if (section != null && offset != null) {
+      if (layout != null) {
+        throw ArgumentError('addBookmark cannot mix layout with section/offset');
+      }
       _validateU64(section, 'section');
       _validateU64(offset, 'offset');
     } else {
@@ -1356,6 +1449,7 @@ class BridgeClient {
         'name': name,
         'edition': edition,
         'page': ?page,
+        'layout': ?layout,
         'section': ?section,
         'offset': ?offset,
       },
@@ -1954,7 +2048,9 @@ class BridgeClient {
 
   /// Validates a `queue.list` reply. Every occurrence entry, the selected
   /// entry (if present), and the active playback load (if present) must belong
-  /// to the connection [session].
+  /// to the connection [session]. The optional `shuffle` and `repeat` value
+  /// keys, present when the request carried `includeMode`, must carry a
+  /// boolean and a supported repeat mode.
   QueueListResult _checkedQueueListResult(Map<String, Object?> reply, String session) {
     final applied = _expectApplied(reply);
     if (applied['change'] != null) {
@@ -2000,40 +2096,54 @@ class BridgeClient {
     }
     final activeRaw = map['active'];
     final active = activeRaw == null ? null : _parseActive(activeRaw, session);
-    return QueueListResult(entries: entries, selected: selected, active: active);
+    final rawShuffle = map['shuffle'];
+    if (rawShuffle != null && rawShuffle is! bool) {
+      throw BridgeProtocolException('queue.list shuffle is not a boolean');
+    }
+    final rawRepeat = map['repeat'];
+    if (rawRepeat != null && (rawRepeat is! String || !_repeatModes.contains(rawRepeat))) {
+      throw BridgeProtocolException('queue.list repeat is not a supported mode');
+    }
+    return QueueListResult(
+      entries: entries,
+      selected: selected,
+      active: active,
+      shuffle: rawShuffle as bool?,
+      repeat: rawRepeat as String?,
+    );
   }
 
-  /// Validates a `queue.enqueue` reply and every `enqueued` event arriving
-  /// with it. The reply and events must carry [trackId] and the minted
-  /// occurrence identity on [session].
+  /// Validates a `queue.enqueue` (or `queue.enqueue_many`) reply and every
+  /// `enqueued` event arriving with it. The reply and events must carry
+  /// [trackId] and the minted occurrence identity on [session]. [op] names
+  /// the operation in diagnostics.
   QueueEnqueueResult _checkedQueueEnqueueResult(
     Map<String, Object?> reply,
     List<Map<String, Object?>> events,
     String session,
-    String trackId,
-  ) {
+    String trackId, {
+    String op = 'queue.enqueue',
+  }) {
     final applied = _expectApplied(reply);
     final change = applied['change'];
     if (change is! Map) {
-      throw BridgeProtocolException('queue.enqueue returned no change object');
+      throw BridgeProtocolException('$op returned no change object');
     }
     final changeMap = change.cast<String, Object?>();
     if (changeMap['kind'] != 'enqueued') {
-      throw BridgeProtocolException('queue.enqueue returned change kind ${changeMap['kind']}');
+      throw BridgeProtocolException('$op returned change kind ${changeMap['kind']}');
     }
-    final entry = _parseLoad(changeMap['entry'], 'queue.enqueue.change.entry');
+    final entry = _parseLoad(changeMap['entry'], '$op.change.entry');
     if (entry.session != session) {
-      throw BridgeProtocolException(
-        'queue.enqueue entry session ${entry.session} does not match $session',
-      );
+      throw BridgeProtocolException('$op entry session ${entry.session} does not match $session');
     }
     final replyTrackId = changeMap['track_id'];
     final queueLen = changeMap['queue_len'];
     if (replyTrackId is! String || queueLen is! String) {
-      throw BridgeProtocolException('queue.enqueue change fields are not strings');
+      throw BridgeProtocolException('$op change fields are not strings');
     }
     if (replyTrackId != trackId) {
-      throw BridgeProtocolException('queue.enqueue track_id $replyTrackId does not match $trackId');
+      throw BridgeProtocolException('$op track_id $replyTrackId does not match $trackId');
     }
     for (final event in events) {
       final eventMap = (event['change'] as Map).cast<String, Object?>();
@@ -2642,7 +2752,10 @@ class BridgeClient {
       if (kind == 'passage') {
         final section = rowMap['section'];
         final offset = rowMap['offset'];
-        if (section is! String || offset is! String || rowMap['page'] != null) {
+        if (section is! String ||
+            offset is! String ||
+            rowMap['page'] != null ||
+            rowMap['layout'] != null) {
           throw BridgeProtocolException('bookmark.list.bookmarks[$i] has bad passage fields');
         }
         bookmarks.add(
@@ -2657,10 +2770,23 @@ class BridgeClient {
         );
       } else if (kind == 'page') {
         final page = rowMap['page'];
-        if (page is! String || rowMap['section'] != null || rowMap['offset'] != null) {
+        final layout = rowMap['layout'];
+        if (page is! String ||
+            rowMap['section'] != null ||
+            rowMap['offset'] != null ||
+            (layout != null && layout is! String)) {
           throw BridgeProtocolException('bookmark.list.bookmarks[$i] has bad page fields');
         }
-        bookmarks.add(BookmarkRow(id: id, name: name, edition: edition, kind: kind, page: page));
+        bookmarks.add(
+          BookmarkRow(
+            id: id,
+            name: name,
+            edition: edition,
+            kind: kind,
+            page: page,
+            layout: layout as String?,
+          ),
+        );
       } else {
         throw BridgeProtocolException('bookmark.list.bookmarks[$i] has unknown kind $kind');
       }

@@ -1,7 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart'
-    show DeviceGestureSettings, DragStartBehavior, GestureBinding;
+import 'package:flutter/gestures.dart' show DragStartBehavior, GestureBinding;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/rendering.dart' show PipelineOwner, RenderProxyBox, TransformLayer;
 import 'package:material_ui/material_ui.dart';
@@ -250,67 +249,65 @@ class _UniverseSelectorState extends State<UniverseSelector> with TickerProvider
   }
 
   Widget _gestures(int maxIndex) {
-    return MediaQuery(
-      data: MediaQuery.of(context)
-          .copyWith(gestureSettings: const DeviceGestureSettings(touchSlop: 5)),
-      child: GestureDetector(
-        excludeFromSemantics: true,
-        dragStartBehavior: DragStartBehavior.down,
-        onHorizontalDragStart: (_) {
-          if (!mounted || _pointer == null) return;
-          _dragging = true;
-          _tapFrom = _tapTo = null;
-          _dragTravel = 0.0;
-          _pos.stop();
-          _pos.value = _pos.value.clamp(0.0, maxIndex.toDouble());
-        },
-        onHorizontalDragUpdate: (e) {
-          if (!mounted || !_dragging) return;
-          _dragTravel += e.delta.dx;
-          final step = e.delta.dx / 48.0;
-          final cur = _pos.value;
-          final maxD = maxIndex.toDouble();
-          if (cur >= maxD && step > 0) {
-            _pos.value = maxD + ((cur - maxD) + step * 0.22).clamp(0.0, 0.28);
-          } else if (cur <= 0.0 && step < 0) {
-            _pos.value = -((-cur) - step * 0.22).clamp(0.0, 0.28);
-          } else {
-            _pos.value = (cur + step).clamp(-0.28, maxD + 0.28);
-          }
-        },
-        onHorizontalDragEnd: (details) {
-          if (!mounted || !_dragging) return;
-          _dragging = false;
-          final vUnits = details.velocity.pixelsPerSecond.dx / 48.0;
-          final int target;
-          if (_dragTravel.abs() < 24.0 && vUnits.abs() <= 4.5) {
-            target = widget.selected;
-          } else {
-            final clamped = _pos.value.clamp(0.0, maxIndex.toDouble());
-            final projected = vUnits.abs() > 4.5
-                ? clamped + (vUnits * 0.075).clamp(-1.2, 1.2)
-                : clamped;
-            target = projected.round().clamp(0, maxIndex);
-          }
-          _tapFrom = _tapTo = null;
-          _animatePos(target.toDouble(), velocity: vUnits);
-          if (target != widget.selected) widget.onSelected(target);
-        },
-        onHorizontalDragCancel: () {
-          if (!mounted || !_dragging) return;
-          _dragging = false;
-          _tapFrom = _tapTo = null;
-          _animatePos(widget.selected.toDouble());
-        },
-        child: Stack(
-          children: [
-            _indicator(),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [for (var i = 0; i <= maxIndex; i++) _slot(i)],
-            ),
-          ],
-        ),
+    // Inherit the ambient system touch slop so slight finger drift near a tap
+    // stays a tap, consistent with the rest of the shell.
+    return GestureDetector(
+      excludeFromSemantics: true,
+      dragStartBehavior: DragStartBehavior.down,
+      onHorizontalDragStart: (_) {
+        if (!mounted || _pointer == null) return;
+        _dragging = true;
+        _tapFrom = _tapTo = null;
+        _dragTravel = 0.0;
+        _pos.stop();
+        _pos.value = _pos.value.clamp(0.0, maxIndex.toDouble());
+      },
+      onHorizontalDragUpdate: (e) {
+        if (!mounted || !_dragging) return;
+        _dragTravel += e.delta.dx;
+        final step = e.delta.dx / 48.0;
+        final cur = _pos.value;
+        final maxD = maxIndex.toDouble();
+        if (cur >= maxD && step > 0) {
+          _pos.value = maxD + ((cur - maxD) + step * 0.22).clamp(0.0, 0.28);
+        } else if (cur <= 0.0 && step < 0) {
+          _pos.value = -((-cur) - step * 0.22).clamp(0.0, 0.28);
+        } else {
+          _pos.value = (cur + step).clamp(-0.28, maxD + 0.28);
+        }
+      },
+      onHorizontalDragEnd: (details) {
+        if (!mounted || !_dragging) return;
+        _dragging = false;
+        final vUnits = details.velocity.pixelsPerSecond.dx / 48.0;
+        final int target;
+        if (_dragTravel.abs() < 24.0 && vUnits.abs() <= 4.5) {
+          target = widget.selected;
+        } else {
+          final clamped = _pos.value.clamp(0.0, maxIndex.toDouble());
+          final projected = vUnits.abs() > 4.5
+              ? clamped + (vUnits * 0.075).clamp(-1.2, 1.2)
+              : clamped;
+          target = projected.round().clamp(0, maxIndex);
+        }
+        _tapFrom = _tapTo = null;
+        _animatePos(target.toDouble(), velocity: vUnits);
+        if (target != widget.selected) widget.onSelected(target);
+      },
+      onHorizontalDragCancel: () {
+        if (!mounted || !_dragging) return;
+        _dragging = false;
+        _tapFrom = _tapTo = null;
+        _animatePos(widget.selected.toDouble());
+      },
+      child: Stack(
+        children: [
+          _indicator(),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [for (var i = 0; i <= maxIndex; i++) _slot(i)],
+          ),
+        ],
       ),
     );
   }

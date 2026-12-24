@@ -896,6 +896,7 @@ final class _RecordingAudioBridge implements BloodAudioPort {
   String? lastPluginId;
   String? lastProviderId;
   int? lastProviderHandle;
+  String? lastArtworkAsset;
 
   /// When set, [play] returns this status instead of null (simulates a native
   /// engine response, including engine errors).
@@ -918,11 +919,13 @@ final class _RecordingAudioBridge implements BloodAudioPort {
     String? pluginId,
     String? providerId,
     int? providerHandle,
+    String? artworkAsset,
   }) async {
     calls.add('play:$title');
     lastPluginId = pluginId;
     lastProviderId = providerId;
     lastProviderHandle = providerHandle;
+    lastArtworkAsset = artworkAsset;
     if (positionMs != null) lastPositionMs = positionMs;
     return nextPlayStatus;
   }
@@ -984,6 +987,21 @@ final class _FakeEventChannel extends EventChannel {
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('native audio shares the provider artwork cache with the UI', () async {
+    final audio = BloodAudioBridge();
+    final server = _FakeBloodServer(session: '101');
+    final host = BloodCoreHost(
+      transport: CallbackBloodTransport(server.exchange),
+      sessionId: 101,
+      providers: _FakeProviderAdapter(),
+      audioBridge: audio,
+      positionTickInterval: null,
+    );
+    addTearDown(host.dispose);
+    expect(host.artworkStore, isNotNull);
+    expect(audio.artworkStore, same(host.artworkStore));
+  });
 
   group('BloodCoreHost unit suite', () {
     late _FakeBloodServer server;
@@ -1421,123 +1439,160 @@ void main() {
 
     // --- Playback error propagation + provider identity on resume ---
 
-    test('resume via toggle passes pluginId/providerId/providerHandle to the audio bridge', () async {
-      providers.nativeHandleValue = 4242;
-      // Pause the currently-playing seed track.
-      expect(
+    test(
+      'resume via toggle passes pluginId/providerId/providerHandle to the audio bridge',
+      () async {
+        providers.nativeHandleValue = 4242;
+        // Pause the currently-playing seed track.
+        expect(
+          await host.playbackApi.send(
+            PlaybackCommand(
+              action: PlaybackAction.toggle,
+              mediaId: '42',
+              playing: true,
+              liked: false,
+            ),
+          ),
+          isNull,
+        );
+        // Register provider identity for the track, then resume playback.
+        host.registerTrackMeta(
+          const BloodTrackMeta(
+            id: '42',
+            title: 'Midnight Transit',
+            artist: 'Nocturne Ensemble',
+            album: 'City Signals',
+            albumId: 'album:city-signals',
+            artistId: 'artist:nocturne-ensemble',
+            durationMs: 214000,
+            pluginId: 'ytm',
+            providerId: 'watch?v=abc123',
+          ),
+        );
+        expect(
+          await host.playbackApi.send(
+            PlaybackCommand(
+              action: PlaybackAction.toggle,
+              mediaId: '42',
+              playing: false,
+              liked: false,
+            ),
+          ),
+          isNull,
+        );
+        expect(audio.lastPluginId, 'ytm');
+        expect(audio.lastProviderId, 'watch?v=abc123');
+        expect(audio.lastProviderHandle, 4242);
+      },
+    );
+
+    test(
+      'start command publishes PlaybackProblem when the audio engine reports an error',
+      () async {
+        final events = <PlaybackEvent>[];
+        final sub = host.events.listen(events.add);
+        await Future<void>.delayed(Duration.zero);
+        audio.nextPlayStatus = const BloodAudioStatus(
+          playing: false,
+          sessionActive: true,
+          playbackState: 4,
+          playState: 4,
+          framesWritten: 0,
+          positionMs: 0,
+          durationMs: 198000,
+          gain: 1.0,
+          title: 'Glass Harbor',
+          artist: 'Nocturne Ensemble',
+          nowPlayingTitle: '',
+          mode: 'exoplayer',
+          engineError: 'No playable provider stream for this track',
+        );
+        expect(
+          await host.playbackApi.send(
+            PlaybackCommand(
+              action: PlaybackAction.start,
+              mediaId: '43',
+              playing: false,
+              liked: false,
+            ),
+          ),
+          isNull,
+        );
+        await Future<void>.delayed(Duration.zero);
+        final player = events.whereType<Player>().last;
+        expect(player.track?.id, '43');
+        expect(player.playing, isFalse);
+        expect(player.problem, PlaybackProblem.unavailable);
+        await sub.cancel();
+      },
+    );
+
+    test(
+      'resume via toggle publishes PlaybackProblem when the audio engine reports an error',
+      () async {
+        final events = <PlaybackEvent>[];
+        final sub = host.events.listen(events.add);
+        await Future<void>.delayed(Duration.zero);
+        // Pause first so the next toggle takes the resume path.
         await host.playbackApi.send(
-          PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: true, liked: false),
-        ),
-        isNull,
-      );
-      // Register provider identity for the track, then resume playback.
-      host.registerTrackMeta(
-        const BloodTrackMeta(
-          id: '42',
+          PlaybackCommand(
+            action: PlaybackAction.toggle,
+            mediaId: '42',
+            playing: true,
+            liked: false,
+          ),
+        );
+        audio.nextPlayStatus = const BloodAudioStatus(
+          playing: false,
+          sessionActive: true,
+          playbackState: 4,
+          playState: 4,
+          framesWritten: 0,
+          positionMs: 0,
+          durationMs: 214000,
+          gain: 1.0,
           title: 'Midnight Transit',
           artist: 'Nocturne Ensemble',
-          album: 'City Signals',
-          albumId: 'album:city-signals',
-          artistId: 'artist:nocturne-ensemble',
-          durationMs: 214000,
-          pluginId: 'ytm',
-          providerId: 'watch?v=abc123',
-        ),
-      );
-      expect(
+          nowPlayingTitle: '',
+          mode: 'exoplayer',
+          engineError: 'No playable provider stream for this track',
+        );
         await host.playbackApi.send(
-          PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: false, liked: false),
-        ),
-        isNull,
-      );
-      expect(audio.lastPluginId, 'ytm');
-      expect(audio.lastProviderId, 'watch?v=abc123');
-      expect(audio.lastProviderHandle, 4242);
-    });
+          PlaybackCommand(
+            action: PlaybackAction.toggle,
+            mediaId: '42',
+            playing: false,
+            liked: false,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        final player = events.whereType<Player>().last;
+        expect(player.playing, isFalse);
+        expect(player.problem, PlaybackProblem.unavailable);
+        await sub.cancel();
+      },
+    );
 
-    test('start command publishes PlaybackProblem when the audio engine reports an error', () async {
-      final events = <PlaybackEvent>[];
-      final sub = host.events.listen(events.add);
-      await Future<void>.delayed(Duration.zero);
-      audio.nextPlayStatus = const BloodAudioStatus(
-        playing: false,
-        sessionActive: true,
-        playbackState: 4,
-        playState: 4,
-        framesWritten: 0,
-        positionMs: 0,
-        durationMs: 198000,
-        gain: 1.0,
-        title: 'Glass Harbor',
-        artist: 'Nocturne Ensemble',
-        nowPlayingTitle: '',
-        mode: 'exoplayer',
-        engineError: 'No playable provider stream for this track',
-      );
-      expect(
-        await host.playbackApi.send(
-          PlaybackCommand(action: PlaybackAction.start, mediaId: '43', playing: false, liked: false),
-        ),
-        isNull,
-      );
-      await Future<void>.delayed(Duration.zero);
-      final player = events.whereType<Player>().last;
-      expect(player.track?.id, '43');
-      expect(player.playing, isFalse);
-      expect(player.problem, PlaybackProblem.unavailable);
-      await sub.cancel();
-    });
-
-    test('resume via toggle publishes PlaybackProblem when the audio engine reports an error', () async {
-      final events = <PlaybackEvent>[];
-      final sub = host.events.listen(events.add);
-      await Future<void>.delayed(Duration.zero);
-      // Pause first so the next toggle takes the resume path.
-      await host.playbackApi.send(
-        PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: true, liked: false),
-      );
-      audio.nextPlayStatus = const BloodAudioStatus(
-        playing: false,
-        sessionActive: true,
-        playbackState: 4,
-        playState: 4,
-        framesWritten: 0,
-        positionMs: 0,
-        durationMs: 214000,
-        gain: 1.0,
-        title: 'Midnight Transit',
-        artist: 'Nocturne Ensemble',
-        nowPlayingTitle: '',
-        mode: 'exoplayer',
-        engineError: 'No playable provider stream for this track',
-      );
-      await host.playbackApi.send(
-        PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: false, liked: false),
-      );
-      await Future<void>.delayed(Duration.zero);
-      final player = events.whereType<Player>().last;
-      expect(player.playing, isFalse);
-      expect(player.problem, PlaybackProblem.unavailable);
-      await sub.cancel();
-    });
-
-    test('async remote pause event with error resets playing and publishes PlaybackProblem', () async {
-      final events = <PlaybackEvent>[];
-      final sub = host.events.listen(events.add);
-      await Future<void>.delayed(Duration.zero);
-      // Host is playing after setUp; simulate an async native resolve failure.
-      audio.emitRemote(
-        const BloodAudioRemoteCommand(
-          action: BloodAudioRemoteAction.pause,
-          error: 'stream_resolve_failed',
-        ),
-      );
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      final player = events.whereType<Player>().last;
-      expect(player.playing, isFalse);
-      expect(player.problem, PlaybackProblem.failed);
-      await sub.cancel();
-    });
+    test(
+      'async remote pause event with error resets playing and publishes PlaybackProblem',
+      () async {
+        final events = <PlaybackEvent>[];
+        final sub = host.events.listen(events.add);
+        await Future<void>.delayed(Duration.zero);
+        // Host is playing after setUp; simulate an async native resolve failure.
+        audio.emitRemote(
+          const BloodAudioRemoteCommand(
+            action: BloodAudioRemoteAction.pause,
+            error: 'stream_resolve_failed',
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final player = events.whereType<Player>().last;
+        expect(player.playing, isFalse);
+        expect(player.problem, PlaybackProblem.failed);
+        await sub.cancel();
+      },
+    );
 
     test('BloodAudioBridge forwards error from native events', () async {
       final controller = StreamController<Object?>.broadcast();
@@ -1626,27 +1681,30 @@ void main() {
       expect(res.failedProviders, isEmpty);
     });
 
-    test('SearchKind.lyrics falls back gracefully when symbol is unavailable (older .so)', () async {
-      providers.deactivate(ProviderHost.ytmPluginId);
-      providers.lrclibActive = true;
-      // Simulates older dylib: vcp_lyrics_search symbol not exported.
-      providers.lyricsSearchError = const ProviderHostException(
-        ProviderHostException.unsupported,
-        'lyricsSearch',
-        'vcp_lyrics_search is not exported by this provider host library',
-      );
+    test(
+      'SearchKind.lyrics falls back gracefully when symbol is unavailable (older .so)',
+      () async {
+        providers.deactivate(ProviderHost.ytmPluginId);
+        providers.lrclibActive = true;
+        // Simulates older dylib: vcp_lyrics_search symbol not exported.
+        providers.lyricsSearchError = const ProviderHostException(
+          ProviderHostException.unsupported,
+          'lyricsSearch',
+          'vcp_lyrics_search is not exported by this provider host library',
+        );
 
-      final res = await host.searchBackend.searchUnified(
-        'Bohemian Rhapsody',
-        SearchUniverse.music,
-        SearchKind.lyrics,
-        false,
-      );
+        final res = await host.searchBackend.searchUnified(
+          'Bohemian Rhapsody',
+          SearchUniverse.music,
+          SearchKind.lyrics,
+          false,
+        );
 
-      // Fell back to legacy lyrics() fetch.
-      expect(res.lyricMatches, hasLength(1));
-      expect(res.failedProviders, isEmpty);
-    });
+        // Fell back to legacy lyrics() fetch.
+        expect(res.lyricMatches, hasLength(1));
+        expect(res.failedProviders, isEmpty);
+      },
+    );
 
     test('rate_limited + retryAfterMs preserved, not flattened into empty results', () async {
       providers.deactivate(ProviderHost.lrclibPluginId);
@@ -1731,8 +1789,7 @@ void main() {
       positionTickInterval: null,
     );
 
-    File metaFile() =>
-        File('${tempDir.path}${Platform.pathSeparator}track_meta_catalog.json');
+    File metaFile() => File('${tempDir.path}${Platform.pathSeparator}track_meta_catalog.json');
 
     test('registered track metadata round-trips across a cold restart', () async {
       const meta = BloodTrackMeta(
@@ -1782,9 +1839,7 @@ void main() {
         host2.libraryRevision,
       );
       expect(
-        snap!.entries.any(
-          (e) => e.track.id == '100001' && e.track.title == "Don't Worry Be Happy",
-        ),
+        snap!.entries.any((e) => e.track.id == '100001' && e.track.title == "Don't Worry Be Happy"),
         isTrue,
       );
       await host2.dispose();
@@ -2288,84 +2343,87 @@ void main() {
       expect(plRes.localHits.single.kind, SearchKind.playlists);
     });
 
-    test('search maps every provider item kind (track, album, artist, playlist, video) cleanly', () async {
-      final server = _FakeBloodServer(session: '102');
-      final providers = _FakeProviderAdapter()
-        ..ytmActive = true
-        ..searchItemsOverride = const <ProviderSearchItem>[
-          ProviderSearchItem(
-            providerId: 't1',
-            pluginId: ProviderHost.ytmPluginId,
-            kind: 'track',
-            title: 'Track A',
-            artists: <String>['Artist A'],
-          ),
-          ProviderSearchItem(
-            providerId: 'al1',
-            pluginId: ProviderHost.ytmPluginId,
-            kind: 'album',
-            title: 'Album A',
-            artists: <String>['Artist A'],
-          ),
-          ProviderSearchItem(
-            providerId: 'ar1',
-            pluginId: ProviderHost.ytmPluginId,
-            kind: 'artist',
-            title: 'Artist A',
-            artists: <String>[],
-          ),
-          ProviderSearchItem(
-            providerId: 'pl1',
-            pluginId: ProviderHost.ytmPluginId,
-            kind: 'playlist',
-            title: 'Playlist A',
-            artists: <String>[],
-          ),
-          ProviderSearchItem(
-            providerId: 'v1',
-            pluginId: ProviderHost.ytmPluginId,
-            kind: 'video',
-            title: 'Video A',
-            artists: <String>['Artist A'],
-          ),
-        ];
-      final host = BloodCoreHost(
-        transport: CallbackBloodTransport(server.exchange),
-        sessionId: 102,
-        providers: providers,
-        positionTickInterval: null,
-      );
-      await host.start();
-      addTearDown(host.dispose);
+    test(
+      'search maps every provider item kind (track, album, artist, playlist, video) cleanly',
+      () async {
+        final server = _FakeBloodServer(session: '102');
+        final providers = _FakeProviderAdapter()
+          ..ytmActive = true
+          ..searchItemsOverride = const <ProviderSearchItem>[
+            ProviderSearchItem(
+              providerId: 't1',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'track',
+              title: 'Track A',
+              artists: <String>['Artist A'],
+            ),
+            ProviderSearchItem(
+              providerId: 'al1',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'album',
+              title: 'Album A',
+              artists: <String>['Artist A'],
+            ),
+            ProviderSearchItem(
+              providerId: 'ar1',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'artist',
+              title: 'Artist A',
+              artists: <String>[],
+            ),
+            ProviderSearchItem(
+              providerId: 'pl1',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'playlist',
+              title: 'Playlist A',
+              artists: <String>[],
+            ),
+            ProviderSearchItem(
+              providerId: 'v1',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'video',
+              title: 'Video A',
+              artists: <String>['Artist A'],
+            ),
+          ];
+        final host = BloodCoreHost(
+          transport: CallbackBloodTransport(server.exchange),
+          sessionId: 102,
+          providers: providers,
+          positionTickInterval: null,
+        );
+        await host.start();
+        addTearDown(host.dispose);
 
-      // Kind.all keeps every item with its mapped kind; videos play as tracks.
-      final all = await host.searchBackend.searchUnified(
-        'A',
-        SearchUniverse.music,
-        SearchKind.all,
-        false,
-      );
-      expect(all.failedProviders, isEmpty);
-      expect(all.kindGapProviders, isEmpty);
-      expect(all.remoteHits.map((h) => h.kind).toList(), <SearchKind>[
-        SearchKind.tracks,
-        SearchKind.albums,
-        SearchKind.artists,
-        SearchKind.playlists,
-        SearchKind.tracks,
-      ]);
+        // Kind.all keeps every item with its mapped kind; videos play as tracks.
+        final all = await host.searchBackend.searchUnified(
+          'A',
+          SearchUniverse.music,
+          SearchKind.all,
+          false,
+        );
+        expect(all.failedProviders, isEmpty);
+        expect(all.kindGapProviders, isEmpty);
+        expect(all.remoteHits.map((h) => h.kind).toList(), <SearchKind>[
+          SearchKind.tracks,
+          SearchKind.albums,
+          SearchKind.artists,
+          SearchKind.playlists,
+          SearchKind.tracks,
+        ]);
 
-      // A singular kind hint post-filters mismatched items without failing.
-      final albums = await host.searchBackend.searchUnified(
-        'A',
-        SearchUniverse.music,
-        SearchKind.albums,
-        false,
-      );
-      expect(albums.remoteHits.map((h) => h.title).toList(), <String>['Album A']);
-      expect(albums.remoteHits.single.kind, SearchKind.albums);
-      expect(albums.failedProviders, isEmpty);
-      expect(albums.kindGapProviders, isEmpty);
-    });
+        // A singular kind hint post-filters mismatched items without failing.
+        final albums = await host.searchBackend.searchUnified(
+          'A',
+          SearchUniverse.music,
+          SearchKind.albums,
+          false,
+        );
+        expect(albums.remoteHits.map((h) => h.title).toList(), <String>['Album A']);
+        expect(albums.remoteHits.single.kind, SearchKind.albums);
+        expect(albums.failedProviders, isEmpty);
+        expect(albums.kindGapProviders, isEmpty);
+      },
+    );
   });
 }
