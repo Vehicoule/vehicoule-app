@@ -1,5 +1,6 @@
 import Cocoa
 import CommonCrypto
+import CryptoKit
 import FlutterMacOS
 import ImageIO
 import MediaPlayer
@@ -397,5 +398,1246 @@ final class BloodLocalAudioImportTests: XCTestCase {
       }
     }
     return digest.map { String(format: "%02x", $0) }.joined()
+  }
+}
+
+// MARK: - Provider download test infrastructure
+
+/// Minimal loopback HTTP/1.1 server for download adapter tests. Binds
+/// 127.0.0.1 on an ephemeral port; each accepted connection is served on its
+/// own GCD queue. Handlers receive the parsed request and produce a scripted
+/// response; a custom `serve` closure replaces the default serve logic for
+/// truncation, stalls and drip feeds. Offline, loopback only.
+final class BloodDownloadTestServer {
+  struct Request {
+    let method: String
+    let path: String
+    let headers: [String: String]  // lowercased keys
+  }
+
+  struct Response {
+    var status = 200
+    var headers: [(String, String)] = []
+    var body = Data()
+    /// When set, replaces the default serve logic (truncation, stalls, drips).
+    var serve: ((Int32, Request) -> Void)?
+  }
+
+  enum ServerError: Error {
+    case socketFailed
+  }
+
+  private let listenerFD: Int32
+  private(set) var port: UInt16 = 0
+  private let handler: (Request) -> Response
+  private let lock = NSLock()
+  private var requests: [Request] = []
+  private var connectionFDs: [Int32] = []
+  private var running = true
+  private let acceptQueue = DispatchQueue(label: "BloodDownloadTestServer.accept")
+
+  init(handler: @escaping (Request) -> Response) throws {
+    self.handler = handler
+    listenerFD = socket(AF_INET, SOCK_STREAM, 0)
+    guard listenerFD >= 0 else { throw ServerError.socketFailed }
+    var reuse: Int32 = 1
+    setsockopt(
+      listenerFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size)
+    )
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_port = in_port_t(0).bigEndian
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bindResult = withUnsafePointer(to: &address) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+        bind(listenerFD, socketAddress, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard bindResult == 0, listen(listenerFD, 16) == 0 else {
+      close(listenerFD)
+      throw ServerError.socketFailed
+    }
+    var bound = sockaddr_in()
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameResult = withUnsafeMutablePointer(to: &bound) { pointer in
+      pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+        getsockname(listenerFD, socketAddress, &length)
+      }
+    }
+    guard nameResult == 0 else {
+      close(listenerFD)
+      throw ServerError.socketFailed
+    }
+    port = UInt16(bigEndian: bound.sin_port)
+    acceptQueue.async { self.acceptLoop() }
+  }
+
+  func url(_ path: String = "/stream") -> String {
+    "http://127.0.0.1:\(port)\(path)"
+  }
+
+  var receivedRequests: [Request] {
+    lock.lock()
+    defer { lock.unlock() }
+    return requests
+  }
+
+  func stop() {
+    lock.lock()
+    running = false
+    let fds = connectionFDs
+    lock.unlock()
+    shutdown(listenerFD, SHUT_RDWR)
+    close(listenerFD)
+    // Shut down (not close) connection sockets: the serving queues close
+    // them in their defers, so no double close can occur.
+    for fd in fds {
+      shutdown(fd, SHUT_RDWR)
+    }
+  }
+
+  static func writeAll(fd: Int32, data: Data) {
+    data.withUnsafeBytes { raw in
+      guard var pointer = raw.baseAddress else { return }
+      var remaining = data.count
+      while remaining > 0 {
+        let written = send(fd, pointer, remaining, 0)
+        if written <= 0 { return }
+        pointer += written
+        remaining -= written
+      }
+    }
+  }
+
+  private func acceptLoop() {
+    while true {
+      lock.lock()
+      let isRunning = running
+      lock.unlock()
+      guard isRunning else { break }
+      var address = sockaddr_in()
+      var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+      let fd = withUnsafeMutablePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+          accept(listenerFD, socketAddress, &length)
+        }
+      }
+      if fd < 0 {
+        lock.lock()
+        let isRunning = running
+        lock.unlock()
+        if !isRunning { break }
+        continue
+      }
+      lock.lock()
+      connectionFDs.append(fd)
+      lock.unlock()
+      DispatchQueue.global(qos: .userInitiated).async { self.serveConnection(fd) }
+    }
+  }
+
+  private func serveConnection(_ fd: Int32) {
+    defer {
+      lock.lock()
+      connectionFDs.removeAll { $0 == fd }
+      lock.unlock()
+      close(fd)
+    }
+    // Read the request header block (bounded to 64 KiB).
+    var buffer = Data()
+    let terminator = Data("\r\n\r\n".utf8)
+    var headerEnd: Int?
+    while buffer.count < 65_536 {
+      var temp = [UInt8](repeating: 0, count: 4096)
+      let count = temp.withUnsafeMutableBytes { raw in
+        recv(fd, raw.baseAddress, raw.count, 0)
+      }
+      if count <= 0 { return }
+      buffer.append(contentsOf: temp[0..<count])
+      if let range = buffer.range(of: terminator) {
+        headerEnd = range.lowerBound
+        break
+      }
+    }
+    guard let end = headerEnd,
+          let headerText = String(data: buffer.subdata(in: 0..<end), encoding: .utf8)
+    else { return }
+    var lines = headerText.components(separatedBy: "\r\n")
+    let requestLine = lines.removeFirst()
+    let parts = requestLine.split(separator: " ")
+    guard parts.count >= 2 else { return }
+    var headers: [String: String] = [:]
+    for line in lines {
+      guard let colon = line.firstIndex(of: ":") else { continue }
+      let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      headers[key] = value
+    }
+    let request = Request(method: String(parts[0]), path: String(parts[1]), headers: headers)
+    lock.lock()
+    requests.append(request)
+    lock.unlock()
+    let response = handler(request)
+    if let serve = response.serve {
+      serve(fd, request)
+      return
+    }
+    serveDefault(fd: fd, response: response)
+  }
+
+  private func serveDefault(fd: Int32, response: Response) {
+    var head = "HTTP/1.1 \(response.status) \(Self.reasonPhrase(response.status))\r\n"
+    var hasContentLength = false
+    for (key, value) in response.headers {
+      if key.lowercased() == "content-length" { hasContentLength = true }
+      head += "\(key): \(value)\r\n"
+    }
+    if !hasContentLength {
+      head += "Content-Length: \(response.body.count)\r\n"
+    }
+    head += "Connection: close\r\n\r\n"
+    var packet = Data(head.utf8)
+    packet.append(response.body)
+    Self.writeAll(fd: fd, data: packet)
+  }
+
+  private static func reasonPhrase(_ status: Int) -> String {
+    switch status {
+    case 200: return "OK"
+    case 206: return "Partial Content"
+    case 403: return "Forbidden"
+    case 416: return "Range Not Satisfiable"
+    case 429: return "Too Many Requests"
+    case 500: return "Internal Server Error"
+    default: return "Status"
+    }
+  }
+}
+
+/// Scripted resolver fake: counts calls and delegates to a closure so tests
+/// can return fresh, expired, invalid or failing streams per call.
+final class FakeDownloadResolver: BloodDownloadResolving {
+  private let lock = NSLock()
+  private let handler: (UInt64, String, String) -> Result<BloodResolvedStream, BloodDownloadResolveError>
+  private var calls = 0
+
+  init(
+    handler: @escaping (UInt64, String, String) -> Result<BloodResolvedStream, BloodDownloadResolveError>
+  ) {
+    self.handler = handler
+  }
+
+  func resolvePlaybackURL(
+    handle: UInt64,
+    pluginId: String,
+    providerId: String
+  ) -> Result<BloodResolvedStream, BloodDownloadResolveError> {
+    lock.lock()
+    calls += 1
+    lock.unlock()
+    return handler(handle, pluginId, providerId)
+  }
+
+  var callCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return calls
+  }
+}
+
+/// Thread-safe event collector with async polling waits.
+final class BloodDownloadEventCollector {
+  private let lock = NSLock()
+  private var events: [[String: Any]] = []
+
+  func emit(_ event: [String: Any]) {
+    lock.lock()
+    events.append(event)
+    lock.unlock()
+  }
+
+  var snapshot: [[String: Any]] {
+    lock.lock()
+    defer { lock.unlock() }
+    return events
+  }
+
+  func events(action: String, jobId: String? = nil) -> [[String: Any]] {
+    lock.lock()
+    defer { lock.unlock() }
+    return events.filter {
+      ($0["action"] as? String) == action
+        && (jobId == nil || ($0["jobId"] as? String) == jobId)
+    }
+  }
+
+  func waitFor(action: String, jobId: String? = nil, timeout: TimeInterval = 15) async -> [String: Any]? {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if let found = events(action: action, jobId: jobId).first {
+        return found
+      }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return events(action: action, jobId: jobId).first
+  }
+}
+
+// MARK: - Provider download adapter tests
+
+final class BloodDownloadAdapterTests: XCTestCase {
+  private var tempDir: URL!
+  private var supportDir: URL!
+  private var servers: [BloodDownloadTestServer] = []
+
+  override func setUpWithError() throws {
+    tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("BloodDownloadAdapterTests-\(UUID().uuidString)")
+    supportDir = tempDir.appendingPathComponent("support", isDirectory: true)
+    try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+  }
+
+  override func tearDownWithError() throws {
+    for server in servers { server.stop() }
+    servers.removeAll()
+    try? FileManager.default.removeItem(at: tempDir)
+  }
+
+    // MARK: Helpers
+
+  private func makeServer(
+    _ handler: @escaping (BloodDownloadTestServer.Request) -> BloodDownloadTestServer.Response
+  ) throws -> BloodDownloadTestServer {
+    let server = try BloodDownloadTestServer(handler: handler)
+    servers.append(server)
+    return server
+  }
+
+  private func makeAdapter(
+    resolver: BloodDownloadResolving,
+    collector: BloodDownloadEventCollector,
+    configure: (inout BloodDownloadConfiguration) -> Void = { _ in }
+  ) -> BloodDownloadAdapter {
+    var configuration = BloodDownloadConfiguration(
+      supportDir: supportDir,
+      resolver: resolver,
+      eventHandler: { collector.emit($0) }
+    )
+    configuration.allowLoopbackHTTP = true
+    configuration.requestTimeout = 5
+    configuration.resourceTimeout = 60
+    configure(&configuration)
+    return BloodDownloadAdapter(configuration: configuration)
+  }
+
+  private func makeResolver(
+    url: String,
+    mime: String = "audio/mpeg",
+    expiresAtMs: UInt64? = nil
+  ) -> FakeDownloadResolver {
+    FakeDownloadResolver { _, _, _ in
+      .success(BloodResolvedStream(url: url, mime: mime, expiresAtMs: expiresAtMs, headers: [:]))
+    }
+  }
+
+  /// Deterministic synthetic payload (first byte is 7, never 0xFF).
+  private func makeBody(_ count: Int) -> Data {
+    Data((0..<count).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+  }
+
+  private func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  private func downloadsDir() -> URL {
+    BloodOfflineLayout.downloads(in: supportDir)
+  }
+
+  private func filesDir() -> URL {
+    BloodOfflineLayout.files(in: supportDir)
+  }
+
+  private func writeSidecar(
+    jobId: String,
+    sourceId: String,
+    state: String,
+    bytes: Int64,
+    totalBytes: Int64? = nil,
+    sha256: String? = nil
+  ) throws {
+    let metadata = BloodDownloadSidecar.Metadata(
+      jobId: jobId,
+      sourceId: sourceId,
+      pluginId: "org.example.plugin",
+      providerId: "provider",
+      state: state,
+      bytes: bytes,
+      totalBytes: totalBytes,
+      sha256: sha256
+    )
+    try BloodDownloadSidecar.write(metadata, in: downloadsDir())
+  }
+
+  private func seedPartial(jobId: String, sourceId: String, data: Data) throws {
+    try FileManager.default.createDirectory(at: downloadsDir(), withIntermediateDirectories: true)
+    try data.write(to: BloodDownloadSidecar.partURL(jobId: jobId, in: downloadsDir()))
+    try writeSidecar(jobId: jobId, sourceId: sourceId, state: "paused", bytes: Int64(data.count))
+  }
+
+  private func startJob(
+    _ adapter: BloodDownloadAdapter,
+    jobId: String = "1",
+    attempt: String = "1",
+    sourceId: String = "100",
+    providerId: String = "provider"
+  ) async -> Result<[String: Any], BloodDownloadError> {
+    await adapter.startDownload(
+      jobId: jobId,
+      attempt: attempt,
+      sourceId: sourceId,
+      pluginId: "org.example.plugin",
+      providerId: providerId,
+      providerHandle: 42
+    )
+  }
+
+  /// Serves the full body on plain requests and honors `Range: bytes=N-` with
+  /// an exact Content-Range 206 slice.
+  private func rangeAwareHandler(
+    fullBody: Data, drip: Bool = false
+  ) -> (BloodDownloadTestServer.Request) -> BloodDownloadTestServer.Response {
+    { request in
+      if let range = request.headers["range"], range.hasPrefix("bytes=") {
+        let spec = range.dropFirst("bytes=".count)
+        let start = Int(spec.split(separator: "-")[0]) ?? 0
+        let slice = fullBody.subdata(in: start..<fullBody.count)
+        return BloodDownloadTestServer.Response(
+          status: 206,
+          headers: [
+            ("Content-Range", "bytes \(start)-\(fullBody.count - 1)/\(fullBody.count)"),
+          ],
+          body: slice
+        )
+      }
+      var response = BloodDownloadTestServer.Response(status: 200, body: fullBody)
+      if drip {
+        response.serve = self.dripServe(fullBody)
+      }
+      return response
+    }
+  }
+
+  private func dripServe(
+    _ body: Data, chunk: Int = 16 * 1024, delayMicros: UInt32 = 20_000
+  ) -> (Int32, BloodDownloadTestServer.Request) -> Void {
+    { fd, _ in
+      let head = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+      BloodDownloadTestServer.writeAll(fd: fd, data: Data(head.utf8))
+      var offset = 0
+      while offset < body.count {
+        let end = min(offset + chunk, body.count)
+        BloodDownloadTestServer.writeAll(fd: fd, data: body.subdata(in: offset..<end))
+        offset = end
+        usleep(delayMicros)
+      }
+    }
+  }
+
+  // MARK: Full download, verification, publication
+
+  func testFullDownloadPublishesVerifiedFile() async throws {
+    let body = makeBody(256 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .success(let reply) = start else {
+      return XCTFail("start failed: \(start)")
+    }
+    XCTAssertEqual(reply["jobId"] as? String, "1")
+    XCTAssertEqual(reply["state"] as? String, "downloading")
+    XCTAssertEqual(reply["bytes"] as? String, "0")
+    XCTAssertTrue(Set(reply.keys).isSubset(of: ["jobId", "state", "bytes"]))
+
+    let complete = await collector.waitFor(action: "complete", jobId: "1")
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(complete)
+    XCTAssertNotNil(verified)
+    XCTAssertEqual(verified?["bytes"] as? String, String(body.count))
+    XCTAssertEqual(verified?["totalBytes"] as? String, String(body.count))
+    XCTAssertEqual(verified?["attempt"] as? String, "1")
+
+    // complete fires before verified.
+    let actions = collector.snapshot.compactMap { $0["action"] as? String }
+    XCTAssertLessThan(
+      actions.firstIndex(of: "complete") ?? Int.max,
+      actions.firstIndex(of: "verified") ?? Int.max
+    )
+
+    // No URL, header or path crosses any event or reply map.
+    let allowedEventKeys: Set<String> = [
+      "jobId", "attempt", "action", "bytes", "totalBytes", "error", "retryAfterMs",
+    ]
+    for event in collector.snapshot {
+      XCTAssertTrue(Set(event.keys).isSubset(of: allowedEventKeys), "unexpected keys: \(event)")
+      for value in event.values {
+        if let string = value as? String {
+          XCTAssertFalse(string.contains("http"), "event leaked a URL: \(event)")
+          XCTAssertFalse(string.contains("/"), "event leaked a path: \(event)")
+        }
+      }
+    }
+
+    // Atomic publication into files/<sourceId>.bin with matching digest.
+    let published = filesDir().appendingPathComponent("100.bin")
+    let publishedData = try Data(contentsOf: published)
+    XCTAssertEqual(publishedData, body)
+    XCTAssertEqual(sha256Hex(publishedData), sha256Hex(body))
+
+    // Staging is gone; the sidecar records the published measurement.
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+    let sidecar = BloodDownloadSidecar.read(jobId: "1", in: downloadsDir())
+    XCTAssertEqual(sidecar?.state, "published")
+    XCTAssertEqual(sidecar?.sha256, sha256Hex(body))
+    XCTAssertEqual(sidecar?.bytes, Int64(body.count))
+    XCTAssertEqual(sidecar?.sourceId, "100")
+  }
+
+  // MARK: Range resume
+
+  func testRangeResumeWithExactContentRange() async throws {
+    let body = makeBody(128 * 1024)
+    let half = body.count / 2
+    try seedPartial(jobId: "1", sourceId: "100", data: body.subdata(in: 0..<half))
+
+    let server = try makeServer(rangeAwareHandler(fullBody: body))
+    let collector = BloodDownloadEventCollector()
+    let resolver = makeResolver(url: server.url())
+    // Cold start: a fresh adapter with an empty live registry.
+    let adapter = makeAdapter(resolver: resolver, collector: collector)
+
+    let resume = await adapter.resumeDownload(jobId: "1", attempt: "2", providerHandle: 42)
+    guard case .success(let reply) = resume else {
+      return XCTFail("resume failed: \(resume)")
+    }
+    XCTAssertEqual(reply["state"] as? String, "downloading")
+    XCTAssertEqual(reply["bytes"] as? String, String(half))
+
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), body)
+
+    // Exactly one request, carrying the Range header from the partial size,
+    // and one fresh resolution inside the resumed attempt.
+    XCTAssertEqual(server.receivedRequests.count, 1)
+    XCTAssertEqual(server.receivedRequests[0].headers["range"], "bytes=\(half)-")
+    XCTAssertEqual(resolver.callCount, 1)
+
+    let resumed = await collector.waitFor(action: "resumed", jobId: "1")
+    XCTAssertEqual(resumed?["attempt"] as? String, "2")
+    XCTAssertEqual(resumed?["bytes"] as? String, String(half))
+  }
+
+  func testRangeIgnoredRestartsFromZero() async throws {
+    let body = makeBody(128 * 1024)
+    let half = body.count / 2
+    try seedPartial(jobId: "1", sourceId: "100", data: body.subdata(in: 0..<half))
+
+    // The server ignores the Range header and answers 200 with the full body.
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let resume = await adapter.resumeDownload(jobId: "1", attempt: "2", providerHandle: 42)
+    guard case .success = resume else { return XCTFail("resume failed: \(resume)") }
+
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+    // The partial was discarded and the full object restarted from zero
+    // within the same response.
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), body)
+    XCTAssertEqual(server.receivedRequests.count, 1)
+    XCTAssertEqual(server.receivedRequests[0].headers["range"], "bytes=\(half)-")
+  }
+
+  func testContentRangeMismatchRestartsFromZero() async throws {
+    let body = makeBody(128 * 1024)
+    let half = body.count / 2
+    try seedPartial(jobId: "1", sourceId: "100", data: body.subdata(in: 0..<half))
+
+    // First request (with Range) gets a 206 whose Content-Range start does
+    // NOT match the partial; the follow-up request without Range gets 200.
+    let server = try makeServer { request in
+      if request.headers["range"] != nil {
+        return BloodDownloadTestServer.Response(
+          status: 206,
+          headers: [("Content-Range", "bytes 0-\(body.count - 1)/\(body.count)")],
+          body: body
+        )
+      }
+      return BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let resume = await adapter.resumeDownload(jobId: "1", attempt: "2", providerHandle: 42)
+    guard case .success = resume else { return XCTFail("resume failed: \(resume)") }
+
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), body)
+    XCTAssertEqual(server.receivedRequests.count, 2)
+    XCTAssertEqual(server.receivedRequests[0].headers["range"], "bytes=\(half)-")
+    XCTAssertNil(server.receivedRequests[1].headers["range"])
+  }
+
+  // MARK: Failure semantics
+
+  func testTruncatedBodyFailsWithoutPublication() async throws {
+    let body = makeBody(64 * 1024)
+    let server = try makeServer { _ in
+      var response = BloodDownloadTestServer.Response(status: 200)
+      response.serve = { fd, _ in
+        // Announce more bytes than are sent, then close the connection.
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: \(body.count + 100)\r\nConnection: close\r\n\r\n"
+        BloodDownloadTestServer.writeAll(fd: fd, data: Data(head.utf8))
+        BloodDownloadTestServer.writeAll(fd: fd, data: body)
+      }
+      return response
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertNotNil(failed)
+    let error = failed?["error"] as? String
+    XCTAssertTrue(error == "truncated" || error == "transfer_error", "unexpected error: \(error ?? "nil")")
+
+    // No publication; the partial is kept for a same-object Range resume.
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    let partSize = BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir()))
+    XCTAssertEqual(partSize, Int64(body.count))
+    XCTAssertEqual(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir())?.state, "paused")
+  }
+
+  func test403ReresolveOnceThenFails() async throws {
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 403)
+    }
+    let collector = BloodDownloadEventCollector()
+    let resolver = makeResolver(url: server.url())
+    let adapter = makeAdapter(resolver: resolver, collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "access_denied")
+    // One in-attempt re-resolve + retry, then failure: 2 resolves, 2 requests.
+    XCTAssertEqual(resolver.callCount, 2)
+    XCTAssertEqual(server.receivedRequests.count, 2)
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+  }
+
+  func test403ReresolveThenSucceeds() async throws {
+    let body = makeBody(32 * 1024)
+    var requestCount = 0
+    let lock = NSLock()
+    let server = try makeServer { _ in
+      lock.lock()
+      requestCount += 1
+      let current = requestCount
+      lock.unlock()
+      if current == 1 {
+        return BloodDownloadTestServer.Response(status: 403)
+      }
+      return BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let resolver = makeResolver(url: server.url())
+    let adapter = makeAdapter(resolver: resolver, collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+    XCTAssertEqual(resolver.callCount, 2)
+    XCTAssertEqual(server.receivedRequests.count, 2)
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), body)
+  }
+
+  func test429PausesWithBoundedRetryAfter() async throws {
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(
+        status: 429, headers: [("Retry-After", "2")]
+      )
+    }
+    let clampServer = try makeServer { _ in
+      BloodDownloadTestServer.Response(
+        status: 429, headers: [("Retry-After", "999")]
+      )
+    }
+    let collector = BloodDownloadEventCollector()
+    // Route by providerId so one adapter serves both jobs.
+    let resolver = FakeDownloadResolver { _, _, providerId in
+      let url = providerId == "clamp" ? clampServer.url() : server.url()
+      return .success(BloodResolvedStream(url: url, mime: "audio/mpeg", expiresAtMs: nil, headers: [:]))
+    }
+    let adapter = makeAdapter(resolver: resolver, collector: collector)
+
+    let start = await startJob(adapter, jobId: "1", sourceId: "100", providerId: "normal")
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let paused = await collector.waitFor(action: "paused", jobId: "1")
+    XCTAssertEqual(paused?["error"] as? String, "rate_limited")
+    XCTAssertEqual(paused?["retryAfterMs"] as? NSNumber, NSNumber(value: 2000))
+
+    // No automatic retry loop.
+    try? await Task.sleep(nanoseconds: 400_000_000)
+    XCTAssertEqual(server.receivedRequests.count, 1)
+
+    // Retry-After is bounded to the configured maximum (60 s default).
+    let clampStart = await startJob(adapter, jobId: "2", sourceId: "200", providerId: "clamp")
+    guard case .success = clampStart else { return XCTFail("clamp start failed: \(clampStart)") }
+    let clampPaused = await collector.waitFor(action: "paused", jobId: "2")
+    XCTAssertEqual(clampPaused?["retryAfterMs"] as? NSNumber, NSNumber(value: 60_000))
+  }
+
+  func testExpiredURLRefusedBeforeBytes() async throws {
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: self.makeBody(1024))
+    }
+    let collector = BloodDownloadEventCollector()
+    let expired = UInt64(Date().timeIntervalSince1970 * 1000) - 1_000
+    let resolver = makeResolver(url: server.url(), expiresAtMs: expired)
+    let adapter = makeAdapter(resolver: resolver, collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .failure(.unsupportedStream) = start else {
+      return XCTFail("expected unsupportedStream, got \(start)")
+    }
+    // One in-attempt re-resolve, then refusal; zero bytes, zero requests.
+    XCTAssertEqual(resolver.callCount, 2)
+    XCTAssertTrue(server.receivedRequests.isEmpty)
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+    XCTAssertTrue(collector.snapshot.isEmpty)
+  }
+
+  func testInvalidStreamVariantsRefused() async throws {
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: self.makeBody(1024))
+    }
+    let variants: [(url: String, mime: String)] = [
+      ("http://example.com/stream", "audio/mpeg"),       // non-loopback plain HTTP
+      ("ftp://127.0.0.1/stream", "audio/mpeg"),           // non-HTTP scheme
+      (server.url(), "video/mp4"),                        // non-audio MIME
+      (server.url(), "application/vnd.apple.mpegurl"),    // segmented playlist
+      (server.url(), "audio/mpegurl"),                    // segmented playlist
+    ]
+    for (index, variant) in variants.enumerated() {
+      let collector = BloodDownloadEventCollector()
+      let resolver = makeResolver(url: variant.url, mime: variant.mime)
+      let adapter = makeAdapter(resolver: resolver, collector: collector)
+      let start = await startJob(adapter, jobId: String(index + 1), sourceId: String(100 + index))
+      guard case .failure(.unsupportedStream) = start else {
+        return XCTFail("variant \(variant) expected unsupportedStream, got \(start)")
+      }
+      XCTAssertEqual(resolver.callCount, 2, "variant \(variant)")
+    }
+    XCTAssertTrue(server.receivedRequests.isEmpty)
+  }
+
+  func testDigestMismatchDeletesStagingAndSkipsPublish() async throws {
+    let body = makeBody(64 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.prePublishHook = { url in
+        // Tamper with the staged bytes between transfer and verification.
+        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        try? handle.seek(toOffset: 0)
+        try? handle.write(contentsOf: Data([0xFF]))
+        try? handle.close()
+      }
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "digest_mismatch")
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+    XCTAssertNil(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir()))
+    XCTAssertTrue(collector.events(action: "complete").isEmpty)
+    XCTAssertTrue(collector.events(action: "verified").isEmpty)
+  }
+
+  func testExclusivePublishCollisionKeepsExistingFile() async throws {
+    let body = makeBody(64 * 1024)
+    try FileManager.default.createDirectory(at: filesDir(), withIntermediateDirectories: true)
+    let existing = Data("existing publisher".utf8)
+    try existing.write(to: filesDir().appendingPathComponent("100.bin"))
+
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "publish_conflict")
+    // The concurrent publisher keeps its file; the duplicate staging copy is
+    // discarded instead of overwriting.
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), existing)
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+  }
+
+  // MARK: Cancel, pause/resume, remove
+
+  func testCancelDeletesStaging() async throws {
+    let body = makeBody(512 * 1024)
+    let server = try makeServer(rangeAwareHandler(fullBody: body, drip: true))
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.progressThrottleInterval = 0.01
+      $0.progressThrottleBytes = 1
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    // Wait until at least one chunk has landed.
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline {
+      let progress = collector.events(action: "progress", jobId: "1")
+      if progress.contains(where: { ($0["bytes"] as? String) != "0" }) { break }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let cancel = await adapter.cancelDownload(jobId: "1", attempt: "1")
+    guard case .success(let reply) = cancel else { return XCTFail("cancel failed: \(cancel)") }
+    XCTAssertEqual(reply["state"] as? String, "cancelled")
+
+    let cancelled = await collector.waitFor(action: "cancelled", jobId: "1")
+    XCTAssertNotNil(cancelled)
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+    XCTAssertNil(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir()))
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+
+    // Idempotent: a second cancel still succeeds.
+    let again = await adapter.cancelDownload(jobId: "1", attempt: "1")
+    guard case .success = again else { return XCTFail("second cancel failed: \(again)") }
+  }
+
+  func testPauseResumeKeepsPartialAndReresolves() async throws {
+    let body = makeBody(512 * 1024)
+    let server = try makeServer(rangeAwareHandler(fullBody: body, drip: true))
+    let collector = BloodDownloadEventCollector()
+    let resolver = makeResolver(url: server.url())
+    let adapter = makeAdapter(resolver: resolver, collector: collector) {
+      $0.progressThrottleInterval = 0.01
+      $0.progressThrottleBytes = 1
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let deadline = Date().addingTimeInterval(10)
+    while Date() < deadline {
+      let progress = collector.events(action: "progress", jobId: "1")
+      if progress.contains(where: { ($0["bytes"] as? String) != "0" }) { break }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let pause = await adapter.pauseDownload(jobId: "1", attempt: "1")
+    guard case .success(let reply) = pause else { return XCTFail("pause failed: \(pause)") }
+    XCTAssertEqual(reply["state"] as? String, "paused")
+    let pausedBytes = Int64(reply["bytes"] as? String ?? "0") ?? 0
+    XCTAssertGreaterThan(pausedBytes, 0)
+    XCTAssertLessThan(pausedBytes, Int64(body.count))
+
+    let paused = await collector.waitFor(action: "paused", jobId: "1")
+    XCTAssertNotNil(paused)
+    // The partial is kept on disk with exactly the reported size.
+    XCTAssertEqual(
+      BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())),
+      pausedBytes
+    )
+    XCTAssertEqual(resolver.callCount, 1)
+
+    // Resume with a fresh attempt serial re-resolves and Range-resumes.
+    let resume = await adapter.resumeDownload(jobId: "1", attempt: "2", providerHandle: nil)
+    guard case .success = resume else { return XCTFail("resume failed: \(resume)") }
+
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+    XCTAssertEqual(try Data(contentsOf: filesDir().appendingPathComponent("100.bin")), body)
+    XCTAssertEqual(resolver.callCount, 2)
+    XCTAssertEqual(server.receivedRequests.count, 2)
+    XCTAssertEqual(server.receivedRequests[1].headers["range"], "bytes=\(pausedBytes)-")
+  }
+
+  func testRemoveDeletesPublishedAndStaging() async throws {
+    let body = makeBody(32 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    let start = await startJob(adapter, jobId: "1", sourceId: "100")
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+
+    let remove = await adapter.removeDownload(jobId: "1", sourceId: "100")
+    guard case .success(let reply) = remove else { return XCTFail("remove failed: \(remove)") }
+    XCTAssertEqual(reply["state"] as? String, "removed")
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertNil(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir()))
+
+    // Idempotent.
+    let again = await adapter.removeDownload(jobId: "1", sourceId: "100")
+    guard case .success = again else { return XCTFail("second remove failed: \(again)") }
+
+    // Removing a cold paused job deletes its staging partial and sidecar.
+    try seedPartial(jobId: "2", sourceId: "200", data: body.subdata(in: 0..<100))
+    let coldAdapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+    let coldRemove = await coldAdapter.removeDownload(jobId: "2", sourceId: "200")
+    guard case .success = coldRemove else { return XCTFail("cold remove failed: \(coldRemove)") }
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "2", in: downloadsDir())))
+    XCTAssertNil(BloodDownloadSidecar.read(jobId: "2", in: downloadsDir()))
+  }
+
+  // MARK: Cold-start reconciliation
+
+  func testColdStartListDownloadsReconciles() async throws {
+    let bodyA = makeBody(4096)
+    let bodyB = makeBody(2048)
+    let bodyC = makeBody(1024)
+    let half = bodyA.count / 2
+
+    // (a) Resumable paused partial with sidecar.
+    try seedPartial(jobId: "1", sourceId: "100", data: bodyA.subdata(in: 0..<half))
+    // (b) Intact published copy with sidecar.
+    try FileManager.default.createDirectory(at: filesDir(), withIntermediateDirectories: true)
+    try bodyB.write(to: filesDir().appendingPathComponent("200.bin"))
+    try writeSidecar(
+      jobId: "2", sourceId: "200", state: "published",
+      bytes: Int64(bodyB.count), totalBytes: Int64(bodyB.count), sha256: sha256Hex(bodyB)
+    )
+    // (c) Tampered published copy: sidecar digest of the original bytes.
+    try bodyC.write(to: filesDir().appendingPathComponent("300.bin"))
+    try writeSidecar(
+      jobId: "3", sourceId: "300", state: "published",
+      bytes: Int64(bodyC.count), sha256: sha256Hex(bodyC)
+    )
+    do {
+      let handle = try FileHandle(forWritingTo: filesDir().appendingPathComponent("300.bin"))
+      try handle.seek(toOffset: 0)
+      try handle.write(contentsOf: Data([0xFF]))
+      try handle.close()
+    }
+    // (d) Published sidecar whose file is missing.
+    try writeSidecar(
+      jobId: "4", sourceId: "400", state: "published", bytes: 10, sha256: "deadbeef"
+    )
+    // (e) Orphaned partial without a sidecar.
+    try Data([1, 2, 3]).write(to: BloodDownloadSidecar.partURL(jobId: "9", in: downloadsDir()))
+
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: "http://127.0.0.1:1/unused"), collector: collector)
+    let reply = await adapter.listDownloads()
+    guard let rows = reply["downloads"] as? [[String: Any]] else {
+      return XCTFail("listDownloads reply missing rows: \(reply)")
+    }
+    var byJob: [String: [String: Any]] = [:]
+    for row in rows {
+      if let jobId = row["jobId"] as? String { byJob[jobId] = row }
+    }
+
+    XCTAssertEqual(byJob["1"]?["state"] as? String, "paused")
+    XCTAssertEqual(byJob["1"]?["sourceId"] as? String, "100")
+    XCTAssertEqual(byJob["1"]?["bytes"] as? String, String(half))
+
+    XCTAssertEqual(byJob["2"]?["state"] as? String, "published")
+    XCTAssertEqual(byJob["2"]?["sha256"] as? String, sha256Hex(bodyB))
+    XCTAssertEqual(byJob["2"]?["bytes"] as? String, String(bodyB.count))
+
+    XCTAssertEqual(byJob["3"]?["state"] as? String, "revoked")
+    XCTAssertEqual(byJob["3"]?["error"] as? String, "tampered")
+
+    XCTAssertEqual(byJob["4"]?["state"] as? String, "revoked")
+    XCTAssertEqual(byJob["4"]?["error"] as? String, "missing")
+
+    // The orphaned partial of an unknown job is deleted and not reported.
+    XCTAssertNil(byJob["9"])
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "9", in: downloadsDir())))
+  }
+
+  // MARK: Quota and caps
+
+  func testQuotaExceededMidTransferKeepsPartial() async throws {
+    let body = makeBody(2000)
+    try FileManager.default.createDirectory(at: filesDir(), withIntermediateDirectories: true)
+    try Data(repeating: 0xAB, count: 500).write(to: filesDir().appendingPathComponent("500.bin"))
+
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.quotaBytes = 1000
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "quota_exceeded")
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    // Quota failures keep the partial (space may be freed); cap failures do not.
+    XCTAssertNotNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+    XCTAssertEqual(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir())?.state, "paused")
+  }
+
+  func testQuotaExceededBeforeBytes() async throws {
+    try FileManager.default.createDirectory(at: filesDir(), withIntermediateDirectories: true)
+    try Data(repeating: 0xAB, count: 500).write(to: filesDir().appendingPathComponent("500.bin"))
+
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: self.makeBody(100))
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.quotaBytes = 100
+    }
+
+    let start = await startJob(adapter)
+    guard case .failure(.quotaExceeded) = start else {
+      return XCTFail("expected quotaExceeded, got \(start)")
+    }
+    XCTAssertTrue(server.receivedRequests.isEmpty)
+  }
+
+  func testFileCapExceededDeletesPartial() async throws {
+    let body = makeBody(5000)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.maxFileBytes = 1000
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "quota_exceeded")
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    // The object can never fit the cap: the partial is deleted.
+    XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
+  }
+
+  // MARK: Argument validation
+
+  func testInvalidArgumentsAndStaleAttempt() async throws {
+    // Bridge-level parsing.
+    XCTAssertTrue(BloodDownloadsBridge.parseStartArguments(nil).isFailure)
+    var args: [String: Any] = [
+      "jobId": "007", "attempt": "1", "sourceId": "100",
+      "pluginId": "org.example.plugin", "providerId": "provider",
+      "providerHandle": NSNumber(value: 42),
+    ]
+    XCTAssertTrue(BloodDownloadsBridge.parseStartArguments(args).isFailure)
+    args["jobId"] = "1"
+    args["providerHandle"] = NSNumber(value: 0)
+    XCTAssertTrue(BloodDownloadsBridge.parseStartArguments(args).isFailure)
+    args["providerHandle"] = "0"
+    XCTAssertTrue(BloodDownloadsBridge.parseStartArguments(args).isFailure)
+    args["providerHandle"] = NSNumber(value: 42)
+    guard case .success(let parsed) = BloodDownloadsBridge.parseStartArguments(args) else {
+      return XCTFail("valid start arguments rejected")
+    }
+    XCTAssertEqual(parsed.providerHandle, 42)
+    args["providerHandle"] = "42"
+    guard case .success(let parsedString) = BloodDownloadsBridge.parseStartArguments(args) else {
+      return XCTFail("string providerHandle rejected")
+    }
+    XCTAssertEqual(parsedString.providerHandle, 42)
+    args["pluginId"] = ""
+    XCTAssertTrue(BloodDownloadsBridge.parseStartArguments(args).isFailure)
+
+    XCTAssertTrue(
+      BloodDownloadsBridge.parseJobAttemptArguments(["jobId": "1", "attempt": "1.0"]).isFailure
+    )
+    XCTAssertTrue(
+      BloodDownloadsBridge.parseRemoveArguments(["jobId": "1", "sourceId": "../42"]).isFailure
+    )
+    XCTAssertTrue(BloodDownloadsBridge.parseProviderHandle(NSNumber(value: -5)) == nil)
+
+    // Adapter-level validation.
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(
+      resolver: makeResolver(url: "http://127.0.0.1:1/unused"), collector: collector
+    )
+    let badID = await adapter.startDownload(
+      jobId: "007", attempt: "1", sourceId: "100",
+      pluginId: "org.example.plugin", providerId: "provider", providerHandle: 42
+    )
+    XCTAssertTrue(badID.isFailure)
+
+    // Stale attempt fencing on a live job.
+    let body = makeBody(512 * 1024)
+    let server = try makeServer(rangeAwareHandler(fullBody: body, drip: true))
+    let liveCollector = BloodDownloadEventCollector()
+    let liveAdapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: liveCollector) {
+      $0.progressThrottleInterval = 0.01
+      $0.progressThrottleBytes = 1
+    }
+    let start = await startJob(liveAdapter, jobId: "5", attempt: "1", sourceId: "500")
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let stalePause = await liveAdapter.pauseDownload(jobId: "5", attempt: "9")
+    XCTAssertTrue(stalePause.isFailure)
+    let staleCancel = await liveAdapter.cancelDownload(jobId: "5", attempt: "9")
+    XCTAssertTrue(staleCancel.isFailure)
+
+    // A second start on an active job is refused.
+    let duplicate = await startJob(liveAdapter, jobId: "5", attempt: "2", sourceId: "500")
+    XCTAssertTrue(duplicate.isFailure)
+
+    let cancel = await liveAdapter.cancelDownload(jobId: "5", attempt: "1")
+    XCTAssertTrue(cancel.isSuccess)
+  }
+
+  // MARK: Resolver integration seam
+
+  func testResolverSeamUnavailableAndPayloadParsing() throws {
+    // The production dylib is not staged in the test environment: the seam
+    // must fail cleanly as `unavailable` rather than crash or hang.
+    let resolver = BloodVCPDownloadResolver(
+      libraryPath: "/nonexistent/libvehicoule_providers.dylib",
+      searchFallbackPaths: false,
+      environment: [:]
+    )
+    guard case .failure(.unavailable) = resolver.resolvePlaybackURL(
+      handle: 1, pluginId: "org.example.plugin", providerId: "provider"
+    ) else {
+      return XCTFail("expected unavailable resolver")
+    }
+    guard case .failure(.invalidArguments) = resolver.resolvePlaybackURL(
+      handle: 0, pluginId: "org.example.plugin", providerId: "provider"
+    ) else {
+      return XCTFail("expected invalidArguments for zero handle")
+    }
+
+    // Payload parsing at the seam boundary.
+    let payload = Data(
+      "{\"url\":\"https://cdn.example.com/x\",\"mime\":\"audio/mp4\",\"expires_at\":1893456000000,\"headers\":{\"Authorization\":\"Bearer t\"}}".utf8
+    )
+    guard case .success(let stream) = BloodVCPDownloadResolver.parseResolvePayload(payload) else {
+      return XCTFail("valid payload rejected")
+    }
+    XCTAssertEqual(stream.url, "https://cdn.example.com/x")
+    XCTAssertEqual(stream.mime, "audio/mp4")
+    XCTAssertEqual(stream.expiresAtMs, 1_893_456_000_000)
+    XCTAssertEqual(stream.headers["Authorization"], "Bearer t")
+
+    XCTAssertTrue(BloodVCPDownloadResolver.parseResolvePayload(Data("not json".utf8)).isFailure)
+    XCTAssertTrue(
+      BloodVCPDownloadResolver.parseResolvePayload(Data("{\"mime\":\"audio/mp4\"}".utf8)).isFailure
+    )
+
+    // Library location: explicit path wins; missing paths are skipped.
+    let existing = tempDir.appendingPathComponent("libvehicoule_providers.dylib")
+    try Data([0x7F]).write(to: existing)
+    XCTAssertEqual(
+      BloodVCPDownloadResolver.locateLibrary(
+        explicitPath: existing.path, searchFallbackPaths: false, environment: [:]
+      ),
+      existing.path
+    )
+    XCTAssertNil(
+      BloodVCPDownloadResolver.locateLibrary(
+        explicitPath: "/nonexistent.dylib", searchFallbackPaths: false, environment: [:]
+      )
+    )
+  }
+
+  // MARK: Timeouts and throttling
+
+  func testStalledServerTimesOut() async throws {
+    let server = try makeServer { _ in
+      var response = BloodDownloadTestServer.Response(status: 200)
+      response.serve = { _, _ in sleep(5) }  // accept, then never respond
+      return response
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.requestTimeout = 0.5
+      $0.resourceTimeout = 10
+    }
+
+    let startedAt = Date()
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1", timeout: 10)
+    XCTAssertNotNil(failed)
+    XCTAssertEqual(failed?["error"] as? String, "transfer_error")
+    XCTAssertLessThan(Date().timeIntervalSince(startedAt), 5.0)
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+  }
+
+  func testProgressThrottling() async throws {
+    let body = makeBody(4 * 1024 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      // Byte-delta throttle only: one event per MiB at most.
+      $0.progressThrottleInterval = 3600
+      $0.progressThrottleBytes = 1024 * 1024
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+
+    let progress = collector.events(action: "progress", jobId: "1")
+    XCTAssertGreaterThanOrEqual(progress.count, 1)
+    XCTAssertLessThanOrEqual(progress.count, 8)
+    XCTAssertEqual(progress.last?["bytes"] as? String, String(body.count))
+  }
+}
+
+private extension Result {
+  var isSuccess: Bool {
+    if case .success = self { return true }
+    return false
+  }
+
+  var isFailure: Bool {
+    if case .failure = self { return true }
+    return false
   }
 }
