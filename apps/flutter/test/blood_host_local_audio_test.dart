@@ -305,6 +305,11 @@ void main() {
     final wire = _Wire();
     final audio = _FakeLocalAudio();
     final host = _host(wire, audio, support);
+    Player? lastPlayer;
+    final eventsSub = host.events.listen((event) {
+      if (event is Player) lastPlayer = event;
+    });
+    addTearDown(eventsSub.cancel);
     await host.start();
     addTearDown(host.dispose);
     final initialRevision = host.libraryRevision;
@@ -333,6 +338,11 @@ void main() {
     expect(track.imported, isTrue);
     expect(track.title, 'Local Song');
     expect(track.artist, 'Local Artist');
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      lastPlayer?.choices?.where((item) => item.id == track.id && item.imported == true),
+      hasLength(1),
+    );
 
     final problem = await host.playbackApi.send(
       PlaybackCommand(action: PlaybackAction.start, mediaId: track.id, playing: true, liked: false),
