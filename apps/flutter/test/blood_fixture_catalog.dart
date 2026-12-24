@@ -1,0 +1,48 @@
+import 'package:vehicoule/blood/blood_host.dart';
+
+const List<BloodTrackMeta> bloodFixtureCatalog = <BloodTrackMeta>[
+  BloodTrackMeta(
+    id: '42',
+    title: 'Midnight Transit',
+    artist: 'Nocturne Ensemble',
+    album: 'City Signals',
+    albumId: 'album:city-signals',
+    artistId: 'artist:nocturne-ensemble',
+    durationMs: 214000,
+    discNumber: 1,
+    trackNumber: 1,
+  ),
+  BloodTrackMeta(
+    id: '43',
+    title: 'Glass Harbor',
+    artist: 'Nocturne Ensemble',
+    album: 'City Signals',
+    albumId: 'album:city-signals',
+    artistId: 'artist:nocturne-ensemble',
+    durationMs: 198000,
+    discNumber: 1,
+    trackNumber: 2,
+  ),
+  BloodTrackMeta(
+    id: '44',
+    title: 'Velvet Orbit',
+    artist: 'Lumen Drift',
+    album: 'Parallel Tides',
+    albumId: 'album:parallel-tides',
+    artistId: 'artist:lumen-drift',
+    durationMs: 236000,
+    discNumber: 1,
+    trackNumber: 1,
+  ),
+  BloodTrackMeta(
+    id: '45',
+    title: 'Quiet Meridian',
+    artist: 'Lumen Drift',
+    album: 'Parallel Tides',
+    albumId: 'album:parallel-tides',
+    artistId: 'artist:lumen-drift',
+    durationMs: 184000,
+    discNumber: 1,
+    trackNumber: 2,
+  ),
+];

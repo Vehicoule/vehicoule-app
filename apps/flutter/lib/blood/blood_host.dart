@@ -336,56 +336,6 @@ final class BloodTrackMeta {
   final String? providerId;
 }
 
-/// Default seed tracks aligned with the fresh Blood Core checkpoint fixture
-/// (`42`, `43`) plus additional catalog tracks so desktop launches immediately
-/// have browsable, playable music content.
-const List<BloodTrackMeta> defaultBloodSeedCatalog = <BloodTrackMeta>[
-  BloodTrackMeta(
-    id: '42',
-    title: 'Midnight Transit',
-    artist: 'Nocturne Ensemble',
-    album: 'City Signals',
-    albumId: 'album:city-signals',
-    artistId: 'artist:nocturne-ensemble',
-    durationMs: 214000,
-    discNumber: 1,
-    trackNumber: 1,
-  ),
-  BloodTrackMeta(
-    id: '43',
-    title: 'Glass Harbor',
-    artist: 'Nocturne Ensemble',
-    album: 'City Signals',
-    albumId: 'album:city-signals',
-    artistId: 'artist:nocturne-ensemble',
-    durationMs: 198000,
-    discNumber: 1,
-    trackNumber: 2,
-  ),
-  BloodTrackMeta(
-    id: '44',
-    title: 'Velvet Orbit',
-    artist: 'Lumen Drift',
-    album: 'Parallel Tides',
-    albumId: 'album:parallel-tides',
-    artistId: 'artist:lumen-drift',
-    durationMs: 236000,
-    discNumber: 1,
-    trackNumber: 1,
-  ),
-  BloodTrackMeta(
-    id: '45',
-    title: 'Quiet Meridian',
-    artist: 'Lumen Drift',
-    album: 'Parallel Tides',
-    albumId: 'album:parallel-tides',
-    artistId: 'artist:lumen-drift',
-    durationMs: 184000,
-    discNumber: 1,
-    trackNumber: 2,
-  ),
-];
-
 /// Exception thrown when native Blood SDK libraries cannot be located or opened.
 final class BloodHostUnavailableException implements Exception {
   const BloodHostUnavailableException(this.message, [this.cause]);
@@ -400,7 +350,7 @@ final class BloodHostUnavailableException implements Exception {
 
 /// Unified production Blood Core + Provider + Audio host for Flutter.
 ///
-/// Coordinates a 28-op Blood API v1 [BridgeClient] (over [WireOwner] or an
+/// Coordinates a Blood API v1 [BridgeClient] (over [WireOwner] or an
 /// injectable [BloodTransport]), an optional Wasm [BloodProviderAdapter] (YTM +
 /// LRCLIB), and a [BloodAudioPort] (`org.vehicoule/blood_audio`), exposing
 /// Flutter's [PlaybackApi], [SearchBackend], [HomeCatalogGateway],
@@ -415,16 +365,18 @@ final class BloodCoreHost {
     String? supportDirectory,
     Duration timeout = const Duration(seconds: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
-    this.includeSeedWhenLibraryEmpty = true,
+    bool? includeSeedWhenLibraryEmpty,
     this._monotonicNowMs,
     this._nativePositionPolling,
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
+       includeSeedWhenLibraryEmpty =
+           includeSeedWhenLibraryEmpty ?? (seedCatalog?.isNotEmpty ?? false),
        _supportDirectory = supportDirectory {
     if (sessionId <= 0) {
       throw ArgumentError.value(sessionId, 'sessionId', 'must be positive');
     }
     _client = BridgeClient(_transport.exchange, timeout: timeout, onEvent: _onBridgeEvent);
-    final seeds = seedCatalog ?? defaultBloodSeedCatalog;
+    final seeds = seedCatalog ?? const <BloodTrackMeta>[];
     for (final meta in seeds) {
       _catalog[meta.id] = meta;
       _seedOrder.add(meta.id);
@@ -452,7 +404,7 @@ final class BloodCoreHost {
     String? providerTrustDir,
     String checkpointNamespace = 'blood-v1',
     bool providerLiveMode = false,
-    bool cleanApp = false,
+    bool cleanApp = true,
     BloodAudioPort? audioBridge,
     List<BloodTrackMeta>? seedCatalog,
     Duration? positionTickInterval = const Duration(milliseconds: 500),
@@ -542,7 +494,7 @@ final class BloodCoreHost {
       sessionId: effectiveSessionId,
       providers: providerAdapter,
       audioBridge: effectiveAudio,
-      seedCatalog: seedCatalog ?? (cleanApp ? const <BloodTrackMeta>[] : null),
+      seedCatalog: seedCatalog,
       supportDirectory: resolvedSupportDir,
       includeSeedWhenLibraryEmpty: !cleanApp,
       positionTickInterval: positionTickInterval,
@@ -625,18 +577,9 @@ final class BloodCoreHost {
         return dir.path;
       }
     }
-    if (Platform.isAndroid) {
-      final dir = Directory('/data/data/org.vehicoule.flutter.blood/no_backup/vehicoule-blood');
-      try {
-        if (!dir.existsSync()) dir.createSync(recursive: true);
-        return dir.path;
-      } on FileSystemException {
-        // Fall through to systemTemp if sandbox path differs.
-      }
-    }
-    final fallback = Directory('${Directory.systemTemp.path}/vehicoule-blood-support');
-    if (!fallback.existsSync()) fallback.createSync(recursive: true);
-    return fallback.path;
+    throw const BloodHostUnavailableException(
+      'No durable application support directory is available.',
+    );
   }
 
   final int sessionId;

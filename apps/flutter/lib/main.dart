@@ -50,6 +50,11 @@ Future<void> main() async {
         openHostAsync: android
             ? () async {
                 final supportDir = await BloodAudioBridge.resolveAndroidSupportDirectory();
+                if (supportDir == null || supportDir.isEmpty) {
+                  throw const BloodHostUnavailableException(
+                    'Android application storage is unavailable.',
+                  );
+                }
                 return BloodCoreHost.openNative(
                   supportDirectory: supportDir,
                   providerLiveMode: _providerLiveMode,

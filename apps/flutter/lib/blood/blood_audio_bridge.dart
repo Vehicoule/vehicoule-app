@@ -189,16 +189,21 @@ final class BloodAudioBridge implements BloodAudioPort {
   /// Queries the Android host (`BloodAudioBridge.kt`) for the app's private
   /// non-backed-up support directory (`Context.noBackupFilesDir`).
   ///
-  /// Returns `null` when the channel is unavailable or yields an empty path.
+  /// Returns `null` when the channel is unavailable, yields an empty path, or
+  /// the result cannot be decoded as a string. Callers must treat `null` as a
+  /// hard failure: silently falling back to a guessed or shared directory
+  /// would split the checkpoint namespace and orphan existing user data.
   static Future<String?> resolveAndroidSupportDirectory({MethodChannel? channel}) async {
     final target = channel ?? const MethodChannel(bloodAudioMethodChannelName);
     try {
       final path = await target.invokeMethod<String>('supportDir');
-      if (path == null || path.isEmpty) return null;
+      if (path == null || !path.startsWith('/') || path.contains('\u0000')) return null;
       return path;
     } on MissingPluginException {
       return null;
     } on PlatformException {
+      return null;
+    } on TypeError {
       return null;
     }
   }

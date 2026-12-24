@@ -105,7 +105,7 @@ void main() {
             supportDirectory: tempRoot.path,
             checkpointPath: checkpoint,
             providerTrustDir: trustDir,
-            cleanApp: true,
+            // Exercise the default production opener.
             providerLiveMode: false,
             audioBridge: NoopBloodAudioBridge(),
             positionTickInterval: null,

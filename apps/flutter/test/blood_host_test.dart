@@ -15,6 +15,8 @@ import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/player/player_sheet.dart';
 import 'package:vehicoule/search/search_models.dart';
 
+import 'blood_fixture_catalog.dart';
+
 // -----------------------------------------------------------------------------
 // Deterministic in-memory Blood API v1 fake wire server
 // -----------------------------------------------------------------------------
@@ -992,6 +994,7 @@ void main() {
     final audio = BloodAudioBridge();
     final server = _FakeBloodServer(session: '101');
     final host = BloodCoreHost(
+      seedCatalog: bloodFixtureCatalog,
       transport: CallbackBloodTransport(server.exchange),
       sessionId: 101,
       providers: _FakeProviderAdapter(),
@@ -1014,6 +1017,7 @@ void main() {
       providers = _FakeProviderAdapter();
       audio = _RecordingAudioBridge();
       host = BloodCoreHost(
+        seedCatalog: bloodFixtureCatalog,
         transport: CallbackBloodTransport(server.exchange),
         sessionId: 101,
         providers: providers,
@@ -1782,6 +1786,7 @@ void main() {
     });
 
     BloodCoreHost buildHost() => BloodCoreHost(
+      seedCatalog: bloodFixtureCatalog,
       transport: CallbackBloodTransport(_FakeBloodServer(session: '101').exchange),
       sessionId: 101,
       audioBridge: NoopBloodAudioBridge(),
@@ -1934,6 +1939,7 @@ void main() {
 
     test('hosts without a support directory persist nothing and stay in-memory', () async {
       final host = BloodCoreHost(
+        seedCatalog: bloodFixtureCatalog,
         transport: CallbackBloodTransport(_FakeBloodServer(session: '101').exchange),
         sessionId: 101,
         audioBridge: NoopBloodAudioBridge(),
@@ -1965,6 +1971,7 @@ void main() {
       final providers = _FakeProviderAdapter();
       final audio = _RecordingAudioBridge();
       final host = BloodCoreHost(
+        seedCatalog: bloodFixtureCatalog,
         transport: CallbackBloodTransport(server.exchange),
         sessionId: 202,
         providers: providers,
@@ -2043,6 +2050,7 @@ void main() {
 
       completer.complete(
         BloodCoreHost(
+          seedCatalog: bloodFixtureCatalog,
           transport: CallbackBloodTransport(server.exchange),
           sessionId: 203,
           providers: _FakeProviderAdapter(),
@@ -2117,6 +2125,8 @@ void main() {
 
         // Session 1: mutate playback, favorite, seek, playlist, settings, and search/save/lyrics.
         final host1 = BloodCoreHost.openNative(
+          cleanApp: false,
+          seedCatalog: bloodFixtureCatalog,
           sessionId: 501,
           ownerLibraryPath: stagedOwner,
           providerLibraryPath: stagedProvider,
@@ -2235,6 +2245,8 @@ void main() {
 
         // Session 2: cold restart on the exact same SQLite v5 checkpoint!
         final host2 = BloodCoreHost.openNative(
+          cleanApp: false,
+          seedCatalog: bloodFixtureCatalog,
           sessionId: 502,
           ownerLibraryPath: stagedOwner,
           providerLibraryPath: stagedProvider,
@@ -2284,6 +2296,7 @@ void main() {
       final server = _FakeBloodServer();
       final providers = _FakeProviderAdapter()..ytmActive = true;
       final host = BloodCoreHost(
+        seedCatalog: bloodFixtureCatalog,
         transport: CallbackBloodTransport(server.exchange),
         sessionId: 101,
         providers: providers,
@@ -2387,6 +2400,7 @@ void main() {
             ),
           ];
         final host = BloodCoreHost(
+          seedCatalog: bloodFixtureCatalog,
           transport: CallbackBloodTransport(server.exchange),
           sessionId: 102,
           providers: providers,
