@@ -160,12 +160,22 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
     _buttonCacheKey = key;
     final colors = theme.colorScheme;
     final buttonRadius = radius * layoutSize / 56;
+    // Explicit role tokens: never rely on material_ui's state-dependent
+    // IconButton.filled defaults, so Play and Pause always render the same
+    // crisp primary/onPrimary contrast as the sheet's other black pills.
+    final foreground = enabled
+        ? colors.onPrimary
+        : colors.onSurface.withValues(alpha: .38);
     return _cachedButton = scope.button(
       0,
       tooltip: widget.playing ? strings.pause : strings.play,
       onPressed: enabled ? _handlePressed : null,
       size: Size.square(layoutSize),
       radius: BorderRadius.circular(buttonRadius),
+      background: colors.primary,
+      foreground: foreground,
+      disabledBackground: colors.onSurface.withValues(alpha: .1),
+      disabledForeground: foreground,
       icon: _PlayIconScale(
         scale: iconScale,
         onRenderObject: (ro) {
@@ -174,7 +184,7 @@ class _PlayButtonState extends State<PlayButton> with SingleTickerProviderStateM
         },
         child: AnimatedIcon(
           icon: AnimatedIcons.play_pause,
-          color: enabled ? colors.onPrimary : null,
+          color: foreground,
           progress: AlwaysStoppedAnimation(morph),
           size: _iconSizeFor(layoutSize),
         ),

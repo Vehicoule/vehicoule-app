@@ -234,7 +234,7 @@ void main() {
 
     final restTheme = SliderTheme.of(t.element(sliderFinder));
     expect(restTheme.trackHeight, 5.8);
-    expect(restTheme.thumbSize!.resolve(const <WidgetState>{}), const Size(5.0, 29.0));
+    expect(restTheme.thumbSize!.resolve(const <WidgetState>{}), const Size(4.0, 22.0));
     await t.pumpWidget(const SizedBox());
   });
 

@@ -88,6 +88,7 @@ final class SearchResponse {
     this.remoteHits = const [],
     this.lyricMatches = const [],
     this.failedProviders = const [],
+    this.kindGapProviders = const [],
     this.problem,
   });
 
@@ -98,6 +99,12 @@ final class SearchResponse {
 
   /// Display names of providers that failed while others succeeded.
   final List<String> failedProviders;
+
+  /// Display names of providers that rejected the selected result kind as
+  /// unsupported. This is a capability gap, not an outage: it never lands in
+  /// [failedProviders], but it is surfaced so an empty kind screen still
+  /// explains itself instead of silently showing nothing.
+  final List<String> kindGapProviders;
 
   /// Set when the whole round-trip failed (no partial results).
   final SearchProblem? problem;

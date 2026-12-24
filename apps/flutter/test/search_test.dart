@@ -394,6 +394,25 @@ void main() {
       expect(controller.failedProviders, ['BrokenSrc']);
     });
 
+    test('kind gap: kindGapProviders exposed without blocking results or failing', () async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) => SearchResponse(
+        query: query,
+        kindGapProviders: ['YouTube Music'],
+      );
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      controller.setQuery('gappy');
+      await Future<void>.delayed(Duration.zero);
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.problem, isNull);
+      expect(controller.failedProviders, isEmpty);
+      expect(controller.kindGapProviders, ['YouTube Music']);
+      // Clearing the query drops the hint along with the response.
+      controller.clear();
+      expect(controller.kindGapProviders, isEmpty);
+    });
+
     test('local-only mode calls searchLocal, never searchUnified', () async {
       final backend = FakeSearchBackend();
       final controller = UnifiedSearchController(
@@ -743,6 +762,48 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Certaines sources sont indisponibles : BrokenSrc'), findsOneWidget);
+    });
+
+    testWidgets('kind-gap hint banner displays unsupported kind providers', (tester) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) => SearchResponse(
+        query: query,
+        remoteHits: [_remoteHit()],
+        kindGapProviders: ['YouTube Music'],
+      );
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      await tester.pumpAndSettle();
+
+      controller.setKind(SearchKind.albums);
+      controller.setQuery('test');
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('search-kind-gap-banner')), findsOneWidget);
+      expect(find.text('Albums search isn’t supported by: YouTube Music'), findsOneWidget);
+      // Results still render alongside the hint, and no failure banner shows.
+      expect(find.text('Remote Track'), findsOneWidget);
+      expect(find.byKey(const ValueKey('search-partial-failure-banner')), findsNothing);
+    });
+
+    testWidgets('kind-gap hint banner in French', (tester) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) =>
+          SearchResponse(query: query, kindGapProviders: ['YouTube Music']);
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller, locale: const Locale('fr')));
+      await tester.pumpAndSettle();
+
+      controller.setKind(SearchKind.albums);
+      controller.setQuery('test');
+      await tester.pumpAndSettle();
+
+      expect(
+        find.text('La recherche « Albums » n’est pas prise en charge par : YouTube Music'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('error banner shows typed message and Retry works', (tester) async {

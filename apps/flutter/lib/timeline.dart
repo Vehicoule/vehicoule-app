@@ -59,7 +59,7 @@ class PlaybackTimeline extends StatefulWidget {
 }
 
 class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProviderStateMixin {
-  static const _restThumbSize = Size(5.0, 29.0);
+  static const _restThumbSize = Size(4.0, 22.0);
   static const _dragThumbSize = Size(6.5, 35.0);
 
   final _preview = ValueNotifier<double?>(null);
@@ -401,7 +401,7 @@ class _PlaybackTimelineState extends State<PlaybackTimeline> with TickerProvider
               trackShape: _trackShape,
               padding: const EdgeInsets.symmetric(horizontal: 8),
               trackHeight: trackHeight,
-              trackGap: 6,
+              trackGap: 4,
               thumbShape: SliderComponentShape.noThumb,
               thumbSize: WidgetStatePropertyAll(thumbSize),
               activeTrackColor: c.primary,
@@ -574,8 +574,8 @@ class _PlaybackTrackShape extends GappedSliderTrackShape {
     final wave = timeline._wave;
     final activeHeight = math.max(2.0, 4.0 + 1.8 * transfer + 4.2 * amount);
     final inactiveHeight = math.min(activeHeight, math.max(2.0, 4.0 + 4.2 * amount));
-    final thumbWidth = math.max(2.0, 4.0 + transfer + 1.5 * amount);
-    final thumbHeight = math.max(8.0, 10.0 + 19.0 * transfer + 6.0 * amount);
+    final thumbWidth = math.max(2.0, 3.0 + transfer + 2.5 * amount);
+    final thumbHeight = math.max(8.0, 10.0 + 12.0 * transfer + 13.0 * amount);
     final baseActive = sliderTheme.activeTrackColor!;
     final baseInactive = sliderTheme.inactiveTrackColor!;
     final activeColor = transfer < 1 ? baseActive.withValues(alpha: transfer) : baseActive;

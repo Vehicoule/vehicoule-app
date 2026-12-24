@@ -192,7 +192,8 @@ void main() {
 
     await mount(t);
     expect(height(t), 5.8);
-    expect(thumbSize(t), const Size(5, 29));
+    expect(thumbSize(t), const Size(4, 22));
+    expect(SliderTheme.of(t.element(slider)).trackGap, 4);
     expect(
       slider,
       paints
@@ -204,7 +205,7 @@ void main() {
     await mount(t, moving: true);
     await t.pump(const Duration(milliseconds: 250));
     expect(height(t), 5.8);
-    expect(thumbSize(t), const Size(5, 29));
+    expect(thumbSize(t), const Size(4, 22));
     expect(
       slider,
       paints
@@ -228,7 +229,7 @@ void main() {
     await t.pumpAndSettle();
     await t.pump(const Duration(seconds: 1));
     expect(height(t), 5.8);
-    expect(thumbSize(t), const Size(5, 29));
+    expect(thumbSize(t), const Size(4, 22));
     expect(t.binding.transientCallbackCount, 0);
   });
 
@@ -271,7 +272,7 @@ void main() {
     final rect = t.getRect(slider);
     expect(rect.height, greaterThanOrEqualTo(48));
     expect(height(t), 5.8);
-    expect(thumbSize(t), const Size(5, 29));
+    expect(thumbSize(t), const Size(4, 22));
     final g = await start(t);
     expect(t.getRect(slider), rect);
     expect(height(t), 10);
@@ -291,7 +292,7 @@ void main() {
     expect(value(t), closeTo((seeks.single + 120) / 60000, 1e-6));
     await t.pumpAndSettle();
     expect(height(t), 5.8);
-    expect(thumbSize(t), const Size(5, 29));
+    expect(thumbSize(t), const Size(4, 22));
   });
   testWidgets('Playback coasts through stale reports and delayed seek confirmation', (t) async {
     await mount(t, moving: true);

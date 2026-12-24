@@ -44,6 +44,7 @@ final class _BloodSearchBackend implements SearchBackend {
     final remoteHits = <SearchHitItem>[];
     final lyricMatches = <SearchLyricMatch>[];
     final failedProviders = <String>[];
+    final kindGapProviders = <String>[];
 
     final providers = _host._providers;
     if (universe == SearchUniverse.music && providers != null) {
@@ -103,12 +104,16 @@ final class _BloodSearchBackend implements SearchBackend {
               );
             }
           } on ProviderHostException catch (e) {
-            // Treat unsupported non-track scopes as a capability gap, not a provider outage.
+            // Treat unsupported non-track scopes as a capability gap, not a provider
+            // outage, but surface the gap so an empty kind screen explains itself
+            // instead of silently showing nothing.
             final isKindGap =
                 e.code == ProviderHostException.unsupported &&
                 searchKind != null &&
                 searchKind != 'tracks';
-            if (!isKindGap) {
+            if (isKindGap) {
+              kindGapProviders.add(plugin.name);
+            } else {
               failedProviders.add(plugin.name);
               BloodCoreHost._logProviderErrorDetail('search', plugin.id, e);
             }
@@ -259,6 +264,7 @@ final class _BloodSearchBackend implements SearchBackend {
       remoteHits: remoteHits,
       lyricMatches: lyricMatches,
       failedProviders: failedProviders,
+      kindGapProviders: kindGapProviders,
     );
   }
 

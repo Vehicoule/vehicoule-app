@@ -724,6 +724,7 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
   bool ytmActive = false;
   bool lrclibActive = false;
   bool rejectNonTrackSearch = false;
+  List<ProviderSearchItem>? searchItemsOverride;
   final List<String?> recordedSearchKinds = <String?>[];
   bool lyricsOffline = false;
   bool lyricsInstrumental = false;
@@ -788,17 +789,19 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
     return ProviderSearchResult(
       query: query,
       pluginId: pluginId,
-      items: const <ProviderSearchItem>[
-        ProviderSearchItem(
-          providerId: 'BSTsnWoslP4',
-          pluginId: ProviderHost.ytmPluginId,
-          kind: 'track',
-          title: 'Bohemian Rhapsody',
-          artists: <String>['Queen'],
-          album: 'A Night At The Opera',
-          durationMs: 354000,
-        ),
-      ],
+      items:
+          searchItemsOverride ??
+          const <ProviderSearchItem>[
+            ProviderSearchItem(
+              providerId: 'BSTsnWoslP4',
+              pluginId: ProviderHost.ytmPluginId,
+              kind: 'track',
+              title: 'Bohemian Rhapsody',
+              artists: <String>['Queen'],
+              album: 'A Night At The Opera',
+              durationMs: 354000,
+            ),
+          ],
     );
   }
 
@@ -2266,6 +2269,8 @@ void main() {
       );
       expect(albumUnsupported.remoteHits, isEmpty);
       expect(albumUnsupported.failedProviders, isEmpty);
+      // ...but the gap is surfaced so the empty kind screen explains itself.
+      expect(albumUnsupported.kindGapProviders, <String>['YouTube Music']);
 
       // Local playlist search matches created playlists
       final created = await host.playbackApi.editPlaylist(
@@ -2281,6 +2286,86 @@ void main() {
       );
       expect(plRes.localHits.map((h) => h.title), <String>['Roadtrip Mix']);
       expect(plRes.localHits.single.kind, SearchKind.playlists);
+    });
+
+    test('search maps every provider item kind (track, album, artist, playlist, video) cleanly', () async {
+      final server = _FakeBloodServer(session: '102');
+      final providers = _FakeProviderAdapter()
+        ..ytmActive = true
+        ..searchItemsOverride = const <ProviderSearchItem>[
+          ProviderSearchItem(
+            providerId: 't1',
+            pluginId: ProviderHost.ytmPluginId,
+            kind: 'track',
+            title: 'Track A',
+            artists: <String>['Artist A'],
+          ),
+          ProviderSearchItem(
+            providerId: 'al1',
+            pluginId: ProviderHost.ytmPluginId,
+            kind: 'album',
+            title: 'Album A',
+            artists: <String>['Artist A'],
+          ),
+          ProviderSearchItem(
+            providerId: 'ar1',
+            pluginId: ProviderHost.ytmPluginId,
+            kind: 'artist',
+            title: 'Artist A',
+            artists: <String>[],
+          ),
+          ProviderSearchItem(
+            providerId: 'pl1',
+            pluginId: ProviderHost.ytmPluginId,
+            kind: 'playlist',
+            title: 'Playlist A',
+            artists: <String>[],
+          ),
+          ProviderSearchItem(
+            providerId: 'v1',
+            pluginId: ProviderHost.ytmPluginId,
+            kind: 'video',
+            title: 'Video A',
+            artists: <String>['Artist A'],
+          ),
+        ];
+      final host = BloodCoreHost(
+        transport: CallbackBloodTransport(server.exchange),
+        sessionId: 102,
+        providers: providers,
+        positionTickInterval: null,
+      );
+      await host.start();
+      addTearDown(host.dispose);
+
+      // Kind.all keeps every item with its mapped kind; videos play as tracks.
+      final all = await host.searchBackend.searchUnified(
+        'A',
+        SearchUniverse.music,
+        SearchKind.all,
+        false,
+      );
+      expect(all.failedProviders, isEmpty);
+      expect(all.kindGapProviders, isEmpty);
+      expect(all.remoteHits.map((h) => h.kind).toList(), <SearchKind>[
+        SearchKind.tracks,
+        SearchKind.albums,
+        SearchKind.artists,
+        SearchKind.playlists,
+        SearchKind.tracks,
+      ]);
+
+      // A singular kind hint post-filters mismatched items without failing.
+      final albums = await host.searchBackend.searchUnified(
+        'A',
+        SearchUniverse.music,
+        SearchKind.albums,
+        false,
+      );
+      expect(albums.remoteHits.map((h) => h.title).toList(), <String>['Album A']);
+      expect(albums.remoteHits.single.kind, SearchKind.albums);
+      expect(albums.failedProviders, isEmpty);
+      expect(albums.kindGapProviders, isEmpty);
     });
   });
 }

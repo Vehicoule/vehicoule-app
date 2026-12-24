@@ -317,6 +317,11 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final reduced = media.disableAnimations;
     final surface = dark ? colors.surfaceContainerHigh : colors.surface;
     final chrome = shellChromeColors(colors);
+    // The sheet header floats over the artwork top and the opaque top scrim:
+    // keep its capsules near-opaque so no underlying UI bleeds through them.
+    // (The compact shell keeps the shared translucent capsuleOverHero token
+    // for its scroll-driven solidify-over-artwork effect.)
+    final headerCapsule = chrome.capsuleOverHero.withValues(alpha: .92);
     final rows = widget.tracks;
     final index = _currentIndex;
     final realQueue = _usesRealQueue;
@@ -465,7 +470,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final headerToggles = m.showDetails && (actionsController != null || !kReleaseMode)
         ? DecoratedBox(
             decoration: ShapeDecoration(
-              color: chrome.capsuleOverHero,
+              color: headerCapsule,
               shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
             ),
             child: Padding(
@@ -551,12 +556,20 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     final motionMetadata = _MotionMetadataTexts(
       baseTitleSize: motionTitleSize,
       baseArtistSize: motionArtistSize,
-      lightTitle: ellipsizedText(track.title, motionTitleBase.copyWith(color: Colors.white)),
+      lightTitle: ellipsizedText(
+        track.title,
+        motionTitleBase.copyWith(color: Colors.white),
+        maxLines: 2,
+      ),
       lightArtist: ellipsizedText(
         track.artist,
-        motionArtistBase.copyWith(color: Colors.white.withValues(alpha: .85)),
+        motionArtistBase.copyWith(color: Colors.white.withValues(alpha: .92)),
       ),
-      darkTitle: ellipsizedText(track.title, motionTitleBase.copyWith(color: colors.primary)),
+      darkTitle: ellipsizedText(
+        track.title,
+        motionTitleBase.copyWith(color: colors.primary),
+        maxLines: 2,
+      ),
       darkArtist: ellipsizedText(
         track.artist,
         motionArtistBase.copyWith(color: colors.onSurfaceVariant),
@@ -564,7 +577,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
     );
     final headerCollapse = DecoratedBox(
       decoration: ShapeDecoration(
-        color: chrome.capsuleOverHero,
+        color: headerCapsule,
         shape: g2Border(BorderRadius.circular(AppRadius.capsule)),
       ),
       child: Padding(
@@ -1233,7 +1246,9 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
           top: 0,
           height: backdropH,
           child: IgnorePointer(
-            child: ColoredBox(color: Colors.black.withValues(alpha: .78 * f.phase(0, .88))),
+            // Ramp to fully opaque so the host screen never bleeds through the
+            // top region once the sheet settles expanded (p == 1).
+            child: ColoredBox(color: Colors.black.withValues(alpha: f.phase(0, .88))),
           ),
         ),
         Positioned(
@@ -1306,10 +1321,13 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
                               .57 * f.q +
                               f.words * .17,
                         ),
+                        // Stops .74 and 1.0 sit behind the settled title/artist
+                        // block: keep them strong (.74-.80) so white metadata
+                        // keeps WCAG contrast even on bright artwork.
                         Colors.black.withValues(
-                          alpha: (.65 + .06 * f.q + .03 * f.words) * edgeFade,
+                          alpha: (.74 + .06 * f.q + .03 * f.words) * edgeFade,
                         ),
-                        Colors.black.withValues(alpha: .78 * edgeFade),
+                        Colors.black.withValues(alpha: .80 * edgeFade),
                       ],
                       stops: [0, f.mix(.26, .48, f.phase(.25, .85)), .74, 1],
                     ),
@@ -1387,7 +1405,7 @@ class _PlayerSheetState extends State<PlayerSheet> with TickerProviderStateMixin
       Positioned(
         top: f.top + 9,
         left: m.width / 2 - 18,
-        child: sheetHandle(.80 * f.topActions * (1 - f.q)),
+        child: sheetHandle(.92 * f.topActions * (1 - f.q)),
       ),
     if (m.showDetails && f.words > .05 && f.titleY >= f.panelTop + m.lyricsClearance)
       Positioned(
@@ -1642,7 +1660,7 @@ class _SheetMetadata extends StatelessWidget {
       artistScale = (liveArtistSize / motionTexts.baseArtistSize).clamp(0.2, 1.5);
     } else {
       final titleColor = light ? Colors.white : colors.primary;
-      final artistColor = light ? Colors.white.withValues(alpha: .85) : colors.onSurfaceVariant;
+      final artistColor = light ? Colors.white.withValues(alpha: .92) : colors.onSurfaceVariant;
       final titleStyle = text.titleMedium!.copyWith(
         fontSize: liveTitleSize,
         letterSpacing: f.mix(-.15, f.mix(-1.7, -.6, f.headerMeta)),
@@ -1650,7 +1668,7 @@ class _SheetMetadata extends StatelessWidget {
         color: titleColor,
       );
       final artistStyle = text.bodyMedium!.copyWith(fontSize: liveArtistSize, color: artistColor);
-      titleWidget = ellipsizedText(track.title, titleStyle);
+      titleWidget = ellipsizedText(track.title, titleStyle, maxLines: 2);
       artistWidget = ellipsizedText(track.artist, artistStyle);
       titleScale = 1.0;
       artistScale = 1.0;

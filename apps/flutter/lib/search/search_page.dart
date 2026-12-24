@@ -130,14 +130,18 @@ class _SearchPageState extends State<SearchPage> {
             ),
           ),
           const SizedBox(height: 8),
-          // ── Banners (rebuild only when problem/saveProblem/failedProviders change) ──
+          // ── Banners (rebuild only when problem/saveProblem/provider notices change) ──
           ValueListenableBuilder<int>(
             valueListenable: controller.bannersVersion,
             builder: (context, _, _) {
               final failedProviders = controller.failedProviders;
+              final kindGapProviders = controller.kindGapProviders;
               final problem = controller.problem;
               final saveProblem = controller.saveProblem;
-              if (failedProviders.isEmpty && problem == null && saveProblem == null) {
+              if (failedProviders.isEmpty &&
+                  kindGapProviders.isEmpty &&
+                  problem == null &&
+                  saveProblem == null) {
                 return const SizedBox.shrink();
               }
               return Padding(
@@ -147,6 +151,10 @@ class _SearchPageState extends State<SearchPage> {
                   children: [
                     if (failedProviders.isNotEmpty)
                       _PartialFailureBanner(message: s.partialFailureNames(failedProviders)),
+                    if (kindGapProviders.isNotEmpty)
+                      _KindGapHintBanner(
+                        message: s.kindGapNames(kindGapProviders, controller.kind),
+                      ),
                     if (problem != null)
                       _ErrorBanner(
                         message: s.problemMessage(problem),
@@ -447,6 +455,41 @@ class _PartialFailureBanner extends StatelessWidget {
           child: Row(
             children: [
               Icon(Icons.cloud_off_rounded, size: 20, color: colors.onSurfaceVariant),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(message, style: text.bodyMedium?.copyWith(color: colors.onSurface)),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Accessible capability-gap hint listing providers that rejected the selected
+/// result kind, so an empty kind screen still explains itself.
+class _KindGapHintBanner extends StatelessWidget {
+  const _KindGapHintBanner({required this.message});
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Material(
+        key: const ValueKey('search-kind-gap-banner'),
+        color: colors.surfaceContainerHigh,
+        shape: g2Border(BorderRadius.circular(AppRadius.card)),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+          child: Row(
+            children: [
+              Icon(Icons.info_outline_rounded, size: 20, color: colors.onSurfaceVariant),
               const SizedBox(width: 12),
               Expanded(
                 child: Text(message, style: text.bodyMedium?.copyWith(color: colors.onSurface)),

@@ -62,6 +62,12 @@ final class SearchStrings {
       ? 'Certaines sources sont indisponibles : ${names.join(', ')}'
       : 'Some sources are unavailable: ${names.join(', ')}';
 
+  // ── Kind capability-gap hint ──
+
+  String kindGapNames(List<String> names, SearchKind kind) => _fr
+      ? 'La recherche « ${kindLabel(kind)} » n’est pas prise en charge par : ${names.join(', ')}'
+      : '${kindLabel(kind)} search isn’t supported by: ${names.join(', ')}';
+
   // ── Typed error messages for every SearchProblem ──
 
   String problemMessage(SearchProblem problem) => switch (problem) {

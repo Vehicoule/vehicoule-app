@@ -70,7 +70,9 @@ void main() {
       expect(headerRect.top, closeTo(togglesRect.top, .5));
       for (final (group, count) in [(header, 1), (toggles, 2)]) {
         final decoration = t.widget<DecoratedBox>(capsuleBox(group)).decoration as ShapeDecoration;
-        expect(decoration.color, chrome.capsuleOverHero);
+        // The sheet header keeps its capsules near-opaque over the artwork top.
+        final sheetCapsule = chrome.capsuleOverHero.withValues(alpha: .92);
+        expect(decoration.color, sheetCapsule);
         expect(decoration.shape, g2Border(BorderRadius.circular(AppRadius.capsule)));
         final buttons = t.widgetList<ExpressiveIconButton>(
           find.descendant(of: group, matching: find.byType(ExpressiveIconButton)),
@@ -82,7 +84,10 @@ void main() {
           expect(button.size, const Size.square(48));
         }
       }
-      final capsule = Color.alphaBlend(chrome.capsuleOverHero, Colors.white);
+      final capsule = Color.alphaBlend(
+        chrome.capsuleOverHero.withValues(alpha: .92),
+        Colors.white,
+      );
       expect(contrast(chrome.capsuleInk, capsule), greaterThanOrEqualTo(4.5));
       LinearGradient scrim() =>
           t

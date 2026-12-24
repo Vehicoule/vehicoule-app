@@ -79,6 +79,7 @@ final class UnifiedSearchController extends ChangeNotifier {
   List<SearchHitItem> get remoteHits => _response?.remoteHits ?? const [];
   List<SearchLyricMatch> get lyricMatches => _response?.lyricMatches ?? const [];
   List<String> get failedProviders => _response?.failedProviders ?? const [];
+  List<String> get kindGapProviders => _response?.kindGapProviders ?? const [];
 
   /// Remote hit key → newly saved library ID, once a save succeeded.
   Map<String, String> get savedHitIds => Map.unmodifiable(_savedHitIds);
@@ -106,10 +107,10 @@ final class UnifiedSearchController extends ChangeNotifier {
     _problem = null;
     _saveProblem = null;
     if (!hasQuery) {
-      final hadFailedProviders = failedProviders.isNotEmpty;
+      final hadProviderNotices = failedProviders.isNotEmpty || kindGapProviders.isNotEmpty;
       _response = null;
       _searching = false;
-      if (hadBanner || hadFailedProviders) _bumpBanners();
+      if (hadBanner || hadProviderNotices) _bumpBanners();
       if (hadQuery || wasSearching || hadResponse) _bumpResults();
       notifyListeners();
       return;
@@ -211,7 +212,11 @@ final class UnifiedSearchController extends ChangeNotifier {
     if (_disposed) return;
     final hadQuery = hasQuery;
     final wasSearching = _searching;
-    final hadBanner = _problem != null || _saveProblem != null || failedProviders.isNotEmpty;
+    final hadBanner =
+        _problem != null ||
+        _saveProblem != null ||
+        failedProviders.isNotEmpty ||
+        kindGapProviders.isNotEmpty;
     final hadResponse = _response != null;
     _generation++;
     _debounceTimer?.cancel();
@@ -271,6 +276,7 @@ final class UnifiedSearchController extends ChangeNotifier {
               query: response.query,
               lyricMatches: response.lyricMatches,
               failedProviders: response.failedProviders,
+              kindGapProviders: response.kindGapProviders,
             )
           : response;
       _problem = null;
