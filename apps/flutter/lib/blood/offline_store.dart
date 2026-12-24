@@ -168,6 +168,7 @@ final class OfflineStore {
   static const _manifestVersion = 1;
 
   final _jobs = <String, _JobEntry>{};
+  final _terminalWaiters = <String, List<Completer<OfflineJobSnapshot>>>{};
   final _progressController = StreamController<OfflineProgress>.broadcast();
   Future<void> _writeChain = Future<void>.value();
   bool _opened = false;
@@ -223,8 +224,48 @@ final class OfflineStore {
         }
       }
     }
+    final closing = <String, OfflineJobSnapshot>{
+      for (final entry in _jobs.values) entry.jobId: _snapshot(entry),
+    };
     await _persistManifest();
+    for (final MapEntry(key: jobId, value: snapshot) in closing.entries) {
+      final waiters = _terminalWaiters.remove(jobId);
+      if (waiters == null) continue;
+      for (final waiter in waiters) {
+        if (!waiter.isCompleted) waiter.complete(snapshot);
+      }
+    }
     await _progressController.close();
+  }
+
+  /// Completes when [jobId] settles in a terminal state (completed, failed
+  /// or cancelled) and returns that snapshot. A job already terminal resolves
+  /// immediately; closing the store resolves pending waiters with the current
+  /// snapshot.
+  Future<OfflineJobSnapshot> waitForTerminal(String jobId) {
+    _ensureOpen();
+    final entry = _requireJob(jobId);
+    if (_isTerminalState(entry.state)) {
+      return Future<OfflineJobSnapshot>.value(_snapshot(entry));
+    }
+    final completer = Completer<OfflineJobSnapshot>();
+    (_terminalWaiters[jobId] ??= <Completer<OfflineJobSnapshot>>[]).add(completer);
+    return completer.future;
+  }
+
+  static bool _isTerminalState(OfflineJobState state) =>
+      state == OfflineJobState.completed ||
+      state == OfflineJobState.failed ||
+      state == OfflineJobState.cancelled;
+
+  void _notifyTerminal(_JobEntry entry) {
+    if (!_isTerminalState(entry.state)) return;
+    final waiters = _terminalWaiters.remove(entry.jobId);
+    if (waiters == null) return;
+    final snapshot = _snapshot(entry);
+    for (final waiter in waiters) {
+      if (!waiter.isCompleted) waiter.complete(snapshot);
+    }
   }
 
   /// Returns snapshots of all known jobs, sorted by job ID.
@@ -365,6 +406,7 @@ final class OfflineStore {
     await _removeFilesFor(jobId);
     entry.bytesReceived = 0;
     await _persistManifest();
+    _notifyTerminal(entry);
   }
 
   /// Removes a published file and its manifest entry. Also works for failed
@@ -471,6 +513,7 @@ final class OfflineStore {
         entry.subscription = null;
         await entry.closeSink();
         await _persistManifest();
+        _notifyTerminal(entry);
         return;
       }
       entry.sink?.add(chunk);
@@ -500,6 +543,7 @@ final class OfflineStore {
         entry.state = OfflineJobState.failed;
         entry.failureReason = 'size mismatch: got $received, expected ${entry.expectedBytes}';
         await _persistManifest();
+        _notifyTerminal(entry);
         return;
       }
       await _persistManifest();
@@ -516,6 +560,7 @@ final class OfflineStore {
       entry.failureReason = 'stream error';
       await entry.closeSink();
       await _persistManifest();
+      _notifyTerminal(entry);
     }
 
     entry.subscription = stream.listen(
@@ -544,6 +589,7 @@ final class OfflineStore {
         }
         entry.bytesReceived = 0;
         await _persistManifest();
+        _notifyTerminal(entry);
         return;
       }
       // Atomic publication: rename within the same filesystem.
@@ -552,11 +598,13 @@ final class OfflineStore {
       entry.state = OfflineJobState.completed;
       entry.failureReason = null;
       await _persistManifest();
+      _notifyTerminal(entry);
     } on FileSystemException catch (e) {
       if (entry.attempt != attempt || _closed) return;
       entry.state = OfflineJobState.failed;
       entry.failureReason = 'publication failed: ${e.message}';
       await _persistManifest();
+      _notifyTerminal(entry);
     }
   }
 
@@ -608,8 +656,9 @@ final class OfflineStore {
             bytesReceived > expectedBytes ||
             !_jobIdPattern.hasMatch(jobId) ||
             jobId.contains('..') ||
-            !RegExp(r'^[0-9a-f]{64}$').hasMatch(expectedSha256Hex))
+            !RegExp(r'^[0-9a-f]{64}$').hasMatch(expectedSha256Hex)) {
           continue;
+        }
         _jobs[jobId] = _JobEntry(
           jobId: jobId,
           expectedBytes: expectedBytes,

@@ -71,6 +71,57 @@ void main() {
     await store.startTransfer(request('two'));
   });
 
+  test('waitForTerminal resolves published and failed jobs', () async {
+    final dir = await _tempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final store = OfflineStore(rootPath: dir.path, quotaBytes: 1024);
+    await store.open();
+    addTearDown(store.close);
+    final attempt = await store.startTransfer(
+      OfflineTransferRequest(
+        jobId: 'wait-ok',
+        expectedBytes: 256,
+        expectedSha256Hex: _shaA256,
+        bytes: Stream.value(_fixtureA()),
+      ),
+    );
+    final done = await store.waitForTerminal('wait-ok').timeout(const Duration(seconds: 5));
+    expect(done.state, OfflineJobState.completed);
+    expect(done.attempt, attempt.serial);
+    expect((await store.waitForTerminal('wait-ok')).state, OfflineJobState.completed);
+
+    await store.startTransfer(
+      OfflineTransferRequest(
+        jobId: 'wait-bad',
+        expectedBytes: 256,
+        expectedSha256Hex: _shaOneZero,
+        bytes: Stream.value(_fixtureA()),
+      ),
+    );
+    final failed = await store.waitForTerminal('wait-bad').timeout(const Duration(seconds: 5));
+    expect(failed.state, OfflineJobState.failed);
+    expect(failed.failureReason, 'digest mismatch');
+  });
+
+  test('waitForTerminal resolves pending waiters when the store closes', () async {
+    final dir = await _tempDir();
+    addTearDown(() => dir.delete(recursive: true));
+    final store = OfflineStore(rootPath: dir.path, quotaBytes: 512);
+    await store.open();
+    await store.startTransfer(
+      OfflineTransferRequest(
+        jobId: 'pending',
+        expectedBytes: 256,
+        expectedSha256Hex: _shaA256,
+        bytes: _pending([0]),
+      ),
+    );
+    final waiting = store.waitForTerminal('pending');
+    await store.close();
+    final snapshot = await waiting.timeout(const Duration(seconds: 5));
+    expect(snapshot.state, OfflineJobState.paused);
+  });
+
   test('same-size tampering invalidates a published copy on reopen', () async {
     final dir = await _tempDir();
     addTearDown(() => dir.delete(recursive: true));

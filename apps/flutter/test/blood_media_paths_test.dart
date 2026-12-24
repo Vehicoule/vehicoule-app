@@ -15,6 +15,7 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vehicoule/blood/blood_audio_bridge.dart';
+import 'package:vehicoule/blood/blood_client.dart';
 import 'package:vehicoule/blood/blood_host.dart';
 import 'package:vehicoule/blood/blood_provider_client.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -30,56 +31,168 @@ import 'blood_fixture_catalog.dart';
 // -----------------------------------------------------------------------------
 
 final class _MinimalFakeBloodServer {
+  _MinimalFakeBloodServer({String? seedTrackId}) {
+    if (seedTrackId != null) {
+      final entry = LoadRef(session, '${_nextEntrySerial++}');
+      entries.add((entry: entry, trackId: seedTrackId));
+      selected = entry;
+    }
+  }
+
   final String session = '201';
   int _generation = 0;
+  int _nextEntrySerial = 1;
+  int _nextLoadSerial = 100;
+  int _seq = 0;
+
+  final List<({LoadRef entry, String trackId})> entries = <({LoadRef entry, String trackId})>[];
+  LoadRef? selected;
+  LoadRef? activeLoad;
+  String? currentTrackId;
+
+  /// Recorded `lyrics.project` argument maps, in arrival order.
+  final List<Map<String, Object?>> lyricsProjections = <Map<String, Object?>>[];
+
+  /// When set, `lyrics.project` is refused with this code.
+  String? lyricsProjectRefusal;
+
+  /// When true, final synced projections answer `unavailable`.
+  bool rejectSyncedLyrics = false;
+
+  Map<String, Object?> _loadValue(LoadRef load) => <String, Object?>{
+    'session': load.session,
+    'serial': load.serial,
+  };
+
+  Map<String, Object?>? _activeValue() {
+    final active = activeLoad;
+    if (active == null) return null;
+    return <String, Object?>{'load': _loadValue(active), 'position_ms': '0'};
+  }
+
+  Map<String, Object?>? _playingValue() {
+    final trackId = currentTrackId;
+    if (trackId == null) return null;
+    return <String, Object?>{'kind': 'track', 'id': trackId};
+  }
+
+  List<String> _applied(String id, {Map<String, Object?>? change, Map<String, Object?>? value}) =>
+      <String>[
+        jsonEncode(<String, Object?>{
+          'v': 1,
+          'kind': 'result',
+          'id': id,
+          'session': session,
+          'status': 'applied',
+          'change': change,
+          'value': ?value,
+        }),
+      ];
+
+  List<String> _refused(String id, String refusal) => <String>[
+    jsonEncode(<String, Object?>{
+      'v': 1,
+      'kind': 'result',
+      'id': id,
+      'session': session,
+      'status': 'refused',
+      'refusal': refusal,
+    }),
+  ];
+
+  List<String> _event(String id, Map<String, Object?> change) {
+    _seq++;
+    return <String>[
+      jsonEncode(<String, Object?>{
+        'v': 1,
+        'kind': 'event',
+        'session': session,
+        'seq': '$_seq',
+        'change': change,
+      }),
+    ];
+  }
 
   Future<List<String>> exchange(String raw) async {
     final cmd = (jsonDecode(raw) as Map).cast<String, Object?>();
     final id = cmd['id'] as String;
     final op = cmd['op'] as String;
+    final args = (cmd['args'] as Map?)?.cast<String, Object?>() ?? const <String, Object?>{};
 
     switch (op) {
       case 'hello':
-        return <String>[
-          jsonEncode(<String, Object?>{
-            'v': 1,
-            'kind': 'result',
-            'id': id,
-            'session': session,
-            'status': 'applied',
-            'change': null,
-          }),
-        ];
+        return _applied(id);
       case 'attach':
         _generation++;
-        return <String>[
-          jsonEncode(<String, Object?>{
-            'v': 1,
-            'kind': 'result',
-            'id': id,
-            'session': session,
-            'status': 'applied',
-            'change': null,
-            'value': <String, Object?>{
-              'client': <String, Object?>{'session': session, 'generation': '$_generation'},
-              'active': null,
-              'playing': null,
-              'favorite': false,
-            },
-          }),
-        ];
+        return _applied(
+          id,
+          value: <String, Object?>{
+            'client': <String, Object?>{'session': session, 'generation': '$_generation'},
+            'active': _activeValue(),
+            'playing': _playingValue(),
+            'favorite': false,
+          },
+        );
       case 'queue.list':
-        return <String>[
-          jsonEncode(<String, Object?>{
-            'v': 1,
-            'kind': 'result',
-            'id': id,
-            'session': session,
-            'status': 'applied',
-            'change': null,
-            'value': <String, Object?>{'entries': <Object?>[], 'selected': null, 'active': null},
-          }),
-        ];
+        return _applied(
+          id,
+          value: <String, Object?>{
+            'entries': <Object?>[
+              for (final row in entries)
+                <String, Object?>{'entry': _loadValue(row.entry), 'track_id': row.trackId},
+            ],
+            'selected': selected == null ? null : _loadValue(selected!),
+            'active': _activeValue(),
+          },
+        );
+      case 'playback.play':
+        final selectedEntry = selected;
+        final target = args['entry'] is Map
+            ? LoadRef(
+                (args['entry']! as Map)['session'] as String,
+                (args['entry']! as Map)['serial'] as String,
+              )
+            : selectedEntry;
+        final index = entries.indexWhere((row) => row.entry == target);
+        if (index < 0) return _refused(id, 'stale_load');
+        selected = entries[index].entry;
+        currentTrackId = entries[index].trackId;
+        activeLoad = LoadRef(session, '${_nextLoadSerial++}');
+        final change = <String, Object?>{
+          'kind': 'playback',
+          'playing': _playingValue(),
+          'active': _activeValue(),
+        };
+        return <String>[..._applied(id, change: change), ..._event(id, change)];
+      case 'playback.pause':
+        final load = (args['load'] as Map?)?.cast<String, Object?>();
+        if (load == null ||
+            activeLoad != LoadRef(load['session'] as String, load['serial'] as String)) {
+          return _refused(id, 'stale_load');
+        }
+        activeLoad = null;
+        currentTrackId = null;
+        final change = <String, Object?>{'kind': 'playback', 'playing': null, 'active': null};
+        return <String>[..._applied(id, change: change), ..._event(id, change)];
+      case 'lyrics.project':
+        lyricsProjections.add(<String, Object?>{...args});
+        final refusal = lyricsProjectRefusal;
+        if (refusal != null) return _refused(id, refusal);
+        final loadMap = (args['load'] as Map).cast<String, Object?>();
+        final load = LoadRef(loadMap['session'] as String, loadMap['serial'] as String);
+        if (activeLoad != load) return _refused(id, 'stale_load');
+        final text = args['text'] as String;
+        final start = int.parse(args['start'] as String);
+        final format = args['format'] as String;
+        final isFinal = args['final'] as bool;
+        final received = start + utf8.encode(text).length;
+        final status = !isFinal
+            ? 'pending'
+            : (rejectSyncedLyrics && format == 'synced' ? 'unavailable' : format);
+        return _applied(
+          id,
+          value: <String, Object?>{'lyrics_status': status, 'received_bytes': '$received'},
+        );
       case 'library.saved_page':
         return <String>[
           jsonEncode(<String, Object?>{
@@ -593,6 +706,98 @@ void main() {
       expect(result, isNotNull);
       expect(providers.recordedLyricsCalls, hasLength(1));
       expect(providers.recordedLyricsCalls.single.title, 'Track #999999');
+    });
+  });
+
+  group('fetchLyrics projects through the Blood core for the active load', () {
+    late _MinimalFakeBloodServer server;
+    late _FakeLyricsProviderAdapter providers;
+    late BloodCoreHost host;
+
+    setUp(() async {
+      server = _MinimalFakeBloodServer(seedTrackId: '42');
+      providers = _FakeLyricsProviderAdapter();
+      host = await _startHost(server: server, providers: providers);
+    });
+
+    tearDown(() async {
+      await host.dispose();
+    });
+
+    Future<void> startPlayback() async {
+      final problem = await host.playbackApi.send(
+        PlaybackCommand(action: PlaybackAction.start, mediaId: '42', playing: true, liked: false),
+      );
+      expect(problem, isNull);
+    }
+
+    test('synced lyrics are projected for the active load before display', () async {
+      await startPlayback();
+      final result = await host.playbackApi.fetchLyrics('42');
+      expect(result!.status, LyricsStatus.text);
+      expect(result.synced, contains('[00:01.00]'));
+      expect(result.plain, contains('City lights'));
+      expect(server.lyricsProjections, hasLength(1));
+      final args = server.lyricsProjections.single;
+      expect(args['format'], 'synced');
+      expect(args['text'], providers.lyricsResult.syncedLyrics);
+      expect(args['start'], '0');
+      expect(args['final'], isTrue);
+      final load = (args['load']! as Map).cast<String, Object?>();
+      expect(load['session'], server.session);
+      expect(load['serial'], isNotEmpty);
+    });
+
+    test('plain-only lyrics project with the plain format', () async {
+      providers.lyricsResult = const ProviderLyricsResult(
+        providerId: '19080',
+        trackName: 'Midnight Transit',
+        artistName: 'Nocturne Ensemble',
+        instrumental: false,
+        plainLyrics: 'Only plain text here',
+      );
+      await startPlayback();
+      final result = await host.playbackApi.fetchLyrics('42');
+      expect(result!.status, LyricsStatus.text);
+      expect(result.plain, 'Only plain text here');
+      expect(result.synced, isNull);
+      expect(server.lyricsProjections.single['format'], 'plain');
+      expect(server.lyricsProjections.single['text'], 'Only plain text here');
+    });
+
+    test('a rejected synced projection falls back to the bounded plain text', () async {
+      server.rejectSyncedLyrics = true;
+      await startPlayback();
+      final result = await host.playbackApi.fetchLyrics('42');
+      expect(result!.status, LyricsStatus.text);
+      expect(result.plain, contains('City lights'));
+      expect(result.synced, isNull);
+      expect(server.lyricsProjections, hasLength(2));
+      expect(server.lyricsProjections[0]['format'], 'synced');
+      expect(server.lyricsProjections[1]['format'], 'plain');
+    });
+
+    test('a stale_load refusal surfaces unavailable instead of stale text', () async {
+      server.lyricsProjectRefusal = 'stale_load';
+      await startPlayback();
+      final result = await host.playbackApi.fetchLyrics('42');
+      expect(result!.status, LyricsStatus.unavailable);
+    });
+
+    test(
+      'without an active matching load the provider text is returned without projecting',
+      () async {
+        final result = await host.playbackApi.fetchLyrics('42');
+        expect(result!.status, LyricsStatus.text);
+        expect(server.lyricsProjections, isEmpty);
+      },
+    );
+
+    test('lyrics for a non-active track are not projected onto the active load', () async {
+      await startPlayback();
+      final result = await host.playbackApi.fetchLyrics('43');
+      expect(result!.status, LyricsStatus.text);
+      expect(server.lyricsProjections, isEmpty);
     });
   });
 

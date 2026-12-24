@@ -19,6 +19,8 @@ import '../search/search_models.dart';
 import 'blood_audio_bridge.dart';
 import 'blood_client.dart';
 import 'continuation_preference.dart';
+import 'local_audio_import.dart';
+import 'offline_store.dart';
 import 'blood_owner.dart';
 import 'blood_provider_client.dart';
 import 'blood_shell_path.dart';
@@ -314,6 +316,74 @@ final class BloodHostUnavailableException implements Exception {
       cause == null ? 'BloodHostUnavailableException: $message' : '$message ($cause)';
 }
 
+/// Durable metadata for one verified user-picked local audio copy.
+///
+/// [fileId] is the canonical u64 job identity the native audio bridge uses to
+/// resolve `offline-v1/files/<fileId>.bin`; [trackId] is the canonical u64
+/// track identity exposed to Flutter. Only metadata and the opaque file ID are
+/// stored here — never a path, URL, provider identity or credential.
+final class _LocalAudioRecord {
+  const _LocalAudioRecord({
+    required this.trackId,
+    required this.fileId,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.durationMs,
+    required this.size,
+    required this.sha256,
+  });
+
+  final String trackId;
+  final String fileId;
+  final String title;
+  final String artist;
+  final String album;
+  final int durationMs;
+  final int size;
+  final String sha256;
+
+  List<Object?> toJson() => <Object?>[
+    trackId,
+    fileId,
+    title,
+    artist,
+    album,
+    durationMs,
+    size,
+    sha256,
+  ];
+
+  static _LocalAudioRecord? fromJson(Object? raw) {
+    if (raw is! List || raw.length < 8) return null;
+    final trackId = raw[0];
+    final fileId = raw[1];
+    final title = raw[2];
+    final artist = raw[3];
+    final album = raw[4];
+    final durationMs = raw[5];
+    final size = raw[6];
+    final sha256 = raw[7];
+    if (trackId is! String || !BloodCoreHost._isCanonicalU64(trackId)) return null;
+    if (fileId is! String || !BloodCoreHost._isCanonicalU64(fileId)) return null;
+    if (title is! String || title.isEmpty) return null;
+    if (artist is! String || album is! String) return null;
+    if (durationMs is! int || durationMs <= 0) return null;
+    if (size is! int || size <= 0 || size > BloodCoreHost._maxLocalAudioBytes) return null;
+    if (sha256 is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256)) return null;
+    return _LocalAudioRecord(
+      trackId: trackId,
+      fileId: fileId,
+      title: title,
+      artist: artist,
+      album: album,
+      durationMs: durationMs,
+      size: size,
+      sha256: sha256,
+    );
+  }
+}
+
 /// Unified production Blood Core + Provider + Audio host for Flutter.
 ///
 /// Coordinates a Blood API v1 [BridgeClient] (over [WireOwner] or an
@@ -576,6 +646,12 @@ final class BloodCoreHost {
   late final BridgeClient _client;
   late final _BloodPlaybackApi _playbackApi;
   final String? _supportDirectory;
+
+  /// App-private support directory supplied by the host, or null in
+  /// memory-only tests. Local imports store their verified copies under
+  /// `offline-v1/files/`.
+  String? get supportDirectory => _supportDirectory;
+
   late final SearchHistoryStore _searchHistory = SearchHistoryStore(
     file: _supportDirectory == null
         ? null
@@ -602,6 +678,18 @@ final class BloodCoreHost {
   // Canonical metadata & discovery registry (zero URLs / zero file paths).
   final Map<String, BloodTrackMeta> _catalog = <String, BloodTrackMeta>{};
   final List<String> _seedOrder = <String>[];
+
+  // Verified local audio imports. Each published copy lives under
+  // supportDirectory/offline-v1/files/<fileId>.bin and is played exclusively
+  // through LocalAudioPort; provider IDs are never attached to these tracks.
+  static const int _maxLocalAudioBytes = 256 * 1024 * 1024;
+  static const int _localAudioQuotaBytes = 2 * 1024 * 1024 * 1024;
+  static const int _maxLocalAudioCatalogEntries = 2000;
+  final Map<String, _LocalAudioRecord> _localAudioByTrackId = <String, _LocalAudioRecord>{};
+  final List<String> _localAudioOrder = <String>[];
+  OfflineStore? _offlineStore;
+  bool _localAudioLoaded = false;
+  Future<void>? _localAudioLoading;
   final Map<String, String> _remoteKeyToTrackId = <String, String>{};
   final Map<String, ProviderSearchItem> _remoteSearchItems = <String, ProviderSearchItem>{};
   final Map<String, bool> _destinationFavorites = <String, bool>{};
@@ -944,6 +1032,7 @@ final class BloodCoreHost {
       // library rows and the resume track resolve to real metadata.
       await continuationPreference.load();
       await _rehydrateTrackMetaCatalog();
+      await _ensureLocalAudioLoaded();
       await _syncAllFromAttach(attached);
       if (_transport is WireOwnerBloodTransport) {
         try {
@@ -968,16 +1057,7 @@ final class BloodCoreHost {
       if (_currentTrackId case final trackId?) {
         final meta = metaForTrackId(trackId);
         if (_playing) {
-          final status = await _audioBridge.play(
-            title: meta.title,
-            artist: meta.artist,
-            durationMs: meta.durationMs,
-            positionMs: _positionMs,
-            artworkAsset: meta.artworkAsset,
-            pluginId: meta.pluginId,
-            providerId: meta.providerId,
-            providerHandle: _providers?.nativeHandle,
-          );
+          final status = await _playTrackAudio(meta, _positionMs);
           resumeProblem = _audioPlayProblem(status);
         } else {
           await _audioBridge.updateTrack(
@@ -1011,6 +1091,15 @@ final class BloodCoreHost {
     // Flush registered track metadata before teardown so a cold restart can
     // rehydrate the catalog (best-effort; never blocks disposal).
     await _flushTrackMetaPersist();
+    final store = _offlineStore;
+    _offlineStore = null;
+    if (store != null) {
+      try {
+        await store.close();
+      } catch (_) {
+        // Best-effort offline store shutdown.
+      }
+    }
     _disposed = true;
     continuationPreference.dispose();
     _positionCheckpoint.dispose();
@@ -1031,6 +1120,256 @@ final class BloodCoreHost {
     await _client.close();
     await _transport.close();
     await _eventController.close();
+  }
+
+  /// Imports one user-picked, host-staged audio file into the offline store.
+  ///
+  /// The host verifies the staged file's regular-file type and declared size,
+  /// streams it through [OfflineStore] under a fresh canonical u64 job ID
+  /// (which verifies the SHA-256 and publishes atomically to
+  /// `offline-v1/files/<fileId>.bin`), then records durable metadata and the
+  /// track in the local catalog. The staging file is owned by the caller and
+  /// is not deleted here. Provider identities are never attached.
+  Future<AudioImportResult> importLocalAudio(PickedLocalAudio picked) {
+    return _serialized(() async {
+      if (_disposed) return AudioImportResult.failed;
+      final supportDir = _supportDirectory;
+      if (supportDir == null || supportDir.isEmpty) return AudioImportResult.failed;
+      if (picked.size <= 0 ||
+          picked.size > _maxLocalAudioBytes ||
+          picked.durationMs <= 0 ||
+          picked.title.isEmpty ||
+          !RegExp(r'^[0-9a-f]{64}$').hasMatch(picked.sha256)) {
+        return AudioImportResult.invalidAudio;
+      }
+      try {
+        final type = await FileSystemEntity.type(picked.file.path, followLinks: false);
+        if (type != FileSystemEntityType.file) return AudioImportResult.invalidAudio;
+        if (await picked.file.length() != picked.size) return AudioImportResult.invalidAudio;
+        await _ensureLocalAudioLoaded();
+        final store = await _ensureOfflineStore();
+        if (store == null) return AudioImportResult.failed;
+        final fileId = _nextLocalFileId(store);
+        final trackId = deriveTrackId('local', fileId);
+        final attempt = await store.startTransfer(
+          OfflineTransferRequest(
+            jobId: fileId,
+            expectedBytes: picked.size,
+            expectedSha256Hex: picked.sha256,
+            bytes: picked.file.openRead(),
+          ),
+        );
+        final OfflineJobSnapshot snapshot;
+        try {
+          snapshot = await store.waitForTerminal(fileId).timeout(const Duration(minutes: 2));
+        } on TimeoutException {
+          try {
+            await store.cancelTransfer(fileId, attempt: attempt.serial);
+          } catch (_) {
+            // Best-effort cleanup after an import timeout.
+          }
+          return AudioImportResult.failed;
+        }
+        if (snapshot.state != OfflineJobState.completed) {
+          final invalid =
+              snapshot.failureReason == 'digest mismatch' ||
+              snapshot.failureReason == 'size mismatch' ||
+              snapshot.failureReason?.startsWith('byte overflow') == true;
+          try {
+            await store.removeFile(fileId);
+          } catch (_) {
+            // The failed job is already terminal; stale manifest rows are
+            // reconciled on the next open.
+          }
+          return invalid ? AudioImportResult.invalidAudio : AudioImportResult.failed;
+        }
+        final record = _LocalAudioRecord(
+          trackId: trackId,
+          fileId: fileId,
+          title: picked.title,
+          artist: picked.artist,
+          album: picked.album,
+          durationMs: picked.durationMs,
+          size: picked.size,
+          sha256: picked.sha256,
+        );
+        _registerLocalAudioRecord(record);
+        try {
+          await _writeLocalAudioCatalog();
+        } catch (error) {
+          _localAudioByTrackId.remove(trackId);
+          _localAudioOrder.remove(trackId);
+          _catalog.remove(trackId);
+          try {
+            await store.removeFile(fileId);
+          } catch (_) {
+            // Best-effort rollback of a published copy with no catalog row.
+          }
+          debugPrint('[BloodHost] local audio catalog persist failed: $error');
+          return AudioImportResult.failed;
+        }
+        _libraryRevision++;
+        _publishPlayerSnapshot();
+        return AudioImportResult.imported;
+      } on OfflineStoreException {
+        return AudioImportResult.failed;
+      } on FileSystemException {
+        return AudioImportResult.failed;
+      } catch (error) {
+        debugPrint('[BloodHost] local audio import failed: $error');
+        return AudioImportResult.failed;
+      }
+    });
+  }
+
+  Future<OfflineStore?> _ensureOfflineStore() async {
+    final existing = _offlineStore;
+    if (existing != null) return existing;
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return null;
+    final store = OfflineStore(
+      rootPath: '$dir${Platform.pathSeparator}offline-v1',
+      quotaBytes: _localAudioQuotaBytes,
+      maxFileBytes: _maxLocalAudioBytes,
+    );
+    await store.open();
+    _offlineStore = store;
+    return store;
+  }
+
+  String _nextLocalFileId(OfflineStore store) {
+    var candidate = DateTime.now().microsecondsSinceEpoch;
+    if (candidate <= 0) candidate = 1;
+    while (true) {
+      final id = '$candidate';
+      final trackId = deriveTrackId('local', id);
+      final published = File(
+        '$_supportDirectory${Platform.pathSeparator}offline-v1'
+        '${Platform.pathSeparator}files${Platform.pathSeparator}$id.bin',
+      );
+      if (store.job(id) == null &&
+          !_localAudioByTrackId.containsKey(trackId) &&
+          !_catalog.containsKey(trackId) &&
+          !published.existsSync()) {
+        return id;
+      }
+      candidate += 1;
+    }
+  }
+
+  File? get _localAudioFile {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return null;
+    return File('$dir${Platform.pathSeparator}local_audio_catalog.json');
+  }
+
+  Future<void> _ensureLocalAudioLoaded() {
+    if (_localAudioLoaded) return Future<void>.value();
+    return _localAudioLoading ??= _loadLocalAudioCatalog().whenComplete(() {
+      _localAudioLoading = null;
+    });
+  }
+
+  Future<void> _loadLocalAudioCatalog() async {
+    final file = _localAudioFile;
+    final records = <_LocalAudioRecord>[];
+    if (file != null) {
+      try {
+        if (await file.exists()) {
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map) {
+            final tracks = decoded['tracks'];
+            if (tracks is List) {
+              for (final raw in tracks) {
+                final record = _LocalAudioRecord.fromJson(raw);
+                if (record != null) records.add(record);
+                if (records.length >= _maxLocalAudioCatalogEntries) break;
+              }
+            }
+          }
+        }
+      } catch (error) {
+        debugPrint('[BloodHost] local audio catalog rehydrate failed: $error');
+        records.clear();
+      }
+    }
+    for (final record in records.reversed) {
+      _registerLocalAudioRecord(record);
+    }
+    _localAudioLoaded = true;
+  }
+
+  void _registerLocalAudioRecord(_LocalAudioRecord record) {
+    _localAudioByTrackId[record.trackId] = record;
+    _localAudioOrder
+      ..remove(record.trackId)
+      ..insert(0, record.trackId);
+    _catalog[record.trackId] = BloodTrackMeta(
+      id: record.trackId,
+      title: record.title,
+      artist: record.artist,
+      album: record.album,
+      albumId: 'album:local:${record.fileId}',
+      artistId: 'artist:local:${record.fileId}',
+      durationMs: record.durationMs,
+    );
+  }
+
+  Future<void> _writeLocalAudioCatalog() async {
+    final file = _localAudioFile;
+    if (file == null) throw StateError('local audio catalog has no support directory');
+    final rows = <Object?>[
+      for (final trackId in _localAudioOrder)
+        if (_localAudioByTrackId[trackId] case final record?) record.toJson(),
+    ];
+    await file.parent.create(recursive: true);
+    final tmp = File('${file.path}.tmp');
+    await tmp.writeAsString(jsonEncode(<String, Object?>{'v': 1, 'tracks': rows}), flush: true);
+    await tmp.rename(file.path);
+  }
+
+  Future<List<String>> _publishedLocalAudioTrackIds() async {
+    await _ensureLocalAudioLoaded();
+    if (_localAudioOrder.isEmpty) return const <String>[];
+    final store = await _ensureOfflineStore();
+    if (store == null) return const <String>[];
+    final ids = <String>[];
+    for (final trackId in _localAudioOrder) {
+      final record = _localAudioByTrackId[trackId];
+      if (record == null) continue;
+      final snapshot = store.job(record.fileId);
+      if (snapshot != null && snapshot.isPublished) ids.add(trackId);
+    }
+    return ids;
+  }
+
+  /// Plays [meta] through the local-file port when it is a verified local
+  /// import, otherwise through the existing remote audio bridge. Local tracks
+  /// never fall back to provider playback.
+  Future<BloodAudioStatus?> _playTrackAudio(BloodTrackMeta meta, int positionMs) {
+    final local = _localAudioByTrackId[meta.id];
+    if (local != null) {
+      final bridge = _audioBridge;
+      if (bridge is! LocalAudioPort) return Future<BloodAudioStatus?>.value();
+      return (bridge as LocalAudioPort).playLocal(
+        localFileId: local.fileId,
+        title: meta.title,
+        artist: meta.artist,
+        durationMs: meta.durationMs,
+        positionMs: positionMs,
+        artworkAsset: meta.artworkAsset,
+      );
+    }
+    return _audioBridge.play(
+      title: meta.title,
+      artist: meta.artist,
+      durationMs: meta.durationMs,
+      positionMs: positionMs,
+      artworkAsset: meta.artworkAsset,
+      pluginId: meta.pluginId,
+      providerId: meta.providerId,
+      providerHandle: _providers?.nativeHandle,
+    );
   }
 
   /// Enqueues [trackId] via Blood API v1 `queue.enqueue` (optionally placing it
@@ -1371,7 +1710,7 @@ final class BloodCoreHost {
       artist: meta.artist,
       liked: _favoriteTrackIds.contains(meta.id),
       artworkAsset: meta.artworkAsset,
-      imported: false,
+      imported: _localAudioByTrackId.containsKey(meta.id),
       listening: listening,
       discNumber: meta.discNumber,
       trackNumber: meta.trackNumber,
@@ -1403,6 +1742,9 @@ final class BloodCoreHost {
       if (seen.add(row.trackId)) ids.add(row.trackId);
     }
     for (final id in _savedTrackOrder) {
+      if (seen.add(id)) ids.add(id);
+    }
+    for (final id in _localAudioOrder) {
       if (seen.add(id)) ids.add(id);
     }
     if (includeSeedWhenLibraryEmpty) {
@@ -1766,16 +2108,7 @@ final class BloodCoreHost {
     PlaybackProblem? playProblem;
     if (_currentTrackId case final trackId?) {
       final meta = metaForTrackId(trackId);
-      final status = await _audioBridge.play(
-        title: meta.title,
-        artist: meta.artist,
-        durationMs: meta.durationMs,
-        positionMs: _positionMs,
-        artworkAsset: meta.artworkAsset,
-        pluginId: meta.pluginId,
-        providerId: meta.providerId,
-        providerHandle: _providers?.nativeHandle,
-      );
+      final status = await _playTrackAudio(meta, _positionMs);
       playProblem = _audioPlayProblem(status);
       if (playProblem == null) {
         _recordListening(trackId);
@@ -2025,16 +2358,7 @@ final class BloodCoreHost {
     PlaybackProblem? playProblem;
     if (_currentTrackId case final trackId?) {
       final meta = metaForTrackId(trackId);
-      final status = await _audioBridge.play(
-        title: meta.title,
-        artist: meta.artist,
-        durationMs: meta.durationMs,
-        positionMs: _positionMs,
-        artworkAsset: meta.artworkAsset,
-        pluginId: meta.pluginId,
-        providerId: meta.providerId,
-        providerHandle: _providers?.nativeHandle,
-      );
+      final status = await _playTrackAudio(meta, _positionMs);
       playProblem = _audioPlayProblem(status);
       // Persist promptly so an immediate force-stop keeps the now-playing
       // track's metadata on disk.

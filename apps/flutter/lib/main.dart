@@ -8,6 +8,7 @@ import 'artwork/artwork_scope.dart';
 import 'blood/blood_audio_bridge.dart';
 import 'blood/blood_host.dart';
 import 'blood/continuation_preference.dart';
+import 'blood/local_audio_import.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
 import 'explore/host_catalog_gateway.dart';
@@ -221,6 +222,40 @@ class _BloodHostAppState extends State<BloodHostApp> {
     _boot();
   }
 
+  /// User-picked local audio import for the Blood host. The native picker
+  /// stages one validated audio file; the host verifies and publishes it
+  /// through OfflineStore under an opaque file ID, and the caller deletes the
+  /// staging file once the import settles.
+  Future<AudioImportResult> _pickBloodLocalAudio() async {
+    final host = _host;
+    final supportDirectory = host?.supportDirectory;
+    if (host == null || supportDirectory == null || supportDirectory.isEmpty) {
+      return AudioImportResult.failed;
+    }
+    PickedLocalAudio? picked;
+    try {
+      picked = await LocalAudioPicker(supportDirectory: supportDirectory).pick();
+      if (picked == null) return AudioImportResult.cancelled;
+      return await host.importLocalAudio(picked);
+    } on PlatformException catch (error) {
+      return error.code == 'invalid_audio'
+          ? AudioImportResult.invalidAudio
+          : AudioImportResult.failed;
+    } catch (_) {
+      return AudioImportResult.failed;
+    } finally {
+      final file = picked?.file;
+      if (file != null) {
+        try {
+          await file.delete();
+        } catch (_) {
+          // Staging cleanup is best-effort; the verified copy is already
+          // published or the import failed without publishing.
+        }
+      }
+    }
+  }
+
   @override
   void dispose() {
     _attempt++;
@@ -282,26 +317,29 @@ class _BloodHostAppState extends State<BloodHostApp> {
     }
 
     final api = host.playbackApi;
-    return ContinuationPreferenceScope(
-      preference: host.continuationPreference,
-      child: VehicouleApp(
-        initialSettings: _initialSettings,
-        settingsRead: api.appSettings,
-        settingsWrite: api.updateAppSettings,
-        pluginsController: _plugins,
-        artworkStore: host.artworkStore,
-        searchBackend: host.searchBackend,
-        searchHistory: host.searchHistory,
-        home: PlaybackShell(
-          events: host.events,
-          send: api.send,
-          sendQueue: api.sendQueue,
-          readQueue: api.queueSnapshot,
-          readLyrics: api.fetchLyrics,
-          playbackApi: api,
-          homeGateway: host.homeGateway,
-          exploreGateway: host.exploreGateway,
-          playerActionsController: _playerActions,
+    return LocalAudioImportScope(
+      pickAudio: _pickBloodLocalAudio,
+      child: ContinuationPreferenceScope(
+        preference: host.continuationPreference,
+        child: VehicouleApp(
+          initialSettings: _initialSettings,
+          settingsRead: api.appSettings,
+          settingsWrite: api.updateAppSettings,
+          pluginsController: _plugins,
+          artworkStore: host.artworkStore,
+          searchBackend: host.searchBackend,
+          searchHistory: host.searchHistory,
+          home: PlaybackShell(
+            events: host.events,
+            send: api.send,
+            sendQueue: api.sendQueue,
+            readQueue: api.queueSnapshot,
+            readLyrics: api.fetchLyrics,
+            playbackApi: api,
+            homeGateway: host.homeGateway,
+            exploreGateway: host.exploreGateway,
+            playerActionsController: _playerActions,
+          ),
         ),
       ),
     );

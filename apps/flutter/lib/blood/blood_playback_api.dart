@@ -572,10 +572,54 @@ final class _BloodPlaybackApi implements PlaybackApi {
         }
         final plain = _boundedLyrics(result.plainLyrics);
         final synced = _boundedLyrics(result.syncedLyrics);
-        if (plain != null || synced != null) {
-          return LyricsResult(status: LyricsStatus.text, plain: plain, synced: synced);
+        if (plain == null && synced == null) {
+          return LyricsResult(status: LyricsStatus.unavailable);
         }
-        return LyricsResult(status: LyricsStatus.unavailable);
+        // Project the bounded provider text through the Blood core when it
+        // belongs to the active music load. The core re-validates the text,
+        // fences it by load and owns the parsed timeline; without an active
+        // matching load there is nothing to project into and the bounded
+        // provider text is returned directly.
+        final active = _host._activeLoad;
+        final activeTrack = _host._currentTrackId;
+        if (active != null &&
+            activeTrack != null &&
+            activeTrack == _host._canonicalTrackId(mediaId)) {
+          try {
+            if (synced != null) {
+              final accepted = await _host._withReattach(
+                () => _host._client.projectLyrics(active, synced, synced: true),
+              );
+              if (accepted) {
+                return LyricsResult(status: LyricsStatus.text, plain: plain, synced: synced);
+              }
+            }
+            if (plain != null) {
+              final accepted = await _host._withReattach(
+                () => _host._client.projectLyrics(active, plain, synced: false),
+              );
+              if (accepted) {
+                return LyricsResult(status: LyricsStatus.text, plain: plain);
+              }
+            }
+            return LyricsResult(status: LyricsStatus.unavailable);
+          } on BridgeRefusedException catch (error) {
+            if (error.refusal == 'stale_load' ||
+                error.refusal == 'stale_request' ||
+                error.refusal == 'lyrics_too_large') {
+              return LyricsResult(status: LyricsStatus.unavailable);
+            }
+            debugPrint('[BloodLyrics] lyrics.project refused: ${error.refusal}');
+            return LyricsResult(status: LyricsStatus.failed);
+          } catch (error) {
+            debugPrint(
+              '[BloodLyrics] lyrics.project error: '
+              '${BloodCoreHost._sanitizeEngineError(error.toString())}',
+            );
+            return LyricsResult(status: LyricsStatus.failed);
+          }
+        }
+        return LyricsResult(status: LyricsStatus.text, plain: plain, synced: synced);
       } on ProviderHostException catch (error) {
         // Surface typed error detail in diagnostics; never flatten rate_limited
         // + retryAfterMs into a generic failure silently.
@@ -652,9 +696,17 @@ final class _BloodPlaybackApi implements PlaybackApi {
   }
 
   @override
-  Future<MusicPage?> localTracks(int revision, String? folderId, int offset, int limit) async {
-    if (revision != _host._libraryRevision) return null;
-    return MusicPage(tracks: const <Track>[]);
+  Future<MusicPage?> localTracks(int revision, String? folderId, int offset, int limit) {
+    return _host._serialized(() async {
+      if (revision != _host._libraryRevision) return null;
+      if (folderId != null) return MusicPage(tracks: const <Track>[]);
+      final ids = await _host._publishedLocalAudioTrackIds();
+      final start = offset.clamp(0, ids.length);
+      final end = limit <= 0 ? start : (start + limit).clamp(start, ids.length);
+      return MusicPage(
+        tracks: [for (var i = start; i < end; i++) _host._buildTrack(ids[i], localOrigin: '')],
+      );
+    });
   }
 
   @override
