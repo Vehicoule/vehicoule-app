@@ -18,7 +18,7 @@ env:
   # Must match `VEHICOULE_PLUGINS_REV` at repository root.
   VEHICOULE_PLUGINS_REV: "5e7bdd44eca1660825f5667f61e96e9dc7473852"
   # Must match `VEHICOULE_BLOOD_REV` at repository root.
-  VEHICOULE_BLOOD_REV: "eb8387cc2bc7d1640e589eb3ff5792cfc0958fdbafed06ca5979454e7f161db6"
+  VEHICOULE_BLOOD_REV: "1417aa714895f67f8a52c4f2a1b5103204b274a925d6ff66fae770a4c7adc92c"
 
 jobs:
   release:
