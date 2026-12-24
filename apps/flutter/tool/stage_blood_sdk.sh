@@ -93,7 +93,23 @@ case "$platform" in
             [ -f "$android_sdk/$lib" ] || fail "missing SDK library: $android_sdk/$lib"
         done
 
-        exec env -C "$flutter_dir" flutter build apk "--$mode"             --target-platform android-arm64             --no-pub             --dart-define=VEHICOULE_HOST=blood             "-PvehicouleBloodSdk=$android_sdk"             -PvehicouleAppIdSuffix=.blood
+        live_flag=""
+        if [ "${VCP_LIVE:-1}" = "1" ]; then
+            live_flag="--dart-define=VEHICOULE_PROVIDER_LIVE=true"
+        fi
+        sign_flag=""
+        if [ "$mode" = "release" ]; then
+            sign_flag="-PvehicouleUseDebugSigningForRelease=true"
+        fi
+        # shellcheck disable=SC2086
+        exec env -C "$flutter_dir" flutter build apk "--$mode" \
+            --target-platform android-arm64 \
+            --no-pub \
+            --dart-define=VEHICOULE_HOST=blood \
+            $live_flag \
+            "-PvehicouleBloodSdk=$android_sdk" \
+            -PvehicouleAppIdSuffix=.blood \
+            $sign_flag
         ;;
     *)
         echo "usage: sh tool/stage_blood_sdk.sh {macos [Debug|Profile|Release] | android-apk [debug|profile|release]}" >&2

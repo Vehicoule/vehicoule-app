@@ -637,6 +637,45 @@ final class _FakeBloodServer {
 // -----------------------------------------------------------------------------
 
 final class _FakeProviderAdapter implements BloodProviderAdapter {
+  @override
+  int get nativeHandle => 0;
+
+  @override
+  String? get libraryPath => null;
+
+  @override
+  ProviderCatalogHomeResult? catalogHome(
+    String pluginId, {
+    String? universe,
+    String? locale,
+    String? continuation,
+  }) => null;
+
+  @override
+  ProviderCatalogAlbumResult? catalogAlbum(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) => null;
+
+  @override
+  ProviderCatalogArtistResult? catalogArtist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) => null;
+
+  @override
+  ProviderCatalogPlaylistResult? catalogPlaylist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+    String? continuation,
+  }) => null;
+
+  @override
+  ProviderArtworkBytes? fetchArtwork(String token) => null;
+
   bool ytmActive = false;
   bool lrclibActive = false;
   bool lyricsOffline = false;
@@ -789,6 +828,9 @@ final class _RecordingAudioBridge implements BloodAudioPort {
     String? artist,
     int? durationMs,
     int? positionMs,
+    String? pluginId,
+    String? providerId,
+    int? providerHandle,
   }) async {
     calls.add('play:$title');
     if (positionMs != null) lastPositionMs = positionMs;
@@ -1517,7 +1559,9 @@ void main() {
           final ytmHit = search.remoteHits.first;
           expect(ytmHit.providerId, 'BSTsnWoslP4');
           expect(ytmHit.title, contains('Bohemian Rhapsody'));
-          expect(ytmHit.artworkAsset, isNull); // Security invariant: zero raw URLs!
+          // Security invariant: opaque media:remote:<hex> token only, zero raw URLs.
+          expect(ytmHit.artworkAsset, startsWith('media:remote:'));
+          expect(ytmHit.artworkAsset, isNot(contains('://')));
 
           final saved = await host1.searchBackend.saveSearchHit(ytmHit);
           expect(saved.problem, isNull);

@@ -32,6 +32,9 @@ val hasReleaseSigning = listOf(
 
 val bloodSdkDir = (project.findProperty("vehicouleBloodSdk") as String?)?.takeIf { it.isNotBlank() }
 val appIdSuffix = (project.findProperty("vehicouleAppIdSuffix") as String?)?.takeIf { it.isNotBlank() }
+val useDebugSigningForRelease =
+    (project.findProperty("vehicouleUseDebugSigningForRelease") as String?)
+        ?.equals("true", ignoreCase = true) == true
 
 val rustJniLibs = layout.buildDirectory.dir("rust/jniLibs")
 val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
@@ -129,6 +132,8 @@ android {
         release {
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
+            } else if (useDebugSigningForRelease) {
+                signingConfig = signingConfigs.getByName("debug")
             }
             // Unsigned when no signing inputs are present: local dev and PR CI
             // release APK builds keep passing with zero secrets.
@@ -141,6 +146,10 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:${libs.kotlinx.coroutines.android.get().version}")
     implementation(project(":playback"))
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.datasource)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation("${libs.jna.aar.get()}@aar")
 }
 
 kotlin {

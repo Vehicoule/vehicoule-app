@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
+import 'package:flutter/services.dart' hide Size;
 
+import '../artwork/artwork_source.dart';
+import '../artwork/artwork_store.dart';
 import '../explore/host_catalog_gateway.dart';
 import '../home/home_models.dart';
 import '../playback.g.dart';
@@ -56,6 +60,10 @@ final class CallbackBloodTransport implements BloodTransport {
 
 /// Injectable provider-host adapter wrapping [ProviderHost] (`vcp_*`).
 abstract interface class BloodProviderAdapter {
+  int get nativeHandle;
+
+  String? get libraryPath;
+
   ProviderStatus status();
 
   void activate(String pluginId);
@@ -85,14 +93,48 @@ abstract interface class BloodProviderAdapter {
     String? isrc,
   });
 
+  ProviderCatalogHomeResult? catalogHome(
+    String pluginId, {
+    String? universe,
+    String? locale,
+    String? continuation,
+  });
+
+  ProviderCatalogAlbumResult? catalogAlbum(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  });
+
+  ProviderCatalogArtistResult? catalogArtist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  });
+
+  ProviderCatalogPlaylistResult? catalogPlaylist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+    String? continuation,
+  });
+
+  ProviderArtworkBytes? fetchArtwork(String token);
+
   bool close();
 }
 
 /// Production [BloodProviderAdapter] backed by native [ProviderHost].
 final class NativeBloodProviderAdapter implements BloodProviderAdapter {
-  NativeBloodProviderAdapter(this.host);
+  NativeBloodProviderAdapter(this.host, {this.libraryPath});
 
   final ProviderHost host;
+
+  @override
+  final String? libraryPath;
+
+  @override
+  int get nativeHandle => host.nativeHandle;
 
   @override
   ProviderStatus status() => host.status();
@@ -145,6 +187,49 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
     durationMs: durationMs,
     isrc: isrc,
   );
+
+  @override
+  ProviderCatalogHomeResult catalogHome(
+    String pluginId, {
+    String? universe,
+    String? locale,
+    String? continuation,
+  }) => host.catalogHome(
+    pluginId,
+    universe: universe,
+    locale: locale,
+    continuation: continuation,
+  );
+
+  @override
+  ProviderCatalogAlbumResult catalogAlbum(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) => host.catalogAlbum(pluginId, providerId: providerId, locale: locale);
+
+  @override
+  ProviderCatalogArtistResult catalogArtist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+  }) => host.catalogArtist(pluginId, providerId: providerId, locale: locale);
+
+  @override
+  ProviderCatalogPlaylistResult catalogPlaylist(
+    String pluginId, {
+    required String providerId,
+    String? locale,
+    String? continuation,
+  }) => host.catalogPlaylist(
+    pluginId,
+    providerId: providerId,
+    locale: locale,
+    continuation: continuation,
+  );
+
+  @override
+  ProviderArtworkBytes fetchArtwork(String token) => host.fetchArtwork(token);
 
   @override
   bool close() => host.close();
@@ -282,6 +367,9 @@ final class BloodCoreHost {
     _searchBackend = _BloodSearchBackend(this);
     _homeGateway = _BloodHomeGateway(this);
     _exploreGateway = _BloodExploreGateway(this);
+    if (_providers != null) {
+      _artworkStore = ArtworkStore(_BloodArtworkSource(this));
+    }
   }
 
   /// Locates native `libvehicoule_owner` and optional `libvehicoule_providers`
@@ -296,6 +384,7 @@ final class BloodCoreHost {
     String? providerTrustDir,
     String checkpointNamespace = 'blood-v1',
     bool providerLiveMode = false,
+    bool cleanApp = false,
     BloodAudioPort? audioBridge,
     List<BloodTrackMeta>? seedCatalog,
     Duration? positionTickInterval = const Duration(milliseconds: 500),
@@ -339,7 +428,12 @@ final class BloodCoreHost {
     final effectiveSessionId = sessionId ?? DateTime.now().millisecondsSinceEpoch;
     final WireOwner owner;
     try {
-      owner = WireOwner(ownerLib, effectiveSessionId, checkpoint: resolvedCheckpoint);
+      owner = WireOwner(
+        ownerLib,
+        effectiveSessionId,
+        checkpoint: resolvedCheckpoint,
+        cleanApp: cleanApp,
+      );
     } catch (error) {
       throw BloodHostUnavailableException(
         'Failed to start Blood WireOwner with checkpoint $resolvedCheckpoint',
@@ -361,7 +455,10 @@ final class BloodCoreHost {
           trustDir: resolvedTrustDir,
           liveMode: providerLiveMode,
         );
-        providerAdapter = NativeBloodProviderAdapter(providerHost);
+        providerAdapter = NativeBloodProviderAdapter(
+          providerHost,
+          libraryPath: resolvedProviderPath,
+        );
       } catch (_) {
         // Provider host is optional; continue cleanly with Blood Core alone.
       }
@@ -376,7 +473,8 @@ final class BloodCoreHost {
       sessionId: effectiveSessionId,
       providers: providerAdapter,
       audioBridge: effectiveAudio,
-      seedCatalog: seedCatalog,
+      seedCatalog: seedCatalog ?? (cleanApp ? const <BloodTrackMeta>[] : null),
+      includeSeedWhenLibraryEmpty: !cleanApp,
       positionTickInterval: positionTickInterval,
     );
   }
@@ -458,7 +556,7 @@ final class BloodCoreHost {
       }
     }
     if (Platform.isAndroid) {
-      final dir = Directory('/data/data/org.vehicoule.flutter/no_backup/vehicoule-blood');
+      final dir = Directory('/data/data/org.vehicoule.flutter.blood/no_backup/vehicoule-blood');
       try {
         if (!dir.existsSync()) dir.createSync(recursive: true);
         return dir.path;
@@ -483,6 +581,7 @@ final class BloodCoreHost {
   late final _BloodSearchBackend _searchBackend;
   late final _BloodHomeGateway _homeGateway;
   late final _BloodExploreGateway _exploreGateway;
+  ArtworkStore? _artworkStore;
 
   final StreamController<PlaybackEvent> _eventController =
       StreamController<PlaybackEvent>.broadcast();
@@ -549,6 +648,7 @@ final class BloodCoreHost {
   SearchBackend get searchBackend => _searchBackend;
   HomeCatalogGateway get homeGateway => _homeGateway;
   HostExploreGateway get exploreGateway => _exploreGateway;
+  ArtworkStore? get artworkStore => _artworkStore;
 
   /// Broadcast playback event stream that replays the latest connection,
   /// player, queue, and position snapshots to newly attached subscribers.
@@ -640,6 +740,9 @@ final class BloodCoreHost {
             artist: meta.artist,
             durationMs: meta.durationMs,
             positionMs: _positionMs,
+            pluginId: meta.pluginId,
+            providerId: meta.providerId,
+            providerHandle: _providers?.nativeHandle,
           );
         } else {
           await _audioBridge.updateTrack(
@@ -677,6 +780,7 @@ final class BloodCoreHost {
     await _audioBridge.dispose();
     // Wait for any in-flight serialized command to settle before tearing down.
     await _serialTail;
+    _artworkStore?.dispose();
     _providers?.close();
     await _client.close();
     _client.detach();
@@ -1019,6 +1123,10 @@ final class BloodCoreHost {
     _positionTimer?.cancel();
     _positionTimer = Timer.periodic(interval, (_) {
       if (_disposed || !_started || !_playing || _currentTrackId == null) return;
+      if (Platform.isAndroid && _audioBridge is BloodAudioBridge) {
+        unawaited(_syncPositionFromNative());
+        return;
+      }
       final duration = metaForTrackId(_currentTrackId!).durationMs;
       final nextPos = _positionMs + interval.inMilliseconds;
       if (duration > 0 && nextPos >= duration) {
@@ -1030,6 +1138,16 @@ final class BloodCoreHost {
         _publishPositionSnapshot();
       }
     });
+  }
+
+  Future<void> _syncPositionFromNative() async {
+    final st = await _audioBridge.status();
+    if (st == null || _disposed || !_started || !_playing) return;
+    final nextPos = st.positionMs >= 0 ? st.positionMs : _positionMs;
+    if (nextPos != _positionMs) {
+      _positionMs = nextPos;
+      _publishPositionSnapshot();
+    }
   }
 
   void _handleAudioRemoteCommand(BloodAudioRemoteCommand command) {
@@ -1100,6 +1218,9 @@ final class BloodCoreHost {
         artist: meta.artist,
         durationMs: meta.durationMs,
         positionMs: _positionMs,
+        pluginId: meta.pluginId,
+        providerId: meta.providerId,
+        providerHandle: _providers?.nativeHandle,
       );
       _recordListening(trackId);
     }
@@ -2362,6 +2483,7 @@ final class _BloodSearchBackend implements SearchBackend {
                   albumId: 'album:${BloodCoreHost.deriveTrackId(item.pluginId, albumTitle)}',
                   artistId: 'artist:${BloodCoreHost.deriveTrackId(item.pluginId, artistLine)}',
                   durationMs: item.durationMs ?? 210000,
+                  artworkAsset: item.artworkAsset,
                   pluginId: item.pluginId,
                   providerId: item.providerId,
                 ),
@@ -2378,6 +2500,7 @@ final class _BloodSearchBackend implements SearchBackend {
                   artists: artistLine,
                   album: item.album ?? '',
                   durationMs: item.durationMs,
+                  artworkAsset: item.artworkAsset,
                   isLocal: false,
                 ),
               );
@@ -2459,6 +2582,7 @@ final class _BloodSearchBackend implements SearchBackend {
             albumId: 'album:${BloodCoreHost.deriveTrackId(hit.pluginId, album)}',
             artistId: 'artist:${BloodCoreHost.deriveTrackId(hit.pluginId, artist)}',
             durationMs: hit.durationMs ?? 210000,
+            artworkAsset: hit.artworkAsset,
             explicit: hit.explicit,
             pluginId: hit.pluginId.isEmpty ? null : hit.pluginId,
             providerId: hit.providerId.isEmpty ? null : hit.providerId,
@@ -2608,7 +2732,61 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
     final status = providers.status();
     final shelves = <AttributedHomeShelf>[];
     for (final plugin in status.plugins) {
-      if (!plugin.active || !plugin.capabilities.contains('search')) continue;
+      if (!plugin.active) continue;
+      final catalog = await _host._fetchCatalogHomeAsync(plugin.id, universe: 'music');
+      if (catalog != null && catalog.shelves.isNotEmpty) {
+        for (var i = 0; i < catalog.shelves.length; i++) {
+          final shelf = catalog.shelves[i];
+          if (shelf.items.isEmpty) continue;
+          final items = <HomeShelfItem>[];
+          for (final item in shelf.items) {
+            final itemKind = HomeItemKind.tryParse(item.kind) ?? HomeItemKind.track;
+            if (itemKind == HomeItemKind.track) {
+              final trackId = BloodCoreHost.deriveTrackId(item.pluginId, item.providerId);
+              final artist = item.subtitle?.isNotEmpty == true ? item.subtitle! : plugin.name;
+              _host.registerTrackMeta(
+                BloodTrackMeta(
+                  id: trackId,
+                  title: item.title,
+                  artist: artist,
+                  album: item.title,
+                  albumId: 'album:${BloodCoreHost.deriveTrackId(item.pluginId, item.title)}',
+                  artistId: 'artist:${BloodCoreHost.deriveTrackId(item.pluginId, artist)}',
+                  durationMs: 210000,
+                  artworkAsset: item.artworkAsset,
+                  explicit: item.explicit ?? false,
+                  pluginId: item.pluginId,
+                  providerId: item.providerId,
+                ),
+              );
+            }
+            items.add(
+              HomeShelfItem(
+                pluginId: item.pluginId,
+                providerId: item.providerId,
+                kind: itemKind,
+                title: item.title,
+                subtitle: item.subtitle,
+                artworkAsset: item.artworkAsset,
+                explicit: item.explicit ?? false,
+              ),
+            );
+          }
+          shelves.add(
+            AttributedHomeShelf(
+              id: shelf.id ?? 'shelf:${plugin.id}:$i',
+              pluginId: plugin.id,
+              providerName: plugin.name,
+              title: shelf.title,
+              subtitle: shelf.subtitle,
+              items: List<HomeShelfItem>.unmodifiable(items),
+            ),
+          );
+        }
+        continue;
+      }
+      // Fallback for test/offline providers that do not implement catalog_home.
+      if (!plugin.capabilities.contains('search')) continue;
       try {
         final res = providers.search(
           plugin.id,
@@ -2632,6 +2810,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
               albumId: 'album:${BloodCoreHost.deriveTrackId(item.pluginId, album)}',
               artistId: 'artist:${BloodCoreHost.deriveTrackId(item.pluginId, artist)}',
               durationMs: item.durationMs ?? 210000,
+              artworkAsset: item.artworkAsset,
               pluginId: item.pluginId,
               providerId: item.providerId,
             ),
@@ -2643,6 +2822,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
               kind: HomeItemKind.tryParse(item.kind) ?? HomeItemKind.track,
               title: item.title,
               subtitle: artist,
+              artworkAsset: item.artworkAsset,
             ),
           );
         }
@@ -2670,6 +2850,30 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
     String providerId,
     HomeItemKind kind,
   ) async {
+    final remote = await _host._fetchCatalogDetailAsync(pluginId, providerId, kind);
+    if (remote != null) {
+      return ShelfDetailData(
+        pluginId: remote.pluginId,
+        providerId: remote.providerId,
+        providerName: remote.providerName,
+        kind: kind,
+        title: remote.title,
+        subtitle: remote.subtitle,
+        artworkAsset: remote.artworkAsset,
+        tracks: [
+          for (final t in remote.tracks)
+            HomeShelfItem(
+              pluginId: t.pluginId,
+              providerId: t.providerId,
+              kind: HomeItemKind.track,
+              title: t.title,
+              subtitle: t.subtitle,
+              artworkAsset: t.artworkAsset,
+              explicit: t.explicit,
+            ),
+        ],
+      );
+    }
     final matching = _host._catalog.values
         .where(
           (m) => m.albumId == providerId || m.artistId == providerId || m.providerId == providerId,
@@ -2716,6 +2920,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
           artistId:
               'artist:${BloodCoreHost.deriveTrackId(item.pluginId, item.subtitle ?? 'artist')}',
           durationMs: 210000,
+          artworkAsset: item.artworkAsset,
           explicit: item.explicit,
           pluginId: item.pluginId.isEmpty ? null : item.pluginId,
           providerId: item.providerId.isEmpty ? null : item.providerId,
@@ -2768,7 +2973,43 @@ final class _BloodExploreGateway implements HostExploreGateway {
     if (providers != null) {
       final status = providers.status();
       for (final plugin in status.plugins) {
-        if (!plugin.active || !plugin.capabilities.contains('search')) continue;
+        if (!plugin.active) continue;
+        final catalog = await _host._fetchCatalogHomeAsync(plugin.id, universe: 'music');
+        if (catalog != null && catalog.shelves.isNotEmpty) {
+          for (var i = 0; i < catalog.shelves.length; i++) {
+            final shelf = catalog.shelves[i];
+            if (shelf.items.isEmpty) continue;
+            shelves.add(
+              HostCatalogShelf(
+                pluginId: plugin.id,
+                providerId: shelf.id ?? 'shelf:${plugin.id}:$i',
+                providerName: plugin.name,
+                title: shelf.title,
+                subtitle: shelf.subtitle,
+                items: [
+                  for (final item in shelf.items)
+                    HostCatalogItem(
+                      pluginId: item.pluginId,
+                      providerId: item.providerId,
+                      providerName: plugin.name,
+                      title: item.title,
+                      kind: switch (item.kind) {
+                        'album' => HostCatalogItemKind.album,
+                        'artist' => HostCatalogItemKind.artist,
+                        'playlist' => HostCatalogItemKind.playlist,
+                        _ => HostCatalogItemKind.track,
+                      },
+                      subtitle: item.subtitle,
+                      artworkAsset: item.artworkAsset,
+                      explicit: item.explicit ?? false,
+                    ),
+                ],
+              ),
+            );
+          }
+          continue;
+        }
+        if (!plugin.capabilities.contains('search')) continue;
         try {
           final res = providers.search(
             plugin.id,
@@ -2798,6 +3039,7 @@ final class _BloodExploreGateway implements HostExploreGateway {
                       _ => HostCatalogItemKind.track,
                     },
                     subtitle: item.artists.isEmpty ? null : item.artists.join(', '),
+                    artworkAsset: item.artworkAsset,
                   ),
               ],
             ),
@@ -2812,17 +3054,23 @@ final class _BloodExploreGateway implements HostExploreGateway {
 
   @override
   Future<HostCatalogDetail?> loadCatalogAlbum(String pluginId, String providerId) =>
-      _loadDetail(pluginId, providerId);
+      _loadDetail(pluginId, providerId, HomeItemKind.album);
 
   @override
   Future<HostCatalogDetail?> loadCatalogArtist(String pluginId, String providerId) =>
-      _loadDetail(pluginId, providerId);
+      _loadDetail(pluginId, providerId, HomeItemKind.artist);
 
   @override
   Future<HostCatalogDetail?> loadCatalogPlaylist(String pluginId, String providerId) =>
-      _loadDetail(pluginId, providerId);
+      _loadDetail(pluginId, providerId, HomeItemKind.playlist);
 
-  Future<HostCatalogDetail?> _loadDetail(String pluginId, String providerId) async {
+  Future<HostCatalogDetail?> _loadDetail(
+    String pluginId,
+    String providerId,
+    HomeItemKind kind,
+  ) async {
+    final remote = await _host._fetchCatalogDetailAsync(pluginId, providerId, kind);
+    if (remote != null) return remote;
     final matching = _host._catalog.values
         .where(
           (m) => m.albumId == providerId || m.artistId == providerId || m.providerId == providerId,
@@ -2936,4 +3184,333 @@ final class _BloodPlayerActionsGateway implements PlayerActionsGateway {
   @override
   Future<PlayerDownloadState> removeOfflineCopy(String downloadId, int version) async =>
       PlayerDownloadState.none;
+}
+
+// -----------------------------------------------------------------------------
+// Background-isolate helpers for non-blocking live provider catalog & artwork
+// -----------------------------------------------------------------------------
+
+typedef _VcpInvokeNativeFn = Int64 Function(
+  Uint64,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+);
+typedef _VcpInvokeDartFn = int Function(
+  int,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+  Pointer<Uint8>,
+  int,
+);
+typedef _VcpArtworkNativeFn = Int64 Function(
+  Uint64,
+  Pointer<Uint8>,
+  Size,
+  Pointer<Uint8>,
+  Size,
+);
+typedef _VcpArtworkDartFn = int Function(int, Pointer<Uint8>, int, Pointer<Uint8>, int);
+
+final _hostMalloc = DynamicLibrary.process()
+    .lookupFunction<Pointer<Uint8> Function(Size), Pointer<Uint8> Function(int)>('malloc');
+final _hostFree = DynamicLibrary.process()
+    .lookupFunction<Void Function(Pointer<Uint8>), void Function(Pointer<Uint8>)>('free');
+
+String? _isolateCallVcpJson(
+  String libPath,
+  int handle,
+  String symbol,
+  String pluginId,
+  String inputJson,
+) {
+  final lib = DynamicLibrary.open(libPath);
+  final fn = lib.lookupFunction<_VcpInvokeNativeFn, _VcpInvokeDartFn>(symbol);
+  final pluginBytes = utf8.encode(pluginId);
+  final inputBytes = utf8.encode(inputJson);
+  final pluginPtr = _hostMalloc(pluginBytes.isEmpty ? 1 : pluginBytes.length);
+  final inputPtr = _hostMalloc(inputBytes.isEmpty ? 1 : inputBytes.length);
+  if (pluginPtr == nullptr || inputPtr == nullptr) {
+    if (pluginPtr != nullptr) _hostFree(pluginPtr);
+    if (inputPtr != nullptr) _hostFree(inputPtr);
+    return null;
+  }
+  try {
+    pluginPtr.asTypedList(pluginBytes.length).setAll(0, pluginBytes);
+    inputPtr.asTypedList(inputBytes.length).setAll(0, inputBytes);
+    var cap = 32768;
+    while (cap <= 4 * 1024 * 1024) {
+      final outPtr = _hostMalloc(cap);
+      if (outPtr == nullptr) return null;
+      try {
+        final written = fn(
+          handle,
+          pluginPtr,
+          pluginBytes.length,
+          inputPtr,
+          inputBytes.length,
+          outPtr,
+          cap,
+        );
+        if (written < 0) return null;
+        if (written <= cap) {
+          return utf8.decode(outPtr.asTypedList(written), allowMalformed: true);
+        }
+        cap = written;
+      } finally {
+        _hostFree(outPtr);
+      }
+    }
+    return null;
+  } finally {
+    _hostFree(pluginPtr);
+    _hostFree(inputPtr);
+  }
+}
+
+Uint8List? _isolateCallVcpArtwork(String libPath, int handle, String token) {
+  final lib = DynamicLibrary.open(libPath);
+  final fn = lib.lookupFunction<_VcpArtworkNativeFn, _VcpArtworkDartFn>('vcp_artwork');
+  final tokenBytes = utf8.encode(token);
+  if (tokenBytes.isEmpty) return null;
+  final tokenPtr = _hostMalloc(tokenBytes.length);
+  if (tokenPtr == nullptr) return null;
+  try {
+    tokenPtr.asTypedList(tokenBytes.length).setAll(0, tokenBytes);
+    var cap = 65536;
+    while (cap <= 8 * 1024 * 1024) {
+      final outPtr = _hostMalloc(cap);
+      if (outPtr == nullptr) return null;
+      try {
+        final written = fn(handle, tokenPtr, tokenBytes.length, outPtr, cap);
+        if (written < 4) return null;
+        if (written <= cap) {
+          return Uint8List.fromList(outPtr.asTypedList(written));
+        }
+        cap = written;
+      } finally {
+        _hostFree(outPtr);
+      }
+    }
+    return null;
+  } finally {
+    _hostFree(tokenPtr);
+  }
+}
+
+extension _BloodCatalogFetch on BloodCoreHost {
+  Future<ProviderCatalogHomeResult?> _fetchCatalogHomeAsync(
+    String pluginId, {
+    String? universe,
+    String? locale,
+    String? continuation,
+  }) async {
+    final providers = _providers;
+    if (providers == null) return null;
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+    if (libPath != null && handle != 0) {
+      final payload = jsonEncode(<String, Object?>{
+        'universe': ?universe,
+        'locale': ?locale,
+        'continuation': ?continuation,
+      });
+      final raw = await Isolate.run(
+        () => _isolateCallVcpJson(libPath, handle, 'vcp_catalog_home', pluginId, payload),
+      );
+      if (raw == null) return null;
+      try {
+        return ProviderCatalogHomeResult.fromJson(jsonDecode(raw) as Map<String, Object?>);
+      } catch (_) {
+        return null;
+      }
+    }
+    try {
+      return providers.catalogHome(
+        pluginId,
+        universe: universe,
+        locale: locale,
+        continuation: continuation,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<HostCatalogDetail?> _fetchCatalogDetailAsync(
+    String pluginId,
+    String providerId,
+    HomeItemKind kind,
+  ) async {
+    final providers = _providers;
+    if (providers == null) return null;
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+
+    Future<Map<String, Object?>?> invokeJson(String symbol) async {
+      final payload = jsonEncode(<String, Object?>{'provider_id': providerId});
+      final raw = await Isolate.run(
+        () => _isolateCallVcpJson(libPath!, handle, symbol, pluginId, payload),
+      );
+      if (raw == null) return null;
+      try {
+        return jsonDecode(raw) as Map<String, Object?>;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    List<HostCatalogItem> mapTracks(List<ProviderCatalogTrack> tracks, String fallbackAlbum) {
+      final out = <HostCatalogItem>[];
+      for (final t in tracks) {
+        final trackId = BloodCoreHost.deriveTrackId(t.pluginId, t.providerId);
+        final artistLine = t.artists.isEmpty ? pluginId : t.artists.join(', ');
+        final albumTitle = (t.album != null && t.album!.isNotEmpty) ? t.album! : fallbackAlbum;
+        registerTrackMeta(
+          BloodTrackMeta(
+            id: trackId,
+            title: t.title,
+            artist: artistLine,
+            album: albumTitle,
+            albumId: t.albumId ?? 'album:${BloodCoreHost.deriveTrackId(t.pluginId, albumTitle)}',
+            artistId: 'artist:${BloodCoreHost.deriveTrackId(t.pluginId, artistLine)}',
+            durationMs: t.durationMs ?? 210000,
+            discNumber: t.discNumber ?? 1,
+            trackNumber: t.trackNumber ?? 1,
+            artworkAsset: t.artworkAsset,
+            explicit: t.explicit ?? false,
+            pluginId: t.pluginId,
+            providerId: t.providerId,
+          ),
+        );
+        out.add(
+          HostCatalogItem(
+            pluginId: t.pluginId,
+            providerId: t.providerId,
+            providerName: pluginId,
+            title: t.title,
+            kind: HostCatalogItemKind.track,
+            subtitle: artistLine,
+            artworkAsset: t.artworkAsset,
+            explicit: t.explicit ?? false,
+          ),
+        );
+      }
+      return out;
+    }
+
+    try {
+      if (kind == HomeItemKind.album) {
+        final res = (libPath != null && handle != 0)
+            ? () async {
+                final m = await invokeJson('vcp_catalog_album');
+                return m == null ? null : ProviderCatalogAlbumResult.fromJson(m);
+              }()
+            : Future<ProviderCatalogAlbumResult?>.value(
+                providers.catalogAlbum(pluginId, providerId: providerId),
+              );
+        final album = await res;
+        if (album == null) return null;
+        return HostCatalogDetail(
+          pluginId: album.pluginId,
+          providerId: album.providerId,
+          providerName: album.pluginId,
+          title: album.title,
+          subtitle: album.artists.isEmpty ? album.description : album.artists.join(', '),
+          artworkAsset: album.artworkAsset,
+          tracks: mapTracks(album.tracks, album.title),
+        );
+      }
+      if (kind == HomeItemKind.artist) {
+        final res = (libPath != null && handle != 0)
+            ? () async {
+                final m = await invokeJson('vcp_catalog_artist');
+                return m == null ? null : ProviderCatalogArtistResult.fromJson(m);
+              }()
+            : Future<ProviderCatalogArtistResult?>.value(
+                providers.catalogArtist(pluginId, providerId: providerId),
+              );
+        final artist = await res;
+        if (artist == null) return null;
+        return HostCatalogDetail(
+          pluginId: artist.pluginId,
+          providerId: artist.providerId,
+          providerName: artist.pluginId,
+          title: artist.name,
+          subtitle: artist.description,
+          artworkAsset: artist.artworkAsset,
+          tracks: mapTracks(artist.topTracks, artist.name),
+        );
+      }
+      if (kind == HomeItemKind.playlist) {
+        final res = (libPath != null && handle != 0)
+            ? () async {
+                final m = await invokeJson('vcp_catalog_playlist');
+                return m == null ? null : ProviderCatalogPlaylistResult.fromJson(m);
+              }()
+            : Future<ProviderCatalogPlaylistResult?>.value(
+                providers.catalogPlaylist(pluginId, providerId: providerId),
+              );
+        final playlist = await res;
+        if (playlist == null) return null;
+        return HostCatalogDetail(
+          pluginId: playlist.pluginId,
+          providerId: playlist.providerId,
+          providerName: playlist.pluginId,
+          title: playlist.title,
+          subtitle: playlist.author ?? playlist.description,
+          artworkAsset: playlist.artworkAsset,
+          tracks: mapTracks(playlist.tracks, playlist.title),
+        );
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+}
+
+final class _BloodArtworkSource implements ArtworkByteSource {
+  const _BloodArtworkSource(this._host);
+
+  final BloodCoreHost _host;
+
+  @override
+  Future<ArtworkPayload?> loadMediaArtwork(String mediaId) async {
+    final providers = _host._providers;
+    if (providers == null || mediaId.isEmpty) return null;
+    final libPath = providers.libraryPath;
+    final handle = providers.nativeHandle;
+    if (libPath != null && handle != 0) {
+      final packed = await Isolate.run(
+        () => _isolateCallVcpArtwork(libPath, handle, mediaId),
+      );
+      if (packed == null || packed.length <= 4) return null;
+      return ArtworkPayload(
+        bytes: Uint8List.fromList(packed.sublist(4)),
+        accentR: packed[0],
+        accentG: packed[1],
+        accentB: packed[2],
+        accentIsFallback: packed[3] != 0,
+      );
+    }
+    try {
+      final res = providers.fetchArtwork(mediaId);
+      if (res == null || res.bytes.isEmpty) return null;
+      return ArtworkPayload(
+        bytes: res.bytes,
+        accentR: res.r,
+        accentG: res.g,
+        accentB: res.b,
+        accentIsFallback: res.isFallback,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
 }

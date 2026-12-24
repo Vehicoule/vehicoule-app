@@ -95,7 +95,15 @@ abstract interface class BloodAudioPort {
 
   void startListening();
 
-  Future<BloodAudioStatus?> play({String? title, String? artist, int? durationMs, int? positionMs});
+  Future<BloodAudioStatus?> play({
+    String? title,
+    String? artist,
+    int? durationMs,
+    int? positionMs,
+    String? pluginId,
+    String? providerId,
+    int? providerHandle,
+  });
 
   Future<BloodAudioStatus?> pause({int? positionMs});
 
@@ -197,12 +205,18 @@ final class BloodAudioBridge implements BloodAudioPort {
     String? artist,
     int? durationMs,
     int? positionMs,
+    String? pluginId,
+    String? providerId,
+    int? providerHandle,
   }) async {
     final map = await _invokeMap('play', <String, Object?>{
       'title': ?title,
       'artist': ?artist,
       'durationMs': ?durationMs,
       'positionMs': ?positionMs,
+      'pluginId': ?pluginId,
+      'providerId': ?providerId,
+      'providerHandle': ?providerHandle,
     });
     return map == null ? null : BloodAudioStatus.fromMap(map);
   }
@@ -300,6 +314,9 @@ final class NoopBloodAudioBridge implements BloodAudioPort {
     String? artist,
     int? durationMs,
     int? positionMs,
+    String? pluginId,
+    String? providerId,
+    int? providerHandle,
   }) async => null;
 
   @override

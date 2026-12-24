@@ -2,59 +2,94 @@ package org.vehicoule.flutter
 
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioFormat
-import android.media.AudioManager
-import android.media.AudioTrack
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.sun.jna.Library
+import com.sun.jna.Memory
+import com.sun.jna.Native
+import com.sun.jna.NativeLong
+import com.sun.jna.Pointer
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
-import kotlin.math.PI
-import kotlin.math.sin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Android platform-channel audio output & MediaSession bridge for Blood Core
- * (`org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events`).
+ * Android platform-channel Media3 ExoPlayer & MediaSession bridge for Blood
+ * Core (`org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events`).
  *
- * Lazily initializes [AudioTrack] and [MediaSession] only when `play` or
- * `updateTrack` is called, keeping zero runtime overhead in default
- * Rust/Pigeon mode.
+ * Security invariant: raw playback stream URLs are resolved exclusively inside
+ * native Kotlin via JNA (`vcp_resolve_playback_url` in `libvehicoule_providers.so`)
+ * and never cross back into Dart.
  */
 class BloodAudioBridge(
     private val appContext: Context,
 ) : MethodChannel.MethodCallHandler,
-    EventChannel.StreamHandler,
-    AudioManager.OnAudioFocusChangeListener {
+    EventChannel.StreamHandler {
 
     companion object {
         const val METHOD_CHANNEL = "org.vehicoule/blood_audio"
         const val EVENT_CHANNEL = "org.vehicoule/blood_audio_events"
 
-        private const val SAMPLE_RATE = 44100
-        private const val CHANNEL_CONFIG = AudioFormat.CHANNEL_OUT_STEREO
-        private const val AUDIO_FORMAT = AudioFormat.ENCODING_PCM_16BIT
-        private const val SINE_FREQ = 440.0
-        private const val SINE_AMPLITUDE = 0.08
-        private const val CHUNK_FRAMES = 2048
         private const val SESSION_TAG = "vehicoule-blood-audio"
+        private const val RESOLVE_INITIAL_CAPACITY = 8192L
+        private const val RESOLVE_MAX_CAPACITY = 262_144L
+        private const val DEFAULT_USER_AGENT = "Vehicoule/1.0 (Android; Media3)"
 
         private const val STATE_STOPPED = PlaybackState.STATE_STOPPED
         private const val STATE_PAUSED = PlaybackState.STATE_PAUSED
         private const val STATE_PLAYING = PlaybackState.STATE_PLAYING
+        private const val STATE_BUFFERING = PlaybackState.STATE_BUFFERING
+        private const val STATE_ERROR = PlaybackState.STATE_ERROR
     }
 
-    private val audioManager: AudioManager by lazy {
-        appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private interface VcpNative : Library {
+        fun vcp_resolve_playback_url(
+            handle: Long,
+            pluginIdPtr: ByteArray,
+            pluginIdLen: NativeLong,
+            providerIdPtr: ByteArray,
+            providerIdLen: NativeLong,
+            outPtr: Pointer?,
+            outLen: NativeLong,
+        ): Long
     }
+
+    private data class ResolvedStream(
+        val url: String,
+        val mime: String,
+        val headers: Map<String, String>,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val stateLock = Any()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val loadGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var vcpNative: VcpNative? = null
+    @Volatile
+    private var vcpLoadFailed = false
 
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
@@ -62,31 +97,66 @@ class BloodAudioBridge(
     @Volatile
     private var eventSink: EventChannel.EventSink? = null
 
-    // AudioTrack state (guarded by stateLock).
-    private var audioTrack: AudioTrack? = null
-    private var streamThread: Thread? = null
-    @Volatile
-    private var streamRunning = false
-    private var playing = false
-    private var framesWritten = 0L
-    private var positionMs = 0L
-    private var seekBaseMs = 0L
-    private var seekBaseFrames = 0L
-    private var durationMs = 0L
-    private var title = ""
-    private var artist = ""
-    @Volatile
-    private var gain = 1.0f
-
-    // MediaSession state (guarded by stateLock).
+    // All ExoPlayer & MediaSession access runs strictly on the main thread.
+    private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
-    private var sessionActive = false
+    private var resolveJob: Job? = null
 
-    // Audio focus & foreground service state.
-    private var focusRequest: AudioFocusRequest? = null
-    private var pausedByTransientFocusLoss = false
-    @Volatile
+    private var currentTitle = ""
+    private var currentArtist = ""
+    private var currentDurationMs = 0L
+    private var currentPluginId: String? = null
+    private var currentProviderId: String? = null
+    private var currentProviderHandle: Long = 0L
+    private var lastLoadedKey: String? = null
+    private var lastError: String? = null
+    private var currentGain = 1.0f
+    private var desiredPlaying = false
+    private var sessionActive = false
     private var serviceStarted = false
+    private var released = false
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (released) return
+            val exo = player ?: return
+            if (exo.duration > 0L && exo.duration != C.TIME_UNSET) {
+                currentDurationMs = exo.duration
+                updateMetadata()
+            }
+            updatePlaybackState()
+            if (playbackState == Player.STATE_ENDED && desiredPlaying) {
+                desiredPlaying = false
+                updatePlaybackState()
+                stopForegroundService()
+                sendEvent(mapOf("action" to "ended"))
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (released) return
+            updatePlaybackState()
+            if (isPlaying) {
+                startForegroundService()
+            } else if (!desiredPlaying) {
+                stopForegroundService()
+            }
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (released) return
+            lastError = error.errorCodeName + (error.message?.let { ": $it" } ?: "")
+            desiredPlaying = false
+            updatePlaybackState()
+            stopForegroundService()
+            sendEvent(
+                mapOf(
+                    "action" to "pause",
+                    "error" to (lastError ?: "playback_error"),
+                ),
+            )
+        }
+    }
 
     fun attach(messenger: BinaryMessenger) {
         methodChannel?.setMethodCallHandler(null)
@@ -129,95 +199,191 @@ class BloodAudioBridge(
         }
     }
 
-    // -- Audio focus --
+    // -- Native VCP stream resolver (JNA, IO thread only) --
 
-    override fun onAudioFocusChange(focusChange: Int) {
-        mainHandler.post {
-            when (focusChange) {
-                AudioManager.AUDIOFOCUS_LOSS -> {
-                    synchronized(stateLock) {
-                        pausedByTransientFocusLoss = false
-                        gain = 0.0f
+    private fun ensureVcpNative(): VcpNative? {
+        vcpNative?.let { return it }
+        if (vcpLoadFailed) return null
+        return synchronized(this) {
+            vcpNative?.let { return@synchronized it }
+            if (vcpLoadFailed) return@synchronized null
+            try {
+                val loaded = Native.load("vehicoule_providers", VcpNative::class.java)
+                vcpNative = loaded
+                loaded
+            } catch (_: Throwable) {
+                vcpLoadFailed = true
+                null
+            }
+        }
+    }
+
+    private fun resolveStreamUrl(
+        handle: Long,
+        pluginId: String,
+        providerId: String,
+    ): Result<ResolvedStream> {
+        if (handle == 0L || pluginId.isBlank() || providerId.isBlank()) {
+            return Result.failure(IllegalArgumentException("missing provider stream identity"))
+        }
+        val native = ensureVcpNative()
+            ?: return Result.failure(IllegalStateException("libvehicoule_providers unavailable"))
+
+        val pluginBytes = pluginId.toByteArray(StandardCharsets.UTF_8)
+        val providerBytes = providerId.toByteArray(StandardCharsets.UTF_8)
+
+        var capacity = RESOLVE_INITIAL_CAPACITY
+        while (capacity <= RESOLVE_MAX_CAPACITY) {
+            val out = Memory(capacity)
+            val written = native.vcp_resolve_playback_url(
+                handle,
+                pluginBytes,
+                NativeLong(pluginBytes.size.toLong()),
+                providerBytes,
+                NativeLong(providerBytes.size.toLong()),
+                out,
+                NativeLong(capacity),
+            )
+            if (written < 0L) {
+                return Result.failure(IllegalStateException("vcp_resolve_playback_url failed ($written)"))
+            }
+            if (written == 0L) {
+                return Result.failure(IllegalStateException("vcp_resolve_playback_url returned empty payload"))
+            }
+            if (written <= capacity) {
+                val jsonBytes = out.getByteArray(0L, written.toInt())
+                val obj = JSONObject(String(jsonBytes, StandardCharsets.UTF_8))
+                val url = obj.optString("url", "")
+                val mime = obj.optString("mime", "audio/mp4")
+                if (url.isBlank()) {
+                    return Result.failure(IllegalStateException("resolved stream URL was empty"))
+                }
+                val headersObj = obj.optJSONObject("headers")
+                val headers = LinkedHashMap<String, String>()
+                if (headersObj != null) {
+                    val keys = headersObj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val value = headersObj.optString(key, "")
+                        if (key.isNotBlank() && value.isNotEmpty()) {
+                            headers[key] = value
+                        }
                     }
-                    applyGain()
-                    doPauseInternal()
-                    stopForegroundService()
+                }
+                return Result.success(ResolvedStream(url = url, mime = mime, headers = headers))
+            }
+            if (written > RESOLVE_MAX_CAPACITY) {
+                return Result.failure(IllegalStateException("stream payload exceeded max size ($written)"))
+            }
+            capacity = written
+        }
+        return Result.failure(IllegalStateException("stream payload buffer probe exhausted"))
+    }
+
+    // -- ExoPlayer & MediaSession lifecycle (main thread only) --
+
+    private fun ensurePlayer(): ExoPlayer {
+        player?.let { return it }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        val exo = ExoPlayer.Builder(appContext)
+            .setAudioAttributes(attrs, /* handleAudioFocus = */ true)
+            .setHandleAudioBecomingNoisy(true)
+            .build()
+        exo.volume = currentGain
+        exo.addListener(playerListener)
+        player = exo
+        return exo
+    }
+
+    private fun ensureMediaSession(): MediaSession {
+        mediaSession?.let { return it }
+        val session = MediaSession(appContext, SESSION_TAG).apply {
+            setCallback(object : MediaSession.Callback() {
+                override fun onPlay() {
+                    sendEvent(mapOf("action" to "play"))
+                }
+
+                override fun onPause() {
                     sendEvent(mapOf("action" to "pause"))
                 }
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                    val wasPlaying = synchronized(stateLock) {
-                        val active = playing
-                        pausedByTransientFocusLoss = active
-                        gain = 0.0f
-                        active
-                    }
-                    applyGain()
-                    if (wasPlaying) {
-                        doPauseInternal()
-                        stopForegroundService()
-                        sendEvent(mapOf("action" to "pause"))
-                    }
+
+                override fun onSeekTo(pos: Long) {
+                    sendEvent(mapOf("action" to "seek", "positionMs" to pos.coerceAtLeast(0L)))
                 }
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                    synchronized(stateLock) { gain = 0.2f }
-                    applyGain()
+
+                override fun onSkipToNext() {
+                    sendEvent(mapOf("action" to "skip_next"))
                 }
-                AudioManager.AUDIOFOCUS_GAIN -> {
-                    val shouldResume = synchronized(stateLock) {
-                        gain = 1.0f
-                        val resume = pausedByTransientFocusLoss
-                        pausedByTransientFocusLoss = false
-                        resume
-                    }
-                    applyGain()
-                    if (shouldResume) {
-                        doPlayInternal()
-                        sendEvent(mapOf("action" to "play"))
-                    }
+
+                override fun onSkipToPrevious() {
+                    sendEvent(mapOf("action" to "skip_previous"))
                 }
+
+                override fun onStop() {
+                    sendEvent(mapOf("action" to "pause"))
+                }
+            })
+        }
+        mediaSession = session
+        return session
+    }
+
+    private fun updateMetadata() {
+        val session = mediaSession ?: return
+        val metadata = MediaMetadata.Builder()
+            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs.coerceAtLeast(0L))
+            .build()
+        session.setMetadata(metadata)
+    }
+
+    private fun currentPlaybackStateCode(): Int {
+        val exo = player ?: return when {
+            lastError != null -> STATE_ERROR
+            desiredPlaying -> STATE_BUFFERING
+            sessionActive -> STATE_PAUSED
+            else -> STATE_STOPPED
+        }
+        return when {
+            lastError != null && !exo.isPlaying -> STATE_ERROR
+            exo.playbackState == Player.STATE_BUFFERING && desiredPlaying -> STATE_BUFFERING
+            exo.isPlaying -> STATE_PLAYING
+            desiredPlaying -> STATE_BUFFERING
+            sessionActive -> STATE_PAUSED
+            else -> STATE_STOPPED
+        }
+    }
+
+    private fun updatePlaybackState() {
+        val session = mediaSession ?: return
+        val stateCode = currentPlaybackStateCode()
+        val actions = PlaybackState.ACTION_PLAY or
+            PlaybackState.ACTION_PAUSE or
+            PlaybackState.ACTION_PLAY_PAUSE or
+            PlaybackState.ACTION_SEEK_TO or
+            PlaybackState.ACTION_SKIP_TO_NEXT or
+            PlaybackState.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackState.ACTION_STOP
+        val pos = (player?.currentPosition ?: 0L).coerceAtLeast(0L)
+        val speed = if (stateCode == STATE_PLAYING) 1.0f else 0.0f
+        val stateBuilder = PlaybackState.Builder()
+            .setActions(actions)
+            .setState(stateCode, pos, speed)
+        lastError?.let { msg ->
+            if (stateCode == STATE_ERROR) {
+                stateBuilder.setErrorMessage(msg)
             }
         }
+        session.setPlaybackState(stateBuilder.build())
     }
-
-    private fun requestFocus(): Boolean {
-        val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(attributes)
-            .setOnAudioFocusChangeListener(this, mainHandler)
-            .build()
-        val granted = audioManager.requestAudioFocus(request) ==
-            AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        synchronized(stateLock) {
-            focusRequest = request
-        }
-        return granted
-    }
-
-    private fun abandonFocus() {
-        val request = synchronized(stateLock) {
-            val existing = focusRequest
-            focusRequest = null
-            pausedByTransientFocusLoss = false
-            existing
-        }
-        if (request != null) {
-            try {
-                audioManager.abandonAudioFocusRequest(request)
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    // -- Foreground service --
 
     private fun startForegroundService() {
-        val (token, currentTitle, currentArtist) = synchronized(stateLock) {
-            val session = mediaSession ?: return
-            Triple(session.sessionToken, title, artist)
-        }
+        if (serviceStarted || released) return
+        val token = mediaSession?.sessionToken ?: return
         val intent = Intent(appContext, BloodAudioService::class.java).apply {
             putExtra(BloodAudioService.EXTRA_SESSION_TOKEN, token)
             putExtra(BloodAudioService.EXTRA_TITLE, currentTitle)
@@ -226,409 +392,239 @@ class BloodAudioBridge(
         try {
             appContext.startForegroundService(intent)
             serviceStarted = true
-        } catch (_: Exception) {
-            // Background start restrictions: playback continues in-process.
+        } catch (_: Throwable) {
+            serviceStarted = false
         }
     }
 
     private fun stopForegroundService() {
-        if (!serviceStarted && !BloodAudioService.foregroundActive) return
+        if (!serviceStarted) return
         serviceStarted = false
         try {
             appContext.stopService(Intent(appContext, BloodAudioService::class.java))
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
-    // -- AudioTrack --
+    // -- Commands --
 
-    private fun ensureAudioTrackLocked() {
-        if (audioTrack != null) return
-        val bufferSize = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            CHANNEL_CONFIG,
-            AUDIO_FORMAT,
-        ).coerceAtLeast(CHUNK_FRAMES * 4)
-        val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        val format = AudioFormat.Builder()
-            .setSampleRate(SAMPLE_RATE)
-            .setChannelMask(CHANNEL_CONFIG)
-            .setEncoding(AUDIO_FORMAT)
-            .build()
-        audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(attributes)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(bufferSize)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-            .also { it.setVolume(gain) }
-    }
-
-    private fun startStreamThreadLocked() {
-        if (streamRunning) return
-        val track = audioTrack ?: return
-        streamRunning = true
-        streamThread = Thread({
-            val chunk = ShortArray(CHUNK_FRAMES * 2)
-            var phase = 0.0
-            val amplitude = (Short.MAX_VALUE * SINE_AMPLITUDE).toInt()
-            val step = 2.0 * PI * SINE_FREQ / SAMPLE_RATE
-            while (streamRunning) {
-                val isPlaying = synchronized(stateLock) { playing }
-                if (!isPlaying) {
-                    try {
-                        Thread.sleep(5)
-                    } catch (_: InterruptedException) {
-                    }
-                    continue
-                }
-                val currentGain = gain
-                for (i in 0 until CHUNK_FRAMES) {
-                    val sample = (sin(phase) * amplitude * currentGain).toInt().toShort()
-                    chunk[i * 2] = sample
-                    chunk[i * 2 + 1] = sample
-                    phase += step
-                    if (phase > 2.0 * PI) phase -= 2.0 * PI
-                }
-                val written = try {
-                    track.write(chunk, 0, chunk.size)
-                } catch (_: IllegalStateException) {
-                    break
-                }
-                if (written > 0) {
-                    var reachedEnd = false
-                    synchronized(stateLock) {
-                        framesWritten += written / 2
-                        val elapsedMs = seekBaseMs +
-                            (framesWritten - seekBaseFrames) * 1000 / SAMPLE_RATE
-                        if (durationMs > 0 && elapsedMs >= durationMs) {
-                            positionMs = durationMs
-                            playing = false
-                            reachedEnd = true
-                        } else {
-                            positionMs = elapsedMs
-                        }
-                    }
-                    if (reachedEnd) {
-                        mainHandler.post {
-                            synchronized(stateLock) {
-                                try {
-                                    audioTrack?.pause()
-                                } catch (_: IllegalStateException) {
-                                }
-                                updatePlaybackStateLocked()
-                            }
-                            stopForegroundService()
-                            sendEvent(mapOf("action" to "ended"))
-                        }
-                    }
-                }
-            }
-        }, "vehicoule-blood-audio")
-        streamThread?.start()
-    }
-
-    private fun stopStreamThread() {
-        streamRunning = false
-        val thread = synchronized(stateLock) {
-            val t = streamThread
-            streamThread = null
-            t
+    private fun applyTrackMetadata(args: Map<*, *>?) {
+        if (args == null) return
+        (args["title"] as? String)?.let { currentTitle = it }
+        (args["artist"] as? String)?.let { currentArtist = it }
+        (args["durationMs"] as? Number)?.toLong()?.let {
+            if (it >= 0L) currentDurationMs = it
         }
-        thread?.let {
-            it.interrupt()
-            try {
-                it.join(500)
-            } catch (_: InterruptedException) {
-            }
+        if (args.containsKey("pluginId")) {
+            currentPluginId = (args["pluginId"] as? String)?.takeIf { it.isNotBlank() }
+        }
+        if (args.containsKey("providerId")) {
+            currentProviderId = (args["providerId"] as? String)?.takeIf { it.isNotBlank() }
+        }
+        if (args.containsKey("providerHandle")) {
+            currentProviderHandle = (args["providerHandle"] as? Number)?.toLong() ?: 0L
         }
     }
-
-    private fun applyGain() {
-        val track = synchronized(stateLock) { audioTrack }
-        try {
-            track?.setVolume(gain)
-        } catch (_: IllegalStateException) {
-        }
-    }
-
-    // -- MediaSession --
-
-    private fun ensureMediaSessionLocked() {
-        if (mediaSession != null) return
-        val session = MediaSession(appContext, SESSION_TAG)
-        session.setCallback(
-            object : MediaSession.Callback() {
-                override fun onPlay() {
-                    mainHandler.post {
-                        doPlayInternal()
-                        sendEvent(mapOf("action" to "play"))
-                    }
-                }
-
-                override fun onPause() {
-                    mainHandler.post {
-                        doPauseInternal()
-                        stopForegroundService()
-                        sendEvent(mapOf("action" to "pause"))
-                    }
-                }
-
-                override fun onSeekTo(pos: Long) {
-                    mainHandler.post {
-                        val clamped = doSeekInternal(pos)
-                        sendEvent(mapOf("action" to "seek", "positionMs" to clamped))
-                    }
-                }
-
-                override fun onSkipToNext() {
-                    mainHandler.post {
-                        sendEvent(mapOf("action" to "skip_next"))
-                    }
-                }
-
-                override fun onSkipToPrevious() {
-                    mainHandler.post {
-                        sendEvent(mapOf("action" to "skip_previous"))
-                    }
-                }
-            },
-            mainHandler,
-        )
-        mediaSession = session
-    }
-
-    private fun updateMetadataLocked() {
-        val session = mediaSession ?: return
-        val metadata = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, durationMs)
-            .build()
-        session.setMetadata(metadata)
-    }
-
-    private fun updatePlaybackStateLocked() {
-        val session = mediaSession ?: return
-        val state = when {
-            playing -> STATE_PLAYING
-            sessionActive -> STATE_PAUSED
-            else -> STATE_STOPPED
-        }
-        val actions = PlaybackState.ACTION_PLAY or
-            PlaybackState.ACTION_PAUSE or
-            PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_SEEK_TO or
-            PlaybackState.ACTION_SKIP_TO_NEXT or
-            PlaybackState.ACTION_SKIP_TO_PREVIOUS
-        val playbackState = PlaybackState.Builder()
-            .setActions(actions)
-            .setState(state, positionMs, if (playing) 1.0f else 0.0f)
-            .build()
-        session.setPlaybackState(playbackState)
-    }
-
-    // -- Internal transport controls --
-
-    private fun doPlayInternal() {
-        requestFocus()
-        synchronized(stateLock) {
-            if (playing) return
-            ensureAudioTrackLocked()
-            ensureMediaSessionLocked()
-            playing = true
-            sessionActive = true
-            mediaSession?.isActive = true
-            audioTrack?.play()
-            startStreamThreadLocked()
-            updateMetadataLocked()
-            updatePlaybackStateLocked()
-        }
-        startForegroundService()
-    }
-
-    private fun doPauseInternal() {
-        synchronized(stateLock) {
-            if (!playing) return
-            playing = false
-            try {
-                audioTrack?.pause()
-            } catch (_: IllegalStateException) {
-            }
-            updatePlaybackStateLocked()
-        }
-    }
-
-    private fun doSeekInternal(pos: Long): Long {
-        synchronized(stateLock) {
-            val clamped = clampPositionLocked(pos)
-            positionMs = clamped
-            seekBaseMs = clamped
-            seekBaseFrames = framesWritten
-            updatePlaybackStateLocked()
-            return clamped
-        }
-    }
-
-    private fun clampPositionLocked(pos: Long): Long {
-        val nonNegative = pos.coerceAtLeast(0L)
-        return if (durationMs > 0L) nonNegative.coerceAtMost(durationMs) else nonNegative
-    }
-
-    // -- Method implementations --
 
     private fun doPlay(args: Map<*, *>?): Map<String, Any?> {
-        synchronized(stateLock) {
-            (args?.get("title") as? String)?.let { title = it }
-            (args?.get("artist") as? String)?.let { artist = it }
-            (args?.get("durationMs") as? Number)?.toLong()?.let { durationMs = it.coerceAtLeast(0L) }
-            (args?.get("positionMs") as? Number)?.toLong()?.let {
-                positionMs = clampPositionLocked(it)
-                seekBaseMs = positionMs
-                seekBaseFrames = framesWritten
+        if (released) return statusMap()
+        applyTrackMetadata(args)
+        val requestedPos = (args?.get("positionMs") as? Number)?.toLong()?.coerceAtLeast(0L)
+        val pluginId = currentPluginId
+        val providerId = currentProviderId
+        val providerHandle = currentProviderHandle
+        val trackKey = if (pluginId != null && providerId != null && providerHandle != 0L) {
+            "$providerHandle:$pluginId:$providerId"
+        } else {
+            null
+        }
+
+        lastError = null
+        desiredPlaying = true
+        sessionActive = true
+
+        val session = ensureMediaSession()
+        session.isActive = true
+        updateMetadata()
+
+        val exo = ensurePlayer()
+
+        // Same stream already prepared: resume cleanly without re-resolving.
+        if (trackKey != null && trackKey == lastLoadedKey && exo.mediaItemCount > 0) {
+            if (requestedPos != null) {
+                exo.seekTo(requestedPos)
             }
-            pausedByTransientFocusLoss = false
-            gain = 1.0f
+            exo.playWhenReady = true
+            exo.play()
+            updatePlaybackState()
+            startForegroundService()
+            return statusMap()
         }
-        requestFocus()
-        synchronized(stateLock) {
-            ensureAudioTrackLocked()
-            ensureMediaSessionLocked()
-            updateMetadataLocked()
-            playing = true
-            sessionActive = true
-            mediaSession?.isActive = true
-            audioTrack?.setVolume(gain)
-            audioTrack?.play()
-            startStreamThreadLocked()
-            updatePlaybackStateLocked()
+
+        // Cancel any previous pending stream resolution.
+        resolveJob?.cancel()
+        resolveJob = null
+        val gen = loadGeneration.incrementAndGet()
+
+        if (trackKey == null || pluginId == null || providerId == null) {
+            desiredPlaying = false
+            lastError = "No playable provider stream for this track"
+            exo.stop()
+            exo.clearMediaItems()
+            lastLoadedKey = null
+            updatePlaybackState()
+            stopForegroundService()
+            return statusMap()
         }
-        startForegroundService()
+
+        // Stop previous audio immediately while resolving the new track.
+        exo.pause()
+        exo.stop()
+        exo.clearMediaItems()
+        lastLoadedKey = null
+        updatePlaybackState()
+
+        resolveJob = scope.launch {
+            val resolved = withContext(Dispatchers.IO) {
+                resolveStreamUrl(providerHandle, pluginId, providerId)
+            }
+            if (released || gen != loadGeneration.get() || !desiredPlaying) {
+                return@launch
+            }
+            resolved.onSuccess { stream ->
+                val dataSourceFactory = DefaultHttpDataSource.Factory()
+                    .setUserAgent(DEFAULT_USER_AGENT)
+                    .setAllowCrossProtocolRedirects(true)
+                    .setConnectTimeoutMs(10_000)
+                    .setReadTimeoutMs(15_000)
+                if (stream.headers.isNotEmpty()) {
+                    dataSourceFactory.setDefaultRequestProperties(stream.headers)
+                }
+                val mediaItem = MediaItem.Builder()
+                    .setUri(stream.url)
+                    .setMimeType(stream.mime)
+                    .build()
+                val mediaSource = DefaultMediaSourceFactory(dataSourceFactory)
+                    .createMediaSource(mediaItem)
+
+                val currentExo = ensurePlayer()
+                currentExo.setMediaSource(mediaSource, requestedPos ?: 0L)
+                currentExo.volume = currentGain
+                currentExo.prepare()
+                currentExo.playWhenReady = true
+                lastLoadedKey = trackKey
+                lastError = null
+                updatePlaybackState()
+                startForegroundService()
+            }.onFailure { err ->
+                desiredPlaying = false
+                lastError = err.message ?: "stream_resolve_failed"
+                updatePlaybackState()
+                stopForegroundService()
+                sendEvent(
+                    mapOf(
+                        "action" to "pause",
+                        "error" to (lastError ?: "stream_resolve_failed"),
+                    ),
+                )
+            }
+        }
         return statusMap()
     }
 
     private fun doPause(args: Map<*, *>?): Map<String, Any?> {
-        val pos = (args?.get("positionMs") as? Number)?.toLong()
-        synchronized(stateLock) {
-            if (pos != null) {
-                positionMs = clampPositionLocked(pos)
-                seekBaseMs = positionMs
-                seekBaseFrames = framesWritten
+        desiredPlaying = false
+        loadGeneration.incrementAndGet()
+        resolveJob?.cancel()
+        resolveJob = null
+        val requestedPos = (args?.get("positionMs") as? Number)?.toLong()
+        player?.let { exo ->
+            exo.playWhenReady = false
+            exo.pause()
+            if (requestedPos != null && requestedPos >= 0L) {
+                exo.seekTo(requestedPos)
             }
-            playing = false
-            pausedByTransientFocusLoss = false
-            try {
-                audioTrack?.pause()
-            } catch (_: IllegalStateException) {
-            }
-            updatePlaybackStateLocked()
         }
+        updatePlaybackState()
         stopForegroundService()
         return statusMap()
     }
 
     private fun doSeek(args: Map<*, *>?): Map<String, Any?> {
-        val pos = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
-        val clamped = doSeekInternal(pos)
-        return mapOf("positionMs" to clamped)
+        val target = ((args?.get("positionMs") as? Number)?.toLong() ?: 0L).coerceAtLeast(0L)
+        player?.let { exo ->
+            val maxDur = if (exo.duration > 0L && exo.duration != C.TIME_UNSET) exo.duration else currentDurationMs
+            val clamped = if (maxDur > 0L) target.coerceIn(0L, maxDur) else target
+            exo.seekTo(clamped)
+        }
+        updatePlaybackState()
+        return statusMap()
     }
 
     private fun doUpdateTrack(args: Map<*, *>?): Map<String, Any?> {
-        val isPlaying: Boolean
-        synchronized(stateLock) {
-            (args?.get("title") as? String)?.let { title = it }
-            (args?.get("artist") as? String)?.let { artist = it }
-            (args?.get("durationMs") as? Number)?.toLong()?.let { durationMs = it.coerceAtLeast(0L) }
-            val nextPos = (args?.get("positionMs") as? Number)?.toLong() ?: 0L
-            positionMs = clampPositionLocked(nextPos)
-            seekBaseMs = positionMs
-            seekBaseFrames = framesWritten
-            ensureMediaSessionLocked()
-            sessionActive = true
-            mediaSession?.isActive = true
-            updateMetadataLocked()
-            updatePlaybackStateLocked()
-            isPlaying = playing
-        }
-        if (isPlaying) startForegroundService()
+        applyTrackMetadata(args)
+        sessionActive = true
+        val session = ensureMediaSession()
+        session.isActive = true
+        updateMetadata()
+        updatePlaybackState()
         return statusMap()
     }
 
     private fun doDuck(args: Map<*, *>?): Map<String, Any?> {
-        val nextGain = ((args?.get("gain") as? Number)?.toFloat() ?: 1.0f).coerceIn(0.0f, 1.0f)
-        synchronized(stateLock) {
-            gain = nextGain
-        }
-        applyGain()
+        currentGain = ((args?.get("gain") as? Number)?.toFloat() ?: 1.0f).coerceIn(0.0f, 1.0f)
+        player?.volume = currentGain
         return statusMap()
     }
 
     private fun doStatus(): Map<String, Any?> = statusMap()
 
     private fun doStop(): Map<String, Any?> {
-        synchronized(stateLock) {
-            playing = false
-            sessionActive = false
-            positionMs = 0L
-            seekBaseMs = 0L
-            seekBaseFrames = framesWritten
-            pausedByTransientFocusLoss = false
+        desiredPlaying = false
+        sessionActive = false
+        lastLoadedKey = null
+        lastError = null
+        loadGeneration.incrementAndGet()
+        resolveJob?.cancel()
+        resolveJob = null
+        player?.let { exo ->
+            exo.playWhenReady = false
+            exo.stop()
+            exo.clearMediaItems()
         }
-        stopStreamThread()
-        synchronized(stateLock) {
-            audioTrack?.let { track ->
-                try {
-                    track.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    track.release()
-                } catch (_: Throwable) {
-                }
-            }
-            audioTrack = null
-            updatePlaybackStateLocked()
-            mediaSession?.let { session ->
-                try {
-                    session.isActive = false
-                } catch (_: Throwable) {
-                }
-            }
-        }
+        updatePlaybackState()
+        mediaSession?.isActive = false
         stopForegroundService()
-        abandonFocus()
         return statusMap()
     }
 
     private fun statusMap(): Map<String, Any?> {
-        synchronized(stateLock) {
-            val track = audioTrack
-            val playbackState = when {
-                playing -> STATE_PLAYING
-                sessionActive -> STATE_PAUSED
-                else -> STATE_STOPPED
-            }
-            val nowPlayingTitle = mediaSession?.controller?.metadata
-                ?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
-            return mapOf(
-                "playing" to playing,
-                "sessionActive" to sessionActive,
-                "playbackState" to playbackState,
-                "playState" to (track?.playState ?: AudioTrack.PLAYSTATE_STOPPED),
-                "framesWritten" to framesWritten,
-                "positionMs" to positionMs,
-                "durationMs" to durationMs,
-                "gain" to gain.toDouble(),
-                "title" to title,
-                "artist" to artist,
-                "nowPlayingTitle" to nowPlayingTitle,
-                "mode" to "tone",
-                "foregroundActive" to BloodAudioService.foregroundActive,
-            )
+        val exo = player
+        val pos = (exo?.currentPosition ?: 0L).coerceAtLeast(0L)
+        val dur = if (exo != null && exo.duration > 0L && exo.duration != C.TIME_UNSET) {
+            exo.duration
+        } else {
+            currentDurationMs
         }
+        val stateCode = currentPlaybackStateCode()
+        val nowPlayingTitle = mediaSession?.controller?.metadata
+            ?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        return mapOf(
+            "playing" to (exo?.isPlaying == true || desiredPlaying),
+            "sessionActive" to sessionActive,
+            "playbackState" to stateCode,
+            "playState" to (exo?.playbackState ?: Player.STATE_IDLE),
+            "framesWritten" to 0L,
+            "positionMs" to pos,
+            "durationMs" to dur,
+            "gain" to currentGain.toDouble(),
+            "title" to currentTitle,
+            "artist" to currentArtist,
+            "nowPlayingTitle" to nowPlayingTitle,
+            "mode" to "exoplayer",
+            "engineError" to lastError,
+            "foregroundActive" to BloodAudioService.foregroundActive,
+        )
     }
 
     // -- Event delivery --
@@ -641,42 +637,34 @@ class BloodAudioBridge(
     // -- Lifecycle --
 
     fun release() {
+        if (released) return
+        released = true
+        loadGeneration.incrementAndGet()
+        resolveJob?.cancel()
+        resolveJob = null
+        scope.cancel()
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         eventChannel?.setStreamHandler(null)
         eventChannel = null
         eventSink = null
 
-        synchronized(stateLock) {
-            playing = false
-            sessionActive = false
+        player?.let { exo ->
+            exo.removeListener(playerListener)
+            exo.release()
         }
-        stopStreamThread()
-        synchronized(stateLock) {
-            audioTrack?.let { track ->
-                try {
-                    track.stop()
-                } catch (_: Throwable) {
-                }
-                try {
-                    track.release()
-                } catch (_: Throwable) {
-                }
+        player = null
+        mediaSession?.let { session ->
+            try {
+                session.isActive = false
+            } catch (_: Throwable) {
             }
-            audioTrack = null
-            mediaSession?.let { session ->
-                try {
-                    session.isActive = false
-                } catch (_: Throwable) {
-                }
-                try {
-                    session.release()
-                } catch (_: Throwable) {
-                }
+            try {
+                session.release()
+            } catch (_: Throwable) {
             }
-            mediaSession = null
         }
+        mediaSession = null
         stopForegroundService()
-        abandonFocus()
     }
 }

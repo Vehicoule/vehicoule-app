@@ -52,12 +52,16 @@ Future<void> main() async {
                 return BloodCoreHost.openNative(
                   supportDirectory: supportDir,
                   providerLiveMode: _providerLiveMode,
+                  cleanApp: _providerLiveMode,
                 );
               }
             : null,
         openHost: android
             ? null
-            : () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode),
+            : () => BloodCoreHost.openNative(
+                providerLiveMode: _providerLiveMode,
+                cleanApp: _providerLiveMode,
+              ),
       ),
     );
     return;
@@ -279,6 +283,7 @@ class _BloodHostAppState extends State<BloodHostApp> {
       settingsRead: api.appSettings,
       settingsWrite: api.updateAppSettings,
       pluginsController: _plugins,
+      artworkStore: host.artworkStore,
       searchBackend: host.searchBackend,
       home: PlaybackShell(
         events: host.events,
