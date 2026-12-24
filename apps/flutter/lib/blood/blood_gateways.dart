@@ -4,7 +4,7 @@ part of 'blood_host.dart';
 // BloodHomeGateway & BloodExploreGateway
 // -----------------------------------------------------------------------------
 
-final class _BloodHomeGateway implements HomeCatalogGateway {
+final class _BloodHomeGateway implements HomeCatalogGateway, RemoteDetailContextGateway {
   _BloodHomeGateway(this._host);
 
   final BloodCoreHost _host;
@@ -163,7 +163,38 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
   }
 
   @override
-  Future<String?> ingestAndPlayTrack(HomeShelfItem item) async {
+  Future<String?> ingestAndPlayTrack(HomeShelfItem item) =>
+      ingestAndPlayTrackInContext(item, <HomeShelfItem>[item]);
+
+  @override
+  Future<String?> ingestAndPlayTrackInContext(
+    HomeShelfItem item,
+    List<HomeShelfItem> orderedContext,
+  ) async {
+    // The ordered context starts at the tapped occurrence; degrade to the
+    // single track when a caller hands an empty or misaligned list so a wrong
+    // suffix is never enqueued.
+    final context = orderedContext.isNotEmpty && identical(orderedContext.first, item)
+        ? orderedContext
+        : <HomeShelfItem>[item];
+    final contextIds = <String>[for (final row in context) _ingestTrackMeta(row)];
+    final problem = await _host._handlePlaybackCommand(
+      PlaybackCommand(
+        action: PlaybackAction.start,
+        mediaId: contextIds.first,
+        playing: false,
+        liked: false,
+        queueIds: contextIds.length > 1 ? contextIds : null,
+      ),
+    );
+    return problem?.name;
+  }
+
+  /// Derives the canonical track ID from the item's opaque `(pluginId,
+  /// providerId)` pair and registers catalog metadata when missing so the
+  /// host resolves the track as playable. Registration records metadata only:
+  /// it never likes or saves the track.
+  String _ingestTrackMeta(HomeShelfItem item) {
     final trackId = item.pluginId.isNotEmpty && item.providerId.isNotEmpty
         ? BloodCoreHost.deriveTrackId(item.pluginId, item.providerId)
         : _host._canonicalTrackId(item.providerId);
@@ -185,10 +216,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
         ),
       );
     }
-    final problem = await _host._handlePlaybackCommand(
-      PlaybackCommand(action: PlaybackAction.start, mediaId: trackId, playing: false, liked: false),
-    );
-    return problem?.name;
+    return trackId;
   }
 }
 
@@ -529,4 +557,3 @@ final class _BloodPlayerActionsGateway implements PlayerActionsGateway {
   Future<PlayerDownloadState> removeOfflineCopy(String downloadId, int version) async =>
       PlayerDownloadState.none;
 }
-

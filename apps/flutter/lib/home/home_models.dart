@@ -130,3 +130,69 @@ abstract interface class HomeCatalogGateway {
   /// user-visible problem message, or null on success.
   Future<String?> ingestAndPlayTrack(HomeShelfItem item);
 }
+
+/// Upper bound on how many tracks following a tapped remote detail row a
+/// single tap may enqueue as ordered context.
+const int remoteDetailContextFollowLimit = 50;
+
+/// Returns the tapped occurrence and at most [remoteDetailContextFollowLimit]
+/// following occurrences in display order, preserving duplicate rows.
+///
+/// The result starts at [tappedIndex] so the host resolves the tapped
+/// occurrence unambiguously even when the same opaque ID appears several
+/// times in one detail. Mirrors `queueContextSuffix` in music_library.dart
+/// for remote [HomeShelfItem] rows.
+List<HomeShelfItem> remoteDetailContextSuffix(List<HomeShelfItem> items, int tappedIndex) {
+  if (tappedIndex < 0 || tappedIndex >= items.length) {
+    throw ArgumentError.value(tappedIndex, 'tappedIndex', 'must identify an occurrence in items');
+  }
+  final remaining = items.length - tappedIndex;
+  final count = remaining < remoteDetailContextFollowLimit + 1
+      ? remaining
+      : remoteDetailContextFollowLimit + 1;
+  return [for (var i = 0; i < count; i++) items[tappedIndex + i]];
+}
+
+/// Optional ordered-context playback capability for [HomeCatalogGateway].
+///
+/// Remote album, playlist and artist detail surfaces hand gateways
+/// implementing this interface the tapped row's ordered context — the tapped
+/// item followed by up to [remoteDetailContextFollowLimit] following rows in
+/// display order, duplicate occurrences preserved (see
+/// [remoteDetailContextSuffix]). The host starts playback of the tapped item
+/// and appends the following tracks after it without replacing or reordering
+/// existing queue entries.
+///
+/// Gateways without this capability keep the single-track
+/// [HomeCatalogGateway.ingestAndPlayTrack] behavior, so existing hosts and
+/// test fakes are unaffected.
+abstract interface class RemoteDetailContextGateway {
+  /// Ingests [item] and starts playback, then appends the tracks following it
+  /// in [orderedContext] to the queue in order.
+  ///
+  /// [orderedContext] starts at [item]: its first element is the tapped
+  /// occurrence, bounded by [remoteDetailContextSuffix]. Returns a
+  /// user-visible problem message, or null on success.
+  Future<String?> ingestAndPlayTrackInContext(
+    HomeShelfItem item,
+    List<HomeShelfItem> orderedContext,
+  );
+}
+
+/// Ingests [item] and starts playback through [gateway], handing the ordered
+/// context to gateways implementing [RemoteDetailContextGateway] and falling
+/// back to the single-track [HomeCatalogGateway.ingestAndPlayTrack] when the
+/// gateway lacks the capability or [orderedContext] is null.
+///
+/// Returns a user-visible problem message, or null on success.
+Future<String?> ingestRemoteDetailTrack(
+  HomeCatalogGateway gateway,
+  HomeShelfItem item,
+  List<HomeShelfItem>? orderedContext,
+) => switch ((gateway, orderedContext)) {
+  (RemoteDetailContextGateway contextual, final context?) => contextual.ingestAndPlayTrackInContext(
+    item,
+    context,
+  ),
+  _ => gateway.ingestAndPlayTrack(item),
+};

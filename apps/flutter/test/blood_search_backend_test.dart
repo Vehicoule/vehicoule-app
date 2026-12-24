@@ -56,7 +56,7 @@ final class _MinimalFakeServer {
             },
           }),
         ];
-      case 'queue.list':
+      case 'queue.page':
         return <String>[
           jsonEncode(<String, Object?>{
             'v': 1,
@@ -65,7 +65,16 @@ final class _MinimalFakeServer {
             'session': session,
             'status': 'applied',
             'change': null,
-            'value': <String, Object?>{'entries': <Object?>[], 'selected': null, 'active': null},
+            'value': <String, Object?>{
+              'revision': '1',
+              'total': '0',
+              'has_more': false,
+              'rows': <Object?>[],
+              'selected': null,
+              'active': null,
+              'shuffle': false,
+              'repeat': 'off',
+            },
           }),
         ];
       case 'library.saved_page':
@@ -102,7 +111,7 @@ final class _MinimalFakeServer {
             },
           }),
         ];
-      case 'playlist.list':
+      case 'playlist.directory_page':
         return <String>[
           jsonEncode(<String, Object?>{
             'v': 1,
@@ -112,7 +121,10 @@ final class _MinimalFakeServer {
             'status': 'applied',
             'change': null,
             'value': <String, Object?>{
-              'playlists': [
+              'revision': '1',
+              'total': '${_playlists.length}',
+              'has_more': false,
+              'rows': [
                 for (final p in _playlists)
                   <String, Object?>{'id': p.id, 'name': p.name, 'revision': '1', 'count': '0'},
               ],

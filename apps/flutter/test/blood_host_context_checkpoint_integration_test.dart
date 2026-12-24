@@ -96,12 +96,15 @@ final class _IntegrationWire {
             },
           ),
         ];
-      case 'queue.list':
+      case 'queue.page':
         return <String>[
           _result(
             id,
             value: <String, Object?>{
-              'entries': <Object?>[
+              'revision': '1',
+              'total': '${entries.length}',
+              'has_more': false,
+              'rows': <Object?>[
                 for (final row in entries)
                   <String, Object?>{'entry': _loadValue(row.entry), 'track_id': row.trackId},
               ],

@@ -167,13 +167,13 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
     setState(() => _startLoad(request));
   }
 
-  Future<void> _playItem(HomeShelfItem item) async {
+  Future<void> _playItem(HomeShelfItem item, {List<HomeShelfItem>? orderedContext}) async {
     final gateway = widget.gateway;
     if (gateway == null) return;
     final key = (item.pluginId, item.providerId);
     if (!_ingestingTracks.add(key)) return;
     try {
-      final problem = await gateway.ingestAndPlayTrack(item);
+      final problem = await ingestRemoteDetailTrack(gateway, item, orderedContext);
       if (!mounted || problem == null || problem.isEmpty) return;
       ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(problem)));
     } catch (_) {
@@ -250,6 +250,9 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
     final rawItems = detail?.tracks ?? const <HomeShelfItem>[];
     final itemsByTrackId = <String, HomeShelfItem>{};
     final localByTrackId = <String, Track>{};
+    // Row occurrences keyed by Track identity so duplicate rows (same opaque
+    // ID at distinct positions) keep their own ordered context.
+    final rowIndexByTrack = Map<Track, int>.identity();
     final tracks = <Track>[];
     final numberTracks = effectiveKind == HomeItemKind.album;
     for (var i = 0; i < rawItems.length; i++) {
@@ -267,16 +270,16 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
                   rawArtist.toLowerCase() != providerName.trim().toLowerCase()))
           ? rawArtist
           : '';
-      tracks.add(
-        Track(
-          id: id,
-          title: item.title,
-          artist: artist,
-          liked: local?.liked ?? false,
-          artworkAsset: item.artworkAsset ?? artworkAsset,
-          trackNumber: numberTracks ? i + 1 : null,
-        ),
+      final track = Track(
+        id: id,
+        title: item.title,
+        artist: artist,
+        liked: local?.liked ?? false,
+        artworkAsset: item.artworkAsset ?? artworkAsset,
+        trackNumber: numberTracks ? i + 1 : null,
       );
+      rowIndexByTrack[track] = i;
+      tracks.add(track);
     }
 
     final actions = TrackActions(
@@ -284,9 +287,15 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
       playbackIdentity: widget.playbackIdentity,
       playing: widget.playing,
       play: (track) {
-        final item = itemsByTrackId[track.id];
+        final rowIndex = rowIndexByTrack[track];
+        final item = rowIndex != null ? rawItems[rowIndex] : itemsByTrackId[track.id];
         if (item == null) return null;
-        return () => unawaited(_playItem(item));
+        return () => unawaited(
+          _playItem(
+            item,
+            orderedContext: rowIndex != null ? remoteDetailContextSuffix(rawItems, rowIndex) : null,
+          ),
+        );
       },
       favorite: (track) {
         final local = localByTrackId[track.id];
@@ -296,7 +305,11 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
     );
 
     final lead = tracks.firstOrNull;
-    final leadItem = lead != null ? itemsByTrackId[lead.id] : null;
+    final leadRowIndex = lead == null ? null : rowIndexByTrack[lead];
+    final leadItem = leadRowIndex != null ? rawItems[leadRowIndex] : null;
+    final leadContext = leadRowIndex != null
+        ? remoteDetailContextSuffix(rawItems, leadRowIndex)
+        : null;
     final leadActive = lead != null && widget.playing && widget.current?.id == lead.id;
     final excludedId = widget.playing ? widget.current?.id : null;
     final shuffleCandidates = [
@@ -312,7 +325,9 @@ class RemoteDetailFlowState extends State<RemoteDetailFlow> {
       leadId: lead?.id,
       leadActive: leadActive,
       excludedId: excludedId,
-      leadPlay: leadItem != null ? () => unawaited(_playItem(leadItem)) : null,
+      leadPlay: leadItem != null && leadContext != null
+          ? () => unawaited(_playItem(leadItem, orderedContext: leadContext))
+          : null,
       shuffleAction: shuffleCandidates.isNotEmpty
           ? () {
               final pick = shuffleCandidates[_random.nextInt(shuffleCandidates.length)];

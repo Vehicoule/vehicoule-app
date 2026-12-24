@@ -277,9 +277,18 @@ final class _GateServer {
             'favorite': false,
           }),
         ];
-      case 'queue.list':
+      case 'queue.page':
         return <String>[
-          result(id, <String, Object?>{'entries': <Object?>[], 'selected': null, 'active': null}),
+          result(id, <String, Object?>{
+            'revision': '1',
+            'total': '0',
+            'has_more': false,
+            'rows': <Object?>[],
+            'selected': null,
+            'active': null,
+            'shuffle': false,
+            'repeat': 'off',
+          }),
         ];
       case 'library.saved_page':
         return <String>[
@@ -299,12 +308,17 @@ final class _GateServer {
             'disabled_providers': <Object?>[],
           }),
         ];
-      case 'playlist.list':
+      case 'playlist.directory_page':
         playlistRequests++;
         final gate = playlistGate;
         if (gate != null) await gate.future;
         return <String>[
-          result(id, <String, Object?>{'playlists': <Object?>[]}),
+          result(id, <String, Object?>{
+            'revision': '1',
+            'total': '0',
+            'has_more': false,
+            'rows': <Object?>[],
+          }),
         ];
       default:
         return <String>[result(id, null)];

@@ -577,7 +577,7 @@ final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext 
     }
     if (kind == SearchKind.all || kind == SearchKind.playlists) {
       try {
-        final list = await _host._withReattach(() => _host._client.playlistList());
+        final list = await _host._withReattach(() => _host._client.playlistListPaged());
         for (final p in list.playlists) {
           if (p.name.toLowerCase().contains(needle)) {
             hits.add(

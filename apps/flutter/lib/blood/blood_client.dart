@@ -288,6 +288,50 @@ class QueueListResult {
   final String? repeat;
 }
 
+/// One bounded page of queue occurrences returned by `queue.page`.
+class QueuePageResult {
+  QueuePageResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<QueueRow> rows,
+    required this.selected,
+    required this.active,
+    this.shuffle,
+    this.repeat,
+  }) : rows = List<QueueRow>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+    if (repeat != null && !_repeatModes.contains(repeat)) {
+      throw ArgumentError.value(repeat, 'repeat', 'unsupported repeat mode');
+    }
+  }
+
+  /// Stable queue snapshot revision for continuation fencing.
+  final String revision;
+
+  /// Total queue occurrence count as a canonical unsigned 64-bit string.
+  final String total;
+
+  /// Whether additional occurrences follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in stable queue order.
+  final List<QueueRow> rows;
+
+  /// The currently selected queue occurrence, if any.
+  final LoadRef? selected;
+
+  /// The active playback load and position, if playing.
+  final ActivePlayback? active;
+
+  /// The effective shuffle flag; null when the request omitted `includeMode`.
+  final bool? shuffle;
+
+  /// The effective repeat mode; null when the request omitted `includeMode`.
+  final String? repeat;
+}
+
 /// Outcome of a `queue.enqueue` request.
 class QueueEnqueueResult {
   QueueEnqueueResult({required this.entry, required this.trackId, required this.queueLen}) {
@@ -440,6 +484,32 @@ class PlaylistListResult {
     : playlists = List<PlaylistSummary>.unmodifiable(playlists);
 
   final List<PlaylistSummary> playlists;
+}
+
+/// One bounded page of playlist summaries returned by
+/// `playlist.directory_page`.
+class PlaylistDirectoryPageResult {
+  PlaylistDirectoryPageResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<PlaylistSummary> rows,
+  }) : rows = List<PlaylistSummary>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+  }
+
+  /// Stable playlist directory revision for continuation fencing.
+  final String revision;
+
+  /// Total playlist count as a canonical unsigned 64-bit decimal string.
+  final String total;
+
+  /// Whether additional playlists follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in stable directory order.
+  final List<PlaylistSummary> rows;
 }
 
 /// Outcome of a `playlist.page` request.
@@ -612,6 +682,31 @@ class BookmarkListResult {
     : bookmarks = List<BookmarkRow>.unmodifiable(bookmarks);
 
   final List<BookmarkRow> bookmarks;
+}
+
+/// One bounded page of bookmark rows returned by `bookmark.page`.
+class BookmarkPageResult {
+  BookmarkPageResult({
+    required this.revision,
+    required this.total,
+    required this.hasMore,
+    required List<BookmarkRow> rows,
+  }) : rows = List<BookmarkRow>.unmodifiable(rows) {
+    _validateU64(revision, 'revision');
+    _validateU64(total, 'total');
+  }
+
+  /// Stable bookmark revision for continuation fencing.
+  final String revision;
+
+  /// Total matching bookmark count as a canonical unsigned 64-bit string.
+  final String total;
+
+  /// Whether additional bookmarks follow this bounded page.
+  final bool hasMore;
+
+  /// Bounded page rows in stable insertion order.
+  final List<BookmarkRow> rows;
 }
 
 /// Outcome of a `bookmark.add` request.
@@ -1049,6 +1144,143 @@ class BridgeClient {
     return result!;
   }
 
+  /// Page size requested from the host for paged list aggregation, matching
+  /// the Blood `MAX_BROWSE_PAGE` cap of 128 rows per page.
+  static const String _pagedLimit = '128';
+
+  /// Maximum pages aggregated by one paged list call. Bounds the walk even
+  /// when a hostile host keeps answering `has_more: true` forever.
+  static const int _maxPagedPages = 65536;
+
+  static void _checkPage(String op, bool hasMore, Iterable<Object> ids) {
+    final count = ids.length;
+    if (count > int.parse(_pagedLimit) || (hasMore && count == 0)) {
+      throw BridgeProtocolException('$op returned an invalid page size $count');
+    }
+    if (ids.toSet().length != count) {
+      throw BridgeProtocolException('$op repeated an identity within a page');
+    }
+  }
+
+  /// Reads every queue occurrence through API v1 `queue.page`, aggregating
+  /// bounded pages into one [QueueListResult]. Requires a prior [attach].
+  ///
+  /// The first page is requested without a revision; continuation pages carry
+  /// the first page's `revision` so a concurrent queue mutation refuses the
+  /// walk with `stale_revision` ([BridgeRefusedException]) instead of
+  /// returning a torn read. Duplicate occurrence identities across pages,
+  /// a revision or total change mid-walk, a row count that disagrees with
+  /// the announced `total`, or more than [_maxPagedPages] pages raise
+  /// [BridgeProtocolException]. When [includeMode] is enabled every page
+  /// request carries `includeMode: true` and the first page's modes are
+  /// reported on the result.
+  ///
+  /// The only fallback is a host that answers the first page with a
+  /// protocol-level `unknown_op` error (it predates `queue.page`): the client
+  /// then delegates to [queueList]. Any other failure propagates.
+  Future<QueueListResult> queueListPaged({bool includeMode = false}) async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    final QueuePageResult first;
+    try {
+      first = await _queuePage(session, start: '0', includeMode: includeMode);
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') rethrow;
+      return queueList(includeMode: includeMode);
+    }
+    final total = BigInt.parse(first.total).toInt();
+    final entries = <QueueRow>[...first.rows];
+    final seen = <LoadRef>{...first.rows.map((row) => row.entry)};
+    var shuffle = first.shuffle;
+    var repeat = first.repeat;
+    var selected = first.selected;
+    var active = first.active;
+    var hasMore = first.hasMore;
+    var pages = 1;
+    while (hasMore) {
+      if (pages >= _maxPagedPages) {
+        throw BridgeProtocolException(
+          'queue.page exceeded $_maxPagedPages pages without completing',
+        );
+      }
+      if (entries.length >= total) {
+        throw BridgeProtocolException('queue.page has_more past announced total ${first.total}');
+      }
+      final next = await _queuePage(
+        session,
+        start: entries.length.toString(),
+        revision: first.revision,
+        includeMode: includeMode,
+      );
+      pages += 1;
+      if (next.revision != first.revision) {
+        throw BridgeProtocolException(
+          'queue.page revision ${first.revision} changed to '
+          '${next.revision} mid-walk',
+        );
+      }
+      if (next.total != first.total) {
+        throw BridgeProtocolException(
+          'queue.page total ${first.total} changed to ${next.total} mid-walk',
+        );
+      }
+      for (final row in next.rows) {
+        if (!seen.add(row.entry)) {
+          throw BridgeProtocolException(
+            'queue.page returned duplicate occurrence ${row.entry} across pages',
+          );
+        }
+        entries.add(row);
+      }
+      shuffle = next.shuffle ?? shuffle;
+      repeat = next.repeat ?? repeat;
+      selected = next.selected;
+      active = next.active;
+      hasMore = next.hasMore;
+    }
+    if (entries.length != total) {
+      throw BridgeProtocolException(
+        'queue.page walked ${entries.length} rows but announced total '
+        '${first.total}',
+      );
+    }
+    return QueueListResult(
+      entries: entries,
+      selected: selected,
+      active: active,
+      shuffle: shuffle,
+      repeat: repeat,
+    );
+  }
+
+  /// Sends one `queue.page` request and validates the reply.
+  Future<QueuePageResult> _queuePage(
+    String session, {
+    required String start,
+    String? revision,
+    bool includeMode = false,
+  }) async {
+    _validateU64(start, 'start');
+    if (revision != null) _validateU64(revision, 'revision');
+    QueuePageResult? result;
+    await _send(
+      'queue.page',
+      <String, Object?>{
+        'start': start,
+        'limit': _pagedLimit,
+        if (revision != null) 'revision': revision,
+        if (includeMode) 'includeMode': true,
+      },
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedQueuePageResult(reply, session);
+      },
+    );
+    return result!;
+  }
+
   /// Appends [trackId] to the queue through API v1 `queue.enqueue`.
   /// Requires a prior [attach].
   ///
@@ -1234,6 +1466,114 @@ class BridgeClient {
     return result!;
   }
 
+  /// Reads every playlist summary through API v1 `playlist.directory_page`,
+  /// aggregating bounded pages into one [PlaylistListResult]. Requires a
+  /// prior [attach].
+  ///
+  /// The first page is requested without a revision; continuation pages carry
+  /// the first page's `revision` so a concurrent playlist mutation refuses
+  /// the walk with `stale_revision` ([BridgeRefusedException]) instead of
+  /// returning a torn read. Duplicate playlist ids across pages, a revision
+  /// or total change mid-walk, a row count that disagrees with the announced
+  /// `total`, or more than [_maxPagedPages] pages raise
+  /// [BridgeProtocolException].
+  ///
+  /// The only fallback is a host that answers the first page with a
+  /// protocol-level `unknown_op` error (it predates
+  /// `playlist.directory_page`): the client then delegates to [playlistList].
+  /// Any other failure propagates.
+  Future<PlaylistListResult> playlistListPaged() async {
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    final PlaylistDirectoryPageResult first;
+    try {
+      first = await _playlistDirectoryPage(session, start: '0');
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') rethrow;
+      return playlistList();
+    }
+    final total = BigInt.parse(first.total).toInt();
+    final playlists = <PlaylistSummary>[...first.rows];
+    final seen = <String>{...first.rows.map((row) => row.id)};
+    var hasMore = first.hasMore;
+    var pages = 1;
+    while (hasMore) {
+      if (pages >= _maxPagedPages) {
+        throw BridgeProtocolException(
+          'playlist.directory_page exceeded $_maxPagedPages pages without '
+          'completing',
+        );
+      }
+      if (playlists.length >= total) {
+        throw BridgeProtocolException(
+          'playlist.directory_page has_more past announced total '
+          '${first.total}',
+        );
+      }
+      final next = await _playlistDirectoryPage(
+        session,
+        start: playlists.length.toString(),
+        revision: first.revision,
+      );
+      pages += 1;
+      if (next.revision != first.revision) {
+        throw BridgeProtocolException(
+          'playlist.directory_page revision ${first.revision} changed to '
+          '${next.revision} mid-walk',
+        );
+      }
+      if (next.total != first.total) {
+        throw BridgeProtocolException(
+          'playlist.directory_page total ${first.total} changed to '
+          '${next.total} mid-walk',
+        );
+      }
+      for (final row in next.rows) {
+        if (!seen.add(row.id)) {
+          throw BridgeProtocolException(
+            'playlist.directory_page returned duplicate playlist ${row.id} '
+            'across pages',
+          );
+        }
+        playlists.add(row);
+      }
+      hasMore = next.hasMore;
+    }
+    if (playlists.length != total) {
+      throw BridgeProtocolException(
+        'playlist.directory_page walked ${playlists.length} rows but '
+        'announced total ${first.total}',
+      );
+    }
+    return PlaylistListResult(playlists: playlists);
+  }
+
+  /// Sends one `playlist.directory_page` request and validates the reply.
+  Future<PlaylistDirectoryPageResult> _playlistDirectoryPage(
+    String session, {
+    required String start,
+    String? revision,
+  }) async {
+    _validateU64(start, 'start');
+    if (revision != null) _validateU64(revision, 'revision');
+    PlaylistDirectoryPageResult? result;
+    await _send(
+      'playlist.directory_page',
+      <String, Object?>{
+        'start': start,
+        'limit': _pagedLimit,
+        if (revision != null) 'revision': revision,
+      },
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedPlaylistDirectoryPageResult(reply);
+      },
+    );
+    return result!;
+  }
+
   /// Reads one revision-fenced page of occurrences for [playlist] through API
   /// v1 `playlist.page`. Requires a prior [attach].
   Future<PlaylistPageResult> playlistPage({
@@ -1410,6 +1750,114 @@ class BridgeClient {
       withClient: true,
       check: (reply, _) {
         result = _checkedBookmarkListResult(reply, edition);
+      },
+    );
+    return result!;
+  }
+
+  /// Reads every bookmark (optionally filtered by [edition]) through API v1
+  /// `bookmark.page`, aggregating bounded pages into one
+  /// [BookmarkListResult]. Requires a prior [attach].
+  ///
+  /// The first page is requested without a revision; continuation pages carry
+  /// the first page's `revision` so a concurrent bookmark mutation refuses
+  /// the walk with `stale_revision` ([BridgeRefusedException]) instead of
+  /// returning a torn read. Duplicate bookmark ids across pages, a revision
+  /// or total change mid-walk, a row count that disagrees with the announced
+  /// `total`, or more than [_maxPagedPages] pages raise
+  /// [BridgeProtocolException]. When [edition] is supplied every page request
+  /// carries the same edition filter and each row must match it.
+  ///
+  /// The only fallback is a host that answers the first page with a
+  /// protocol-level `unknown_op` error (it predates `bookmark.page`): the
+  /// client then delegates to [bookmarkList]. Any other failure propagates.
+  Future<BookmarkListResult> bookmarkListPaged({String? edition}) async {
+    if (edition != null) _validateU64(edition, 'edition');
+    final session = _requireSession();
+    if (_generation == null) {
+      throw StateError('attach before sending client-scoped commands');
+    }
+    final BookmarkPageResult first;
+    try {
+      first = await _bookmarkPage(session, start: '0', edition: edition);
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') rethrow;
+      return bookmarkList(edition: edition);
+    }
+    final total = BigInt.parse(first.total).toInt();
+    final bookmarks = <BookmarkRow>[...first.rows];
+    final seen = <String>{...first.rows.map((row) => row.id)};
+    var hasMore = first.hasMore;
+    var pages = 1;
+    while (hasMore) {
+      if (pages >= _maxPagedPages) {
+        throw BridgeProtocolException(
+          'bookmark.page exceeded $_maxPagedPages pages without completing',
+        );
+      }
+      if (bookmarks.length >= total) {
+        throw BridgeProtocolException('bookmark.page has_more past announced total ${first.total}');
+      }
+      final next = await _bookmarkPage(
+        session,
+        start: bookmarks.length.toString(),
+        revision: first.revision,
+        edition: edition,
+      );
+      pages += 1;
+      if (next.revision != first.revision) {
+        throw BridgeProtocolException(
+          'bookmark.page revision ${first.revision} changed to '
+          '${next.revision} mid-walk',
+        );
+      }
+      if (next.total != first.total) {
+        throw BridgeProtocolException(
+          'bookmark.page total ${first.total} changed to ${next.total} '
+          'mid-walk',
+        );
+      }
+      for (final row in next.rows) {
+        if (!seen.add(row.id)) {
+          throw BridgeProtocolException(
+            'bookmark.page returned duplicate bookmark ${row.id} across pages',
+          );
+        }
+        bookmarks.add(row);
+      }
+      hasMore = next.hasMore;
+    }
+    if (bookmarks.length != total) {
+      throw BridgeProtocolException(
+        'bookmark.page walked ${bookmarks.length} rows but announced total '
+        '${first.total}',
+      );
+    }
+    return BookmarkListResult(bookmarks: bookmarks);
+  }
+
+  /// Sends one `bookmark.page` request and validates the reply.
+  Future<BookmarkPageResult> _bookmarkPage(
+    String session, {
+    required String start,
+    String? revision,
+    String? edition,
+  }) async {
+    _validateU64(start, 'start');
+    if (revision != null) _validateU64(revision, 'revision');
+    if (edition != null) _validateU64(edition, 'edition');
+    BookmarkPageResult? result;
+    await _send(
+      'bookmark.page',
+      <String, Object?>{
+        'start': start,
+        'limit': _pagedLimit,
+        if (revision != null) 'revision': revision,
+        if (edition != null) 'edition': edition,
+      },
+      withClient: true,
+      check: (reply, _) {
+        result = _checkedBookmarkPageResult(reply, edition);
       },
     );
     return result!;
@@ -2122,6 +2570,80 @@ class BridgeClient {
     );
   }
 
+  /// Validates a `queue.page` reply. Every occurrence row, the selected entry
+  /// (if present), and the active playback load (if present) must belong to
+  /// the connection [session]. The revision, total, and has_more fields must
+  /// be well-formed; optional shuffle and repeat modes must carry a boolean
+  /// and a supported repeat mode.
+  QueuePageResult _checkedQueuePageResult(Map<String, Object?> reply, String session) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException('queue.page returned unexpected change ${applied['change']}');
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('queue.page reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String || total is! String || hasMore is! bool || rawRows is! List) {
+      throw BridgeProtocolException('queue.page value has bad fields');
+    }
+    final rows = <QueueRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException('queue.page.rows[$i] is not an object');
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final entry = _parseLoad(rowMap['entry'], 'queue.page.rows[$i].entry');
+      if (entry.session != session) {
+        throw BridgeProtocolException(
+          'queue.page row entry $entry does not match session $session',
+        );
+      }
+      final trackId = rowMap['track_id'];
+      if (trackId is! String) {
+        throw BridgeProtocolException('queue.page.rows[$i].track_id is not a string');
+      }
+      rows.add(QueueRow(entry: entry, trackId: trackId));
+    }
+    final selectedRaw = map['selected'];
+    LoadRef? selected;
+    if (selectedRaw != null) {
+      selected = _parseLoad(selectedRaw, 'queue.page.selected');
+      if (selected.session != session) {
+        throw BridgeProtocolException(
+          'queue.page selected session ${selected.session} does not match $session',
+        );
+      }
+    }
+    final activeRaw = map['active'];
+    final active = activeRaw == null ? null : _parseActive(activeRaw, session);
+    final rawShuffle = map['shuffle'];
+    if (rawShuffle != null && rawShuffle is! bool) {
+      throw BridgeProtocolException('queue.page shuffle is not a boolean');
+    }
+    final rawRepeat = map['repeat'];
+    if (rawRepeat != null && (rawRepeat is! String || !_repeatModes.contains(rawRepeat))) {
+      throw BridgeProtocolException('queue.page repeat is not a supported mode');
+    }
+    _checkPage('queue.page', hasMore, rows.map((row) => row.entry));
+    return QueuePageResult(
+      revision: revision,
+      total: total,
+      hasMore: hasMore,
+      rows: rows,
+      selected: selected,
+      active: active,
+      shuffle: rawShuffle as bool?,
+      repeat: rawRepeat as String?,
+    );
+  }
+
   /// Validates a `queue.enqueue` (or `queue.enqueue_many`) reply and every
   /// `enqueued` event arriving with it. The reply and events must carry
   /// [trackId] and the minted occurrence identity on [session]. [op] names
@@ -2414,6 +2936,54 @@ class BridgeClient {
       playlists.add(PlaylistSummary(id: id, name: name, revision: revision, count: count));
     }
     return PlaylistListResult(playlists: playlists);
+  }
+
+  /// Validates a `playlist.directory_page` reply. The revision, total,
+  /// has_more, and rows fields must be well-formed; each row must carry a
+  /// canonical id, name, revision, and count.
+  PlaylistDirectoryPageResult _checkedPlaylistDirectoryPageResult(Map<String, Object?> reply) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'playlist.directory_page returned unexpected change '
+        '${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('playlist.directory_page reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String || total is! String || hasMore is! bool || rawRows is! List) {
+      throw BridgeProtocolException('playlist.directory_page value has bad fields');
+    }
+    final rows = <PlaylistSummary>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      final raw = rawRows[i];
+      if (raw is! Map) {
+        throw BridgeProtocolException('playlist.directory_page.rows[$i] is not an object');
+      }
+      final rowMap = raw.cast<String, Object?>();
+      final id = rowMap['id'];
+      final name = rowMap['name'];
+      final rowRevision = rowMap['revision'];
+      final count = rowMap['count'];
+      if (id is! String || name is! String || rowRevision is! String || count is! String) {
+        throw BridgeProtocolException('playlist.directory_page.rows[$i] has bad fields');
+      }
+      rows.add(PlaylistSummary(id: id, name: name, revision: rowRevision, count: count));
+    }
+    _checkPage('playlist.directory_page', hasMore, rows.map((row) => row.id));
+    return PlaylistDirectoryPageResult(
+      revision: revision,
+      total: total,
+      hasMore: hasMore,
+      rows: rows,
+    );
   }
 
   PlaylistPageResult _checkedPlaylistPageResult(Map<String, Object?> reply, String session) {
@@ -2741,66 +3311,106 @@ class BridgeClient {
     }
     final bookmarks = <BookmarkRow>[];
     for (var i = 0; i < rawBookmarks.length; i++) {
-      final raw = rawBookmarks[i];
-      if (raw is! Map) {
-        throw BridgeProtocolException('bookmark.list.bookmarks[$i] is not an object');
-      }
-      final rowMap = raw.cast<String, Object?>();
-      final id = rowMap['id'];
-      final name = rowMap['name'];
-      final edition = rowMap['edition'];
-      final kind = rowMap['kind'];
-      if (id is! String || name is! String || edition is! String || kind is! String) {
-        throw BridgeProtocolException('bookmark.list.bookmarks[$i] has bad fields');
-      }
-      if (expectedEdition != null && edition != expectedEdition) {
-        throw BridgeProtocolException(
-          'bookmark.list row edition $edition does not match filter $expectedEdition',
-        );
-      }
-      if (kind == 'passage') {
-        final section = rowMap['section'];
-        final offset = rowMap['offset'];
-        if (section is! String ||
-            offset is! String ||
-            rowMap['page'] != null ||
-            rowMap['layout'] != null) {
-          throw BridgeProtocolException('bookmark.list.bookmarks[$i] has bad passage fields');
-        }
-        bookmarks.add(
-          BookmarkRow(
-            id: id,
-            name: name,
-            edition: edition,
-            kind: kind,
-            section: section,
-            offset: offset,
-          ),
-        );
-      } else if (kind == 'page') {
-        final page = rowMap['page'];
-        final layout = rowMap['layout'];
-        if (page is! String ||
-            rowMap['section'] != null ||
-            rowMap['offset'] != null ||
-            (layout != null && layout is! String)) {
-          throw BridgeProtocolException('bookmark.list.bookmarks[$i] has bad page fields');
-        }
-        bookmarks.add(
-          BookmarkRow(
-            id: id,
-            name: name,
-            edition: edition,
-            kind: kind,
-            page: page,
-            layout: layout as String?,
-          ),
-        );
-      } else {
-        throw BridgeProtocolException('bookmark.list.bookmarks[$i] has unknown kind $kind');
-      }
+      final row = _parseBookmarkRow(
+        rawBookmarks[i],
+        'bookmark.list.bookmarks[$i]',
+        expectedEdition,
+      );
+      bookmarks.add(row);
     }
     return BookmarkListResult(bookmarks: bookmarks);
+  }
+
+  /// Parses and validates one bookmark row, shared by `bookmark.list` and
+  /// `bookmark.page` so both produce identical row shapes. When
+  /// [expectedEdition] is supplied the row edition must match it.
+  BookmarkRow _parseBookmarkRow(Object? raw, String path, String? expectedEdition) {
+    if (raw is! Map) {
+      throw BridgeProtocolException('$path is not an object');
+    }
+    final rowMap = raw.cast<String, Object?>();
+    final id = rowMap['id'];
+    final name = rowMap['name'];
+    final edition = rowMap['edition'];
+    final kind = rowMap['kind'];
+    if (id is! String || name is! String || edition is! String || kind is! String) {
+      throw BridgeProtocolException('$path has bad fields');
+    }
+    if (expectedEdition != null && edition != expectedEdition) {
+      throw BridgeProtocolException(
+        '$path row edition $edition does not match filter $expectedEdition',
+      );
+    }
+    if (kind == 'passage') {
+      final section = rowMap['section'];
+      final offset = rowMap['offset'];
+      if (section is! String ||
+          offset is! String ||
+          rowMap['page'] != null ||
+          rowMap['layout'] != null) {
+        throw BridgeProtocolException('$path has bad passage fields');
+      }
+      return BookmarkRow(
+        id: id,
+        name: name,
+        edition: edition,
+        kind: kind,
+        section: section,
+        offset: offset,
+      );
+    }
+    if (kind == 'page') {
+      final page = rowMap['page'];
+      final layout = rowMap['layout'];
+      if (page is! String ||
+          rowMap['section'] != null ||
+          rowMap['offset'] != null ||
+          (layout != null && layout is! String)) {
+        throw BridgeProtocolException('$path has bad page fields');
+      }
+      return BookmarkRow(
+        id: id,
+        name: name,
+        edition: edition,
+        kind: kind,
+        page: page,
+        layout: layout as String?,
+      );
+    }
+    throw BridgeProtocolException('$path has unknown kind $kind');
+  }
+
+  /// Validates a `bookmark.page` reply. The revision, total, has_more, and
+  /// rows fields must be well-formed; each row must match the optional
+  /// [expectedEdition] filter.
+  BookmarkPageResult _checkedBookmarkPageResult(
+    Map<String, Object?> reply,
+    String? expectedEdition,
+  ) {
+    final applied = _expectApplied(reply);
+    if (applied['change'] != null) {
+      throw BridgeProtocolException(
+        'bookmark.page returned unexpected change ${applied['change']}',
+      );
+    }
+    final value = applied['value'];
+    if (value is! Map) {
+      throw BridgeProtocolException('bookmark.page reply carries no value');
+    }
+    final map = value.cast<String, Object?>();
+    final revision = map['revision'];
+    final total = map['total'];
+    final hasMore = map['has_more'];
+    final rawRows = map['rows'];
+    if (revision is! String || total is! String || hasMore is! bool || rawRows is! List) {
+      throw BridgeProtocolException('bookmark.page value has bad fields');
+    }
+    final rows = <BookmarkRow>[];
+    for (var i = 0; i < rawRows.length; i++) {
+      rows.add(_parseBookmarkRow(rawRows[i], 'bookmark.page.rows[$i]', expectedEdition));
+    }
+    _checkPage('bookmark.page', hasMore, rows.map((row) => row.id));
+    return BookmarkPageResult(revision: revision, total: total, hasMore: hasMore, rows: rows);
   }
 
   BookmarkAddResult _checkedBookmarkAddResult(

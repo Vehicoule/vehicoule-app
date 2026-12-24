@@ -83,14 +83,15 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
     });
   }
 
-  Future<void> _playTrack(HomeShelfItem item) async {
+  Future<void> _playTrack(HomeShelfItem item, {List<HomeShelfItem>? orderedContext}) async {
+    final gateway = widget.gateway;
     final key = (item.pluginId, item.providerId);
     if (!_ingestingTracks.add(key)) return;
     final seq = ++_playSeq;
     final fallback = Strings.of(context).failed;
     String? problem;
     try {
-      problem = await widget.gateway.ingestAndPlayTrack(item);
+      problem = await ingestRemoteDetailTrack(gateway, item, orderedContext);
     } catch (_) {
       problem = fallback;
     } finally {
@@ -185,7 +186,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                 key: const ValueKey('shelf-detail-play'),
                 label: hs.play,
                 icon: Icons.play_arrow_rounded,
-                onTap: () => _playTrack(detail.tracks.first),
+                onTap: () => _playTrack(
+                  detail.tracks.first,
+                  orderedContext: remoteDetailContextSuffix(detail.tracks, 0),
+                ),
               ),
             ),
           ),
@@ -212,7 +216,10 @@ class _ShelfDetailPageState extends State<ShelfDetailPage> {
                       : widget.providerName,
                   first: index == 0,
                   last: index == detail.tracks.length - 1,
-                  onTap: _playTrack,
+                  onTap: (item) => _playTrack(
+                    item,
+                    orderedContext: remoteDetailContextSuffix(detail.tracks, index),
+                  ),
                 ),
               ),
               childCount: detail.tracks.length,

@@ -292,7 +292,7 @@ final class _BloodPlaybackApi implements PlaybackApi {
     return _host._serialized(() async {
       if (revision != _host._libraryRevision) return null;
       try {
-        final list = await _host._withReattach(() => _host._client.playlistList());
+        final list = await _host._withReattach(() => _host._client.playlistListPaged());
         final all = list.playlists;
         final start = offset.clamp(0, all.length);
         final end = limit <= 0 ? start : (start + limit).clamp(start, all.length);
@@ -321,7 +321,7 @@ final class _BloodPlaybackApi implements PlaybackApi {
     return _host._serialized(() async {
       if (revision != _host._libraryRevision) return null;
       try {
-        final list = await _host._withReattach(() => _host._client.playlistList());
+        final list = await _host._withReattach(() => _host._client.playlistListPaged());
         PlaylistSummary? summary;
         for (final p in list.playlists) {
           if (p.id == id) {
@@ -366,7 +366,7 @@ final class _BloodPlaybackApi implements PlaybackApi {
     return _host._serialized(() async {
       if (revision != _host._libraryRevision) return null;
       try {
-        final list = await _host._withReattach(() => _host._client.playlistList());
+        final list = await _host._withReattach(() => _host._client.playlistListPaged());
         PlaylistSummary? summary;
         for (final p in list.playlists) {
           if (p.id == id) {

@@ -1203,7 +1203,7 @@ final class BloodCoreHost {
   }
 
   Future<void> _refreshQueueFromHost() async {
-    final list = await _withReattach(() => _client.queueList(includeMode: true));
+    final list = await _withReattach(() => _client.queueListPaged(includeMode: true));
     _queueRows = list.entries;
     _selectedEntry = list.selected;
     if (list.shuffle case final shuffle?) {

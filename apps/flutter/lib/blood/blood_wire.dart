@@ -49,6 +49,31 @@ const Set<String> _queueListValueRequired = <String>{'entries', 'selected', 'act
 const Set<String> _queueEntryKeys = <String>{'entry', 'track_id'};
 const Set<String> _savedPageValueKeys = <String>{'revision', 'total', 'has_more', 'rows'};
 const Set<String> _savedRowKeys = <String>{'item', 'favorite'};
+const Set<String> _queuePageValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+  'selected',
+  'active',
+  'shuffle',
+  'repeat',
+};
+const Set<String> _queuePageValueRequired = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+  'selected',
+  'active',
+};
+const Set<String> _playlistDirectoryPageValueKeys = <String>{
+  'revision',
+  'total',
+  'has_more',
+  'rows',
+};
+const Set<String> _bookmarkPageValueKeys = <String>{'revision', 'total', 'has_more', 'rows'};
 const Set<String> _playlistListValueKeys = <String>{'playlists'};
 const Set<String> _playlistSummaryKeys = <String>{'id', 'name', 'revision', 'count'};
 const Set<String> _playlistPageValueKeys = <String>{'rows', 'total', 'has_more'};
@@ -329,7 +354,7 @@ void _seek(Map<String, Object?> seek, String path) {
 
 void _value(Object? value, String path) {
   final object = _object(value, path);
-  if (object.containsKey('entries') || object.containsKey('selected')) {
+  if (object.containsKey('entries')) {
     _queueListValue(object, path);
   } else if (object.containsKey('playlists')) {
     _playlistListValue(object, path);
@@ -338,7 +363,15 @@ void _value(Object? value, String path) {
   } else if (object.keys.any(_settingsValueKeys.contains)) {
     _settingsValue(object, path);
   } else if (object.containsKey('revision')) {
-    _savedPageValue(object, path);
+    // Page-shaped values carrying a stable snapshot revision. queue.page
+    // always carries selected and active; the remaining revisioned page
+    // shapes (library.saved_page, playlist.directory_page, bookmark.page)
+    // share their top-level keys and are distinguished by row shape.
+    if (object.containsKey('selected') || object.containsKey('active')) {
+      _queuePageValue(object, path);
+    } else {
+      _revisionedRowsValue(object, path);
+    }
   } else if (object.keys.any(_playlistPageValueKeys.contains)) {
     _playlistPageValue(object, path);
   } else if (object.keys.any(_attachValueKeys.contains)) {
@@ -347,6 +380,109 @@ void _value(Object? value, String path) {
     _seek(object, path);
   } else {
     _invalid('$path has an unknown object shape');
+  }
+}
+
+/// Dispatches a revisioned page value whose top-level keys are exactly
+/// `{revision, total, has_more, rows}` to the validator matching its row
+/// shape: `library.saved_page` rows carry `item`/`favorite`,
+/// `playlist.directory_page` rows carry `id`/`name`/`revision`/`count`, and
+/// `bookmark.page` rows carry `id`/`name`/`edition`/`kind`. An empty rows
+/// array satisfies all three shapes and is validated as a saved page.
+void _revisionedRowsValue(Map<String, Object?> value, String path) {
+  final rows = value['rows'];
+  if (rows is List && rows.isNotEmpty) {
+    final first = rows[0];
+    if (first is Map) {
+      if (first.containsKey('item')) {
+        _savedPageValue(value, path);
+        return;
+      }
+      if (first.containsKey('count')) {
+        _playlistDirectoryPageValue(value, path);
+        return;
+      }
+      if (first.containsKey('edition') || first.containsKey('kind')) {
+        _bookmarkPageValue(value, path);
+        return;
+      }
+    }
+  }
+  _savedPageValue(value, path);
+}
+
+/// Validates a `queue.page` reply value: the stable snapshot revision, total,
+/// continuation flag, bounded occurrence rows, selection and active playback,
+/// plus optional shuffle and repeat modes when the request carried
+/// `includeMode`.
+void _queuePageValue(Map<String, Object?> value, String path) {
+  _keys(value, _queuePageValueKeys, _queuePageValueRequired, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    final rowPath = '$path.rows[$i]';
+    final row = _object(rows[i], rowPath);
+    _keys(row, _queueEntryKeys, _queueEntryKeys, rowPath);
+    _load(row['entry'], '$rowPath.entry');
+    _u64(row['track_id'], '$rowPath.track_id');
+  }
+  final selected = value['selected'];
+  if (selected != null) _load(selected, '$path.selected');
+  final active = value['active'];
+  if (active != null) _active(active, '$path.active');
+  final shuffle = value['shuffle'];
+  if (shuffle != null && shuffle is! bool) {
+    _invalid('$path.shuffle must be a boolean');
+  }
+  final repeat = value['repeat'];
+  if (repeat != null) {
+    if (repeat is! String || !_repeatModes.contains(repeat)) {
+      _invalid('$path.repeat has an unsupported mode');
+    }
+  }
+}
+
+/// Validates a `playlist.directory_page` reply value: the stable directory
+/// revision, total, continuation flag and bounded playlist summary rows.
+void _playlistDirectoryPageValue(Map<String, Object?> value, String path) {
+  _keys(value, _playlistDirectoryPageValueKeys, _playlistDirectoryPageValueKeys, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    final rowPath = '$path.rows[$i]';
+    final row = _object(rows[i], rowPath);
+    _keys(row, _playlistSummaryKeys, _playlistSummaryKeys, rowPath);
+    _u64(row['id'], '$rowPath.id');
+    _string(row, 'name', rowPath);
+    _u64(row['revision'], '$rowPath.revision');
+    _u64(row['count'], '$rowPath.count');
+  }
+}
+
+/// Validates a `bookmark.page` reply value: the stable bookmark revision,
+/// total, continuation flag and bounded bookmark rows. Row shapes are
+/// identical to `bookmark.list`.
+void _bookmarkPageValue(Map<String, Object?> value, String path) {
+  _keys(value, _bookmarkPageValueKeys, _bookmarkPageValueKeys, path);
+  _u64(value['revision'], '$path.revision');
+  _u64(value['total'], '$path.total');
+  if (value['has_more'] is! bool) {
+    _invalid('$path.has_more must be a boolean');
+  }
+  final rows = value['rows'];
+  if (rows is! List) _invalid('$path.rows must be an array');
+  for (var i = 0; i < rows.length; i++) {
+    _bookmarkRow(rows[i], '$path.rows[$i]');
   }
 }
 
@@ -414,34 +550,39 @@ void _bookmarkListValue(Map<String, Object?> value, String path) {
   final bookmarks = value['bookmarks'];
   if (bookmarks is! List) _invalid('$path.bookmarks must be an array');
   for (var i = 0; i < bookmarks.length; i++) {
-    final rowPath = '$path.bookmarks[$i]';
-    final row = _object(bookmarks[i], rowPath);
-    final kind = _string(row, 'kind', rowPath);
-    switch (kind) {
-      case 'passage':
-        _keys(row, _bookmarkPassageKeys, _bookmarkPassageKeys, rowPath);
-        _u64(row['id'], '$rowPath.id');
-        _string(row, 'name', rowPath);
-        _u64(row['edition'], '$rowPath.edition');
-        _u64(row['section'], '$rowPath.section');
-        _u64(row['offset'], '$rowPath.offset');
-        break;
-      case 'page':
-        _keys(row, _bookmarkPageKeys, _bookmarkPageRequired, rowPath);
-        _u64(row['id'], '$rowPath.id');
-        _string(row, 'name', rowPath);
-        _u64(row['edition'], '$rowPath.edition');
-        _u64(row['page'], '$rowPath.page');
-        // Optional fixed-layout id. Absent means layout zero; the host omits
-        // the key on the default layout and never sends an explicit zero.
-        final layout = row['layout'];
-        if (layout != null && _u64(layout, '$rowPath.layout') == BigInt.zero) {
-          _invalid('$rowPath.layout must be nonzero when present');
-        }
-        break;
-      default:
-        _invalid('unsupported bookmark kind "$kind"');
-    }
+    _bookmarkRow(bookmarks[i], '$path.bookmarks[$i]');
+  }
+}
+
+/// Validates one bookmark row, shared by `bookmark.list` and `bookmark.page`
+/// so both produce identical row shapes.
+void _bookmarkRow(Object? value, String path) {
+  final row = _object(value, path);
+  final kind = _string(row, 'kind', path);
+  switch (kind) {
+    case 'passage':
+      _keys(row, _bookmarkPassageKeys, _bookmarkPassageKeys, path);
+      _u64(row['id'], '$path.id');
+      _string(row, 'name', path);
+      _u64(row['edition'], '$path.edition');
+      _u64(row['section'], '$path.section');
+      _u64(row['offset'], '$path.offset');
+      break;
+    case 'page':
+      _keys(row, _bookmarkPageKeys, _bookmarkPageRequired, path);
+      _u64(row['id'], '$path.id');
+      _string(row, 'name', path);
+      _u64(row['edition'], '$path.edition');
+      _u64(row['page'], '$path.page');
+      // Optional fixed-layout id. Absent means layout zero; the host omits
+      // the key on the default layout and never sends an explicit zero.
+      final layout = row['layout'];
+      if (layout != null && _u64(layout, '$path.layout') == BigInt.zero) {
+        _invalid('$path.layout must be nonzero when present');
+      }
+      break;
+    default:
+      _invalid('unsupported bookmark kind "$kind"');
   }
 }
 
