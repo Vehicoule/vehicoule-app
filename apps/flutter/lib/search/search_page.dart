@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../ui/press.dart';
@@ -72,6 +73,24 @@ class _SearchPageState extends State<SearchPage> {
     } else {
       widget.controller.setQuery(text);
     }
+  }
+
+  void _selectHistory(String query) {
+    _textController.removeListener(_onTextChanged);
+    _textController.value = TextEditingValue(
+      text: query,
+      selection: TextSelection.collapsed(offset: query.length),
+    );
+    _textController.addListener(_onTextChanged);
+    widget.controller.selectHistory(query);
+  }
+
+  ValueChanged<SearchHitItem>? _wrapTap(ValueChanged<SearchHitItem>? callback) {
+    if (callback == null) return null;
+    return (hit) {
+      widget.controller.recordCurrentQuery();
+      callback(hit);
+    };
   }
 
   @override
@@ -166,16 +185,26 @@ class _SearchPageState extends State<SearchPage> {
                     remoteHits.isEmpty &&
                     lyricMatches.isEmpty;
 
-                return CustomScrollView(
+                Widget buildScroll(List<String> historyItems) => CustomScrollView(
                   key: const ValueKey('search-results-scroll'),
                   controller: _scrollController,
                   slivers: [
                     if (!hasQuery)
-                      SliverFillRemaining(
-                        child: _EmptyPrompt(
-                          message: controller.unified ? s.emptyPrompt : s.emptyPromptLocal,
-                        ),
-                      )
+                      if (historyItems.isNotEmpty)
+                        _recentSearchesSliver(
+                          context: context,
+                          items: historyItems,
+                          gutter: gutter,
+                          onSelect: _selectHistory,
+                          onRemove: controller.removeHistory,
+                          onClear: controller.clearHistory,
+                        )
+                      else
+                        SliverFillRemaining(
+                          child: _EmptyPrompt(
+                            message: controller.unified ? s.emptyPrompt : s.emptyPromptLocal,
+                          ),
+                        )
                     else if (isEmpty)
                       SliverFillRemaining(
                         child: _EmptyPrompt(message: s.noResultsFor(controller.query)),
@@ -204,7 +233,7 @@ class _SearchPageState extends State<SearchPage> {
                             itemBuilder: (context, index) => SearchHitTile(
                               hit: localHits[index],
                               controller: controller,
-                              onPlayLocal: widget.onPlayLocal,
+                              onPlayLocal: _wrapTap(widget.onPlayLocal),
                               first: index == 0,
                               last: index == localHits.length - 1,
                             ),
@@ -221,8 +250,8 @@ class _SearchPageState extends State<SearchPage> {
                             itemBuilder: (context, index) => SearchHitTile(
                               hit: remoteHits[index],
                               controller: controller,
-                              onPlayRemote: widget.onPlayRemote,
-                              onOpenRemote: widget.onOpenRemote,
+                              onPlayRemote: _wrapTap(widget.onPlayRemote),
+                              onOpenRemote: _wrapTap(widget.onOpenRemote),
                               onHitSaved: widget.onHitSaved,
                               first: index == 0,
                               last: index == remoteHits.length - 1,
@@ -250,6 +279,14 @@ class _SearchPageState extends State<SearchPage> {
                     ],
                   ],
                 );
+                final historyListenable = controller.historyListenable;
+                if (!hasQuery && historyListenable != null) {
+                  return ValueListenableBuilder<List<String>>(
+                    valueListenable: historyListenable,
+                    builder: (context, items, _) => buildScroll(items),
+                  );
+                }
+                return buildScroll(const <String>[]);
               },
             ),
           ),
@@ -347,7 +384,7 @@ class _SearchHeader extends StatelessWidget {
                     ),
                   ),
                   textInputAction: TextInputAction.search,
-                  onSubmitted: (_) => controller.retry(),
+                  onSubmitted: (_) => controller.submit(),
                 ),
               ),
             ),
@@ -525,4 +562,95 @@ class _EmptyPrompt extends StatelessWidget {
       ),
     );
   }
+}
+
+
+/// Builds a real sliver showing persisted recent queries when the search box is empty.
+Widget _recentSearchesSliver({
+  required BuildContext context,
+  required List<String> items,
+  required double gutter,
+  required ValueChanged<String> onSelect,
+  required ValueChanged<String> onRemove,
+  required VoidCallback onClear,
+}) {
+  final s = SearchStrings.of(context);
+  final colors = Theme.of(context).colorScheme;
+  final text = Theme.of(context).textTheme;
+  return SliverPadding(
+    padding: EdgeInsets.fromLTRB(gutter, AppSpace.sectionGap, gutter, AppSpace.feedBottom),
+    sliver: SliverList.list(
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 6, right: 2, bottom: AppSpace.headingBottom),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  s.sectionRecent,
+                  style: text.headlineSmall?.copyWith(color: colors.onSurface),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('search-history-clear'),
+                style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                onPressed: onClear,
+                child: Text(s.clearHistory),
+              ),
+            ],
+          ),
+        ),
+        for (var i = 0; i < items.length; i++) ...[
+          if (i > 0) const SizedBox(height: AppSpace.groupGap),
+          Material(
+            key: ValueKey('search-history-item-$i'),
+            color: colors.surface,
+            shape: g2Border(
+              BorderRadius.vertical(
+                top: Radius.circular(i == 0 ? AppRadius.card : AppRadius.groupInner),
+                bottom: Radius.circular(
+                  i == items.length - 1 ? AppRadius.card : AppRadius.groupInner,
+                ),
+              ),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => onSelect(items[i]),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 52),
+                child: Row(
+                  children: [
+                    const SizedBox(width: 16),
+                    Icon(Icons.history_rounded, size: 20, color: colors.onSurfaceVariant),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        items[i],
+                        style: text.bodyLarge?.copyWith(color: colors.onSurface),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    IconButton(
+                      key: ValueKey('search-history-remove-$i'),
+                      tooltip: s.removeHistoryLabel(items[i]),
+                      onPressed: () => onRemove(items[i]),
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                      style: IconButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        foregroundColor: colors.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    ),
+  );
 }

@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../playback.g.dart';
+import 'search_history.dart';
 import 'search_models.dart';
 
 /// Pigeon-backed [SearchBackend] bridging Flutter search to the host [SearchApi].
@@ -120,9 +121,15 @@ final class PigeonSearchBackend implements SearchBackend {
 /// Exposes the host [SearchBackend] to descendants and notifies subscribers
 /// if the host engine reconnects with a fresh backend instance.
 class SearchScope extends InheritedWidget {
-  const SearchScope({super.key, required this.backend, required super.child});
+  const SearchScope({
+    super.key,
+    required this.backend,
+    this.history,
+    required super.child,
+  });
 
   final SearchBackend backend;
+  final SearchHistoryStore? history;
 
   static SearchBackend? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<SearchScope>()?.backend;
@@ -130,6 +137,10 @@ class SearchScope extends InheritedWidget {
   static SearchBackend? readMaybe(BuildContext context) =>
       context.getInheritedWidgetOfExactType<SearchScope>()?.backend;
 
+  static SearchHistoryStore? readHistoryMaybe(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<SearchScope>()?.history;
+
   @override
-  bool updateShouldNotify(SearchScope oldWidget) => oldWidget.backend != backend;
+  bool updateShouldNotify(SearchScope oldWidget) =>
+      oldWidget.backend != backend || oldWidget.history != history;
 }

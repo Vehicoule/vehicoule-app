@@ -22,6 +22,7 @@ import 'player/player_actions.dart';
 import 'player/player_sheet.dart';
 import 'plugins/plugins_controller.dart';
 import 'search/pigeon_search_backend.dart';
+import 'search/search_history.dart';
 import 'search/search_models.dart';
 import 'settings/settings_controller.dart';
 import 'shell/expanded_shell.dart';
@@ -285,6 +286,7 @@ class _BloodHostAppState extends State<BloodHostApp> {
       pluginsController: _plugins,
       artworkStore: host.artworkStore,
       searchBackend: host.searchBackend,
+      searchHistory: host.searchHistory,
       home: PlaybackShell(
         events: host.events,
         send: api.send,
@@ -314,6 +316,7 @@ class VehicouleApp extends StatefulWidget {
     this.artworkApi,
     this.searchBackend,
     this.searchApi,
+    this.searchHistory,
   });
 
   final Widget home;
@@ -327,6 +330,7 @@ class VehicouleApp extends StatefulWidget {
   final ArtworkApi? artworkApi;
   final SearchBackend? searchBackend;
   final SearchApi? searchApi;
+  final SearchHistoryStore? searchHistory;
 
   @override
   State<VehicouleApp> createState() => _VehicouleAppState();
@@ -455,7 +459,7 @@ class _VehicouleAppState extends State<VehicouleApp> {
         builder: (context, navigator) {
           var scoped = navigator!;
           if (_search != null) {
-            scoped = SearchScope(backend: _search!, child: scoped);
+            scoped = SearchScope(backend: _search!, history: widget.searchHistory, child: scoped);
           }
           if (_artwork != null) {
             scoped = ArtworkScope(key: ValueKey(_artwork), store: _artwork!, child: scoped);

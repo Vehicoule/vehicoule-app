@@ -14,6 +14,7 @@ import '../home/home_models.dart';
 import '../playback.g.dart';
 import '../player/player_actions.dart';
 import '../plugins/plugins_controller.dart';
+import '../search/search_history.dart';
 import '../search/search_models.dart';
 import 'blood_audio_bridge.dart';
 import 'blood_client.dart';
@@ -75,7 +76,7 @@ abstract interface class BloodProviderAdapter {
   ProviderSearchResult search(
     String pluginId, {
     required String query,
-    String kind = 'tracks',
+    String? kind = 'tracks',
     int limit = 20,
     String? universe,
     String? locale,
@@ -152,7 +153,7 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
   ProviderSearchResult search(
     String pluginId, {
     required String query,
-    String kind = 'tracks',
+    String? kind = 'tracks',
     int limit = 20,
     String? universe,
     String? locale,
@@ -350,10 +351,12 @@ final class BloodCoreHost {
     this._providers,
     BloodAudioPort? audioBridge,
     List<BloodTrackMeta>? seedCatalog,
+    String? supportDirectory,
     Duration timeout = const Duration(seconds: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
     this.includeSeedWhenLibraryEmpty = true,
-  }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge() {
+  }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
+       _supportDirectory = supportDirectory {
     if (sessionId <= 0) {
       throw ArgumentError.value(sessionId, 'sessionId', 'must be positive');
     }
@@ -413,16 +416,17 @@ final class BloodCoreHost {
 
     final String resolvedCheckpoint;
     final String? resolvedTrustDir;
+    final String resolvedSupportDir = (supportDirectory != null && supportDirectory.isNotEmpty)
+        ? supportDirectory
+        : _resolveSupportDirectory();
     if (checkpointPath != null && checkpointPath.isNotEmpty) {
       resolvedCheckpoint = checkpointPath;
       resolvedTrustDir = providerTrustDir;
     } else {
-      final supportDir = (supportDirectory != null && supportDirectory.isNotEmpty)
-          ? supportDirectory
-          : _resolveSupportDirectory();
-      resolvedCheckpoint = selectShellPath(supportDir, checkpointNamespace);
+      resolvedCheckpoint = selectShellPath(resolvedSupportDir, checkpointNamespace);
       resolvedTrustDir =
-          providerTrustDir ?? '$supportDir${Platform.pathSeparator}$checkpointNamespace-providers';
+          providerTrustDir ??
+          '$resolvedSupportDir${Platform.pathSeparator}$checkpointNamespace-providers';
     }
 
     final effectiveSessionId = sessionId ?? DateTime.now().millisecondsSinceEpoch;
@@ -474,6 +478,7 @@ final class BloodCoreHost {
       providers: providerAdapter,
       audioBridge: effectiveAudio,
       seedCatalog: seedCatalog ?? (cleanApp ? const <BloodTrackMeta>[] : null),
+      supportDirectory: resolvedSupportDir,
       includeSeedWhenLibraryEmpty: !cleanApp,
       positionTickInterval: positionTickInterval,
     );
@@ -578,6 +583,12 @@ final class BloodCoreHost {
 
   late final BridgeClient _client;
   late final _BloodPlaybackApi _playbackApi;
+  final String? _supportDirectory;
+  late final SearchHistoryStore _searchHistory = SearchHistoryStore(
+    file: _supportDirectory == null
+        ? null
+        : File('$_supportDirectory${Platform.pathSeparator}search_history.json'),
+  );
   late final _BloodSearchBackend _searchBackend;
   late final _BloodHomeGateway _homeGateway;
   late final _BloodExploreGateway _exploreGateway;
@@ -646,6 +657,7 @@ final class BloodCoreHost {
 
   PlaybackApi get playbackApi => _playbackApi;
   SearchBackend get searchBackend => _searchBackend;
+  SearchHistoryStore get searchHistory => _searchHistory;
   HomeCatalogGateway get homeGateway => _homeGateway;
   HostExploreGateway get exploreGateway => _exploreGateway;
   ArtworkStore? get artworkStore => _artworkStore;
@@ -2428,7 +2440,7 @@ final class _BloodSearchBackend implements SearchBackend {
     if (trimmed.isEmpty || universe != SearchUniverse.music) {
       return SearchResponse(query: query);
     }
-    final hits = _matchLocal(trimmed, kind);
+    final hits = await _matchLocal(trimmed, kind);
     if (epoch != _searchEpoch) return SearchResponse(query: query);
     return SearchResponse(query: query, localHits: hits);
   }
@@ -2445,7 +2457,7 @@ final class _BloodSearchBackend implements SearchBackend {
     if (trimmed.isEmpty) return SearchResponse(query: query);
 
     final localHits = universe == SearchUniverse.music
-        ? _matchLocal(trimmed, kind)
+        ? await _matchLocal(trimmed, kind)
         : const <SearchHitItem>[];
     final remoteHits = <SearchHitItem>[];
     final lyricMatches = <SearchLyricMatch>[];
@@ -2469,6 +2481,9 @@ final class _BloodSearchBackend implements SearchBackend {
             );
             for (final item in res.items) {
               final mappedKind = _fromProviderKind(item.kind);
+              if (kind != SearchKind.all && kind != SearchKind.lyrics && mappedKind != kind) {
+                continue;
+              }
               final key = '${item.pluginId}/${item.providerId}';
               _host._remoteSearchItems[key] = item;
               final trackId = BloodCoreHost.deriveTrackId(item.pluginId, item.providerId);
@@ -2505,8 +2520,15 @@ final class _BloodSearchBackend implements SearchBackend {
                 ),
               );
             }
-          } on ProviderHostException {
-            failedProviders.add(plugin.name);
+          } on ProviderHostException catch (e) {
+            // Treat unsupported non-track scopes as a capability gap, not a provider outage.
+            final isKindGap =
+                e.code == ProviderHostException.unsupported &&
+                searchKind != null &&
+                searchKind != 'tracks';
+            if (!isKindGap) {
+              failedProviders.add(plugin.name);
+            }
           } catch (_) {
             failedProviders.add(plugin.name);
           }
@@ -2603,7 +2625,7 @@ final class _BloodSearchBackend implements SearchBackend {
     });
   }
 
-  List<SearchHitItem> _matchLocal(String query, SearchKind kind) {
+  Future<List<SearchHitItem>> _matchLocal(String query, SearchKind kind) async {
     final needle = query.toLowerCase();
     final hits = <SearchHitItem>[];
     final seenAlbums = <String>{};
@@ -2672,14 +2694,37 @@ final class _BloodSearchBackend implements SearchBackend {
         );
       }
     }
+    if (kind == SearchKind.all || kind == SearchKind.playlists) {
+      try {
+        final list = await _host._withReattach(() => _host._client.playlistList());
+        for (final p in list.playlists) {
+          if (p.name.toLowerCase().contains(needle)) {
+            hits.add(
+              SearchHitItem(
+                id: p.id,
+                providerId: '',
+                pluginId: '',
+                providerName: 'Library',
+                kind: SearchKind.playlists,
+                title: p.name,
+                isLocal: true,
+              ),
+            );
+          }
+        }
+      } catch (_) {
+        // Local playlist lookup is best-effort; return matched tracks/albums/artists.
+      }
+    }
     return hits;
   }
 
-  static String _toProviderKind(SearchKind kind) => switch (kind) {
+  static String? _toProviderKind(SearchKind kind) => switch (kind) {
+    SearchKind.all => null,
     SearchKind.albums => 'albums',
     SearchKind.artists => 'artists',
     SearchKind.playlists => 'playlists',
-    SearchKind.all || SearchKind.tracks || SearchKind.lyrics => 'tracks',
+    SearchKind.tracks || SearchKind.lyrics => 'tracks',
   };
 
   static SearchKind _fromProviderKind(String kind) => switch (kind) {

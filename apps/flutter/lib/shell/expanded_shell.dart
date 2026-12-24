@@ -668,6 +668,7 @@ class _ExpandedShellState extends State<ExpandedShell> with TickerProviderStateM
     final unified = _tab != 2;
     _searchController = UnifiedSearchController(
       backend: backend,
+      history: SearchScope.readHistoryMaybe(context),
       universe: _currentSearchUniverse,
       unified: unified,
     );

@@ -885,7 +885,7 @@ class ProviderHost {
   ProviderSearchResult search(
     String pluginId, {
     required String query,
-    String kind = 'tracks',
+    String? kind = 'tracks',
     int limit = 20,
     String? universe,
     String? locale,
@@ -893,7 +893,7 @@ class ProviderHost {
     _ensureOpen('search');
     final payload = <String, Object?>{
       'query': query,
-      'kind': kind,
+      if (kind != null) 'kind': kind,
       'limit': limit,
       if (universe != null) 'universe': universe,
       if (locale != null) 'locale': locale,

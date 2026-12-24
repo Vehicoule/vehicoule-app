@@ -23,6 +23,7 @@ final class SearchStrings {
   String get sectionLocal => _fr ? 'Dans votre bibliothèque' : 'In your library';
   String get sectionOnline => _fr ? 'En ligne' : 'Online';
   String get sectionLyrics => _fr ? 'Paroles' : 'Lyrics';
+  String get sectionRecent => _fr ? 'Recherches récentes' : 'Recent searches';
 
   // ── Kind filter pills ──
 
@@ -41,6 +42,7 @@ final class SearchStrings {
   String get saved => _fr ? 'Enregistré' : 'Saved';
   String get retry => _fr ? 'Réessayer' : 'Retry';
   String get clear => _fr ? 'Effacer' : 'Clear';
+  String get clearHistory => _fr ? 'Tout effacer' : 'Clear all';
   String get back => _fr ? 'Retour' : 'Back';
 
   // ── Empty states ──
@@ -88,6 +90,9 @@ final class SearchStrings {
 
   String get searchFieldLabel => _fr ? 'Champ de recherche' : 'Search field';
   String get clearSearchLabel => _fr ? 'Effacer la recherche' : 'Clear search';
+  String removeHistoryLabel(String query) => _fr
+      ? 'Supprimer « $query » de l’historique'
+      : 'Remove “$query” from history';
   String saveSemantics(String title) =>
       _fr ? 'Enregistrer $title dans la bibliothèque' : 'Save $title to your library';
   String savedSemantics(String title) =>

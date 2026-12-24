@@ -1,6 +1,7 @@
 package org.vehicoule.flutter
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -359,7 +360,15 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var remoteArtwork: RemoteArtworkRegistry? = null
     private var bloodAudioBridge: BloodAudioBridge? = null
 
+    private val isBloodMode: Boolean by lazy {
+        packageManager
+            .getApplicationInfo(packageName, PackageManager.GET_META_DATA)
+            .metaData
+            ?.getBoolean(BLOOD_MODE_META_DATA, false) == true
+    }
+
     override suspend fun pickAudio(): AudioImportResult {
+        if (isBloodMode) return AudioImportResult.FAILED
         val outcome = picker.pick(
             request = PickerRequest.AUDIO,
             canLaunch = { !isFinishing && !isDestroyed },
@@ -415,38 +424,40 @@ class MainActivity : FlutterActivity(), AudioImportApi {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        val app = application as FlutterPlaybackApplication
         val messenger = flutterEngine.dartExecutor.binaryMessenger
-        val runtime = AppPlaybackRuntime(app)
-        remoteArtwork?.clear()
-        val artworkRegistry = RemoteArtworkRegistry()
-        remoteArtwork = artworkRegistry
-        folderImport?.cancelActive()
-        folderImport = FolderImportManager(
-            store = HostFolderStore(app.host),
-            documents = AndroidDocumentTreeAccess(applicationContext.contentResolver),
-            importLock = app.importLock,
-        )
-        AudioImportApi.setUp(messenger, this)
-        bridge?.detach(messenger)
-        bridge = PlaybackBridge(runtime, lifecycleScope, lifecycle).also {
-            it.attach(messenger)
-        }
-        pluginBridge?.detach(messenger)
-        pluginBridge = PluginBridge(runtime).also {
-            it.attach(messenger)
-        }
-        artworkBridge?.detach(messenger)
-        artworkBridge = ArtworkBridge(runtime, artworkRegistry).also {
-            it.attach(messenger)
-        }
-        searchBridge?.detach(messenger)
-        searchBridge = SearchBridge(runtime, remoteArtwork = artworkRegistry).also {
-            it.attach(messenger)
-        }
-        catalogBridge?.detach(messenger)
-        catalogBridge = CatalogBridge(runtime, artworkRegistry).also {
-            it.attach(messenger)
+        if (!isBloodMode) {
+            val app = application as FlutterPlaybackApplication
+            val runtime = AppPlaybackRuntime(app)
+            remoteArtwork?.clear()
+            val artworkRegistry = RemoteArtworkRegistry()
+            remoteArtwork = artworkRegistry
+            folderImport?.cancelActive()
+            folderImport = FolderImportManager(
+                store = HostFolderStore(app.host),
+                documents = AndroidDocumentTreeAccess(applicationContext.contentResolver),
+                importLock = app.importLock,
+            )
+            AudioImportApi.setUp(messenger, this)
+            bridge?.detach(messenger)
+            bridge = PlaybackBridge(runtime, lifecycleScope, lifecycle).also {
+                it.attach(messenger)
+            }
+            pluginBridge?.detach(messenger)
+            pluginBridge = PluginBridge(runtime).also {
+                it.attach(messenger)
+            }
+            artworkBridge?.detach(messenger)
+            artworkBridge = ArtworkBridge(runtime, artworkRegistry).also {
+                it.attach(messenger)
+            }
+            searchBridge?.detach(messenger)
+            searchBridge = SearchBridge(runtime, remoteArtwork = artworkRegistry).also {
+                it.attach(messenger)
+            }
+            catalogBridge?.detach(messenger)
+            catalogBridge = CatalogBridge(runtime, artworkRegistry).also {
+                it.attach(messenger)
+            }
         }
         bloodAudioBridge?.release()
         bloodAudioBridge = BloodAudioBridge(applicationContext).also {
@@ -484,5 +495,9 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         bloodAudioBridge?.release()
         bloodAudioBridge = null
         super.onDestroy()
+    }
+
+    private companion object {
+        const val BLOOD_MODE_META_DATA = "org.vehicoule.flutter.BLOOD_MODE"
     }
 }

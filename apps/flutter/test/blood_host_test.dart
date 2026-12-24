@@ -678,6 +678,8 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
 
   bool ytmActive = false;
   bool lrclibActive = false;
+  bool rejectNonTrackSearch = false;
+  final List<String?> recordedSearchKinds = <String?>[];
   bool lyricsOffline = false;
   bool lyricsInstrumental = false;
   bool closed = false;
@@ -726,13 +728,17 @@ final class _FakeProviderAdapter implements BloodProviderAdapter {
   ProviderSearchResult search(
     String pluginId, {
     required String query,
-    String kind = 'tracks',
+    String? kind = 'tracks',
     int limit = 20,
     String? universe,
     String? locale,
   }) {
     if (!ytmActive) {
       throw const ProviderHostException(ProviderHostException.notActive, 'search');
+    }
+    recordedSearchKinds.add(kind);
+    if (rejectNonTrackSearch && kind != null && kind != 'tracks') {
+      throw const ProviderHostException(ProviderHostException.unsupported, 'search');
     }
     return ProviderSearchResult(
       query: query,
@@ -1639,5 +1645,66 @@ void main() {
         tempRoot.deleteSync(recursive: true);
       }
     }, skip: hasNativeSdk ? false : 'Native Blood SDK dylibs not present at ${sdkMacosDir.path}');
+
+    test('search filters omit kind for all, suppress unsupported gaps, post-filter, and match playlists', () async {
+      final server = _FakeBloodServer();
+      final providers = _FakeProviderAdapter()..ytmActive = true;
+      final host = BloodCoreHost(
+        transport: CallbackBloodTransport(server.exchange),
+        sessionId: 101,
+        providers: providers,
+        positionTickInterval: null,
+      );
+      await host.start();
+      addTearDown(host.dispose);
+
+      // SearchKind.all omits kind (passes null)
+      final allRes = await host.searchBackend.searchUnified(
+        'Bohemian',
+        SearchUniverse.music,
+        SearchKind.all,
+        false,
+      );
+      expect(providers.recordedSearchKinds.last, isNull);
+      expect(allRes.remoteHits, hasLength(1));
+      expect(allRes.failedProviders, isEmpty);
+
+      // Provider ignoring kind hint gets post-filtered when Albums is selected
+      final albumMismatch = await host.searchBackend.searchUnified(
+        'Bohemian',
+        SearchUniverse.music,
+        SearchKind.albums,
+        false,
+      );
+      expect(providers.recordedSearchKinds.last, 'albums');
+      expect(albumMismatch.remoteHits, isEmpty);
+      expect(albumMismatch.failedProviders, isEmpty);
+
+      // Unsupported non-track kind error is treated as a capability gap, not partial failure
+      providers.rejectNonTrackSearch = true;
+      final albumUnsupported = await host.searchBackend.searchUnified(
+        'Bohemian',
+        SearchUniverse.music,
+        SearchKind.albums,
+        false,
+      );
+      expect(albumUnsupported.remoteHits, isEmpty);
+      expect(albumUnsupported.failedProviders, isEmpty);
+
+      // Local playlist search matches created playlists
+      final created = await host.playbackApi.editPlaylist(
+        host.libraryRevision,
+        PlaylistEdit(action: PlaylistAction.create, title: 'Roadtrip Mix'),
+      );
+      expect(created, isNotNull);
+      expect(created!.stale, isFalse);
+      final plRes = await host.searchBackend.searchLocal(
+        'roadtrip',
+        SearchUniverse.music,
+        SearchKind.playlists,
+      );
+      expect(plRes.localHits.map((h) => h.title), <String>['Roadtrip Mix']);
+      expect(plRes.localHits.single.kind, SearchKind.playlists);
+    });
   });
 }

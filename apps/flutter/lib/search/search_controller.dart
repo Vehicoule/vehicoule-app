@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'search_history.dart';
 import 'search_models.dart';
 
 /// Drives unified (Explore) and local-only (Library) search with debounced
@@ -16,12 +17,19 @@ import 'search_models.dart';
 final class UnifiedSearchController extends ChangeNotifier {
   UnifiedSearchController({
     required this.backend,
+    this.history,
     this.debounce = const Duration(milliseconds: 200),
     this.unified = true,
     this.universe = SearchUniverse.music,
-  });
+  }) {
+    final store = history;
+    if (store != null) {
+      unawaited(store.load());
+    }
+  }
 
   final SearchBackend backend;
+  final SearchHistoryStore? history;
 
   /// Debounce between the last keystroke and the backend round-trip.
   /// Injectable so tests run deterministically with `Duration.zero`.
@@ -56,6 +64,8 @@ final class UnifiedSearchController extends ChangeNotifier {
   ValueListenable<int> get bannersVersion => _bannersVersion;
   ValueListenable<int> get resultsVersion => _resultsVersion;
   ValueListenable<int> get saveStateVersion => _saveStateVersion;
+  ValueListenable<List<String>>? get historyListenable => history?.entries;
+  List<String> get historyEntries => history?.entries.value ?? const <String>[];
 
   String get query => _query;
   SearchKind get kind => _kind;
@@ -133,6 +143,50 @@ final class UnifiedSearchController extends ChangeNotifier {
     notifyListeners();
     final gen = _generation;
     _debounceTimer = Timer(debounce, () => _runSearch(gen));
+  }
+
+  /// Records the current non-empty query in search history, if configured.
+  void recordCurrentQuery() {
+    if (_disposed || !hasQuery) return;
+    final store = history;
+    if (store != null) {
+      unawaited(store.record(_query));
+    }
+  }
+
+  /// Submits the current query: saves it to history and runs immediately.
+  void submit() {
+    if (_disposed || !hasQuery) return;
+    recordCurrentQuery();
+    retry();
+  }
+
+  /// Applies a query from search history, promotes it to the top, and searches immediately.
+  void selectHistory(String value) {
+    final trimmed = value.trim();
+    if (_disposed || trimmed.isEmpty) return;
+    _query = trimmed;
+    final store = history;
+    if (store != null) {
+      unawaited(store.record(trimmed));
+    }
+    retry();
+  }
+
+  void removeHistory(String query) {
+    if (_disposed) return;
+    final store = history;
+    if (store != null) {
+      unawaited(store.remove(query));
+    }
+  }
+
+  void clearHistory() {
+    if (_disposed) return;
+    final store = history;
+    if (store != null) {
+      unawaited(store.clear());
+    }
   }
 
   /// Re-runs the current query immediately, bypassing the debounce.

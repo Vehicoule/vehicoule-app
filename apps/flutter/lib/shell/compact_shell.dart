@@ -515,6 +515,7 @@ class _CompactShellState extends State<CompactShell> with SingleTickerProviderSt
     final unified = _tab != 2;
     _searchController = UnifiedSearchController(
       backend: backend,
+      history: SearchScope.readHistoryMaybe(context),
       universe: _currentSearchUniverse,
       unified: unified,
     );

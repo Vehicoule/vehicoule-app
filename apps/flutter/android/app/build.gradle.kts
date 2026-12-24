@@ -68,9 +68,10 @@ val stageBloodSdkJniLibs = if (bloodSdkDir != null) {
 }
 
 tasks.named("preBuild") {
-    dependsOn(buildRustFfi)
     if (stageBloodSdkJniLibs != null) {
         dependsOn(stageBloodSdkJniLibs)
+    } else {
+        dependsOn(buildRustFfi)
     }
 }
 
@@ -83,9 +84,10 @@ android {
     ndkVersion = "30.0.16248370"
 
     sourceSets.getByName("main").apply {
-        jniLibs.directories.add(rustJniLibs.get().asFile.absolutePath)
         if (bloodSdkDir != null) {
             jniLibs.directories.add(bloodJniLibs.get().asFile.absolutePath)
+        } else {
+            jniLibs.directories.add(rustJniLibs.get().asFile.absolutePath)
         }
     }
 
@@ -101,6 +103,7 @@ android {
     defaultConfig {
         applicationId = "org.vehicoule.flutter"
         manifestPlaceholders["appLabel"] = if (appIdSuffix != null) "Vehicoule Blood" else "Vehicoule"
+        manifestPlaceholders["vehicouleBloodMode"] = (bloodSdkDir != null).toString()
         if (appIdSuffix != null) {
             applicationIdSuffix = appIdSuffix
         }
