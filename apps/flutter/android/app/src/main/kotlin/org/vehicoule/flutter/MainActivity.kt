@@ -362,6 +362,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var bloodAudioBridge: BloodAudioBridge? = null
     private var bloodLocalAudioChannel: MethodChannel? = null
     private var bloodLocalAudioJob: Job? = null
+    private var bloodDownloadsBridge: BloodDownloadsBridge? = null
 
     private val isBloodMode: Boolean by lazy {
         packageManager
@@ -375,6 +376,18 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         bloodLocalAudioJob = null
         bloodLocalAudioChannel?.setMethodCallHandler(null)
         bloodLocalAudioChannel = null
+    }
+
+    private fun detachBloodDownloads() {
+        bloodDownloadsBridge?.release()
+        bloodDownloadsBridge = null
+    }
+
+    private fun attachBloodDownloads(messenger: BinaryMessenger) {
+        detachBloodDownloads()
+        bloodDownloadsBridge = BloodDownloadsBridge(applicationContext).also {
+            it.attach(messenger)
+        }
     }
 
     private fun attachBloodLocalAudio(messenger: BinaryMessenger) {
@@ -481,8 +494,10 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         if (isBloodMode) {
             attachBloodLocalAudio(messenger)
+            attachBloodDownloads(messenger)
         } else {
             detachBloodLocalAudio()
+            detachBloodDownloads()
         }
         if (!isBloodMode) {
             val app = application as FlutterPlaybackApplication
@@ -527,6 +542,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         picker.cancel()
         detachBloodLocalAudio()
+        detachBloodDownloads()
         folderImport?.cancelActive()
         folderImport = null
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -551,6 +567,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     override fun onDestroy() {
         picker.cancel()
         detachBloodLocalAudio()
+        detachBloodDownloads()
         folderImport?.cancelActive()
         folderImport = null
         bloodAudioBridge?.release()
