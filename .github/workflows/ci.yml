@@ -21,6 +21,8 @@ env:
   CARGO_TERM_COLOR: always
   # Must match `VEHICOULE_PLUGINS_REV` at repository root (verified in `lint-and-security`).
   VEHICOULE_PLUGINS_REV: "5e7bdd44eca1660825f5667f61e96e9dc7473852"
+  # Must match `VEHICOULE_BLOOD_REV` at repository root (verified in `lint-and-security`).
+  VEHICOULE_BLOOD_REV: "7f6527dc874f18a3dfdee0312803cfc91b4d4c62ae859d665336e05ee987a8c2"
 
 jobs:
   classify:
@@ -93,6 +95,14 @@ jobs:
           path: vehicoule-plugins
           persist-credentials: false
 
+      - name: Checkout sibling vehicoule-blood
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-blood
+          ref: ${{ env.VEHICOULE_BLOOD_REV }}
+          path: vehicoule-blood
+          persist-credentials: false
+
       - name: Install actionlint
         run: |
           set -euo pipefail
@@ -142,6 +152,15 @@ jobs:
           pinned="$(tr -d '[:space:]' < VEHICOULE_PLUGINS_REV)"
           test "$pinned" = "$VEHICOULE_PLUGINS_REV"
           actual="$(git -C ../vehicoule-plugins rev-parse HEAD)"
+          test "$actual" = "$pinned"
+
+      - name: Verify sibling vehicoule-blood pin
+        working-directory: vehicoule-app
+        run: |
+          set -euo pipefail
+          pinned="$(tr -d '[:space:]' < VEHICOULE_BLOOD_REV)"
+          test "$pinned" = "$VEHICOULE_BLOOD_REV"
+          actual="$(git -C ../vehicoule-blood rev-parse HEAD)"
           test "$actual" = "$pinned"
 
       - name: Lint shell scripts
@@ -311,6 +330,14 @@ jobs:
           repository: Vehicoule/vehicoule-plugins
           ref: ${{ env.VEHICOULE_PLUGINS_REV }}
           path: vehicoule-plugins
+          persist-credentials: false
+
+      - name: Checkout sibling vehicoule-blood
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-blood
+          ref: ${{ env.VEHICOULE_BLOOD_REV }}
+          path: vehicoule-blood
           persist-credentials: false
 
       - name: Set up Temurin 25

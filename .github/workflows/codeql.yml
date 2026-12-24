@@ -105,6 +105,18 @@ jobs:
           path: vehicoule-plugins
           persist-credentials: false
 
+      - name: Read pinned vehicoule-blood revision
+        id: blood_pin
+        run: echo "rev=$(tr -d '[:space:]' < vehicoule-app/VEHICOULE_BLOOD_REV)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout sibling vehicoule-blood
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Vehicoule/vehicoule-blood
+          ref: ${{ steps.blood_pin.outputs.rev }}
+          path: vehicoule-blood
+          persist-credentials: false
+
       - name: Set up Temurin 25
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
