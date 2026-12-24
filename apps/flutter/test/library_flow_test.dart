@@ -235,7 +235,7 @@ void main() {
             liked: id == 0 && liked,
             listening: ListeningInfo(
               occurrence: history ? 100 - i : null,
-              startedAtMs: history
+              startedAtMs: history && liked
                   ? DateTime(2026, 12, 20 - i ~/ 3, 17 - i, 12).millisecondsSinceEpoch
                   : null,
               plays: history ? 1 : 24 - i * 3,
@@ -298,6 +298,8 @@ void main() {
       liked = false;
       snapshot(2);
       await tester.pumpAndSettle();
+      // Restored history preserves occurrence order without timestamps.
+      expect(find.text(dark ? 'Plus tôt' : 'Earlier'), findsOneWidget);
       final repeated = tester
           .widgetList<FavoriteButton>(find.byType(FavoriteButton))
           .where((b) => b.track.id == '0');

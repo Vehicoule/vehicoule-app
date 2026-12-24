@@ -141,7 +141,7 @@ class ListeningFeed extends StatelessWidget {
                         ),
                         child: FeedHeadingBox(
                           title: timestamp == null
-                              ? s.listeningHistory
+                              ? s.earlierListening
                               : local.formatFullDate(timestamp),
                         ),
                       ),

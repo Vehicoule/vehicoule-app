@@ -19,6 +19,7 @@ final class Strings {
   String get downloads => _fr ? 'Téléchargements' : 'Downloads';
   String get downloadsEntrySubtitle =>
       _fr ? 'Copies hors ligne et transferts' : 'Offline copies and transfers';
+  String get earlierListening => _fr ? 'Plus tôt' : 'Earlier';
   String get listeningHistory => _fr ? 'Historique' : 'History';
   String get myTop => _fr ? 'Mon Top 50' : 'My Top 50';
   String get noListening => _fr ? 'Aucune écoute sur cette période.' : 'No plays in this period.';
