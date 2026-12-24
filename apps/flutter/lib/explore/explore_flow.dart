@@ -145,6 +145,8 @@ class ExploreFlowState extends State<ExploreFlow> {
   bool _hostLoading = false;
   final Map<String, _RemoteDetailState> _remoteDetails = {};
   final Map<String, int> _remoteDetailSeq = {};
+  final Map<String, _CategoryDrillDownState> _categoryDrillDowns = {};
+  final Map<String, int> _categoryDrillDownSeq = {};
 
   HostExploreCatalogSource? get _hostSource => widget.catalogSource is HostExploreCatalogSource
       ? widget.catalogSource! as HostExploreCatalogSource
@@ -230,6 +232,68 @@ class ExploreFlowState extends State<ExploreFlow> {
               _remoteDetails[id] = const _RemoteDetailState(failed: true);
             });
           }),
+    );
+  }
+
+  /// Loads a wire-1.2 category drill-down page for a navigation-button
+  /// category (`hasDrillDown == true`). Uses a per-category sequence guard
+  /// so rapid navigation between categories never applies a stale result.
+  ///
+  /// Surfaced domain errors (`rate_limited`, `transient`/`BROWSE_TOO_LARGE`)
+  /// are captured in the state's `error` field for the retry UX.
+  void _loadCategoryDrillDown(ExploreCategory category, {bool force = false}) {
+    final source = _hostSource;
+    if (source == null) return;
+    final categoryId = category.id;
+    final pluginId = category.pluginId;
+    final params = category.params;
+    if (pluginId == null || params == null || params.isEmpty) return;
+    final existing = _categoryDrillDowns[categoryId];
+    if (!force && existing != null && (existing.loading || existing.category != null)) return;
+    final seq = (_categoryDrillDownSeq[categoryId] ?? 0) + 1;
+    _categoryDrillDownSeq[categoryId] = seq;
+    setState(() {
+      _categoryDrillDowns[categoryId] = const _CategoryDrillDownState(loading: true);
+    });
+    unawaited(
+      source.loadCategory(pluginId, params).then((page) {
+        if (!mounted ||
+            _categoryDrillDownSeq[categoryId] != seq ||
+            !identical(widget.catalogSource, source)) {
+          return;
+        }
+        if (page != null) {
+          final drilled = source.categoryFromPage(
+            page,
+            categoryId: categoryId,
+            kind: category.kind,
+            colorArgb: category.colorArgb,
+            browseId: category.browseId,
+            params: category.params,
+            pluginId: category.pluginId,
+          );
+          setState(() {
+            _categoryDrillDowns[categoryId] = _CategoryDrillDownState(category: drilled);
+          });
+        } else {
+          setState(() {
+            _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
+              errorKind: classifyCategoryError(source.lastCategoryError),
+            );
+          });
+        }
+      }).catchError((Object error) {
+        if (!mounted ||
+            _categoryDrillDownSeq[categoryId] != seq ||
+            !identical(widget.catalogSource, source)) {
+          return;
+        }
+        setState(() {
+          _categoryDrillDowns[categoryId] = _CategoryDrillDownState(
+            errorKind: classifyCategoryError(error),
+          );
+        });
+      }),
     );
   }
 
@@ -409,6 +473,8 @@ class ExploreFlowState extends State<ExploreFlow> {
       _hostLoading = false;
       _remoteDetails.clear();
       _remoteDetailSeq.clear();
+      _categoryDrillDowns.clear();
+      _categoryDrillDownSeq.clear();
       _repository = CachedExploreRepository(source: widget.catalogSource);
       _maybeLoadHostCatalog();
     }
@@ -504,12 +570,20 @@ class ExploreFlowState extends State<ExploreFlow> {
     return switch (entry.destination.$1) {
       _RouteKind.hub => null,
       _RouteKind.moodsGenres => TopBarSpec(onBack: guard.bind(pop)),
-      _RouteKind.category => _playableTopBar(
-        guard,
-        s,
-        scope: ('category', entry.destination.$2, region),
-        pool: view.categoriesById[entry.destination.$2!]?.tracks ?? const <Track>[],
-      ),
+      _RouteKind.category => () {
+        final categoryId = entry.destination.$2!;
+        final drilled = _categoryDrillDowns[categoryId]?.category;
+        final pool =
+            drilled?.tracks ??
+            view.categoriesById[categoryId]?.tracks ??
+            const <Track>[];
+        return _playableTopBar(
+          guard,
+          s,
+          scope: ('category', categoryId, region),
+          pool: pool,
+        );
+      }(),
       _RouteKind.releases => () {
         final filter = view.resolveFilter(_releaseFilter);
         final singles = view.filteredSingles(filter);
@@ -690,7 +764,14 @@ class ExploreFlowState extends State<ExploreFlow> {
       if (guard.valid()) _open(destination, scroll, fallback: fallback);
     }
 
-    void openCategory(String id) => open((_RouteKind.category, id));
+    void openCategory(String id) {
+      if (!guard.valid()) return;
+      final category = view.categoriesById[id];
+      open((_RouteKind.category, id));
+      if (category != null && category.hasDrillDown) {
+        _loadCategoryDrillDown(category);
+      }
+    }
     final hostSource = _hostSource;
 
     void openArtist(String id) {
@@ -787,18 +868,39 @@ class ExploreFlowState extends State<ExploreFlow> {
         region: region,
         onRegionChanged: changeRegion,
       ),
-      (_RouteKind.category, final categoryId) => GenrePage.actions(
-        scroll: scroll,
-        header: widget.header,
-        catalog: _catalog,
-        categoryId: categoryId!,
-        actions: actions,
-        onOpenCategory: openCategory,
-        onOpenAlbum: openAlbum,
-        onOpenArtist: openArtist,
-        region: region,
-        onRegionChanged: changeRegion,
-      ),
+      (_RouteKind.category, final categoryId) => () {
+        final baseCategory = view.categoriesById[categoryId!];
+        final drillDown = _categoryDrillDowns[categoryId];
+        final drilledCategory = drillDown?.category;
+        // When the base category supports drill-down but no content is loaded
+        // yet, surface loading/error states instead of an empty page.
+        final needsDrillDown =
+            baseCategory != null &&
+            baseCategory.hasDrillDown &&
+            drilledCategory == null &&
+            (baseCategory.tracks.isEmpty &&
+                baseCategory.albums.isEmpty &&
+                baseCategory.artists.isEmpty);
+        final retryCategory = needsDrillDown ? baseCategory : null;
+        return GenrePage.actions(
+          scroll: scroll,
+          header: widget.header,
+          catalog: _catalog,
+          categoryId: categoryId,
+          actions: actions,
+          onOpenCategory: openCategory,
+          onOpenAlbum: openAlbum,
+          onOpenArtist: openArtist,
+          region: region,
+          onRegionChanged: changeRegion,
+          drillDownCategory: drilledCategory,
+          drillDownLoading: needsDrillDown && (drillDown?.loading ?? false),
+          drillDownErrorKind: needsDrillDown ? drillDown?.errorKind : null,
+          onRetryDrillDown: retryCategory != null
+              ? () => _loadCategoryDrillDown(retryCategory, force: true)
+              : null,
+        );
+      }(),
       (_RouteKind.releases, _) => ReleasesPage.actions(
         scroll: scroll,
         header: widget.header,
@@ -948,6 +1050,19 @@ final class _RemoteDetailState {
   final bool loading;
   final bool failed;
   final HostCatalogDetail? detail;
+}
+
+/// State of a wire-1.2 category drill-down load (`catalogCategory`).
+///
+/// [category] is the [ExploreCategory] built from the loaded
+/// [HostCatalogCategoryPage] shelves; [errorKind] classifies surfaced domain
+/// errors (`rate_limited`, `transient`/`BROWSE_TOO_LARGE`) for the retry UX.
+final class _CategoryDrillDownState {
+  const _CategoryDrillDownState({this.loading = false, this.category, this.errorKind});
+
+  final bool loading;
+  final ExploreCategory? category;
+  final ExploreCategoryErrorKind? errorKind;
 }
 
 /// Bind at render time so even a deferred action factory keeps its original generation.

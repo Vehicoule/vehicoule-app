@@ -12,6 +12,34 @@ typedef HostCollectionRef = ({
   String providerName,
 });
 
+/// User-facing classification of a category drill-down error, used by the
+/// Explore UI to pick the right error copy without coupling to any specific
+/// exception type from the host/blood layer.
+enum ExploreCategoryErrorKind { rateLimited, browseTooLarge, generic }
+
+/// Classifies a drill-down error for display. Matches on the error's
+/// `toString()` output so it works with any error type (`ProviderHostException`
+/// from Blood mode, `StateError` from Pigeon mode, or test fakes) without
+/// importing host-layer types into the Explore module.
+///
+/// `ProviderHostException.toString()` embeds `errorCode=<code>` and
+/// `providerCode=<code>` segments, so `rate_limited` and `BROWSE_TOO_LARGE`
+/// are reliably detectable across both wire modes.
+ExploreCategoryErrorKind classifyCategoryError(Object? error) {
+  if (error == null) return ExploreCategoryErrorKind.generic;
+  final str = error.toString().toLowerCase();
+  if (str.contains('rate_limited') ||
+      str.contains('rate limited') ||
+      str.contains('http_429') ||
+      str.contains('429')) {
+    return ExploreCategoryErrorKind.rateLimited;
+  }
+  if (str.contains('browse_too_large') || str.contains('too large')) {
+    return ExploreCategoryErrorKind.browseTooLarge;
+  }
+  return ExploreCategoryErrorKind.generic;
+}
+
 /// [ExploreCatalogSource] backed by a remote [HostExploreGateway].
 ///
 /// Shelves fetched from active provider plugins are mapped into the shared
@@ -135,6 +163,137 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
       lastCategoryError = error;
       return null;
     }
+  }
+
+  /// Converts a wire-1.2 [HostCatalogCategoryPage] into an [ExploreCategory]
+  /// whose tracks, albums, and artists are populated from the page shelves.
+  ///
+  /// Track and collection refs are registered so playback and detail
+  /// navigation resolve opaque `(pluginId, providerId)` pairs exactly like
+  /// [build] does for home shelves. The returned category reuses [categoryId]
+  /// and [kind] from the originating navigation-button category so the
+  /// drill-down page renders through the existing [GenrePage] path.
+  ExploreCategory categoryFromPage(
+    HostCatalogCategoryPage page, {
+    required String categoryId,
+    required ExploreCategoryKind kind,
+    String? colorArgbLabel,
+    int? colorArgb,
+    String? browseId,
+    String? params,
+    String? pluginId,
+  }) {
+    final allTracks = <Track>[];
+    final shelfAlbums = <ExploreAlbum>[];
+    final shelfArtists = <ExploreArtist>[];
+    final seenArtists = <String>{};
+    final primaryByTrackId = <String, String>{};
+
+    for (final shelf in page.shelves) {
+      for (final item in shelf.items) {
+        final itemId = '${item.pluginId}:${item.providerId}';
+        final artistName = _cleanSubtitle(item.subtitle, item.providerName);
+
+        if (item.kind == HostCatalogItemKind.track) {
+          _trackRefs[itemId] = (pluginId: item.pluginId, providerId: item.providerId);
+          final track = Track(
+            id: itemId,
+            title: item.title,
+            artist: artistName,
+            liked: false,
+            artworkAsset: item.artworkAsset,
+          );
+          allTracks.add(track);
+          primaryByTrackId[itemId] = categoryId;
+
+          if (artistName.isNotEmpty && seenArtists.add(artistName)) {
+            shelfArtists.add(
+              ExploreArtist(
+                id: '${item.pluginId}:artist:$artistName',
+                name: artistName,
+                followed: false,
+                tracks: [track],
+                artworkAsset: item.artworkAsset,
+                providerName: item.providerName,
+              ),
+            );
+          }
+
+          shelfAlbums.add(
+            ExploreAlbum(
+              id: itemId,
+              title: item.title,
+              artist: artistName,
+              kind: ExploreAlbumKind.album,
+              categoryId: categoryId,
+              tracks: [track],
+              artworkAsset: item.artworkAsset,
+              providerName: item.providerName,
+            ),
+          );
+          continue;
+        }
+
+        _collectionRefs[itemId] = (
+          pluginId: item.pluginId,
+          providerId: item.providerId,
+          kind: item.kind,
+          providerName: item.providerName,
+        );
+
+        if (item.kind == HostCatalogItemKind.artist) {
+          if (seenArtists.add(item.title)) {
+            shelfArtists.add(
+              ExploreArtist(
+                id: itemId,
+                name: item.title,
+                followed: false,
+                tracks: const [],
+                artworkAsset: item.artworkAsset,
+                providerName: item.providerName,
+              ),
+            );
+          }
+          continue;
+        }
+
+        // Album or playlist: keep tracks empty until detail is fetched on open.
+        shelfAlbums.add(
+          ExploreAlbum(
+            id: itemId,
+            title: item.title,
+            artist: artistName,
+            kind: ExploreAlbumKind.album,
+            categoryId: categoryId,
+            tracks: const [],
+            artworkAsset: item.artworkAsset,
+            providerName: item.providerName,
+          ),
+        );
+      }
+    }
+
+    return ExploreCategory(
+      id: categoryId,
+      kind: kind,
+      labelKey: page.title,
+      title: page.title,
+      moodIcon: kind == ExploreCategoryKind.mood ? _moodIconForShelf(page.title) : null,
+      artworkAsset: shelfAlbums.firstOrNull?.artworkAsset,
+      tracks: allTracks,
+      highlights: [
+        for (final album in shelfAlbums.take(5))
+          ExploreCurrent.fromAlbum(album, providerName: album.providerName),
+      ],
+      albums: shelfAlbums,
+      artists: shelfArtists,
+      relatedCategoryIds: const [],
+      providerName: page.providerName,
+      colorArgb: colorArgb,
+      browseId: browseId,
+      params: params,
+      pluginId: pluginId,
+    );
   }
 
   /// Fetches detail metadata for a single album, or `null` when unavailable.

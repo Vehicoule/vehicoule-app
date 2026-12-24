@@ -10,6 +10,7 @@ import '../ui/connected_button_group.dart';
 import '../ui/edge_tuck.dart';
 import '../ui/press.dart';
 import '../ui/tokens.dart';
+import 'category_accent.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
 import 'explore_sections.dart';
@@ -389,20 +390,32 @@ class ExploreHub extends StatelessWidget {
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-open-moods-genres'),
             ),
-            SliverToBoxAdapter(
-              key: const PageStorageKey('moods'),
-              child: MediaCollection.chips(
-                listKey: const ValueKey('explore-mood-rail'),
-                items: categoryCards(
-                  moods,
-                  s,
-                  region,
-                  'explore-category',
-                  onOpenCategory,
-                  icons: true,
+            if (exploreHasAnyAccent(moods))
+              SliverToBoxAdapter(
+                key: const PageStorageKey('moods'),
+                child: exploreAccentChipRail(
+                  listKey: const ValueKey('explore-mood-rail'),
+                  categories: moods,
+                  s: s,
+                  prefix: 'explore-category',
+                  onOpenCategory: onOpenCategory,
+                ),
+              )
+            else
+              SliverToBoxAdapter(
+                key: const PageStorageKey('moods'),
+                child: MediaCollection.chips(
+                  listKey: const ValueKey('explore-mood-rail'),
+                  items: categoryCards(
+                    moods,
+                    s,
+                    region,
+                    'explore-category',
+                    onOpenCategory,
+                    icons: true,
+                  ),
                 ),
               ),
-            ),
           ],
           if (releaseAlbums.isNotEmpty) ...[
             MediaCollection.heading(
@@ -461,16 +474,25 @@ class ExploreHub extends StatelessWidget {
               onAction: onOpenMoodsGenres,
               actionKey: const ValueKey('explore-see-all-moods-genres'),
             ),
-            MediaCollection.tiles(
-              items: categoryCards(
-                topGenres,
-                s,
-                region,
-                'explore-category',
-                onOpenCategory,
-                icons: false,
+            if (exploreHasAnyAccent(topGenres))
+              exploreAccentTileGridSliver(
+                categories: topGenres,
+                s: s,
+                prefix: 'explore-category',
+                onOpenCategory: onOpenCategory,
+                region: region,
+              )
+            else
+              MediaCollection.tiles(
+                items: categoryCards(
+                  topGenres,
+                  s,
+                  region,
+                  'explore-category',
+                  onOpenCategory,
+                  icons: false,
+                ),
               ),
-            ),
           ],
         ],
       ],

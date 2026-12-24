@@ -40,4 +40,22 @@ final class ExploreStrings {
 
   /// Action label to retry loading the remote catalog.
   String get retry => _fr ? 'Réessayer' : 'Retry';
+
+  /// Loading copy shown while a category drill-down page is fetching.
+  String get loadingCategory => _fr ? 'Chargement de la catégorie…' : 'Loading category…';
+
+  /// Error copy shown when a category drill-down load fails.
+  String get categoryLoadFailed => _fr
+      ? 'Impossible de charger cette catégorie.'
+      : 'Could not load this category.';
+
+  /// Detail copy shown when the provider rate-limits a category drill-down.
+  String get categoryRateLimited => _fr
+      ? 'Trop de requêtes — veuillez réessayer dans quelques instants.'
+      : 'Too many requests — please retry in a moment.';
+
+  /// Detail copy shown when the provider browse response is too large.
+  String get categoryBrowseTooLarge => _fr
+      ? 'Le contenu de cette catégorie est trop volumineux.'
+      : 'This category content is too large to load.';
 }

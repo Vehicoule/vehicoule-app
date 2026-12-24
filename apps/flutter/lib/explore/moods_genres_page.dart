@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../music/media_collection.dart';
 import '../strings.dart';
 import '../ui/tokens.dart';
+import 'category_accent.dart';
 import 'explore_feed.dart';
 import 'explore_model.dart';
 import 'explore_sections.dart';
@@ -56,25 +57,50 @@ class MoodsGenresPage extends StatelessWidget {
         else ...[
           if (moods.isNotEmpty) ...[
             MediaCollection.heading(title: s.moodsAndMoments, top: 6),
-            MediaCollection.icons(
-              items: categoryCards(moods, s, region, 'moods-genres', onOpenCategory, icons: true),
-            ),
+            if (exploreHasAnyAccent(moods))
+              exploreAccentIconGridSliver(
+                categories: moods,
+                s: s,
+                prefix: 'moods-genres',
+                onOpenCategory: onOpenCategory,
+                region: region,
+              )
+            else
+              MediaCollection.icons(
+                items: categoryCards(
+                  moods,
+                  s,
+                  region,
+                  'moods-genres',
+                  onOpenCategory,
+                  icons: true,
+                ),
+              ),
           ],
           if (orderedGenres.isNotEmpty) ...[
             MediaCollection.heading(
               title: s.genresHeading,
               top: moods.isNotEmpty ? AppSpace.sectionGap : 6,
             ),
-            MediaCollection.tiles(
-              items: categoryCards(
-                orderedGenres,
-                s,
-                region,
-                'moods-genres',
-                onOpenCategory,
-                icons: false,
+            if (exploreHasAnyAccent(orderedGenres))
+              exploreAccentTileGridSliver(
+                categories: orderedGenres,
+                s: s,
+                prefix: 'moods-genres',
+                onOpenCategory: onOpenCategory,
+                region: region,
+              )
+            else
+              MediaCollection.tiles(
+                items: categoryCards(
+                  orderedGenres,
+                  s,
+                  region,
+                  'moods-genres',
+                  onOpenCategory,
+                  icons: false,
+                ),
               ),
-            ),
           ],
         ],
       ],
