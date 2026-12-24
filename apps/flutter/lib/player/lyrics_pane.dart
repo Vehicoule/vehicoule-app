@@ -113,6 +113,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
   double? _lastViewportWidth;
 
   int _activeIndex = -1;
+  int _activeWordIndex = -1;
   bool _hasDuration = false;
 
   Color get _foreground => widget.foregroundColor ?? Colors.white;
@@ -134,6 +135,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     super.initState();
     _parseLyrics(widget.lyrics);
     _activeIndex = _computeActiveIndex();
+    _activeWordIndex = _computeActiveWordIndex();
     _hasDuration = _durationMs > 0;
     widget.clock.addCoarseListener(_syncActiveLine);
     widget.progress.addListener(_syncActiveLine);
@@ -168,6 +170,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
 
     if (oldWidget.clock != widget.clock || oldWidget.progress != widget.progress || lyricsChanged) {
       _activeIndex = _computeActiveIndex();
+      _activeWordIndex = _computeActiveWordIndex();
       _hasDuration = _durationMs > 0;
       _scheduleFollow();
     }
@@ -245,16 +248,43 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     return activeLyricIndexAt(_timed, posMs);
   }
 
+  /// The active word index within the currently active line, or `-1` when no
+  /// line is active, the active line carries no word timings, or no word has
+  /// started yet at the current playback position.
+  int _computeActiveWordIndex() {
+    if (_activeIndex < 0 || _activeIndex >= _timed.length) return -1;
+    final words = _timed[_activeIndex].words;
+    if (words.isEmpty) return -1;
+    final posMs = _durationMs > 0
+        ? widget.clock.positionMs.round()
+        : (widget.progress.value?.positionMs ?? 0);
+    return activeWordIndexAt(words, posMs);
+  }
+
   void _syncActiveLine() {
     final next = _computeActiveIndex();
-    final moved = next != _activeIndex;
+    final lineMoved = next != _activeIndex;
+    // When the line itself moved, the word index must be recomputed against
+    // the new line; otherwise only re-evaluate words on the same line.
+    final nextWord = lineMoved
+        ? (next >= 0 && next < _timed.length && _timed[next].words.isNotEmpty
+              ? activeWordIndexAt(
+                  _timed[next].words,
+                  _durationMs > 0
+                      ? widget.clock.positionMs.round()
+                      : (widget.progress.value?.positionMs ?? 0),
+                )
+              : -1)
+        : _computeActiveWordIndex();
+    final wordMoved = nextWord != _activeWordIndex;
     final hasDuration = _durationMs > 0;
-    if (!moved && hasDuration == _hasDuration) return;
+    if (!lineMoved && !wordMoved && hasDuration == _hasDuration) return;
     setState(() {
       _activeIndex = next;
+      _activeWordIndex = nextWord;
       _hasDuration = hasDuration;
     });
-    if (moved) _scheduleFollow();
+    if (lineMoved) _scheduleFollow();
   }
 
   double _sumExtents(int from, int to, double fallback) {
@@ -599,6 +629,52 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     );
   }
 
+  /// Builds word-level [TextSpan] children for the active line when it carries
+  /// word timings. Words before the active word are highlighted (near-full
+  /// opacity), the active word is emphasized (full opacity, heaviest weight),
+  /// and upcoming words are dimmed. Gap text between words inherits the
+  /// surrounding [AnimatedDefaultTextStyle]. Returns `null` when word spans
+  /// cannot be mapped onto the display text (e.g. out-of-order tags from
+  /// adversarial input), in which case the caller falls back to plain text.
+  List<TextSpan>? _buildWordSpans(TimedLyric line, Color foreground) {
+    final words = line.words;
+    if (words.isEmpty) return null;
+    final text = line.text;
+    final spans = <TextSpan>[];
+    var searchFrom = 0;
+    for (var i = 0; i < words.length; i++) {
+      final word = words[i];
+      final wordStart = text.indexOf(word.text, searchFrom);
+      if (wordStart < 0) return null;
+      if (wordStart > searchFrom) {
+        spans.add(TextSpan(text: text.substring(searchFrom, wordStart)));
+      }
+      final TextStyle wordStyle;
+      if (i < _activeWordIndex) {
+        // Already sung: highlighted at near-full opacity.
+        wordStyle = TextStyle(
+          color: foreground.withValues(alpha: 0.92),
+          fontWeight: FontWeight.w700,
+        );
+      } else if (i == _activeWordIndex) {
+        // Currently sung: full opacity with the heaviest weight.
+        wordStyle = TextStyle(color: foreground, fontWeight: FontWeight.w900);
+      } else {
+        // Not yet sung: dimmed so the karaoke progression stays readable.
+        wordStyle = TextStyle(
+          color: foreground.withValues(alpha: 0.38),
+          fontWeight: FontWeight.w500,
+        );
+      }
+      spans.add(TextSpan(text: word.text, style: wordStyle));
+      searchFrom = wordStart + word.text.length;
+    }
+    if (searchFrom < text.length) {
+      spans.add(TextSpan(text: text.substring(searchFrom)));
+    }
+    return spans;
+  }
+
   Widget _buildSyncedLine(
     int visibleIndex,
     ({int timedIndex, TimedLyric lyric}) entry,
@@ -617,6 +693,14 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
     final alpha = (isActive ? 1.0 : (isPast ? 0.62 : 0.89)) * reveal;
     final scale = isActive ? 1.0 : (isPast ? 0.92 : 0.96);
     final weight = isActive ? FontWeight.w800 : (isPast ? FontWeight.w500 : FontWeight.w600);
+
+    // Word-level highlighting applies only to the active line when it carries
+    // word timings. All other lines keep the existing line-level styling and
+    // the plain Text widget so semantics, keys and find.text() stay stable.
+    final wordSpans = isActive ? _buildWordSpans(entry.lyric, foreground) : null;
+    final Widget lineText = wordSpans != null
+        ? Text.rich(TextSpan(children: wordSpans))
+        : Text(entry.lyric.text);
 
     return KeyedSubtree(
       key: _lineKeys[visibleIndex],
@@ -653,7 +737,7 @@ class _SyncedLyricsViewState extends State<SyncedLyricsView> {
                         fontWeight: weight,
                         color: foreground.withValues(alpha: alpha),
                       ),
-                      child: Text(entry.lyric.text),
+                      child: lineText,
                     ),
                   ),
                 ),

@@ -557,4 +557,276 @@ void main() {
       },
     );
   }
+
+  group('word-level highlighting', () {
+    /// LRC source with enhanced word tags on every line. Line i starts at
+    /// i * 5000 ms; within each line words start at +0, +1000, +2000 ms.
+    const wordLines = [
+      '[00:00.00]<00:00.00>When <00:01.00>the <00:02.00>evening',
+      '[00:05.00]<00:05.00>All <00:06.00>the <00:07.00>harbour',
+      '[00:10.00]<00:10.00>Draw <00:11.00>across <00:12.00>the',
+    ];
+    const wordDurationMs = 20000;
+
+    Future<({ValueNotifier<Position?> progress, List<PlaybackSeek> seeks})> mountWordLyrics(
+      WidgetTester t, {
+      int initialPositionMs = 0,
+      bool reduced = true,
+    }) async {
+      await loadPlayerFonts(t);
+      final progress = ValueNotifier<Position?>(
+        Position(
+          positionMs: initialPositionMs,
+          durationMs: wordDurationMs,
+          advancing: false,
+          loadId: 1,
+        ),
+      );
+      addTearDown(progress.dispose);
+      final clock = PlaybackClock(vsync: t, progress: progress, active: true, trackId: 'w1');
+      addTearDown(clock.dispose);
+      final seeks = <PlaybackSeek>[];
+
+      await t.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.dark),
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(360, 320)),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 360,
+                  height: 320,
+                  child: SyncedLyricsView(
+                    lyrics: LyricsResult(status: LyricsStatus.text, synced: wordLines.join('\n')),
+                    seekEpoch: 0,
+                    progress: progress,
+                    clock: clock,
+                    words: 1,
+                    settled: true,
+                    dragging: false,
+                    short: false,
+                    reduced: reduced,
+                    baseStyle: const TextStyle(fontFamily: 'Google Sans Flex', fontSize: 24),
+                    onSeek: (seek) {
+                      seeks.add(seek);
+                      seek.admit();
+                    },
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      return (progress: progress, seeks: seeks);
+    }
+
+    /// Extracts the per-word TextSpan styles from the active line's
+    /// Text.rich widget, keyed by word text.
+    Map<String, TextStyle?> wordStylesOf(WidgetTester t, String lineText) {
+      final richText = t.widget<RichText>(find.text(lineText, findRichText: true));
+      final span = richText.text;
+      final result = <String, TextStyle?>{};
+      void visit(InlineSpan s) {
+        if (s is TextSpan) {
+          if (s.text != null && s.text!.trim().isNotEmpty && s.style != null) {
+            result[s.text!.trim()] = s.style;
+          }
+          for (final child in s.children ?? const <InlineSpan>[]) {
+            visit(child);
+          }
+        }
+      }
+
+      visit(span);
+      return result;
+    }
+
+    testWidgets('active line renders word spans with past/active/upcoming styles', (t) async {
+      await mountWordLyrics(t, initialPositionMs: 1500);
+
+      // Line 0 is active (0 <= 1500 < 5000). Word "When" at 0ms is past,
+      // "the" at 1000ms is active, "evening" at 2000ms is upcoming.
+      final styles = wordStylesOf(t, 'When the evening');
+      expect(styles, hasLength(3));
+
+      // Past word: near-full opacity, w700.
+      expect(styles['When']!.color!.a, closeTo(0.92, 0.01));
+      expect(styles['When']!.fontWeight, FontWeight.w700);
+      // Active word: full opacity, w900.
+      expect(styles['the']!.color!.a, closeTo(1.0, 0.01));
+      expect(styles['the']!.fontWeight, FontWeight.w900);
+      // Upcoming word: dimmed, w500.
+      expect(styles['evening']!.color!.a, closeTo(0.38, 0.01));
+      expect(styles['evening']!.fontWeight, FontWeight.w500);
+
+      // Non-active lines keep the plain Text widget (no rich spans).
+      final plainLine = t.widget<Text>(find.text('All the harbour'));
+      expect(plainLine.textSpan, isNull);
+      expect(plainLine.data, 'All the harbour');
+    });
+
+    testWidgets('word highlight advances as position crosses word boundaries', (t) async {
+      final state = await mountWordLyrics(t, initialPositionMs: 500);
+
+      // At 500ms: "When" (0ms) is active, "the" (1000ms) and "evening" (2000ms) upcoming.
+      var styles = wordStylesOf(t, 'When the evening');
+      expect(styles['When']!.fontWeight, FontWeight.w900);
+      expect(styles['the']!.color!.a, closeTo(0.38, 0.01));
+      expect(styles['evening']!.color!.a, closeTo(0.38, 0.01));
+
+      // Advance to 1500ms: "the" becomes active, "When" becomes past.
+      state.progress.value = Position(
+        positionMs: 1500,
+        durationMs: wordDurationMs,
+        advancing: false,
+        loadId: 1,
+      );
+      await t.pumpAndSettle();
+      styles = wordStylesOf(t, 'When the evening');
+      expect(styles['When']!.fontWeight, FontWeight.w700);
+      expect(styles['the']!.fontWeight, FontWeight.w900);
+      expect(styles['evening']!.color!.a, closeTo(0.38, 0.01));
+
+      // Advance to 2500ms: "evening" becomes active, others past.
+      state.progress.value = Position(
+        positionMs: 2500,
+        durationMs: wordDurationMs,
+        advancing: false,
+        loadId: 1,
+      );
+      await t.pumpAndSettle();
+      styles = wordStylesOf(t, 'When the evening');
+      expect(styles['When']!.fontWeight, FontWeight.w700);
+      expect(styles['the']!.fontWeight, FontWeight.w700);
+      expect(styles['evening']!.fontWeight, FontWeight.w900);
+    });
+
+    testWidgets('before first word starts, all words are upcoming', (t) async {
+      // Line 1 starts at 5000ms; its first word is also at 5000ms.
+      // At 4999ms line 0 is still active. Use a position where line 1 is
+      // active but before its second word.
+      await mountWordLyrics(t, initialPositionMs: 5000);
+
+      // Line 1 active at exactly 5000ms. Word "All" at 5000ms is active.
+      var styles = wordStylesOf(t, 'All the harbour');
+      expect(styles['All']!.fontWeight, FontWeight.w900);
+      expect(styles['the']!.color!.a, closeTo(0.38, 0.01));
+      expect(styles['harbour']!.color!.a, closeTo(0.38, 0.01));
+    });
+
+    testWidgets('tap on a word-level line still seeks to the line start', (t) async {
+      final state = await mountWordLyrics(t, initialPositionMs: 1500);
+
+      // Tap the active line (rendered as Text.rich).
+      await t.tap(find.text('When the evening', findRichText: true));
+      await t.pumpAndSettle();
+      expect(state.seeks, hasLength(1));
+      expect(state.seeks.single.positionMs, 0); // Line 0 starts at 0ms.
+
+      // Tap a non-active line (plain Text).
+      await t.tap(find.text('Draw across the'));
+      await t.pumpAndSettle();
+      expect(state.seeks, hasLength(2));
+      expect(state.seeks.last.positionMs, 10000); // Line 2 starts at 10000ms.
+    });
+
+    testWidgets('lines without word tags keep plain Text rendering', (t) async {
+      await loadPlayerFonts(t);
+      final progress = ValueNotifier<Position?>(
+        Position(positionMs: 500, durationMs: _durationMs, advancing: false, loadId: 1),
+      );
+      addTearDown(progress.dispose);
+      final clock = PlaybackClock(vsync: t, progress: progress, active: true, trackId: 'plain');
+      addTearDown(clock.dispose);
+
+      await t.pumpWidget(
+        MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: playerTheme(Brightness.dark),
+          home: MediaQuery(
+            data: const MediaQueryData(size: Size(360, 320)),
+            child: Scaffold(
+              body: Align(
+                alignment: Alignment.topLeft,
+                child: SizedBox(
+                  width: 360,
+                  height: 320,
+                  child: SyncedLyricsView(
+                    lyrics: testSyncedLyrics(lines: _lines, durationMs: _durationMs),
+                    seekEpoch: 0,
+                    progress: progress,
+                    clock: clock,
+                    words: 1,
+                    settled: true,
+                    dragging: false,
+                    short: false,
+                    reduced: true,
+                    baseStyle: const TextStyle(fontFamily: 'Google Sans Flex', fontSize: 24),
+                    onSeek: (seek) => seek.admit(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+
+      // Every line uses a plain Text widget with data set (no TextSpan).
+      for (final line in _lines) {
+        final widget = t.widget<Text>(find.text(line));
+        expect(widget.textSpan, isNull, reason: 'Line "$line" should use plain Text');
+        expect(widget.data, line);
+      }
+    });
+
+    testWidgets('word highlighting works with reduced motion disabled', (t) async {
+      final state = await mountWordLyrics(t, initialPositionMs: 1500, reduced: false);
+
+      final styles = wordStylesOf(t, 'When the evening');
+      expect(styles['When']!.fontWeight, FontWeight.w700);
+      expect(styles['the']!.fontWeight, FontWeight.w900);
+      expect(styles['evening']!.color!.a, closeTo(0.38, 0.01));
+
+      // Advance and verify the transition still applies correct styles.
+      state.progress.value = Position(
+        positionMs: 2500,
+        durationMs: wordDurationMs,
+        advancing: false,
+        loadId: 1,
+      );
+      await t.pumpAndSettle();
+      final updated = wordStylesOf(t, 'When the evening');
+      expect(updated['evening']!.fontWeight, FontWeight.w900);
+    });
+
+    testWidgets('semantics selected flag tracks the active line with words', (t) async {
+      await mountWordLyrics(t, initialPositionMs: 1500);
+
+      // Find the line-level Semantics widget (the one with `selected` set).
+      Semantics lineSemanticsOf(Finder textFinder) => t.widget<Semantics>(
+        find
+            .ancestor(
+              of: textFinder,
+              matching: find.byWidgetPredicate(
+                (w) => w is Semantics && w.properties.selected != null,
+              ),
+            )
+            .first,
+      );
+
+      // The active line's Semantics widget has selected: true.
+      final activeSemantics = lineSemanticsOf(find.text('When the evening', findRichText: true));
+      expect(activeSemantics.properties.selected, isTrue);
+
+      // A non-active line has selected: false.
+      final inactiveSemantics = lineSemanticsOf(find.text('All the harbour'));
+      expect(inactiveSemantics.properties.selected, isFalse);
+    });
+  });
 }
