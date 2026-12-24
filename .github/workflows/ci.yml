@@ -22,7 +22,7 @@ env:
   # Must match `VEHICOULE_PLUGINS_REV` at repository root (verified in `lint-and-security`).
   VEHICOULE_PLUGINS_REV: "5e7bdd44eca1660825f5667f61e96e9dc7473852"
   # Must match `VEHICOULE_BLOOD_REV` at repository root (verified in `lint-and-security`).
-  VEHICOULE_BLOOD_REV: "aa561adb2ade354df716281fb18acfe4e3a05271c99436a54f0fb82a48d20011"
+  VEHICOULE_BLOOD_REV: "ac6279bd9a9b2c816943bfec55acad7648881dd7ceff3d1c551e13d6748cf4f6"
 
 jobs:
   classify:
