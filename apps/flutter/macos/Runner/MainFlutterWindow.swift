@@ -2,7 +2,65 @@ import AVFoundation
 import Cocoa
 import CoreMedia
 import FlutterMacOS
+import ImageIO
 import MediaPlayer
+
+enum NowPlayingArtwork {
+  static let maximumEncodedByteCount = 8 * 1024 * 1024
+  static let maximumDimension = 512
+  static let maximumSourcePixelCount = 64_000_000
+
+  static func makeArtwork(from value: Any?) -> MPMediaItemArtwork? {
+    guard let typedData = value as? FlutterStandardTypedData,
+          typedData.type == .uInt8 else {
+      return nil
+    }
+    return makeArtwork(from: typedData.data)
+  }
+
+  static func makeArtwork(from data: Data) -> MPMediaItemArtwork? {
+    guard let image = image(from: data) else { return nil }
+    return MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+  }
+
+  static func image(from data: Data) -> NSImage? {
+    guard !data.isEmpty,
+          data.count <= maximumEncodedByteCount,
+          let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight] as? Int,
+          width > 0,
+          height > 0,
+          width <= maximumSourcePixelCount / height else {
+      return nil
+    }
+
+    let options: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+      kCGImageSourceThumbnailMaxPixelSize: maximumDimension,
+    ]
+    guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+      return nil
+    }
+    let size = CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+    guard size.width > 0,
+          size.height > 0,
+          max(size.width, size.height) <= CGFloat(maximumDimension) else {
+      return nil
+    }
+    return NSImage(cgImage: cgImage, size: size)
+  }
+
+  static func apply(_ artwork: MPMediaItemArtwork?, to info: inout [String: Any]) {
+    if let artwork = artwork {
+      info[MPMediaItemPropertyArtwork] = artwork
+    } else {
+      info.removeValue(forKey: MPMediaItemPropertyArtwork)
+    }
+  }
+}
 
 /// Runner window hosting the Flutter view controller and the native macOS audio
 /// bridge (`org.vehicoule/blood_audio` and `org.vehicoule/blood_audio_events`).
@@ -67,6 +125,7 @@ private final class BloodAudioBridge: NSObject, FlutterStreamHandler {
   private var avPlayer: AVPlayer?
   private var playerEndObserver: NSObjectProtocol?
   private var currentMediaURL: URL?
+  private var nowPlayingArtwork: MPMediaItemArtwork?
   private var remoteCommandTargets: [(MPRemoteCommand, Any)] = []
 
   init(messenger: FlutterBinaryMessenger) {
@@ -173,6 +232,9 @@ private final class BloodAudioBridge: NSObject, FlutterStreamHandler {
 
   private func doPlay(_ args: [String: Any]?) -> [String: Any] {
     let mediaSpec = resolveMediaURL(from: args)
+    // Play supplies the complete artwork value for the track. Missing or
+    // invalid bytes clear the previous cover instead of leaving a stale one.
+    nowPlayingArtwork = NowPlayingArtwork.makeArtwork(from: args?["artworkBytes"])
 
     lock.lock()
     if let value = args?["title"] as? String { title = value }
@@ -660,11 +722,13 @@ private final class BloodAudioBridge: NSObject, FlutterStreamHandler {
     info[MPMediaItemPropertyPlaybackDuration] = Double(currentDuration) / 1000.0
     info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = Double(currentPosition) / 1000.0
     info[MPNowPlayingInfoPropertyPlaybackRate] = currentPlaying ? 1.0 : 0.0
+    NowPlayingArtwork.apply(nowPlayingArtwork, to: &info)
     center.nowPlayingInfo = info
     center.playbackState = currentPlaying ? .playing : .paused
   }
 
   private func clearNowPlaying() {
+    nowPlayingArtwork = nil
     let center = MPNowPlayingInfoCenter.default()
     center.nowPlayingInfo = nil
     center.playbackState = .stopped

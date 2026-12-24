@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../artwork/artwork_source.dart';
+import '../artwork/artwork_store.dart';
+
 /// Method channel name registered by `MainFlutterWindow.swift` (macOS) and
 /// `BloodAudioBridge.kt` (Android).
 const String bloodAudioMethodChannelName = 'org.vehicoule/blood_audio';
@@ -10,6 +13,19 @@ const String bloodAudioMethodChannelName = 'org.vehicoule/blood_audio';
 /// Event channel name registered by `MainFlutterWindow.swift` (macOS) and
 /// `BloodAudioBridge.kt` (Android).
 const String bloodAudioEventChannelName = 'org.vehicoule/blood_audio_events';
+
+/// Default bound on how long [BloodAudioBridge.play] waits for cached artwork
+/// bytes before sending the native play without a cover.
+const Duration bloodAudioArtworkLoadTimeout = Duration(milliseconds: 500);
+
+/// Maximum encoded artwork bytes sent on play. Matches the native input cap
+/// (8 MiB) in `BloodAudioBridge.kt` and `MainFlutterWindow.swift`, so an
+/// oversized payload is dropped here instead of reaching the platform.
+const int bloodAudioMaxArtworkBytes = 8 * 1024 * 1024;
+
+/// Maximum accepted length of an artwork asset reference on play; longer
+/// references are ignored without touching the artwork store.
+const int bloodAudioMaxArtworkAssetLength = 1024;
 
 /// OS remote transport command emitted by `MPRemoteCommandCenter` or
 /// playback completion on the native audio bridge.
@@ -103,6 +119,15 @@ abstract interface class BloodAudioPort {
 
   void startListening();
 
+  /// Starts playback of the current track natively.
+  ///
+  /// [artworkAsset] carries the track's artwork reference (an opaque `media:`
+  /// ID or a bundled asset path). Implementations resolve its cached encoded
+  /// bytes and send them as `artworkBytes` on the native play call when
+  /// available; an unresolvable reference sends an explicit null so the native
+  /// side clears any previous cover instead of leaving a stale one.
+  /// Implementations may ignore the reference entirely (see
+  /// [NoopBloodAudioBridge]).
   Future<BloodAudioStatus?> play({
     String? title,
     String? artist,
@@ -111,6 +136,7 @@ abstract interface class BloodAudioPort {
     String? pluginId,
     String? providerId,
     int? providerHandle,
+    String? artworkAsset,
   });
 
   Future<BloodAudioStatus?> pause({int? positionMs});
@@ -140,9 +166,25 @@ abstract interface class BloodAudioPort {
 /// Degrades cleanly when the native channel is unavailable (e.g. headless test
 /// environments).
 final class BloodAudioBridge implements BloodAudioPort {
-  BloodAudioBridge({MethodChannel? methodChannel, EventChannel? eventChannel})
-    : _methodChannel = methodChannel ?? const MethodChannel(bloodAudioMethodChannelName),
-      _eventChannel = eventChannel ?? const EventChannel(bloodAudioEventChannelName);
+  BloodAudioBridge({
+    MethodChannel? methodChannel,
+    EventChannel? eventChannel,
+    this.artworkLoadTimeout = bloodAudioArtworkLoadTimeout,
+  }) : _methodChannel = methodChannel ?? const MethodChannel(bloodAudioMethodChannelName),
+       _eventChannel = eventChannel ?? const EventChannel(bloodAudioEventChannelName);
+
+  /// Shared artwork cache whose encoded bytes supply the opaque `media:` cover
+  /// sent on [play].
+  ///
+  /// `BloodCoreHost` assigns its own store here after construction, so a play
+  /// reuses the exact bytes the UI already loaded — no extra host or network
+  /// calls. When null, `media:` references resolve to an explicit null
+  /// `artworkBytes` (no cover) instead of failing the play.
+  ArtworkStore? artworkStore;
+
+  /// Bound on how long [play] waits for cached artwork bytes before sending
+  /// the native play without a cover.
+  final Duration artworkLoadTimeout;
 
   /// Queries the Android host (`BloodAudioBridge.kt`) for the app's private
   /// non-backed-up support directory (`Context.noBackupFilesDir`).
@@ -219,7 +261,10 @@ final class BloodAudioBridge implements BloodAudioPort {
     String? pluginId,
     String? providerId,
     int? providerHandle,
+    String? artworkAsset,
   }) async {
+    if (_disposed) return null;
+    final artworkBytes = await _resolveArtworkBytes(artworkAsset);
     final map = await _invokeMap('play', <String, Object?>{
       'title': ?title,
       'artist': ?artist,
@@ -228,8 +273,42 @@ final class BloodAudioBridge implements BloodAudioPort {
       'pluginId': ?pluginId,
       'providerId': ?providerId,
       'providerHandle': ?providerHandle,
+      if (artworkAsset != null) 'artworkBytes': artworkBytes,
     });
     return map == null ? null : BloodAudioStatus.fromMap(map);
+  }
+
+  /// Resolves the encoded cover bytes for [asset] from the shared
+  /// [artworkStore] cache, so a play reuses bytes the UI already loaded instead
+  /// of hitting the host artwork pipeline again.
+  ///
+  /// Returns null when [asset] is null, is not an opaque `media:` reference,
+  /// is longer than [bloodAudioMaxArtworkAssetLength], has no store attached,
+  /// or when the load fails, exceeds the configured timeout, or yields empty
+  /// or oversized (over [bloodAudioMaxArtworkBytes]) bytes. Failures never
+  /// throw: [play] continues without a cover, and the explicit null
+  /// `artworkBytes` clears any previous cover natively instead of leaving a
+  /// stale one. Bytes are resolved per call for this exact reference and are
+  /// never retained across plays.
+  Future<Uint8List?> _resolveArtworkBytes(String? asset) async {
+    if (asset == null || asset.length > bloodAudioMaxArtworkAssetLength) return null;
+    final mediaId = parseMediaArtworkId(asset);
+    if (mediaId == null) return null;
+    final store = artworkStore;
+    if (store == null) return null;
+    try {
+      final payload = await store.load(mediaId).timeout(artworkLoadTimeout);
+      final bytes = payload?.bytes;
+      if (bytes == null || bytes.isEmpty || bytes.lengthInBytes > bloodAudioMaxArtworkBytes) {
+        return null;
+      }
+      return bytes;
+    } on TimeoutException {
+      return null;
+    } catch (_) {
+      // Artwork is best-effort: a host read failure never blocks playback.
+      return null;
+    }
   }
 
   @override
@@ -328,6 +407,7 @@ final class NoopBloodAudioBridge implements BloodAudioPort {
     String? pluginId,
     String? providerId,
     int? providerHandle,
+    String? artworkAsset,
   }) async => null;
 
   @override

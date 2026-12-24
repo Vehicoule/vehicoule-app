@@ -2,6 +2,8 @@ package org.vehicoule.flutter
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -34,6 +36,128 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+
+// -- Artwork pipeline (pure, Android-free so unit tests can drive it) --
+
+/** Longest output edge for OS artwork (MediaSession art, notification icon). */
+internal const val MAX_ARTWORK_DIMENSION = 512
+
+/**
+ * Input cap for `artworkBytes` on play. Larger payloads are ignored so a
+ * hostile or buggy sender cannot force huge decodes; playback continues
+ * without artwork.
+ */
+internal const val MAX_ARTWORK_INPUT_BYTES = 8 * 1024 * 1024
+
+/** Pixel budget for the intermediate decode, bounding transient memory. */
+internal const val MAX_ARTWORK_DECODE_PIXELS: Long = 2048L * 2048L
+
+internal fun artworkInputAccepted(byteCount: Int): Boolean =
+    byteCount > 0 && byteCount <= MAX_ARTWORK_INPUT_BYTES
+
+/** Pixels a decode with [sample] would allocate (ceil-divided per axis). */
+internal fun artworkDecodedPixels(width: Int, height: Int, sample: Long): Long {
+    val w = (width.toLong() + sample - 1L) / sample
+    val h = (height.toLong() + sample - 1L) / sample
+    return w * h
+}
+
+/**
+ * Power-of-two `inSampleSize` for [BitmapFactory]: the largest sample that
+ * still leaves both axes at or above [maxDimension] (decode quality), raised
+ * further when needed to keep the decode within [maxPixels].
+ */
+internal fun artworkDecodeSampleSize(
+    width: Int,
+    height: Int,
+    maxDimension: Int = MAX_ARTWORK_DIMENSION,
+    maxPixels: Long = MAX_ARTWORK_DECODE_PIXELS,
+): Int {
+    if (width <= 0 || height <= 0 || maxDimension <= 0 || maxPixels <= 0L) return 1
+    var sample = 1L
+    while (width.toLong() / (sample * 2L) >= maxDimension.toLong() &&
+        height.toLong() / (sample * 2L) >= maxDimension.toLong()
+    ) {
+        sample *= 2L
+    }
+    while (artworkDecodedPixels(width, height, sample) > maxPixels) {
+        sample *= 2L
+    }
+    return sample.coerceAtMost(1L shl 30).toInt()
+}
+
+/**
+ * Output dimensions scaled to fit within [maxDimension] on both axes,
+ * preserving aspect ratio. Returns `0 to 0` for invalid input.
+ */
+internal fun artworkFitDimensions(
+    width: Int,
+    height: Int,
+    maxDimension: Int = MAX_ARTWORK_DIMENSION,
+): Pair<Int, Int> {
+    if (width <= 0 || height <= 0 || maxDimension <= 0) return 0 to 0
+    if (width <= maxDimension && height <= maxDimension) return width to height
+    val scale = minOf(maxDimension.toDouble() / width, maxDimension.toDouble() / height)
+    val outWidth = (width * scale).roundToInt().coerceIn(1, maxDimension)
+    val outHeight = (height * scale).roundToInt().coerceIn(1, maxDimension)
+    return outWidth to outHeight
+}
+
+/** What a `play` call must do with the current artwork state. */
+internal enum class ArtworkUpdate { KEEP, CLEAR, DECODE }
+
+/**
+ * Decides how [newIdentity]'s `play` args affect artwork. A replaced track
+ * always drops the previous track's art; an explicit, empty, oversized or
+ * malformed `artworkBytes` clears instead of decoding; identical bytes for the
+ * same track are kept to avoid redundant decodes on resume.
+ */
+internal fun decideArtworkUpdate(
+    currentIdentity: String?,
+    lastInput: ByteArray?,
+    newIdentity: String,
+    hasArtworkKey: Boolean,
+    newBytes: ByteArray?,
+): ArtworkUpdate {
+    val replaced = newIdentity != currentIdentity
+    if (!hasArtworkKey) return if (replaced) ArtworkUpdate.CLEAR else ArtworkUpdate.KEEP
+    if (newBytes == null || !artworkInputAccepted(newBytes.size)) return ArtworkUpdate.CLEAR
+    if (!replaced && lastInput != null && newBytes.contentEquals(lastInput)) {
+        return ArtworkUpdate.KEEP
+    }
+    return ArtworkUpdate.DECODE
+}
+
+/**
+ * Generation fence for asynchronous artwork decodes. A late decode result is
+ * applied only while its token still matches the current generation and the
+ * track identity that requested it; replacement, stop and release invalidate.
+ */
+internal class ArtworkLoadFence {
+    private var generation = 0L
+    private var identity: String? = null
+
+    @Synchronized
+    fun begin(identity: String): Long {
+        generation += 1L
+        this.identity = identity
+        return generation
+    }
+
+    @Synchronized
+    fun invalidate() {
+        generation += 1L
+        identity = null
+    }
+
+    @Synchronized
+    fun isCurrent(token: Long, identity: String): Boolean =
+        token == generation && this.identity == identity
+
+    @Synchronized
+    fun currentIdentity(): String? = identity
+}
 
 /**
  * Android platform-channel Media3 ExoPlayer & MediaSession bridge for Blood
@@ -101,10 +225,15 @@ class BloodAudioBridge(
     private var player: ExoPlayer? = null
     private var mediaSession: MediaSession? = null
     private var resolveJob: Job? = null
+    private var artworkJob: Job? = null
 
     private var currentTitle = ""
     private var currentArtist = ""
     private var currentDurationMs = 0L
+    private var currentArtwork: Bitmap? = null
+    private var artworkIdentity: String? = null
+    private var lastArtworkInput: ByteArray? = null
+    private val artworkFence = ArtworkLoadFence()
     private var currentPluginId: String? = null
     private var currentProviderId: String? = null
     private var currentProviderHandle: Long = 0L
@@ -333,12 +462,15 @@ class BloodAudioBridge(
 
     private fun updateMetadata() {
         val session = mediaSession ?: return
-        val metadata = MediaMetadata.Builder()
+        val builder = MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs.coerceAtLeast(0L))
-            .build()
-        session.setMetadata(metadata)
+        currentArtwork?.let { artwork ->
+            builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, artwork)
+            builder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, artwork)
+        }
+        session.setMetadata(builder.build())
     }
 
     private fun currentPlaybackStateCode(): Int {
@@ -381,19 +513,39 @@ class BloodAudioBridge(
         session.setPlaybackState(stateBuilder.build())
     }
 
-    private fun startForegroundService() {
-        if (serviceStarted || released) return
-        val token = mediaSession?.sessionToken ?: return
-        val intent = Intent(appContext, BloodAudioService::class.java).apply {
+    /**
+     * Intent for [BloodAudioService]. Never carries the artwork bitmap: a
+     * 512x512 ARGB bitmap alone fills the Binder transaction buffer, so the
+     * service reads the in-process [BloodAudioService.sharedArtwork] holder.
+     */
+    private fun buildServiceIntent(action: String?): Intent? {
+        val token = mediaSession?.sessionToken ?: return null
+        return Intent(appContext, BloodAudioService::class.java).apply {
+            if (action != null) setAction(action)
             putExtra(BloodAudioService.EXTRA_SESSION_TOKEN, token)
             putExtra(BloodAudioService.EXTRA_TITLE, currentTitle)
             putExtra(BloodAudioService.EXTRA_ARTIST, currentArtist)
         }
+    }
+
+    private fun startForegroundService() {
+        if (serviceStarted || released) return
+        val intent = buildServiceIntent(null) ?: return
         try {
             appContext.startForegroundService(intent)
             serviceStarted = true
         } catch (_: Throwable) {
             serviceStarted = false
+        }
+    }
+
+    /** Rebuilds the foreground notification so it picks up artwork changes. */
+    private fun refreshServiceNotification() {
+        if (!serviceStarted || released) return
+        val intent = buildServiceIntent(BloodAudioService.ACTION_REFRESH) ?: return
+        try {
+            appContext.startForegroundService(intent)
+        } catch (_: Throwable) {
         }
     }
 
@@ -426,6 +578,114 @@ class BloodAudioBridge(
         }
     }
 
+    // -- Artwork (best-effort: failures here never interrupt playback) --
+
+    /**
+     * Handles the optional `artworkBytes` (Flutter `Uint8List` -> `ByteArray`)
+     * on play. [identity] identifies the track the artwork belongs to.
+     */
+    private fun handleArtworkArgs(args: Map<*, *>?, identity: String) {
+        try {
+            val bytes = args?.get("artworkBytes") as? ByteArray
+            val decision = decideArtworkUpdate(
+                currentIdentity = artworkIdentity,
+                lastInput = lastArtworkInput,
+                newIdentity = identity,
+                hasArtworkKey = args?.containsKey("artworkBytes") == true,
+                newBytes = bytes,
+            )
+            when (decision) {
+                ArtworkUpdate.KEEP -> Unit
+                ArtworkUpdate.CLEAR -> {
+                    artworkIdentity = identity
+                    clearArtwork()
+                }
+                ArtworkUpdate.DECODE -> {
+                    artworkIdentity = identity
+                    startArtworkDecode(bytes ?: return, identity)
+                }
+            }
+        } catch (_: Throwable) {
+            // Artwork is best-effort; a bad payload must not break play.
+        }
+    }
+
+    /**
+     * Drops the current artwork immediately (replacement), then decodes the new
+     * bytes off the UI thread. The result is applied only while the load fence
+     * still matches, so stale async decodes never overwrite newer artwork.
+     */
+    private fun startArtworkDecode(bytes: ByteArray, identity: String) {
+        artworkJob?.cancel()
+        artworkJob = null
+        val token = artworkFence.begin(identity)
+        lastArtworkInput = bytes
+        setArtwork(null)
+        artworkJob = scope.launch {
+            val bitmap = withContext(Dispatchers.Default) { decodeArtworkBitmap(bytes) }
+            if (released || !artworkFence.isCurrent(token, identity)) {
+                return@launch
+            }
+            setArtwork(bitmap)
+        }
+    }
+
+    /** Clears artwork state and fences any in-flight decode (stop/release). */
+    private fun clearArtwork() {
+        artworkFence.invalidate()
+        artworkJob?.cancel()
+        artworkJob = null
+        lastArtworkInput = null
+        setArtwork(null)
+    }
+
+    /** Shares the bitmap in-process with the session metadata and the service. */
+    private fun setArtwork(bitmap: Bitmap?) {
+        val changed = currentArtwork !== bitmap || BloodAudioService.sharedArtwork !== bitmap
+        currentArtwork = bitmap
+        BloodAudioService.sharedArtwork = bitmap
+        if (changed) {
+            updateMetadata()
+            refreshServiceNotification()
+        }
+    }
+
+    /**
+     * Decodes and downsamples to at most [MAX_ARTWORK_DIMENSION] per edge.
+     * Runs off the UI thread; malformed, unsupported or oversized input
+     * returns null instead of throwing so playback is never interrupted.
+     */
+    private fun decodeArtworkBitmap(bytes: ByteArray): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val width = bounds.outWidth
+            val height = bounds.outHeight
+            if (width <= 0 || height <= 0) {
+                null
+            } else {
+                val options = BitmapFactory.Options().apply {
+                    inSampleSize = artworkDecodeSampleSize(width, height)
+                }
+                val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+                if (decoded == null) {
+                    null
+                } else {
+                    val (targetWidth, targetHeight) = artworkFitDimensions(decoded.width, decoded.height)
+                    if (decoded.width == targetWidth && decoded.height == targetHeight) {
+                        decoded
+                    } else {
+                        val scaled = Bitmap.createScaledBitmap(decoded, targetWidth, targetHeight, true)
+                        if (scaled !== decoded) decoded.recycle()
+                        scaled
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun doPlay(args: Map<*, *>?): Map<String, Any?> {
         if (released) return statusMap()
         applyTrackMetadata(args)
@@ -438,6 +698,10 @@ class BloodAudioBridge(
         } else {
             null
         }
+        handleArtworkArgs(
+            args,
+            trackKey ?: "meta:$currentTitle\u0000$currentArtist\u0000$currentDurationMs",
+        )
 
         lastError = null
         desiredPlaying = true
@@ -601,6 +865,8 @@ class BloodAudioBridge(
         updatePlaybackState()
         mediaSession?.isActive = false
         stopForegroundService()
+        artworkIdentity = null
+        clearArtwork()
         return statusMap()
     }
 
@@ -648,6 +914,8 @@ class BloodAudioBridge(
         loadGeneration.incrementAndGet()
         resolveJob?.cancel()
         resolveJob = null
+        artworkIdentity = null
+        clearArtwork()
         scope.cancel()
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
