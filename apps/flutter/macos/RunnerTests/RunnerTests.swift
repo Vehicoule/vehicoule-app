@@ -843,6 +843,20 @@ final class BloodDownloadAdapterTests: XCTestCase {
     }
   }
 
+  /// Waits on a semaphore on a GCD queue so async tests can block on
+  /// worker-thread seams without starving the cooperative pool (DispatchSemaphore.wait
+  /// is unavailable from asynchronous contexts); false on timeout.
+  private func waitSemaphore(
+    _ semaphore: DispatchSemaphore, timeout: TimeInterval = 15
+  ) async -> Bool {
+    await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .userInitiated).async {
+        let acquired = semaphore.wait(timeout: .now() + timeout) == .success
+        continuation.resume(returning: acquired)
+      }
+    }
+  }
+
   // MARK: Full download, verification, publication
 
   func testFullDownloadPublishesVerifiedFile() async throws {
@@ -1207,6 +1221,45 @@ final class BloodDownloadAdapterTests: XCTestCase {
     XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())))
   }
 
+  func testPublishIOErrorFailsConsistentlyWithoutPausedState() async throws {
+    let body = makeBody(64 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.prePublishHook = { _ in
+        // Force the exclusive rename to fail with errno != EEXIST: replace
+        // the files directory with a regular file so the target path's
+        // parent is not a directory (ENOTDIR).
+        let files = self.filesDir()
+        try? FileManager.default.removeItem(at: files)
+        FileManager.default.createFile(atPath: files.path, contents: Data([0x7F]))
+      }
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let failed = await collector.waitFor(action: "failed", jobId: "1")
+    XCTAssertEqual(failed?["error"] as? String, "publish_failed")
+    XCTAssertTrue(collector.events(action: "complete", jobId: "1").isEmpty)
+    XCTAssertTrue(collector.events(action: "verified", jobId: "1").isEmpty)
+    XCTAssertTrue(collector.events(action: "paused", jobId: "1").isEmpty)
+    // Nothing is published and the staging copy is discarded.
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertNil(
+      BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir()))
+    )
+    // The sidecar records the failure, not a paused state.
+    XCTAssertEqual(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir())?.state, "failed")
+    // The registry agrees: failed, not paused (pause on a terminal job is a
+    // read-only state probe).
+    let probe = await adapter.pauseDownload(jobId: "1", attempt: "1")
+    guard case .success(let reply) = probe else { return XCTFail("probe failed: \(probe)") }
+    XCTAssertEqual(reply["state"] as? String, "failed")
+  }
+
   // MARK: Cancel, pause/resume, remove
 
   func testCancelDeletesStaging() async throws {
@@ -1322,6 +1375,145 @@ final class BloodDownloadAdapterTests: XCTestCase {
     guard case .success = coldRemove else { return XCTFail("cold remove failed: \(coldRemove)") }
     XCTAssertNil(BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "2", in: downloadsDir())))
     XCTAssertNil(BloodDownloadSidecar.read(jobId: "2", in: downloadsDir()))
+  }
+
+  func testRemovePreservesUnrelatedPublishedFileWithoutBinding() async throws {
+    let body = makeBody(32 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector)
+
+    // An unrelated valid file at files/<sourceId>.bin (e.g. a local import)
+    // must survive a remove that no registry job or sidecar ties to it.
+    try FileManager.default.createDirectory(at: filesDir(), withIntermediateDirectories: true)
+    let unrelated = Data("local import bytes".utf8)
+    let unrelatedURL = filesDir().appendingPathComponent("777.bin")
+    try unrelated.write(to: unrelatedURL)
+
+    // Unknown job with no sidecar: nothing ties jobId 999 to sourceId 777.
+    let wrongRemove = await adapter.removeDownload(jobId: "999", sourceId: "777")
+    guard case .success = wrongRemove else { return XCTFail("remove failed: \(wrongRemove)") }
+    XCTAssertEqual(try Data(contentsOf: unrelatedURL), unrelated)
+
+    // A live job tied to another source: an untied remove still preserves
+    // the unrelated file (and the job's own published copy).
+    let start = await startJob(adapter, jobId: "1", sourceId: "100")
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+    let verified = await collector.waitFor(action: "verified", jobId: "1")
+    XCTAssertNotNil(verified)
+
+    let mismatched = await adapter.removeDownload(jobId: "1", sourceId: "777")
+    guard case .success = mismatched else { return XCTFail("remove failed: \(mismatched)") }
+    XCTAssertEqual(try Data(contentsOf: unrelatedURL), unrelated)
+    XCTAssertNotNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+
+    // The tied remove deletes the job's own published copy and still
+    // preserves the unrelated file.
+    let tied = await adapter.removeDownload(jobId: "1", sourceId: "100")
+    guard case .success = tied else { return XCTFail("remove failed: \(tied)") }
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertEqual(try Data(contentsOf: unrelatedURL), unrelated)
+  }
+
+  // MARK: Verify-window cancel/pause fencing
+
+  func testCancelDuringVerifyWindowDoesNotPublish() async throws {
+    let body = makeBody(64 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let hookEntered = DispatchSemaphore(value: 0)
+    let releaseHook = DispatchSemaphore(value: 0)
+    let cancelRecorded = DispatchSemaphore(value: 0)
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.prePublishHook = { _ in
+        hookEntered.signal()
+        releaseHook.wait()
+      }
+      $0.transferFlagsObserver = { cancelRecorded.signal() }
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    // Block until the worker is inside the verify window, then trigger the
+    // cancel; the flags observer confirms the request was recorded before
+    // the hook is released, so the cancel deterministically wins.
+    let entered = await waitSemaphore(hookEntered)
+    XCTAssertTrue(entered)
+    let cancelTask = Task { await adapter.cancelDownload(jobId: "1", attempt: "1") }
+    let recorded = await waitSemaphore(cancelRecorded)
+    XCTAssertTrue(recorded)
+    releaseHook.signal()
+
+    let cancel = await cancelTask.value
+    guard case .success(let reply) = cancel else { return XCTFail("cancel failed: \(cancel)") }
+    XCTAssertEqual(reply["state"] as? String, "cancelled")
+
+    let cancelled = await collector.waitFor(action: "cancelled", jobId: "1")
+    XCTAssertNotNil(cancelled)
+    XCTAssertTrue(collector.events(action: "complete", jobId: "1").isEmpty)
+    XCTAssertTrue(collector.events(action: "verified", jobId: "1").isEmpty)
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertNil(
+      BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir()))
+    )
+    XCTAssertNil(BloodDownloadSidecar.read(jobId: "1", in: downloadsDir()))
+    // The registry reflects the cancellation, not a publication (pause on a
+    // terminal job is a read-only state probe).
+    let probe = await adapter.pauseDownload(jobId: "1", attempt: "1")
+    guard case .success(let probeReply) = probe else { return XCTFail("probe failed: \(probe)") }
+    XCTAssertEqual(probeReply["state"] as? String, "cancelled")
+  }
+
+  func testPauseDuringVerifyWindowKeepsStagedPartialWithoutPublishing() async throws {
+    let body = makeBody(64 * 1024)
+    let server = try makeServer { _ in
+      BloodDownloadTestServer.Response(status: 200, body: body)
+    }
+    let collector = BloodDownloadEventCollector()
+    let hookEntered = DispatchSemaphore(value: 0)
+    let releaseHook = DispatchSemaphore(value: 0)
+    let pauseRecorded = DispatchSemaphore(value: 0)
+    let adapter = makeAdapter(resolver: makeResolver(url: server.url()), collector: collector) {
+      $0.prePublishHook = { _ in
+        hookEntered.signal()
+        releaseHook.wait()
+      }
+      $0.transferFlagsObserver = { pauseRecorded.signal() }
+    }
+
+    let start = await startJob(adapter)
+    guard case .success = start else { return XCTFail("start failed: \(start)") }
+
+    let entered = await waitSemaphore(hookEntered)
+    XCTAssertTrue(entered)
+    let pauseTask = Task { await adapter.pauseDownload(jobId: "1", attempt: "1") }
+    let recorded = await waitSemaphore(pauseRecorded)
+    XCTAssertTrue(recorded)
+    releaseHook.signal()
+
+    let pause = await pauseTask.value
+    guard case .success(let reply) = pause else { return XCTFail("pause failed: \(pause)") }
+    XCTAssertEqual(reply["state"] as? String, "paused")
+    XCTAssertEqual(reply["bytes"] as? String, String(body.count))
+
+    let paused = await collector.waitFor(action: "paused", jobId: "1")
+    XCTAssertNotNil(paused)
+    XCTAssertTrue(collector.events(action: "complete", jobId: "1").isEmpty)
+    XCTAssertTrue(collector.events(action: "verified", jobId: "1").isEmpty)
+    // Nothing is published; the staged partial is kept at the verified size.
+    XCTAssertNil(BloodDownloadStorage.fileSize(filesDir().appendingPathComponent("100.bin")))
+    XCTAssertEqual(
+      BloodDownloadStorage.fileSize(BloodDownloadSidecar.partURL(jobId: "1", in: downloadsDir())),
+      Int64(body.count)
+    )
+    let sidecar = BloodDownloadSidecar.read(jobId: "1", in: downloadsDir())
+    XCTAssertEqual(sidecar?.state, "paused")
+    XCTAssertEqual(sidecar?.bytes, Int64(body.count))
   }
 
   // MARK: Cold-start reconciliation

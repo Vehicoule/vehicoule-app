@@ -517,7 +517,8 @@ final class BloodVCPDownloadResolver: BloodDownloadResolving {
 /// (256 MiB per file, 2 GiB quota across `offline-v1`, 15 s connect/read
 /// bound, 1 h whole-transfer bound, progress throttle 500 ms / 1 MiB, 3
 /// concurrent transfers, Retry-After bounded to 60 s). Tests override caps,
-/// timeouts and the clock, and can allow plain HTTP on loopback only.
+/// timeouts and the clock, can allow plain HTTP on loopback only, and can
+/// observe pause/cancel flag requests.
 struct BloodDownloadConfiguration {
   let supportDir: URL
   let resolver: BloodDownloadResolving
@@ -532,8 +533,13 @@ struct BloodDownloadConfiguration {
   var maxRetryAfterMs: UInt64 = 60_000
   var allowLoopbackHTTP = false
   /// Test seam: invoked with the staging file URL after fsync and before the
-  /// re-read/re-hash verification, so tests can tamper with staged bytes.
+  /// re-read/re-hash verification, so tests can tamper with staged bytes or
+  /// block during verification while triggering cancel/pause.
   var prePublishHook: ((URL) -> Void)?
+  /// Test seam: invoked after a pause/cancel request is recorded on a job's
+  /// transfer flags, so tests can deterministically confirm the request
+  /// landed while the worker is blocked in `prePublishHook`.
+  var transferFlagsObserver: (() -> Void)?
   var now: () -> Date = { Date() }
 }
 
@@ -582,7 +588,7 @@ enum BloodDownloadSidecar {
     var sha256: String?
   }
 
-  static let allowedStates: Set<String> = ["downloading", "paused", "published"]
+  static let allowedStates: Set<String> = ["downloading", "paused", "failed", "published"]
 
   static func partURL(jobId: String, in downloadsDir: URL) -> URL {
     downloadsDir.appendingPathComponent("\(jobId).part", isDirectory: false)
@@ -721,13 +727,30 @@ private let bloodRenameExcl: UInt32 = 0x00000004
 
 /// Cancellation flags shared between the adapter (pause/cancel callers) and
 /// the transfer worker plus its URLSession delegate.
-private final class BloodDownloadTransferFlags {
+final class BloodDownloadTransferFlags {
   private let lock = NSLock()
   private var pause = false
   private var cancel = false
+  private let onRequest: (() -> Void)?
 
-  func requestPause() { lock.lock(); pause = true; lock.unlock() }
-  func requestCancel() { lock.lock(); cancel = true; lock.unlock() }
+  init(onRequest: (() -> Void)? = nil) {
+    self.onRequest = onRequest
+  }
+
+  func requestPause() {
+    lock.lock()
+    pause = true
+    lock.unlock()
+    onRequest?()
+  }
+
+  func requestCancel() {
+    lock.lock()
+    cancel = true
+    lock.unlock()
+    onRequest?()
+  }
+
   var pauseRequested: Bool { lock.lock(); defer { lock.unlock() }; return pause }
   var cancelRequested: Bool { lock.lock(); defer { lock.unlock() }; return cancel }
 }
@@ -1458,7 +1481,11 @@ private final class BloodDownloadTransferWorker {
 
   /// Re-reads the staging file, re-hashes it, and requires size and digest to
   /// match the streaming measurements before the exclusive atomic publication
-  /// into `offline-v1/files/<sourceId>.bin`.
+  /// into `offline-v1/files/<sourceId>.bin`. Cancel/pause requested at any
+  /// point during verification win over the publication: the fenced gate
+  /// after the re-hash and the atomic commit around the rename re-check the
+  /// transfer flags under the registry lock, so no cancel/pause that wins
+  /// the lock is ever followed by a publish.
   private func verifyAndPublish(
     partURL: URL,
     filesDir: URL,
@@ -1472,7 +1499,8 @@ private final class BloodDownloadTransferWorker {
       try? handle.synchronize()
       try? handle.close()
     }
-    // Test seam: tamper with the staged bytes between transfer and verify.
+    // Test seam: tamper with the staged bytes between transfer and verify,
+    // or block here while a test triggers cancel/pause.
     configuration.prePublishHook?(partURL)
 
     let streamedDigest = BloodDownloadStorage.hexDigest(hasher.finalize())
@@ -1493,31 +1521,72 @@ private final class BloodDownloadTransferWorker {
       return
     }
 
+    // Fenced gate after the re-hash: a cancel/pause that won the registry
+    // lock during verification must not be followed by a publication.
+    switch adapter?.publishGate(jobId: jobId, flags: flags) {
+    case .cancelled:
+      finalizeCancelled(partURL: partURL, downloadsDir: downloadsDir)
+      return
+    case .paused:
+      finalizePaused(
+        partURL: partURL, downloadsDir: downloadsDir, bytes: bytes,
+        totalBytes: totalBytes, error: nil, retryAfterMs: nil
+      )
+      return
+    case .superseded:
+      // The registry no longer binds this worker to the job: the superseding
+      // path owns the terminal state and event.
+      return
+    case nil:
+      return
+    case .proceed:
+      break
+    }
+
     try? FileManager.default.createDirectory(at: filesDir, withIntermediateDirectories: true)
     let target = filesDir.appendingPathComponent("\(identity.sourceId).bin", isDirectory: false)
-    if renamex_np(partURL.path, target.path, bloodRenameExcl) != 0 {
-      if errno == EEXIST {
-        // A concurrent publisher keeps its file; the duplicate staging copy
-        // is discarded and the job fails instead of overwriting.
-        deleteStaging(partURL: partURL, downloadsDir: downloadsDir)
-        emitFailed("publish_conflict", bytes: 0)
-        adapter?.finishJob(jobId: jobId, state: "failed", bytes: 0)
-      } else {
-        emitFailed("publish_failed")
-        adapter?.finishJob(jobId: jobId, state: "paused", bytes: bytes, totalBytes: totalBytes)
-      }
+
+    // Atomic commit: the final flag re-check, the exclusive rename and the
+    // registry transition happen under one registry-lock hold, so no
+    // cancel/pause can win between the check and the rename.
+    switch adapter?.commitPublish(
+      jobId: jobId, flags: flags, partURL: partURL, target: target,
+      bytes: bytes, totalBytes: totalBytes
+    ) {
+    case .published:
+      BloodDownloadStorage.fsyncDirectory(filesDir)
+      writeSidecar(
+        downloadsDir: downloadsDir, state: "published", bytes: bytes,
+        totalBytes: totalBytes, sha256: streamedDigest
+      )
+      lastKnownBytes = bytes
+      emitEvent(action: "complete", bytes: bytes, totalBytes: totalBytes, error: nil, retryAfterMs: nil)
+      emitEvent(action: "verified", bytes: bytes, totalBytes: totalBytes, error: nil, retryAfterMs: nil)
+    case .conflict:
+      // A concurrent publisher keeps its file; the duplicate staging copy is
+      // discarded and the job fails instead of overwriting.
+      deleteStaging(partURL: partURL, downloadsDir: downloadsDir)
+      emitFailed("publish_conflict", bytes: 0)
+    case .ioError:
+      // Publish I/O failure: consistently failed (the commit already
+      // transitioned the registry). The staging copy is discarded and the
+      // sidecar records the failure so no paused state diverges across
+      // host/Blood/native.
+      try? FileManager.default.removeItem(at: partURL)
+      writeSidecar(downloadsDir: downloadsDir, state: "failed", bytes: 0, totalBytes: nil, sha256: nil)
+      emitFailed("publish_failed", bytes: 0)
+    case .cancelled:
+      finalizeCancelled(partURL: partURL, downloadsDir: downloadsDir)
+    case .paused:
+      finalizePaused(
+        partURL: partURL, downloadsDir: downloadsDir, bytes: bytes,
+        totalBytes: totalBytes, error: nil, retryAfterMs: nil
+      )
+    case .superseded:
+      return
+    case nil:
       return
     }
-    BloodDownloadStorage.fsyncDirectory(filesDir)
-
-    writeSidecar(
-      downloadsDir: downloadsDir, state: "published", bytes: bytes,
-      totalBytes: totalBytes, sha256: streamedDigest
-    )
-    lastKnownBytes = bytes
-    adapter?.finishJob(jobId: jobId, state: "published", bytes: bytes, totalBytes: totalBytes)
-    emitEvent(action: "complete", bytes: bytes, totalBytes: totalBytes, error: nil, retryAfterMs: nil)
-    emitEvent(action: "verified", bytes: bytes, totalBytes: totalBytes, error: nil, retryAfterMs: nil)
   }
 
   private func markResumable(downloadsDir: URL, bytes: Int64, totalBytes: Int64?) {
@@ -1564,18 +1633,40 @@ private final class BloodDownloadTransferWorker {
 // MARK: - Download adapter engine
 
 private final class BloodDownloadJobState {
-  let flags = BloodDownloadTransferFlags()
+  let flags: BloodDownloadTransferFlags
   var identity: BloodDownloadJobIdentity
   var state: String
   var bytes: Int64
   var totalBytes: Int64?
   var worker: BloodDownloadTransferWorker?
 
-  init(identity: BloodDownloadJobIdentity, state: String, bytes: Int64) {
+  init(
+    identity: BloodDownloadJobIdentity, state: String, bytes: Int64,
+    flagsObserver: (() -> Void)? = nil
+  ) {
+    self.flags = BloodDownloadTransferFlags(onRequest: flagsObserver)
     self.identity = identity
     self.state = state
     self.bytes = bytes
   }
+}
+
+/// Outcome of the fenced pre-publish gate (`BloodDownloadAdapter.publishGate`).
+enum BloodDownloadPublishGate {
+  case proceed
+  case cancelled
+  case paused
+  case superseded
+}
+
+/// Outcome of the atomic publish commit (`BloodDownloadAdapter.commitPublish`).
+enum BloodDownloadPublishCommit {
+  case published
+  case conflict
+  case ioError
+  case cancelled
+  case paused
+  case superseded
 }
 
 /// Native download engine behind `org.vehicoule/blood_downloads`. Owns the
@@ -1697,6 +1788,14 @@ final class BloodDownloadAdapter {
     lock.lock()
     defer { lock.unlock() }
     guard let job = jobs[jobId] else { return }
+    transitionJobLocked(job, state: state, bytes: bytes, totalBytes: totalBytes)
+  }
+
+  /// Caller holds `lock`. Transitions the job, decrementing the active
+  /// transfer count exactly once when leaving the downloading state.
+  private func transitionJobLocked(
+    _ job: BloodDownloadJobState, state: String, bytes: Int64, totalBytes: Int64?
+  ) {
     if job.state == "downloading" {
       activeTransfers = max(0, activeTransfers - 1)
     }
@@ -1704,6 +1803,54 @@ final class BloodDownloadAdapter {
     job.bytes = bytes
     if let totalBytes = totalBytes { job.totalBytes = totalBytes }
     job.worker = nil
+  }
+
+  /// Read-only gate decided under the registry lock after the staging
+  /// re-hash: the worker may only attempt publication while the registry
+  /// still binds this worker to the job (same flags object, still
+  /// downloading) and no cancel/pause was requested. The worker performs
+  /// the matching finalization outside the lock.
+  func publishGate(jobId: String, flags: BloodDownloadTransferFlags) -> BloodDownloadPublishGate {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let job = jobs[jobId], job.flags === flags, job.state == "downloading" else {
+      return .superseded
+    }
+    if flags.cancelRequested { return .cancelled }
+    if flags.pauseRequested { return .paused }
+    return .proceed
+  }
+
+  /// Atomic publish commit: under one registry-lock hold, re-checks the gate
+  /// conditions and, when clear, exclusively renames the staged file into
+  /// place and transitions the registry. A cancel/pause that wins the lock
+  /// first is therefore never followed by a publication, and one arriving
+  /// after the commit observes the transitioned state.
+  func commitPublish(
+    jobId: String,
+    flags: BloodDownloadTransferFlags,
+    partURL: URL,
+    target: URL,
+    bytes: Int64,
+    totalBytes: Int64?
+  ) -> BloodDownloadPublishCommit {
+    lock.lock()
+    defer { lock.unlock() }
+    guard let job = jobs[jobId], job.flags === flags, job.state == "downloading" else {
+      return .superseded
+    }
+    if flags.cancelRequested { return .cancelled }
+    if flags.pauseRequested { return .paused }
+    if renamex_np(partURL.path, target.path, bloodRenameExcl) != 0 {
+      let publishErrno = errno
+      // Both failure modes discard the staging copy and fail the job; the
+      // worker performs the matching cleanup and terminal event outside the
+      // lock.
+      transitionJobLocked(job, state: "failed", bytes: 0, totalBytes: nil)
+      return publishErrno == EEXIST ? .conflict : .ioError
+    }
+    transitionJobLocked(job, state: "published", bytes: bytes, totalBytes: totalBytes)
+    return .published
   }
 
   // MARK: startDownload
@@ -2029,9 +2176,14 @@ final class BloodDownloadAdapter {
       return .failure(.invalidArgs("jobId and sourceId must be canonical u64 decimal strings"))
     }
     // Stop a live job first (remove carries no attempt; the wire layer fences).
+    // Capture the jobId↔sourceId binding before stopping: the worker's
+    // cancellation finalization deletes the sidecar.
     lock.lock()
     let state = jobs[jobId]
+    let tiedToSource = state?.identity.sourceId == sourceId
     lock.unlock()
+    let downloadsDir = BloodOfflineLayout.downloads(in: configuration.supportDir)
+    let sidecarSource = BloodDownloadSidecar.read(jobId: jobId, in: downloadsDir)?.sourceId
     if let state = state, state.state == "downloading" {
       state.flags.requestCancel()
       let worker = state.worker
@@ -2043,11 +2195,15 @@ final class BloodDownloadAdapter {
       finishJob(jobId: jobId, state: "cancelled", bytes: 0)
     }
     deleteArtifacts(jobId: jobId)
-    // Delete the published copy only when it passes the strict resolver checks
-    // (canonical id, regular file, owned by the current user, no symlink).
-    if let published = BloodLocalFileResolver.resolve(
-      id: sourceId, supportDir: configuration.supportDir
-    ) {
+    // Delete the published copy only when this jobId is tied to the sourceId
+    // through the registry or the sidecar, so a remove can never delete an
+    // unrelated local import sharing offline-v1/files; the strict resolver
+    // checks (canonical id, regular file, owned by the current user, no
+    // symlink) still apply.
+    if tiedToSource || sidecarSource == sourceId,
+       let published = BloodLocalFileResolver.resolve(
+         id: sourceId, supportDir: configuration.supportDir
+       ) {
       try? FileManager.default.removeItem(at: published)
       BloodDownloadStorage.fsyncDirectory(BloodOfflineLayout.files(in: configuration.supportDir))
     }
@@ -2125,7 +2281,7 @@ final class BloodDownloadAdapter {
 
     // Sidecars: published copies are re-hashed against the sidecar digest;
     // tampered or missing copies are reported revoked so the host unlinks
-    // them. Stale paused sidecars without a partial are cleaned up.
+    // them. Stale non-published sidecars without a partial are cleaned up.
     for entry in entries {
       let name = entry.lastPathComponent
       guard name.hasSuffix(".json") else { continue }
@@ -2171,7 +2327,7 @@ final class BloodDownloadAdapter {
             "bytes": "0", "error": "missing",
           ])
         }
-      case "paused", "downloading":
+      case "paused", "downloading", "failed":
         let partURL = BloodDownloadSidecar.partURL(jobId: jobId, in: downloadsDir)
         if BloodDownloadStorage.fileSize(partURL) == nil {
           try? FileManager.default.removeItem(at: entry)
@@ -2195,7 +2351,8 @@ final class BloodDownloadAdapter {
     resuming: Bool
   ) -> Result<[String: Any], BloodDownloadError> {
     let state = BloodDownloadJobState(
-      identity: identity, state: "downloading", bytes: partialBytes
+      identity: identity, state: "downloading", bytes: partialBytes,
+      flagsObserver: configuration.transferFlagsObserver
     )
     let worker = BloodDownloadTransferWorker(
       adapter: self,
