@@ -118,6 +118,7 @@ class BloodDownloadsTest {
     private fun newStore(
         maxFileBytes: Long = BLOOD_DOWNLOAD_MAX_FILE_BYTES,
         quotaBytes: Long = BLOOD_DOWNLOAD_QUOTA_BYTES,
+        allowLoopbackHTTP: Boolean = true,
         beforeVerifyHook: (File) -> Unit = {},
     ): BloodDownloadStore = BloodDownloadStore(
         supportDir = root,
@@ -125,6 +126,7 @@ class BloodDownloadsTest {
         emitEvent = { event -> events += event },
         maxFileBytes = maxFileBytes,
         quotaBytes = quotaBytes,
+        allowLoopbackHTTP = allowLoopbackHTTP,
         beforeVerifyHook = beforeVerifyHook,
     ).also { store = it }
 
@@ -443,6 +445,95 @@ class BloodDownloadsTest {
     }
 
     @Test
+    fun productionDefaultRefusesLoopbackHttpBeforeAnyByte() = runBlocking {
+        // Production default: the store is constructed without
+        // allowLoopbackHTTP, so plain HTTP is refused even on loopback
+        // (SSRF/plaintext finding). Only tests opt in.
+        val productionStore = BloodDownloadStore(
+            supportDir = root,
+            resolver = resolver,
+            emitEvent = { event -> events += event },
+        ).also { store = it }
+
+        for (url in listOf(
+            "http://127.0.0.1:${server.address.port}/file",
+            "http://localhost:${server.address.port}/file",
+            "http://[::1]:${server.address.port}/file",
+        )) {
+            resolver.urlOverride = url
+            assertError(
+                productionStore.startDownload(startArgs()),
+                BloodDownloadErrors.UNSUPPORTED_STREAM,
+                "invalid_stream",
+            )
+        }
+        // Resolution happened (to obtain the URL) but zero engine calls, zero
+        // bytes on disk and no transfer events.
+        assertEquals(3, resolver.calls.get())
+        assertEquals(0, requests.size)
+        assertFalse(partFile("1").exists())
+        assertFalse(publishedFile("2").exists())
+        synchronized(events) {
+            assertTrue("no events expected, got $events", events.isEmpty())
+        }
+
+        // The redirect-target gate is the same check with the store's flag:
+        // the 3xx branch validates the Location through checkBloodDownloadUrl,
+        // so a production store refuses a loopback http redirect target exactly
+        // like an initial URL, while a test store accepts it.
+        val now = System.currentTimeMillis()
+        val loopbackUrl = "http://127.0.0.1:${server.address.port}/x"
+        assertEquals(
+            BloodDownloadUrlCheck.INVALID,
+            checkBloodDownloadUrl(loopbackUrl, null, now),
+        )
+        assertEquals(
+            BloodDownloadUrlCheck.OK,
+            checkBloodDownloadUrl(loopbackUrl, null, now, allowLoopbackHTTP = true),
+        )
+    }
+
+    @Test
+    fun loopbackRedirectIsFollowedWhenAllowed() = runBlocking {
+        val content = testBytes(64 * 1024)
+        handler = { exchange, index ->
+            if (index == 0) {
+                exchange.responseHeaders.set(
+                    "Location",
+                    "http://127.0.0.1:${server.address.port}/file",
+                )
+                respond(exchange, 302, ByteArray(0), declaredLength = -1)
+            } else {
+                respond(exchange, 200, content)
+            }
+        }
+
+        store.startDownload(startArgs())
+        awaitEvent("verified", "1")
+        assertEquals(2, requests.size)
+        assertTrue(content.contentEquals(publishedFile("2").readBytes()))
+    }
+
+    @Test
+    fun nonLoopbackHttpRedirectIsRefusedBeforeAnyByte() = runBlocking {
+        // The redirect target is re-validated before any connection to it: a
+        // plain-HTTP location outside loopback is refused with
+        // unsupported_stream, zero bytes written, nothing published. No
+        // external network is touched (the refusal precedes openConnection).
+        handler = { exchange, _ ->
+            exchange.responseHeaders.set("Location", "http://example.com/file")
+            respond(exchange, 302, ByteArray(0), declaredLength = -1)
+        }
+
+        store.startDownload(startArgs())
+        val failed = awaitEvent("failed", "1")
+        assertEquals("unsupported_stream", failed["error"])
+        assertEquals(1, requests.size)
+        assertFalse(partFile("1").exists())
+        assertFalse(publishedFile("2").exists())
+    }
+
+    @Test
     fun invalidArgumentsAreRejected() = runBlocking {
         val badArgs = listOf<Map<String, Any?>?>(
             null,
@@ -651,6 +742,107 @@ class BloodDownloadsTest {
     }
 
     @Test
+    fun resumeAttemptsAreFencedMonotonically() = runBlocking {
+        val content = testBytes(512 * 1024)
+        val firstChunk = content.copyOfRange(0, 128 * 1024)
+        val release = CountDownLatch(1)
+        handler = { exchange, index ->
+            when (index) {
+                0 -> {
+                    // First attempt: declare the full length, deliver one
+                    // chunk, then stall until the test pauses the job.
+                    exchange.sendResponseHeaders(200, content.size.toLong())
+                    exchange.responseBody.write(firstChunk)
+                    exchange.responseBody.flush()
+                    release.await(10, TimeUnit.SECONDS)
+                    try {
+                        exchange.responseBody.write(content.copyOfRange(firstChunk.size, content.size))
+                    } catch (_: IOException) {
+                    }
+                    exchange.close()
+                }
+                1 -> {
+                    // Resume under attempt 2: exact Content-Range start but a
+                    // truncated body, so the attempt fails keeping the partial.
+                    exchange.responseHeaders.set(
+                        "Content-Range",
+                        "bytes ${firstChunk.size}-${content.size - 1}/${content.size}",
+                    )
+                    exchange.sendResponseHeaders(206, (content.size - firstChunk.size).toLong())
+                    exchange.responseBody.write(
+                        content.copyOfRange(firstChunk.size, firstChunk.size + 64 * 1024),
+                    )
+                    exchange.close()
+                }
+                else -> {
+                    // Resume under attempt 3: serve the exact remaining range.
+                    val range = exchange.requestHeaders.getFirst("Range") ?: "bytes=0-"
+                    val start = range.removePrefix("bytes=").removeSuffix("-").toLong()
+                    exchange.responseHeaders.set(
+                        "Content-Range",
+                        "bytes $start-${content.size - 1}/${content.size}",
+                    )
+                    respond(exchange, 206, content.copyOfRange(start.toInt(), content.size))
+                }
+            }
+        }
+
+        store.startDownload(startArgs()) // attempt 1
+        waitForPartSize("1", firstChunk.size.toLong())
+        assertTrue(
+            store.pauseDownload(mapOf("jobId" to "1", "attempt" to "1"))
+                is BloodDownloadCallResult.Success,
+        )
+        awaitEvent("paused", "1")
+        release.countDown()
+
+        // Duplicate resume (serial equal to the current one) is refused before
+        // any resolve or request.
+        val resolvesBefore = resolver.calls.get()
+        assertError(
+            store.resumeDownload(mapOf("jobId" to "1", "attempt" to "1")),
+            BloodDownloadErrors.FAILED,
+            "stale_attempt",
+        )
+        assertEquals(resolvesBefore, resolver.calls.get())
+        assertEquals(1, requests.size)
+
+        // Fresh serial 2 resumes; the truncated body fails the attempt but
+        // keeps the partial (now 128 KiB + 64 KiB).
+        val resume2 = store.resumeDownload(mapOf("jobId" to "1", "attempt" to "2"))
+        assertTrue(resume2 is BloodDownloadCallResult.Success)
+        val failed2 = awaitEvent("failed", "1")
+        assertEquals("truncated", failed2["error"])
+        assertEquals("2", failed2["attempt"])
+        assertEquals((firstChunk.size + 64 * 1024).toLong(), partFile("1").length())
+
+        // Stale (lower) and duplicate (equal) serials are refused without
+        // resolving; the job stays failed under attempt 2.
+        val resolvesBeforeRefusals = resolver.calls.get()
+        val requestsBeforeRefusals = requests.size
+        assertError(
+            store.resumeDownload(mapOf("jobId" to "1", "attempt" to "1")),
+            BloodDownloadErrors.FAILED,
+            "stale_attempt",
+        )
+        assertError(
+            store.resumeDownload(mapOf("jobId" to "1", "attempt" to "2")),
+            BloodDownloadErrors.FAILED,
+            "stale_attempt",
+        )
+        assertEquals(resolvesBeforeRefusals, resolver.calls.get())
+        assertEquals(requestsBeforeRefusals, requests.size)
+
+        // Fresh serial 3 resumes and completes with an exact Range resume.
+        val resume3 = store.resumeDownload(mapOf("jobId" to "1", "attempt" to "3"))
+        assertTrue(resume3 is BloodDownloadCallResult.Success)
+        val complete = awaitEvent("complete", "1")
+        assertEquals("3", complete["attempt"])
+        awaitEvent("verified", "1")
+        assertTrue(content.contentEquals(publishedFile("2").readBytes()))
+    }
+
+    @Test
     fun removeDeletesPublishedCopyAndRespectsOwnershipGuards() = runBlocking {
         val content = testBytes(64 * 1024)
         handler = { exchange, _ -> respond(exchange, 200, content) }
@@ -776,6 +968,82 @@ class BloodDownloadsTest {
         assertEquals("quota_exceeded", midFailed["error"])
         assertFalse(partFile("5").exists())
         assertFalse(publishedFile("6").exists())
+    }
+
+    @Test
+    fun quotaIncludesOfflineStorePartialStaging() = runBlocking {
+        // The Dart OfflineStore stages local imports under offline-v1/partial/;
+        // those bytes share the native download quota (finding: the walk used
+        // to ignore everything except files/ and downloads/).
+        val partialDir = File(File(root, "offline-v1"), "partial")
+        partialDir.mkdirs()
+        File(partialDir, "77.part").writeBytes(ByteArray(2048))
+
+        newStore(quotaBytes = 1024L)
+        assertError(
+            store.startDownload(startArgs(jobId = "1", sourceId = "2")),
+            BloodDownloadErrors.QUOTA_EXCEEDED,
+        )
+        assertEquals(0, resolver.calls.get())
+
+        // With headroom the same staging bytes do not block a small download.
+        newStore(quotaBytes = 8192L)
+        val content = testBytes(512)
+        handler = { exchange, _ -> respond(exchange, 200, content) }
+        store.startDownload(startArgs(jobId = "3", sourceId = "4"))
+        awaitEvent("verified", "3")
+        assertTrue(content.contentEquals(publishedFile("4").readBytes()))
+    }
+
+    @Test
+    fun concurrentTransferSeesOtherJobsInFlightBytes() = runBlocking {
+        // Two jobs share one store and one quota. A holds 64 KiB in flight
+        // while B starts; once A publishes, B's next chunk would push the
+        // shared tree past the quota, so the locked per-chunk re-check fails
+        // B instead of letting the tree exceed the quota (the old stale
+        // per-transfer baseline let both jobs write past it).
+        val quota = 300L * 1024L
+        newStore(quotaBytes = quota)
+        val contentA = testBytes(200 * 1024, seed = 11)
+        val contentB = testBytes(200 * 1024, seed = 22)
+        val releaseA = CountDownLatch(1)
+        val releaseB = CountDownLatch(1)
+        handler = { exchange, _ ->
+            val content = if (exchange.requestURI.path == "/a") contentA else contentB
+            val release = if (exchange.requestURI.path == "/a") releaseA else releaseB
+            exchange.sendResponseHeaders(200, content.size.toLong())
+            exchange.responseBody.write(content.copyOfRange(0, 64 * 1024))
+            exchange.responseBody.flush()
+            release.await(10, TimeUnit.SECONDS)
+            try {
+                exchange.responseBody.write(content.copyOfRange(64 * 1024, content.size))
+            } catch (_: IOException) {
+            }
+            exchange.close()
+        }
+        resolver.paths = listOf("/a", "/b")
+
+        store.startDownload(startArgs(jobId = "1", attempt = "1", sourceId = "2"))
+        waitForPartSize("1", 64 * 1024L)
+
+        store.startDownload(startArgs(jobId = "2", attempt = "1", sourceId = "4"))
+        waitForPartSize("2", 64 * 1024L)
+
+        // A finishes and publishes; the tree now holds A's 200 KiB plus B's
+        // 64 KiB in flight, leaving under one chunk of headroom.
+        releaseA.countDown()
+        awaitEvent("verified", "1")
+        assertTrue(contentA.contentEquals(publishedFile("2").readBytes()))
+
+        releaseB.countDown()
+        val failed = awaitEvent("failed", "2")
+        assertEquals("quota_exceeded", failed["error"])
+        assertFalse(partFile("2").exists())
+        assertFalse(publishedFile("4").exists())
+        // A's published copy is intact and the tree stayed within quota.
+        assertTrue(contentA.contentEquals(publishedFile("2").readBytes()))
+        val treeBytes = filesDir().listFiles()?.sumOf { it.length() } ?: 0L
+        assertTrue("tree=$treeBytes quota=$quota", treeBytes <= quota)
     }
 
     @Test

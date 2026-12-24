@@ -38,6 +38,7 @@ import java.nio.file.LinkOption
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -90,6 +91,8 @@ private const val PUMP_POLL_MS = 200L
 private const val MAX_PROVIDER_HEADERS = 32
 private const val MAX_PROVIDER_HEADER_VALUE_CHARS = 1024
 private const val MAX_PROVIDER_ID_CHARS = 512
+private const val BLOOD_DOWNLOAD_QUOTA_WALK_MAX_DEPTH = 8
+private const val BLOOD_DOWNLOAD_QUOTA_WALK_MAX_ENTRIES = 100_000
 
 private const val HTTP_STATUS_OK = 200
 private const val HTTP_STATUS_PARTIAL = 206
@@ -137,10 +140,19 @@ internal enum class BloodDownloadUrlCheck { OK, EXPIRED, INVALID }
 
 /**
  * Validates a resolved URL. HTTPS is required in production; plain HTTP is
- * accepted only for loopback hosts so JVM unit tests can serve 127.0.0.1.
- * Userinfo, whitespace, control characters and non-443 HTTPS ports are refused.
+ * accepted only for loopback hosts and only when [allowLoopbackHTTP] is
+ * explicitly set (JVM unit tests serving 127.0.0.1). The production default
+ * refuses every plain-HTTP URL — loopback included — before any byte, which
+ * closes the SSRF/plaintext path (an https page must not be able to redirect
+ * or resolve into http://127.0.0.1). Userinfo, whitespace, control characters
+ * and non-443 HTTPS ports are refused.
  */
-internal fun checkBloodDownloadUrl(raw: String, expiresAtMs: Long?, nowMs: Long): BloodDownloadUrlCheck {
+internal fun checkBloodDownloadUrl(
+    raw: String,
+    expiresAtMs: Long?,
+    nowMs: Long,
+    allowLoopbackHTTP: Boolean = false,
+): BloodDownloadUrlCheck {
     if (expiresAtMs != null && expiresAtMs <= nowMs) return BloodDownloadUrlCheck.EXPIRED
     if (raw.any { it.isWhitespace() || it.isISOControl() }) return BloodDownloadUrlCheck.INVALID
     val uri = try {
@@ -158,7 +170,9 @@ internal fun checkBloodDownloadUrl(raw: String, expiresAtMs: Long?, nowMs: Long)
             else BloodDownloadUrlCheck.OK
         }
         "http" -> {
-            if (host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            if (allowLoopbackHTTP &&
+                (host == "127.0.0.1" || host == "localhost" || host == "::1")
+            ) {
                 BloodDownloadUrlCheck.OK
             } else {
                 BloodDownloadUrlCheck.INVALID
@@ -355,6 +369,10 @@ private fun parseBloodDownloadSidecarJson(text: String): BloodDownloadSidecar? {
  * on Dispatchers.IO via runInterruptible.
  *
  * Lock order (never inverted): `jobs` monitor, then [fileLock].
+ *
+ * [allowLoopbackHTTP] defaults to false: production refuses every plain-HTTP
+ * stream URL (loopback included) at initial validation and at redirect-target
+ * validation. Only JVM unit tests construct the store with true.
  */
 internal class BloodDownloadStore(
     private val supportDir: File,
@@ -362,6 +380,7 @@ internal class BloodDownloadStore(
     private val emitEvent: (Map<String, Any?>) -> Unit,
     private val maxFileBytes: Long = BLOOD_DOWNLOAD_MAX_FILE_BYTES,
     private val quotaBytes: Long = BLOOD_DOWNLOAD_QUOTA_BYTES,
+    private val allowLoopbackHTTP: Boolean = false,
     private val nowMs: () -> Long = System::currentTimeMillis,
     private val beforeVerifyHook: (File) -> Unit = {},
 ) {
@@ -551,24 +570,67 @@ internal class BloodDownloadStore(
         }
     }
 
-    /** Bytes consumed across offline-v1/files + offline-v1/downloads (partials). */
+    /**
+     * Bytes consumed across the whole offline-v1 tree, walked recursively;
+     * caller holds [fileLock]. Published copies (files/), native download
+     * staging and sidecars (downloads/), the Dart OfflineStore's local-import
+     * staging (partial/) and the transient native import staging (incoming/)
+     * all share one quota, so every writer's on-disk bytes are counted —
+     * including bytes other in-flight jobs wrote after this transfer started.
+     * Symlinks are never followed or counted. The walk is depth/entry bounded
+     * and fails closed (reports the quota exhausted) when a bound is hit or
+     * the root itself is a symlink; it early-exits once over [quotaBytes].
+     */
     private fun quotaUsedBytesLocked(): Long {
+        val root = offlineRoot()
+        if (Files.isSymbolicLink(root.toPath())) return quotaBytes + 1L
         var total = 0L
-        for (directory in listOf(filesDir(), stagingDir())) {
-            val children = directory.listFiles() ?: continue
+        var visited = 0
+        val stack = ArrayDeque<Pair<File, Int>>()
+        stack.addLast(root to 0)
+        while (stack.isNotEmpty()) {
+            val (directory, depth) = stack.removeLast()
+            if (depth > BLOOD_DOWNLOAD_QUOTA_WALK_MAX_DEPTH) return quotaBytes + 1L
+            val children = try {
+                if (Files.isSymbolicLink(directory.toPath())) return quotaBytes + 1L
+                directory.listFiles()
+            } catch (_: Exception) {
+                null
+            } ?: continue
             for (child in children) {
+                visited += 1
+                if (visited > BLOOD_DOWNLOAD_QUOTA_WALK_MAX_ENTRIES) return quotaBytes + 1L
                 try {
-                    if (!Files.isSymbolicLink(child.toPath()) &&
-                        Files.isRegularFile(child.toPath(), LinkOption.NOFOLLOW_LINKS)
-                    ) {
-                        total += child.length()
-                        if (total > quotaBytes) return total
+                    val path = child.toPath()
+                    if (Files.isSymbolicLink(path)) continue
+                    when {
+                        Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) -> {
+                            total += child.length()
+                            if (total > quotaBytes) return total
+                        }
+                        Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS) ->
+                            stack.addLast(child to depth + 1)
                     }
                 } catch (_: Exception) {
                 }
             }
         }
         return total
+    }
+
+    /**
+     * Fail-closed reservation check for a transfer whose total size is known
+     * (Content-Length / Content-Range total): completing the job would push
+     * the shared offline-v1 tree past [quotaBytes]. Caller holds [fileLock].
+     * The per-chunk locked re-check in [readBody] backstops this against
+     * concurrent writers between the reservation and the first body byte.
+     */
+    private fun quotaReservationExceededLocked(jobId: String, totalBytes: Long): Boolean {
+        val used = quotaUsedBytesLocked()
+        if (used > quotaBytes) return true
+        val part = partFile(jobId)
+        val ownPart = if (part.isFile) part.length() else 0L
+        return used - ownPart + totalBytes > quotaBytes
     }
 
     // -- Sidecars --------------------------------------------------------------
@@ -703,11 +765,23 @@ internal class BloodDownloadStore(
         return jobId to attempt
     }
 
+    /**
+     * Blood mints attempt serials monotonically (D34): every resume carries a
+     * fresh serial strictly greater than the job's current one. A lower or
+     * duplicate serial is stale and must never rewind the job's attempt, so
+     * resume refuses it with `stale_attempt` before resolving or writing.
+     */
+    private fun isFreshResumeAttempt(currentAttempt: String, incomingAttempt: String): Boolean {
+        val current = currentAttempt.toULongOrNull() ?: return false
+        val incoming = incomingAttempt.toULongOrNull() ?: return false
+        return incoming > current
+    }
+
     // -- Resolution ----------------------------------------------------------------
 
     private fun validateResolvedStream(stream: BloodResolvedDownloadStream): BloodDownloadUrlCheck {
         if (!bloodDownloadMimeAccepted(stream.mime)) return BloodDownloadUrlCheck.INVALID
-        return checkBloodDownloadUrl(stream.url, stream.expiresAtMs, nowMs())
+        return checkBloodDownloadUrl(stream.url, stream.expiresAtMs, nowMs(), allowLoopbackHTTP)
     }
 
     /** Resolves and validates; an expired grant gets one in-attempt re-resolve. */
@@ -873,6 +947,12 @@ internal class BloodDownloadStore(
                 else ->
                     return BloodDownloadCallResult.Error(BloodDownloadErrors.FAILED, "download_active")
             }
+            // Fence stale/duplicate resumes before any resolve or byte: only a
+            // fresh Blood-minted serial (strictly greater than the current
+            // one) may move the job forward.
+            if (!isFreshResumeAttempt(job.attempt, attempt)) {
+                return BloodDownloadCallResult.Error(BloodDownloadErrors.FAILED, "stale_attempt")
+            }
         }
         return runInterruptible(Dispatchers.IO) {
             val partial = fileLock.withLock {
@@ -903,8 +983,15 @@ internal class BloodDownloadStore(
                 is ResolveOutcome.Fail ->
                     return@runInterruptible BloodDownloadCallResult.Error(outcome.code, outcome.message)
                 is ResolveOutcome.Ok -> {
+                    // Re-check state and attempt freshness at assignment time:
+                    // a concurrent resume may have moved the job while this
+                    // call was resolving.
+                    var startFailure = "download_active"
                     val started = synchronized(jobs) {
                         if (closed || (job.state != JobState.PAUSED && job.state != JobState.FAILED)) {
+                            false
+                        } else if (!isFreshResumeAttempt(job.attempt, attempt)) {
+                            startFailure = "stale_attempt"
                             false
                         } else {
                             job.attempt = attempt
@@ -919,7 +1006,7 @@ internal class BloodDownloadStore(
                     }
                     if (!started) {
                         return@runInterruptible BloodDownloadCallResult.Error(
-                            BloodDownloadErrors.FAILED, "download_active",
+                            BloodDownloadErrors.FAILED, startFailure,
                         )
                     }
                     emit(job, "resumed")
@@ -1407,6 +1494,15 @@ internal class BloodDownloadStore(
                             failJob(job, generation, "quota_exceeded", deletePart = true)
                             return
                         }
+                        // Reserve against the shared quota up front when the
+                        // total is known, before any body byte is read.
+                        if (total != null && fileLock.withLock {
+                                quotaReservationExceededLocked(job.jobId, total)
+                            }
+                        ) {
+                            failJob(job, generation, "quota_exceeded", deletePart = true)
+                            return
+                        }
                         job.totalBytes = total
                         handleReadOutcome(
                             job,
@@ -1435,6 +1531,15 @@ internal class BloodDownloadStore(
                         val span = contentRange.end - contentRange.start + 1L
                         val total = contentRange.total
                         if (contentRange.end >= maxFileBytes || (total != null && total > maxFileBytes)) {
+                            failJob(job, generation, "quota_exceeded", deletePart = true)
+                            return
+                        }
+                        // Reserve the full object size against the shared quota
+                        // (the kept partial already counts in the walk).
+                        if (total != null && fileLock.withLock {
+                                quotaReservationExceededLocked(job.jobId, total)
+                            }
+                        ) {
                             failJob(job, generation, "quota_exceeded", deletePart = true)
                             return
                         }
@@ -1478,7 +1583,8 @@ internal class BloodDownloadStore(
                         }
                         val next = resolveRedirectUrl(stream.url, conn.getHeaderField("Location"))
                         if (next == null ||
-                            checkBloodDownloadUrl(next, null, nowMs()) != BloodDownloadUrlCheck.OK
+                            checkBloodDownloadUrl(next, null, nowMs(), allowLoopbackHTTP) !=
+                            BloodDownloadUrlCheck.OK
                         ) {
                             failJob(job, generation, "unsupported_stream", deletePart = false)
                             return
@@ -1546,7 +1652,6 @@ internal class BloodDownloadStore(
                 return ReadOutcome.PartChanged
             }
         }
-        val quotaBaseline = fileLock.withLock { quotaUsedBytesLocked() - part.length() }
         var sessionBytes = 0L
         var lastDataAtMs = nowMs()
         val pump = ChunkPump(conn.inputStream, BLOOD_DOWNLOAD_BUFFER_BYTES)
@@ -1566,11 +1671,22 @@ internal class BloodDownloadStore(
                     when (result) {
                         is ChunkResult.Data -> {
                             lastDataAtMs = nowMs()
-                            sessionBytes += result.bytes.size.toLong()
+                            val chunkBytes = result.bytes.size.toLong()
+                            sessionBytes += chunkBytes
                             val newTotal = rangeStart + sessionBytes
-                            if (newTotal > maxFileBytes || quotaBaseline + newTotal > quotaBytes) {
-                                return ReadOutcome.CapExceeded
+                            if (newTotal > maxFileBytes) return ReadOutcome.CapExceeded
+                            // Re-check the shared offline-v1 quota under the file
+                            // lock before every chunk write. The walk counts every
+                            // writer's on-disk bytes — other in-flight jobs,
+                            // published copies, the Dart OfflineStore's partial/
+                            // staging — so concurrent jobs cannot push the tree
+                            // past the quota by more than one chunk each, and a
+                            // baseline computed at transfer start never goes
+                            // stale. The walk early-exits once over quota.
+                            val withinQuota = fileLock.withLock {
+                                quotaUsedBytesLocked() + chunkBytes <= quotaBytes
                             }
+                            if (!withinQuota) return ReadOutcome.CapExceeded
                             digest.update(result.bytes)
                             output.write(result.bytes)
                             job.bytes = newTotal
@@ -1757,10 +1873,15 @@ class BloodDownloadsBridge(
     fun attach(messenger: BinaryMessenger) {
         methodChannel?.setMethodCallHandler(null)
         eventChannel?.setStreamHandler(null)
+        // Production store: allowLoopbackHTTP stays false (the default), so
+        // every plain-HTTP stream URL — loopback included — is refused with
+        // unsupported_stream before any byte, at initial validation and at
+        // redirect-target validation. Only JVM unit tests opt in.
         store = BloodDownloadStore(
             supportDir = appContext.noBackupFilesDir,
             resolver = JnaBloodDownloadStreamResolver(),
             emitEvent = { event -> mainHandler.post { eventSink?.success(event) } },
+            allowLoopbackHTTP = false,
         )
         methodChannel = MethodChannel(messenger, METHOD_CHANNEL).also {
             it.setMethodCallHandler(this)
