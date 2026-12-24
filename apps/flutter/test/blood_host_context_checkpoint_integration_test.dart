@@ -915,9 +915,11 @@ void main() {
     test('end of queue with recommendation mode $mode', () async {
       final wire = _IntegrationWire(queue: ['42'])..failBatch = mode == 'refused';
       final audio = _IntegrationAudio();
-      final host = _host(wire, audio, _TestClock(), continueSimilar: mode != 'off');
+      final host = _host(wire, audio, _TestClock(), continueSimilar: mode == 'off');
       _addTeardown(host, wire, audio);
       await host.start();
+      await host.continuationPreference.setEnabled(mode != 'off');
+      expect(host.continueWithSimilarTracks, mode != 'off');
       final next = _playerWhere(
         host,
         (p) => mode == 'enabled' ? p.playing && p.track?.id == '43' : !p.playing,

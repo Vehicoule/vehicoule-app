@@ -1,3 +1,4 @@
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,7 @@ import 'package:vehicoule/blood/blood_host.dart';
 import 'package:vehicoule/blood/blood_shell_path.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/search/search_models.dart';
+import 'package:vehicoule_blood_sdk/vehicoule_blood_sdk.dart' as sdk;
 
 /// Native macOS integration test for [BloodCoreHost.openNative] with
 /// `cleanApp: true`.
@@ -113,6 +115,8 @@ void main() {
 
           try {
             await host1.start();
+            await host1.continuationPreference.setEnabled(true);
+            expect(host1.continueWithSimilarTracks, isTrue);
 
             // --- Assert no seeded queue -----------------------------------------
             final q0 = await host1.playbackApi.queueSnapshot(
@@ -234,6 +238,26 @@ void main() {
             await host1.dispose();
           }
 
+          // Record a positive sample through the real wire without an audio device.
+          final owner = sdk.WireOwner(
+            DynamicLibrary.open(stagedOwner),
+            9010,
+            checkpoint: checkpoint,
+            cleanApp: true,
+          );
+          final client = sdk.BridgeClient(owner.exchange);
+          try {
+            await client.connect('9010');
+            await client.attach();
+            final queue = await client.queueListPaged();
+            final playback = await client.play(queue.entries.first.entry);
+            await client.reportPosition(playback.active!.load, '15000');
+          } finally {
+            await client.close();
+            client.detach();
+            await owner.close();
+          }
+
           // -------------------------------------------------------------------------
           // Session 2: cold restart on the same checkpoint, verify persistence.
           // -------------------------------------------------------------------------
@@ -252,6 +276,16 @@ void main() {
 
           try {
             await host2.start();
+            expect(host2.continueWithSimilarTracks, isTrue);
+            final history = await host2.playbackApi.listeningPage(
+              host2.libraryRevision,
+              0,
+              20,
+              ListeningView.history,
+              null,
+            );
+            expect(history!.tracks.single.id, trackId);
+            expect(history.tracks.single.listening!.startedAtMs, isNull);
 
             // --- Verify queue persisted across cold restart -----------------------
             final q2 = await host2.playbackApi.queueSnapshot(

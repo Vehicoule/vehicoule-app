@@ -18,6 +18,7 @@ import '../search/search_history.dart';
 import '../search/search_models.dart';
 import 'blood_audio_bridge.dart';
 import 'blood_client.dart';
+import 'continuation_preference.dart';
 import 'blood_owner.dart';
 import 'blood_provider_client.dart';
 import 'blood_shell_path.dart';
@@ -331,7 +332,7 @@ final class BloodCoreHost {
     Duration timeout = const Duration(seconds: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
     bool? includeSeedWhenLibraryEmpty,
-    this.continueWithSimilarTracks = false,
+    bool continueWithSimilarTracks = false,
     this._monotonicNowMs,
     this._nativePositionPolling,
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
@@ -341,6 +342,15 @@ final class BloodCoreHost {
     if (sessionId <= 0) {
       throw ArgumentError.value(sessionId, 'sessionId', 'must be positive');
     }
+    final preferenceStore = supportDirectory == null
+        ? null
+        : ContinuationPreferenceFileStore(supportDirectory: supportDirectory);
+    continuationPreference = ContinuationPreference(
+      capabilityPresent: _providers != null || _transport is CallbackBloodTransport,
+      defaultEnabled: continueWithSimilarTracks,
+      read: preferenceStore?.read,
+      write: preferenceStore?.write,
+    );
     _client = BridgeClient(_transport.exchange, timeout: timeout, onEvent: _onBridgeEvent);
     final seeds = seedCatalog ?? const <BloodTrackMeta>[];
     for (final meta in seeds) {
@@ -556,7 +566,8 @@ final class BloodCoreHost {
   final BloodAudioPort _audioBridge;
   final Duration? _positionTickInterval;
   final bool includeSeedWhenLibraryEmpty;
-  final bool continueWithSimilarTracks;
+  late final ContinuationPreference continuationPreference;
+  bool get continueWithSimilarTracks => continuationPreference.enabled;
   final int Function()? _monotonicNowMs;
   final bool? _nativePositionPolling;
   final Stopwatch _positionStopwatch = Stopwatch()..start();
@@ -625,8 +636,8 @@ final class BloodCoreHost {
 
   final List<String> _savedTrackOrder = <String>[];
   final Set<String> _favoriteTrackIds = <String>{};
-  final List<({String trackId, int startedAtMs})> _history =
-      <({String trackId, int startedAtMs})>[];
+  final List<({String trackId, int? startedAtMs})> _history =
+      <({String trackId, int? startedAtMs})>[];
   final Map<String, int> _playCounts = <String, int>{};
   int _libraryRevision = 1;
   int _queueRevision = 1;
@@ -931,8 +942,23 @@ final class BloodCoreHost {
       final attached = await _client.attach();
       // Rehydrate durable track metadata before the attach sync so saved
       // library rows and the resume track resolve to real metadata.
+      await continuationPreference.load();
       await _rehydrateTrackMetaCatalog();
       await _syncAllFromAttach(attached);
+      if (_transport is WireOwnerBloodTransport) {
+        try {
+          final recent = await _withReattach(() => _client.recentHistory());
+          _history
+            ..clear()
+            ..addAll([
+              for (final item in recent)
+                if (item.kind == 'track' && _catalog.containsKey(item.id))
+                  (trackId: item.id, startedAtMs: null),
+            ]);
+        } on BridgeErrorException catch (error) {
+          if (error.code != 'unknown_op') rethrow;
+        }
+      }
       await _syncProvidersWithSettings();
 
       _audioBridge.startListening();
@@ -986,6 +1012,7 @@ final class BloodCoreHost {
     // rehydrate the catalog (best-effort; never blocks disposal).
     await _flushTrackMetaPersist();
     _disposed = true;
+    continuationPreference.dispose();
     _positionCheckpoint.dispose();
     _positionStopwatch.stop();
     await _audioRemoteSub?.cancel();

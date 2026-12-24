@@ -46,7 +46,11 @@ class ListeningFeed extends StatelessWidget {
       ListeningView.year: s.year,
     };
     final local = MaterialLocalizations.of(context);
-    DateTime date(int i) => DateTime.fromMillisecondsSinceEpoch(tracks[i].listening!.startedAtMs!);
+    DateTime? date(int i) {
+      final ms = tracks[i].listening!.startedAtMs;
+      return ms == null ? null : DateTime.fromMillisecondsSinceEpoch(ms);
+    }
+
     bool startsDay(int i) => i == 0 || !DateUtils.isSameDay(date(i), date(i - 1));
     MediaCardItem podium(int i) {
       final track = tracks[i];
@@ -114,11 +118,14 @@ class ListeningFeed extends StatelessWidget {
                 final info = track.listening!;
                 final first = history ? startsDay(i) : index == 0;
                 final last = i == tracks.length - 1 || (history && startsDay(i + 1));
-                final detail = history
+                final timestamp = history ? date(i) : null;
+                final detail = history && timestamp != null
                     ? local.formatTimeOfDay(
-                        TimeOfDay.fromDateTime(date(i)),
+                        TimeOfDay.fromDateTime(timestamp),
                         alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
                       )
+                    : history
+                    ? null
                     : s.playCount(info.plays);
                 return Column(
                   key: ValueKey(info.occurrence ?? track.id),
@@ -132,7 +139,11 @@ class ListeningFeed extends StatelessWidget {
                           0,
                           AppSpace.headingBottom,
                         ),
-                        child: FeedHeadingBox(title: local.formatFullDate(date(i))),
+                        child: FeedHeadingBox(
+                          title: timestamp == null
+                              ? s.listeningHistory
+                              : local.formatFullDate(timestamp),
+                        ),
                       ),
                     Padding(
                       padding: const EdgeInsets.only(bottom: AppSpace.groupGap),
@@ -145,7 +156,7 @@ class ListeningFeed extends StatelessWidget {
                         playIdentity: actions.playIdentity(track, (scope, view, info.occurrence)),
                         onPlay: actions.play(track),
                         onFavorite: actions.favorite(track),
-                        subtitle: [detail, if (track.artist.isNotEmpty) track.artist].join(' · '),
+                        subtitle: [?detail, if (track.artist.isNotEmpty) track.artist].join(' · '),
                         rank: history ? null : i + 1,
                         rankDelta: info.delta,
                         deltaSemanticLabel: info.delta == null

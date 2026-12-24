@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'artwork/artwork_scope.dart';
 import 'blood/blood_audio_bridge.dart';
 import 'blood/blood_host.dart';
+import 'blood/continuation_preference.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
 import 'explore/host_catalog_gateway.dart';
@@ -281,24 +282,27 @@ class _BloodHostAppState extends State<BloodHostApp> {
     }
 
     final api = host.playbackApi;
-    return VehicouleApp(
-      initialSettings: _initialSettings,
-      settingsRead: api.appSettings,
-      settingsWrite: api.updateAppSettings,
-      pluginsController: _plugins,
-      artworkStore: host.artworkStore,
-      searchBackend: host.searchBackend,
-      searchHistory: host.searchHistory,
-      home: PlaybackShell(
-        events: host.events,
-        send: api.send,
-        sendQueue: api.sendQueue,
-        readQueue: api.queueSnapshot,
-        readLyrics: api.fetchLyrics,
-        playbackApi: api,
-        homeGateway: host.homeGateway,
-        exploreGateway: host.exploreGateway,
-        playerActionsController: _playerActions,
+    return ContinuationPreferenceScope(
+      preference: host.continuationPreference,
+      child: VehicouleApp(
+        initialSettings: _initialSettings,
+        settingsRead: api.appSettings,
+        settingsWrite: api.updateAppSettings,
+        pluginsController: _plugins,
+        artworkStore: host.artworkStore,
+        searchBackend: host.searchBackend,
+        searchHistory: host.searchHistory,
+        home: PlaybackShell(
+          events: host.events,
+          send: api.send,
+          sendQueue: api.sendQueue,
+          readQueue: api.queueSnapshot,
+          readLyrics: api.fetchLyrics,
+          playbackApi: api,
+          homeGateway: host.homeGateway,
+          exploreGateway: host.exploreGateway,
+          playerActionsController: _playerActions,
+        ),
       ),
     );
   }
