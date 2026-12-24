@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../blood/continuation_preference.dart';
 import '../music/media_card.dart';
 import '../music/media_collection.dart';
 import '../music/media_row.dart';
@@ -15,12 +16,17 @@ import 'settings_strings.dart';
 ///
 /// Follows the quiet monochrome Zinc/Graphite design tokens with continuous
 /// superellipse surfaces, M3E connected controls, and EN/FR localization.
+///
+/// The continue-similar switch renders only when a [continuationPreference]
+/// is supplied (directly or through [ContinuationPreferenceScope]) and its
+/// capability is present; otherwise the Playback section stays hidden.
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
     super.key,
     required this.scroll,
     required this.header,
     required this.controller,
+    this.continuationPreference,
     this.pendingPluginUpdates = 0,
     this.installedPluginCount = 0,
     this.activePluginCount = 0,
@@ -30,6 +36,7 @@ class SettingsPage extends StatelessWidget {
   final ScrollController scroll;
   final double header;
   final AppSettingsController controller;
+  final ContinuationPreference? continuationPreference;
   final int pendingPluginUpdates;
   final int installedPluginCount;
   final int activePluginCount;
@@ -54,6 +61,7 @@ class SettingsPage extends StatelessWidget {
       final problem = controller.saveProblem ?? controller.loadProblem;
       final isSaveProblem = controller.saveProblem != null;
       final editable = controller.canEdit;
+      final continuation = continuationPreference ?? ContinuationPreferenceScope.maybeOf(context);
 
       return Feed(
         key: const PageStorageKey('shared-settings'),
@@ -155,6 +163,12 @@ class SettingsPage extends StatelessWidget {
               ),
             ),
           ),
+          if (continuation != null && continuation.capabilityPresent) ...[
+            MediaCollection.heading(title: s.playbackHeading),
+            FeedInset(
+              sliver: SliverToBoxAdapter(child: _ContinuationSwitchRow(preference: continuation)),
+            ),
+          ],
           MediaCollection.heading(title: s.sourcesHeading),
           FeedInset(
             sliver: SliverToBoxAdapter(
@@ -281,6 +295,122 @@ class _SettingsErrorBanner extends StatelessWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Switch row for the continue-similar queue-end preference.
+///
+/// Renders inside the Playback section only when the host capability is
+/// present. The switch stays disabled until the preference hydrates, rolls
+/// back with an inline message when a save fails, and offers a retry when the
+/// initial load fails. Touch target stays at 48 dp per the design rules.
+class _ContinuationSwitchRow extends StatelessWidget {
+  const _ContinuationSwitchRow({required this.preference});
+
+  final ContinuationPreference preference;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = SettingsStrings.of(context);
+    final colors = Theme.of(context).colorScheme;
+    final text = Theme.of(context).textTheme;
+    return ListenableBuilder(
+      listenable: preference,
+      builder: (context, _) {
+        return Material(
+          key: const ValueKey('settings-continuation-similar'),
+          color: colors.surface,
+          shape: g2Border(BorderRadius.circular(AppRadius.card)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            s.continueSimilarTitle,
+                            style: text.titleSmall,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            s.continueSimilarSubtitle,
+                            style: text.bodyMedium?.copyWith(color: colors.onSurfaceVariant),
+                            maxLines: 3,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Semantics(
+                      label: s.continueSimilarSwitchLabel,
+                      child: SizedBox(
+                        key: const ValueKey('settings-continuation-similar-target'),
+                        width: 48,
+                        height: 48,
+                        child: Center(
+                          child: Switch(
+                            key: const ValueKey('settings-continuation-similar-switch'),
+                            value: preference.enabled,
+                            onChanged: preference.canEdit
+                                ? (value) => preference.setEnabled(value)
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                if (preference.saveFailed)
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(top: 4),
+                    child: Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        s.saveFailed,
+                        style: text.bodySmall?.copyWith(color: colors.error),
+                      ),
+                    ),
+                  ),
+                if (preference.loadFailed)
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(top: 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              s.loadFailed,
+                              style: text.bodySmall?.copyWith(color: colors.error),
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const ValueKey('settings-continuation-retry'),
+                          style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+                          onPressed: preference.load,
+                          child: Text(s.retry),
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

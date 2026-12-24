@@ -26,6 +26,16 @@ final class SettingsStrings {
   String get languageEnglish => 'English';
   String get languageFrench => 'Français';
 
+  String get playbackHeading => _fr ? 'Lecture' : 'Playback';
+  String get continueSimilarTitle =>
+      _fr ? 'Continuer avec des titres similaires' : 'Continue with similar tracks';
+  String get continueSimilarSubtitle => _fr
+      ? 'À la fin de la file, ajouter automatiquement des titres similaires'
+      : 'When the queue ends, automatically add similar tracks';
+  String get continueSimilarSwitchLabel => _fr
+      ? 'Activer ou désactiver la continuation avec des titres similaires'
+      : 'Toggle continuing with similar tracks';
+
   String get sourcesHeading => _fr ? 'Sources & Plugins' : 'Sources & Plugins';
   String get sourcesTitle => _fr ? 'Sources & Plugins' : 'Sources & Plugins';
   String get sourcesSubtitleDefault =>
