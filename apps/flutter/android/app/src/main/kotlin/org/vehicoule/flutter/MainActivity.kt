@@ -363,6 +363,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var bloodLocalAudioChannel: MethodChannel? = null
     private var bloodLocalAudioJob: Job? = null
     private var bloodDownloadsBridge: BloodDownloadsBridge? = null
+    private var bloodLocalFoldersBridge: BloodLocalFoldersBridge? = null
 
     private val isBloodMode: Boolean by lazy {
         packageManager
@@ -388,6 +389,28 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         bloodDownloadsBridge = BloodDownloadsBridge(applicationContext).also {
             it.attach(messenger)
         }
+    }
+
+    private fun detachBloodLocalFolders() {
+        bloodLocalFoldersBridge?.release()
+        bloodLocalFoldersBridge = null
+    }
+
+    private fun attachBloodLocalFolders(messenger: BinaryMessenger) {
+        detachBloodLocalFolders()
+        bloodLocalFoldersBridge = BloodLocalFoldersBridge(
+            appContext = applicationContext,
+            pickFolder = {
+                picker.pick(
+                    request = PickerRequest.FOLDER,
+                    canLaunch = {
+                        !isFinishing && !isDestroyed &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                    },
+                    launch = { request -> startActivityForResult(folderPickerIntent(), request.code) },
+                )
+            },
+        ).also { it.attach(messenger) }
     }
 
     private fun attachBloodLocalAudio(messenger: BinaryMessenger) {
@@ -495,9 +518,11 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         if (isBloodMode) {
             attachBloodLocalAudio(messenger)
             attachBloodDownloads(messenger)
+            attachBloodLocalFolders(messenger)
         } else {
             detachBloodLocalAudio()
             detachBloodDownloads()
+            detachBloodLocalFolders()
         }
         if (!isBloodMode) {
             val app = application as FlutterPlaybackApplication
@@ -543,6 +568,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         picker.cancel()
         detachBloodLocalAudio()
         detachBloodDownloads()
+        detachBloodLocalFolders()
         folderImport?.cancelActive()
         folderImport = null
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -568,6 +594,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         picker.cancel()
         detachBloodLocalAudio()
         detachBloodDownloads()
+        detachBloodLocalFolders()
         folderImport?.cancelActive()
         folderImport = null
         bloodAudioBridge?.release()
