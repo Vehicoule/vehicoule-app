@@ -489,6 +489,7 @@ BloodCoreHost _host(
   List<BloodTrackMeta>? seeds,
   String? supportDirectory,
   bool? nativePositionPolling,
+  bool continueSimilar = false,
 }) => BloodCoreHost(
   transport: CallbackBloodTransport(
     wire.exchange,
@@ -503,6 +504,7 @@ BloodCoreHost _host(
   positionTickInterval: positionTickInterval,
   monotonicNowMs: clock.call,
   nativePositionPolling: nativePositionPolling,
+  continueWithSimilarTracks: continueSimilar,
 );
 
 PlaybackCommand _start(String id, [List<String>? queueIds]) => PlaybackCommand(
@@ -916,6 +918,34 @@ void main() {
     expect(retry, isNotNull);
     expect(retry!.positionMs, 5000);
   });
+
+  for (final mode in ['off', 'enabled', 'refused']) {
+    test('end of queue with recommendation mode $mode', () async {
+      final wire = _IntegrationWire(queue: ['42'])..failBatch = mode == 'refused';
+      final audio = _IntegrationAudio();
+      final host = _host(wire, audio, _TestClock(), continueSimilar: mode != 'off');
+      _addTeardown(host, wire, audio);
+      await host.start();
+      final next = _playerWhere(
+        host,
+        (p) => mode == 'enabled' ? p.playing && p.track?.id == '43' : !p.playing,
+      );
+      const ended = BloodAudioRemoteCommand(action: BloodAudioRemoteAction.ended);
+      audio._remote.add(ended);
+      audio._remote.add(ended);
+      await next;
+      expect(wire.endedLoads, hasLength(1));
+      expect(
+        wire.batches,
+        mode == 'off'
+            ? isEmpty
+            : equals([
+                ['43', '44', '45'],
+              ]),
+      );
+      expect(wire.activeLoad != null, mode == 'enabled');
+    });
+  }
 
   test('natural end does not report the ended position against a fresh load', () async {
     final wire = _IntegrationWire(queue: <String>['42', '43'], playing: true)

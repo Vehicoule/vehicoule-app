@@ -536,6 +536,16 @@ final class _BloodPlaybackApi implements PlaybackApi {
     });
   }
 
+  // Keep the host boundary aligned with core/lrc.blood. Reject an oversized
+  // variant independently so a valid plain fallback can still be displayed.
+  static String? _boundedLyrics(String? text) {
+    const maxBytes = 256 * 1024;
+    if (text == null || text.length > maxBytes || text.trim().isEmpty) return null;
+    if (utf8.encode(text).length > maxBytes) return null;
+    if (const LineSplitter().convert(text).length > 4096) return null;
+    return text;
+  }
+
   @override
   Future<LyricsResult?> fetchLyrics(String mediaId) {
     return _host._serialized(() async {
@@ -560,12 +570,10 @@ final class _BloodPlaybackApi implements PlaybackApi {
         if (result.instrumental) {
           return LyricsResult(status: LyricsStatus.instrumental);
         }
-        if (result.hasSyncedLyrics || result.hasPlainLyrics) {
-          return LyricsResult(
-            status: LyricsStatus.text,
-            plain: result.plainLyrics,
-            synced: result.syncedLyrics,
-          );
+        final plain = _boundedLyrics(result.plainLyrics);
+        final synced = _boundedLyrics(result.syncedLyrics);
+        if (plain != null || synced != null) {
+          return LyricsResult(status: LyricsStatus.text, plain: plain, synced: synced);
         }
         return LyricsResult(status: LyricsStatus.unavailable);
       } on ProviderHostException catch (error) {
@@ -666,4 +674,3 @@ final class _BloodPlaybackApi implements PlaybackApi {
     return PlaybackProblem.unavailable;
   }
 }
-

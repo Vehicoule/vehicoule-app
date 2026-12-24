@@ -731,8 +731,14 @@ class _Pending {
 /// a newer [attach], [reconnect] or [detach] retires an in-flight attach with
 /// [BridgeRetiredException] before it can mutate the stored generation.
 class BridgeClient {
-  BridgeClient(this._exchange, {Duration timeout = _defaultTimeout, this._onEvent, this._ids})
-    : _timeout = timeout {
+  BridgeClient(
+    this._exchange, {
+    Duration timeout = _defaultTimeout,
+    void Function(BridgeEvent event)? onEvent,
+    BridgeIdCounter? ids,
+  }) : _timeout = timeout,
+       _onEvent = onEvent,
+       _ids = ids {
     if (timeout <= Duration.zero) {
       throw ArgumentError.value(timeout, 'timeout', 'must be positive');
     }
@@ -1010,7 +1016,7 @@ class BridgeClient {
       <String, Object?>{
         'load': <String, Object?>{'session': load.session, 'serial': load.serial},
         'ms': ms,
-        'seek_serial': ?seekSerial,
+        if (seekSerial != null) 'seek_serial': seekSerial,
       },
       withClient: true,
       check: (reply, events) {
@@ -1147,7 +1153,7 @@ class BridgeClient {
     SavedPageResult? result;
     await _send(
       'library.saved_page',
-      <String, Object?>{'start': start, 'limit': limit, 'revision': ?revision},
+      <String, Object?>{'start': start, 'limit': limit, if (revision != null) 'revision': revision},
       withClient: true,
       check: (reply, _) {
         result = _checkedSavedPageResult(reply, revision);
@@ -1197,7 +1203,10 @@ class BridgeClient {
     QueueModeResult? result;
     await _send(
       'queue.mode',
-      <String, Object?>{'shuffle': ?shuffle, 'repeat': ?repeat},
+      <String, Object?>{
+        if (shuffle != null) 'shuffle': shuffle,
+        if (repeat != null) 'repeat': repeat,
+      },
       withClient: true,
       check: (reply, events) {
         result = _checkedQueueModeResult(reply, events, shuffle, repeat);
@@ -1397,7 +1406,7 @@ class BridgeClient {
     BookmarkListResult? result;
     await _send(
       'bookmark.list',
-      <String, Object?>{'edition': ?edition},
+      <String, Object?>{if (edition != null) 'edition': edition},
       withClient: true,
       check: (reply, _) {
         result = _checkedBookmarkListResult(reply, edition);
@@ -1448,10 +1457,10 @@ class BridgeClient {
         'id': id,
         'name': name,
         'edition': edition,
-        'page': ?page,
-        'layout': ?layout,
-        'section': ?section,
-        'offset': ?offset,
+        if (page != null) 'page': page,
+        if (layout != null) 'layout': layout,
+        if (section != null) 'section': section,
+        if (offset != null) 'offset': offset,
       },
       withClient: true,
       check: (reply, events) {
@@ -1529,11 +1538,11 @@ class BridgeClient {
     await _send(
       'settings.set',
       <String, Object?>{
-        'language': ?language,
-        'theme': ?theme,
-        'region': ?region,
-        'provider_id': ?providerId,
-        'disabled': ?disabled,
+        if (language != null) 'language': language,
+        if (theme != null) 'theme': theme,
+        if (region != null) 'region': region,
+        if (providerId != null) 'provider_id': providerId,
+        if (disabled != null) 'disabled': disabled,
       },
       withClient: true,
       check: (reply, events) {

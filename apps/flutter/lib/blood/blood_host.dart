@@ -21,8 +21,12 @@ import 'blood_client.dart';
 import 'blood_owner.dart';
 import 'blood_provider_client.dart';
 import 'blood_shell_path.dart';
+import 'blood_track_meta.dart';
 import 'position_checkpoint.dart';
+import 'recommendations.dart';
 import 'queue_context.dart';
+
+export 'blood_track_meta.dart';
 
 part 'blood_playback_api.dart';
 part 'blood_search_backend.dart';
@@ -297,45 +301,6 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
   bool close() => host.close();
 }
 
-/// Canonical track metadata held by [BloodCoreHost].
-///
-/// Security invariant: carries only opaque identifiers (`id`, `albumId`,
-/// `artistId`, `artworkAsset`, `pluginId`, `providerId`) — never raw URLs or
-/// local filesystem paths.
-@immutable
-final class BloodTrackMeta {
-  const BloodTrackMeta({
-    required this.id,
-    required this.title,
-    required this.artist,
-    required this.album,
-    required this.albumId,
-    required this.artistId,
-    required this.durationMs,
-    this.discNumber = 1,
-    this.trackNumber = 1,
-    this.artworkAsset,
-    this.explicit = false,
-    this.pluginId,
-    this.providerId,
-  });
-
-  /// Canonical unsigned 64-bit decimal string matching Blood Core recording IDs.
-  final String id;
-  final String title;
-  final String artist;
-  final String album;
-  final String albumId;
-  final String artistId;
-  final int durationMs;
-  final int discNumber;
-  final int trackNumber;
-  final String? artworkAsset;
-  final bool explicit;
-  final String? pluginId;
-  final String? providerId;
-}
-
 /// Exception thrown when native Blood SDK libraries cannot be located or opened.
 final class BloodHostUnavailableException implements Exception {
   const BloodHostUnavailableException(this.message, [this.cause]);
@@ -366,6 +331,7 @@ final class BloodCoreHost {
     Duration timeout = const Duration(seconds: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
     bool? includeSeedWhenLibraryEmpty,
+    this.continueWithSimilarTracks = false,
     this._monotonicNowMs,
     this._nativePositionPolling,
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
@@ -405,6 +371,7 @@ final class BloodCoreHost {
     String checkpointNamespace = 'blood-v1',
     bool providerLiveMode = false,
     bool cleanApp = true,
+    bool continueWithSimilarTracks = const bool.fromEnvironment('VEHICOULE_CONTINUE_SIMILAR'),
     BloodAudioPort? audioBridge,
     List<BloodTrackMeta>? seedCatalog,
     Duration? positionTickInterval = const Duration(milliseconds: 500),
@@ -497,6 +464,7 @@ final class BloodCoreHost {
       seedCatalog: seedCatalog,
       supportDirectory: resolvedSupportDir,
       includeSeedWhenLibraryEmpty: !cleanApp,
+      continueWithSimilarTracks: continueWithSimilarTracks,
       positionTickInterval: positionTickInterval,
     );
   }
@@ -588,6 +556,7 @@ final class BloodCoreHost {
   final BloodAudioPort _audioBridge;
   final Duration? _positionTickInterval;
   final bool includeSeedWhenLibraryEmpty;
+  final bool continueWithSimilarTracks;
   final int Function()? _monotonicNowMs;
   final bool? _nativePositionPolling;
   final Stopwatch _positionStopwatch = Stopwatch()..start();
@@ -1646,6 +1615,14 @@ final class BloodCoreHost {
           _playing = false;
           _pausedPositionMs = 0;
           _positionMs = 0;
+          if (continueWithSimilarTracks && _repeatMode == PlaybackRepeatMode.off) {
+            final next = await _continueAfterQueue();
+            if (_disposed) return;
+            if (next != null && next.active != null) {
+              await _adoptPlaybackTransition(next);
+              return;
+            }
+          }
           await _audioBridge.pause(positionMs: 0);
           _publishPlayerSnapshot();
           _publishPositionSnapshot();
@@ -1662,6 +1639,56 @@ final class BloodCoreHost {
       }
     } finally {
       _endInProgress = false;
+    }
+  }
+
+  // The core has already accepted the end and confirmed there is no next
+  // occurrence. Never retry a lost append reply or advance a stale load.
+  Future<PlaybackResult?> _continueAfterQueue() async {
+    final seed = _currentTrackId;
+    if (seed == null || _disposed) return null;
+    final eligible = <String>{
+      ..._savedTrackOrder,
+      ..._seedOrder,
+      for (final item in _remoteSearchItems.values)
+        if (item.kind == 'track') deriveTrackId(item.pluginId, item.providerId),
+    };
+    final ids = selectNaturalEndRecommendations(
+      seedTrackId: seed,
+      catalog: [
+        for (final meta in _catalog.values)
+          if (meta.id == seed ||
+              (eligible.contains(meta.id) &&
+                  (_seedOrder.contains(meta.id) ||
+                      ((meta.providerId?.isNotEmpty ?? false) &&
+                          (meta.pluginId?.isNotEmpty ?? false)))))
+            meta,
+      ],
+      queueTrackIds: [for (final row in _queueRows) row.trackId, ..._pendingContextTrackIds],
+      recentTrackIds: [for (final entry in _history) entry.trackId],
+      maxRecommendations: 10,
+    );
+    if (ids.isEmpty) return null;
+    _pendingContextTrackIds.addAll(ids);
+    try {
+      final appended = await _client.enqueueMany(ids);
+      if (_disposed) return null;
+      return await _client.play(appended.entry);
+    } catch (error) {
+      debugPrint(
+        '[BloodHost] queue continuation failed: ${_sanitizeEngineError(error.toString())}',
+      );
+      if (!_disposed) {
+        try {
+          await _refreshQueueFromHost();
+          _queueRevision++;
+        } catch (_) {
+          // A disconnected owner will refresh the queue on the next attach.
+        }
+      }
+      return null;
+    } finally {
+      _pendingContextTrackIds.removeWhere(ids.contains);
     }
   }
 
