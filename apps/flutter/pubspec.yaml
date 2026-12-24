@@ -7,6 +7,7 @@ environment:
   sdk: ^3.14.0
 
 dependencies:
+  crypto: ^3.0.8
   vehicoule_blood_sdk:
     path: ../../../vehicoule-blood/sdk
   flutter:
