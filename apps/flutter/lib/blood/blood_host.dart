@@ -676,6 +676,16 @@ final class BloodCoreHost {
   final Map<String, ProviderSearchItem> _remoteSearchItems = <String, ProviderSearchItem>{};
   final Map<String, bool> _destinationFavorites = <String, bool>{};
 
+  // Durable track-metadata persistence. Only metas registered via
+  // [registerTrackMeta] are written; constructor seeds are re-created on every
+  // launch and never touch disk.
+  static const int _maxPersistedTrackMetaEntries = 2000;
+  static const Duration _trackMetaPersistDebounce = Duration(milliseconds: 400);
+  final List<String> _metaLru = <String>[];
+  final Set<String> _metaRegisteredThisSession = <String>{};
+  Timer? _trackMetaPersistTimer;
+  Future<void> _trackMetaWriteChain = Future<void>.value();
+
   // Blood state mirrors.
   final Map<LoadRef, int> _loadRefToInt = <LoadRef, int>{};
   final Map<int, LoadRef> _intToLoadRef = <int, LoadRef>{};
@@ -771,11 +781,20 @@ final class BloodCoreHost {
       PlayerActionsController(gateway: _BloodPlayerActionsGateway(this));
 
   /// Registers or updates metadata for a track in the host catalog.
+  ///
+  /// Registered metas are persisted durably (debounced) when a support
+  /// directory is configured, so a cold restart rehydrates [_catalog] and
+  /// [_remoteKeyToTrackId] instead of synthesizing fallback metadata.
   void registerTrackMeta(BloodTrackMeta meta) {
     _catalog[meta.id] = meta;
+    _metaLru
+      ..remove(meta.id)
+      ..add(meta.id);
+    _metaRegisteredThisSession.add(meta.id);
     if (meta.pluginId != null && meta.providerId != null) {
       _remoteKeyToTrackId['${meta.pluginId}/${meta.providerId}'] = meta.id;
     }
+    _scheduleTrackMetaPersist();
   }
 
   /// Looks up canonical metadata for [trackId], synthesizing a safe fallback if
@@ -793,6 +812,187 @@ final class BloodCoreHost {
         );
   }
 
+  // ---------------------------------------------------------------------------
+  // Durable track metadata persistence
+  // ---------------------------------------------------------------------------
+
+  /// Durable JSON file backing registered track metadata, or null when no
+  /// support directory was configured (in-memory-only operation, e.g. tests
+  /// that pass no `supportDirectory`).
+  File? get _trackMetaFile {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return null;
+    return File('$dir${Platform.pathSeparator}track_meta_catalog.json');
+  }
+
+  /// Compact JSON row layout for a persisted [BloodTrackMeta]:
+  /// `[id, title, artist, album, albumId, artistId, durationMs, discNumber,
+  /// trackNumber, artworkAsset, explicit, pluginId, providerId]`.
+  static List<Object?> _trackMetaToJsonRow(BloodTrackMeta meta) => <Object?>[
+    meta.id,
+    meta.title,
+    meta.artist,
+    meta.album,
+    meta.albumId,
+    meta.artistId,
+    meta.durationMs,
+    meta.discNumber,
+    meta.trackNumber,
+    meta.artworkAsset,
+    meta.explicit,
+    meta.pluginId,
+    meta.providerId,
+  ];
+
+  /// Parses one persisted row, returning null for malformed entries so a
+  /// partially corrupt file never breaks rehydration of the remaining rows.
+  static BloodTrackMeta? _trackMetaFromJsonRow(Object? raw) {
+    if (raw is! List || raw.length < 6) return null;
+    final id = raw[0];
+    final title = raw[1];
+    final artist = raw[2];
+    final album = raw[3];
+    final albumId = raw[4];
+    final artistId = raw[5];
+    if (id is! String ||
+        id.isEmpty ||
+        title is! String ||
+        artist is! String ||
+        album is! String ||
+        albumId is! String ||
+        artistId is! String) {
+      return null;
+    }
+    final durationMs = raw.length > 6 ? raw[6] : null;
+    final discNumber = raw.length > 7 ? raw[7] : null;
+    final trackNumber = raw.length > 8 ? raw[8] : null;
+    final artworkAsset = raw.length > 9 ? raw[9] : null;
+    final explicit = raw.length > 10 ? raw[10] : null;
+    final pluginId = raw.length > 11 ? raw[11] : null;
+    final providerId = raw.length > 12 ? raw[12] : null;
+    return BloodTrackMeta(
+      id: id,
+      title: title,
+      artist: artist,
+      album: album,
+      albumId: albumId,
+      artistId: artistId,
+      durationMs: durationMs is num ? durationMs.toInt() : 210000,
+      discNumber: discNumber is num ? discNumber.toInt() : 1,
+      trackNumber: trackNumber is num ? trackNumber.toInt() : 1,
+      artworkAsset: artworkAsset is String ? artworkAsset : null,
+      explicit: explicit is bool ? explicit : false,
+      pluginId: pluginId is String ? pluginId : null,
+      providerId: providerId is String ? providerId : null,
+    );
+  }
+
+  /// Snapshot of registered metas for persistence, capped at
+  /// [_maxPersistedTrackMetaEntries]. Saved and currently-playing tracks are
+  /// always protected; remaining slots go to the most recently registered.
+  List<BloodTrackMeta> _trackMetaPersistenceSnapshot() {
+    final savedIds = _savedTrackOrder.toSet();
+    final currentId = _currentTrackId;
+    final protected = <BloodTrackMeta>[];
+    final recent = <BloodTrackMeta>[];
+    for (final id in _metaLru.reversed) {
+      final meta = _catalog[id];
+      if (meta == null) continue;
+      if (savedIds.contains(id) || id == currentId) {
+        protected.add(meta);
+      } else {
+        recent.add(meta);
+      }
+    }
+    final cap = _maxPersistedTrackMetaEntries;
+    return <BloodTrackMeta>[
+      ...protected.take(cap),
+      if (protected.length < cap) ...recent.take(cap - protected.length),
+    ];
+  }
+
+  /// Schedules a debounced durable write of registered track metadata.
+  /// No-op when no support directory is configured or the host is disposed.
+  void _scheduleTrackMetaPersist() {
+    if (_disposed || _trackMetaFile == null) return;
+    _trackMetaPersistTimer?.cancel();
+    _trackMetaPersistTimer = Timer(_trackMetaPersistDebounce, () {
+      unawaited(_flushTrackMetaPersist());
+    });
+  }
+
+  /// Immediately enqueues an atomic (temp file + rename) durable write of the
+  /// registered track metadata and completes once the bytes are on disk.
+  /// Best-effort: write failures are logged and never propagate.
+  Future<void> _flushTrackMetaPersist() {
+    _trackMetaPersistTimer?.cancel();
+    _trackMetaPersistTimer = null;
+    final file = _trackMetaFile;
+    if (file == null) return Future<void>.value();
+    _trackMetaWriteChain = _trackMetaWriteChain.then((_) async {
+      try {
+        final rows = <List<Object?>>[
+          for (final meta in _trackMetaPersistenceSnapshot())
+            _trackMetaToJsonRow(meta),
+        ];
+        final payload = jsonEncode(<String, Object?>{'v': 1, 'tracks': rows});
+        await file.parent.create(recursive: true);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(payload, flush: true);
+        await tmp.rename(file.path);
+      } catch (error) {
+        debugPrint('[BloodHost] track meta persist failed: $error');
+      }
+    });
+    return _trackMetaWriteChain;
+  }
+
+  /// Rehydrates [_catalog], [_metaLru], and [_remoteKeyToTrackId] from the
+  /// durable metadata file. Runs during [start] before the Blood attach sync
+  /// so saved library rows resolve to real metadata after a cold restart.
+  /// Missing or corrupt files are logged and skipped; metas registered earlier
+  /// in this session always win over disk state.
+  Future<void> _rehydrateTrackMetaCatalog() async {
+    final file = _trackMetaFile;
+    if (file == null) return;
+    List<Object?>? rows;
+    try {
+      if (await file.exists()) {
+        final decoded = jsonDecode(await file.readAsString());
+        if (decoded is Map) {
+          final tracks = decoded['tracks'];
+          if (tracks is List) {
+            rows = List<Object?>.from(tracks);
+          }
+        }
+      }
+    } catch (error) {
+      debugPrint('[BloodHost] track meta rehydrate failed (starting empty): $error');
+      return;
+    }
+    final persistedRows = rows;
+    if (persistedRows == null) return;
+    var restored = 0;
+    for (final raw in persistedRows) {
+      if (restored >= _maxPersistedTrackMetaEntries) break;
+      final meta = _trackMetaFromJsonRow(raw);
+      if (meta == null) continue;
+      if (_metaRegisteredThisSession.contains(meta.id)) continue;
+      _catalog[meta.id] = meta;
+      _metaLru
+        ..remove(meta.id)
+        ..add(meta.id);
+      if (meta.pluginId != null && meta.providerId != null) {
+        _remoteKeyToTrackId['${meta.pluginId}/${meta.providerId}'] = meta.id;
+      }
+      restored++;
+    }
+    _metaRegisteredThisSession.clear();
+    if (restored > 0) {
+      debugPrint('[BloodHost] rehydrated $restored track meta entries from disk');
+    }
+  }
+
   /// Connects to Blood Core, attaches the session, syncs persisted queue,
   /// library, settings, and provider opt-outs, attaches OS audio remote
   /// commands, and broadcasts the initial UI snapshots.
@@ -803,16 +1003,20 @@ final class BloodCoreHost {
       if (_started || _disposed) return;
       await _client.connect('$sessionId');
       final attached = await _client.attach();
+      // Rehydrate durable track metadata before the attach sync so saved
+      // library rows and the resume track resolve to real metadata.
+      await _rehydrateTrackMetaCatalog();
       await _syncAllFromAttach(attached);
       await _syncProvidersWithSettings();
 
       _audioBridge.startListening();
       _audioRemoteSub = _audioBridge.remoteCommands.listen(_handleAudioRemoteCommand);
 
+      PlaybackProblem? resumeProblem;
       if (_currentTrackId case final trackId?) {
         final meta = metaForTrackId(trackId);
         if (_playing) {
-          await _audioBridge.play(
+          final status = await _audioBridge.play(
             title: meta.title,
             artist: meta.artist,
             durationMs: meta.durationMs,
@@ -821,6 +1025,7 @@ final class BloodCoreHost {
             providerId: meta.providerId,
             providerHandle: _providers?.nativeHandle,
           );
+          resumeProblem = _audioPlayProblem(status);
         } else {
           await _audioBridge.updateTrack(
             title: meta.title,
@@ -833,7 +1038,7 @@ final class BloodCoreHost {
 
       _started = true;
       _emit(Connection(ready: true));
-      _publishPlayerSnapshot();
+      _publishPlayerSnapshot(problem: resumeProblem);
       _publishQueueChanged();
       _publishPositionSnapshot();
       _startPositionTimer();
@@ -844,6 +1049,9 @@ final class BloodCoreHost {
   /// closes the Blood wire client, provider host, and native [WireOwner].
   Future<void> dispose() async {
     if (_disposed) return;
+    // Flush registered track metadata before teardown so a cold restart can
+    // rehydrate the catalog (best-effort; never blocks disposal).
+    await _flushTrackMetaPersist();
     _disposed = true;
     _positionTimer?.cancel();
     _positionTimer = null;
@@ -1219,13 +1427,59 @@ final class BloodCoreHost {
 
   Future<void> _syncPositionFromNative() async {
     final st = await _audioBridge.status();
-    if (st == null || _disposed || !_started || !_playing) return;
+    if (st == null || _disposed || !_started) return;
+    final engineError = st.engineError;
+    if (engineError != null) {
+      // Delayed engine failure surfaced via status polling: mirror the native
+      // stopped state and surface the problem once.
+      if (_playing) {
+        _playing = false;
+        debugPrint(
+          '[BloodHost] audio engine error (status): ${_sanitizeEngineError(engineError)}',
+        );
+        _publishPlayerSnapshot(problem: _playbackProblemForEngineError(engineError));
+        _publishPositionSnapshot();
+      }
+      return;
+    }
+    if (!_playing) return;
     final nextPos = st.positionMs >= 0 ? st.positionMs : _positionMs;
     if (nextPos != _positionMs) {
       _positionMs = nextPos;
       _publishPositionSnapshot();
     }
   }
+
+  /// Inspects the [BloodAudioStatus] returned by `_audioBridge.play`. When the
+  /// engine reports a failure (or never entered the playing state) while the
+  /// host optimistically set [_playing], resets playback state and returns the
+  /// user-facing [PlaybackProblem] for the caller to publish. Returns null when
+  /// playback started cleanly or no status was available (noop bridge).
+  PlaybackProblem? _audioPlayProblem(BloodAudioStatus? status) {
+    if (status == null || !_playing) return null;
+    final error = status.engineError;
+    if (error == null && status.playing) return null;
+    _playing = false;
+    _activeLoad = null;
+    debugPrint(
+      '[BloodHost] audio play failed: '
+      '${error == null ? 'engine did not enter playing state' : _sanitizeEngineError(error)}',
+    );
+    return _playbackProblemForEngineError(error);
+  }
+
+  /// Maps a native engine error message onto a user-facing [PlaybackProblem].
+  static PlaybackProblem _playbackProblemForEngineError(String? error) {
+    if (error != null && error.contains('No playable provider stream')) {
+      return PlaybackProblem.unavailable;
+    }
+    return PlaybackProblem.failed;
+  }
+
+  /// Redacts raw URLs from engine error messages before logging; stream URLs
+  /// must never cross into Dart logs per the host security invariant.
+  static String _sanitizeEngineError(String error) =>
+      error.replaceAll(RegExp(r'https?://\S+'), '[redacted-url]');
 
   void _handleAudioRemoteCommand(BloodAudioRemoteCommand command) {
     if (_disposed || !_started) return;
@@ -1235,7 +1489,18 @@ final class BloodCoreHost {
           unawaited(_togglePlayback());
         }
       case BloodAudioRemoteAction.pause:
-        if (_playing) {
+        final error = command.error;
+        if (error != null) {
+          // Async engine failure (e.g. ExoPlayer / stream-resolve error): the
+          // native bridge already stopped playback. Mirror that state and
+          // surface the problem instead of toggling.
+          debugPrint('[BloodHost] audio engine error: ${_sanitizeEngineError(error)}');
+          if (_playing) {
+            _playing = false;
+            _publishPlayerSnapshot(problem: _playbackProblemForEngineError(error));
+            _publishPositionSnapshot();
+          }
+        } else if (_playing) {
           unawaited(_togglePlayback());
         }
       case BloodAudioRemoteAction.seek:
@@ -1288,9 +1553,10 @@ final class BloodCoreHost {
     }
     await _refreshQueueFromHost();
     _queueRevision++;
+    PlaybackProblem? playProblem;
     if (_currentTrackId case final trackId?) {
       final meta = metaForTrackId(trackId);
-      await _audioBridge.play(
+      final status = await _audioBridge.play(
         title: meta.title,
         artist: meta.artist,
         durationMs: meta.durationMs,
@@ -1299,9 +1565,15 @@ final class BloodCoreHost {
         providerId: meta.providerId,
         providerHandle: _providers?.nativeHandle,
       );
-      _recordListening(trackId);
+      playProblem = _audioPlayProblem(status);
+      if (playProblem == null) {
+        _recordListening(trackId);
+      }
+      // Persist promptly so an immediate force-stop keeps the now-playing
+      // track's metadata on disk.
+      await _flushTrackMetaPersist();
     }
-    _publishPlayerSnapshot();
+    _publishPlayerSnapshot(problem: playProblem);
     _publishQueueChanged();
     _publishPositionSnapshot();
   }
@@ -1389,16 +1661,24 @@ final class BloodCoreHost {
         _positionMs = int.tryParse(active.positionMs) ?? 0;
       }
       await _refreshQueueFromHost();
+      PlaybackProblem? playProblem;
       if (_currentTrackId case final trackId?) {
         final meta = metaForTrackId(trackId);
-        await _audioBridge.play(
+        final status = await _audioBridge.play(
           title: meta.title,
           artist: meta.artist,
           durationMs: meta.durationMs,
           positionMs: _positionMs,
+          pluginId: meta.pluginId,
+          providerId: meta.providerId,
+          providerHandle: _providers?.nativeHandle,
         );
+        playProblem = _audioPlayProblem(status);
+        // Persist promptly so an immediate force-stop keeps the now-playing
+        // track's metadata on disk.
+        await _flushTrackMetaPersist();
       }
-      _publishPlayerSnapshot();
+      _publishPlayerSnapshot(problem: playProblem);
       _publishPositionSnapshot();
     }
   }

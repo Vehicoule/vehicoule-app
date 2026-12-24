@@ -474,6 +474,12 @@ class BloodAudioBridge(
             lastLoadedKey = null
             updatePlaybackState()
             stopForegroundService()
+            sendEvent(
+                mapOf(
+                    "action" to "pause",
+                    "error" to (lastError ?: "no_playable_provider_stream"),
+                ),
+            )
             return statusMap()
         }
 
@@ -610,7 +616,7 @@ class BloodAudioBridge(
         val nowPlayingTitle = mediaSession?.controller?.metadata
             ?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
         return mapOf(
-            "playing" to (exo?.isPlaying == true || desiredPlaying),
+            "playing" to (lastError == null && (exo?.isPlaying == true || desiredPlaying)),
             "sessionActive" to sessionActive,
             "playbackState" to stateCode,
             "playState" to (exo?.playbackState ?: Player.STATE_IDLE),

@@ -1,6 +1,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- Required for optional remote Wasm plugins (network stays idle until a plugin is installed). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Required for the media playback foreground service (BloodAudioService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <application
         android:label="${appLabel}"
         android:name=".FlutterPlaybackApplication"

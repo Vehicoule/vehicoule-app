@@ -290,6 +290,9 @@ final class _BloodSearchBackend implements SearchBackend {
         );
         await _host._withReattach(() => _host._client.setSaved(ItemRef('track', trackId), true));
         await _host._refreshSavedLibraryFromHost();
+        // Flush durably before returning so an immediate force-stop keeps the
+        // saved track's metadata on disk.
+        await _host._flushTrackMetaPersist();
         _host._libraryRevision++;
         _host._homeVersion++;
         _host._publishPlayerSnapshot();

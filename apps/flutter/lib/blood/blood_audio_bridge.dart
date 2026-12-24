@@ -18,20 +18,28 @@ enum BloodAudioRemoteAction { play, pause, seek, skipNext, skipPrevious, ended }
 /// One remote transport event received from the native audio bridge.
 @immutable
 final class BloodAudioRemoteCommand {
-  const BloodAudioRemoteCommand({required this.action, this.positionMs});
+  const BloodAudioRemoteCommand({required this.action, this.positionMs, this.error});
 
   final BloodAudioRemoteAction action;
   final int? positionMs;
 
+  /// Optional engine error message attached to the event (e.g. an async
+  /// stream-resolve or ExoPlayer failure delivered with `action: pause`).
+  final String? error;
+
   @override
   bool operator ==(Object other) =>
-      other is BloodAudioRemoteCommand && other.action == action && other.positionMs == positionMs;
+      other is BloodAudioRemoteCommand &&
+      other.action == action &&
+      other.positionMs == positionMs &&
+      other.error == error;
 
   @override
-  int get hashCode => Object.hash(action, positionMs);
+  int get hashCode => Object.hash(action, positionMs, error);
 
   @override
-  String toString() => 'BloodAudioRemoteCommand(action: $action, positionMs: $positionMs)';
+  String toString() =>
+      'BloodAudioRemoteCommand(action: $action, positionMs: $positionMs, error: $error)';
 }
 
 /// Snapshot of the native audio backend reported by `org.vehicoule/blood_audio`.
@@ -196,7 +204,10 @@ final class BloodAudioBridge implements BloodAudioPort {
     };
     if (action == null) return;
     final positionMs = (raw['positionMs'] as num?)?.toInt();
-    _remoteController.add(BloodAudioRemoteCommand(action: action, positionMs: positionMs));
+    final error = raw['error'] as String?;
+    _remoteController.add(
+      BloodAudioRemoteCommand(action: action, positionMs: positionMs, error: error),
+    );
   }
 
   @override

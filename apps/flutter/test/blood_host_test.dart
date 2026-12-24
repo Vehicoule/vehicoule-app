@@ -637,8 +637,10 @@ final class _FakeBloodServer {
 // -----------------------------------------------------------------------------
 
 final class _FakeProviderAdapter implements BloodProviderAdapter {
+  int nativeHandleValue = 0;
+
   @override
-  int get nativeHandle => 0;
+  int get nativeHandle => nativeHandleValue;
 
   @override
   String? get libraryPath => null;
@@ -888,6 +890,13 @@ final class _RecordingAudioBridge implements BloodAudioPort {
       StreamController<BloodAudioRemoteCommand>.broadcast();
   final List<String> calls = <String>[];
   int lastPositionMs = 0;
+  String? lastPluginId;
+  String? lastProviderId;
+  int? lastProviderHandle;
+
+  /// When set, [play] returns this status instead of null (simulates a native
+  /// engine response, including engine errors).
+  BloodAudioStatus? nextPlayStatus;
 
   void emitRemote(BloodAudioRemoteCommand cmd) => _remote.add(cmd);
 
@@ -908,8 +917,11 @@ final class _RecordingAudioBridge implements BloodAudioPort {
     int? providerHandle,
   }) async {
     calls.add('play:$title');
+    lastPluginId = pluginId;
+    lastProviderId = providerId;
+    lastProviderHandle = providerHandle;
     if (positionMs != null) lastPositionMs = positionMs;
-    return null;
+    return nextPlayStatus;
   }
 
   @override
@@ -954,6 +966,17 @@ final class _RecordingAudioBridge implements BloodAudioPort {
 
   @override
   Future<void> dispose() => _remote.close();
+}
+
+/// EventChannel subclass feeding a controlled stream into [BloodAudioBridge]
+/// so native event parsing (including `error` forwarding) can be unit-tested.
+final class _FakeEventChannel extends EventChannel {
+  _FakeEventChannel(this.controller) : super('fake_blood_audio_events');
+
+  final StreamController<Object?> controller;
+
+  @override
+  Stream<dynamic> receiveBroadcastStream([dynamic arguments]) => controller.stream;
 }
 
 void main() {
@@ -1393,6 +1416,151 @@ void main() {
       ]);
     });
 
+    // --- Playback error propagation + provider identity on resume ---
+
+    test('resume via toggle passes pluginId/providerId/providerHandle to the audio bridge', () async {
+      providers.nativeHandleValue = 4242;
+      // Pause the currently-playing seed track.
+      expect(
+        await host.playbackApi.send(
+          PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: true, liked: false),
+        ),
+        isNull,
+      );
+      // Register provider identity for the track, then resume playback.
+      host.registerTrackMeta(
+        const BloodTrackMeta(
+          id: '42',
+          title: 'Midnight Transit',
+          artist: 'Nocturne Ensemble',
+          album: 'City Signals',
+          albumId: 'album:city-signals',
+          artistId: 'artist:nocturne-ensemble',
+          durationMs: 214000,
+          pluginId: 'ytm',
+          providerId: 'watch?v=abc123',
+        ),
+      );
+      expect(
+        await host.playbackApi.send(
+          PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: false, liked: false),
+        ),
+        isNull,
+      );
+      expect(audio.lastPluginId, 'ytm');
+      expect(audio.lastProviderId, 'watch?v=abc123');
+      expect(audio.lastProviderHandle, 4242);
+    });
+
+    test('start command publishes PlaybackProblem when the audio engine reports an error', () async {
+      final events = <PlaybackEvent>[];
+      final sub = host.events.listen(events.add);
+      await Future<void>.delayed(Duration.zero);
+      audio.nextPlayStatus = const BloodAudioStatus(
+        playing: false,
+        sessionActive: true,
+        playbackState: 4,
+        playState: 4,
+        framesWritten: 0,
+        positionMs: 0,
+        durationMs: 198000,
+        gain: 1.0,
+        title: 'Glass Harbor',
+        artist: 'Nocturne Ensemble',
+        nowPlayingTitle: '',
+        mode: 'exoplayer',
+        engineError: 'No playable provider stream for this track',
+      );
+      expect(
+        await host.playbackApi.send(
+          PlaybackCommand(action: PlaybackAction.start, mediaId: '43', playing: false, liked: false),
+        ),
+        isNull,
+      );
+      await Future<void>.delayed(Duration.zero);
+      final player = events.whereType<Player>().last;
+      expect(player.track?.id, '43');
+      expect(player.playing, isFalse);
+      expect(player.problem, PlaybackProblem.unavailable);
+      await sub.cancel();
+    });
+
+    test('resume via toggle publishes PlaybackProblem when the audio engine reports an error', () async {
+      final events = <PlaybackEvent>[];
+      final sub = host.events.listen(events.add);
+      await Future<void>.delayed(Duration.zero);
+      // Pause first so the next toggle takes the resume path.
+      await host.playbackApi.send(
+        PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: true, liked: false),
+      );
+      audio.nextPlayStatus = const BloodAudioStatus(
+        playing: false,
+        sessionActive: true,
+        playbackState: 4,
+        playState: 4,
+        framesWritten: 0,
+        positionMs: 0,
+        durationMs: 214000,
+        gain: 1.0,
+        title: 'Midnight Transit',
+        artist: 'Nocturne Ensemble',
+        nowPlayingTitle: '',
+        mode: 'exoplayer',
+        engineError: 'No playable provider stream for this track',
+      );
+      await host.playbackApi.send(
+        PlaybackCommand(action: PlaybackAction.toggle, mediaId: '42', playing: false, liked: false),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final player = events.whereType<Player>().last;
+      expect(player.playing, isFalse);
+      expect(player.problem, PlaybackProblem.unavailable);
+      await sub.cancel();
+    });
+
+    test('async remote pause event with error resets playing and publishes PlaybackProblem', () async {
+      final events = <PlaybackEvent>[];
+      final sub = host.events.listen(events.add);
+      await Future<void>.delayed(Duration.zero);
+      // Host is playing after setUp; simulate an async native resolve failure.
+      audio.emitRemote(
+        const BloodAudioRemoteCommand(
+          action: BloodAudioRemoteAction.pause,
+          error: 'stream_resolve_failed',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      final player = events.whereType<Player>().last;
+      expect(player.playing, isFalse);
+      expect(player.problem, PlaybackProblem.failed);
+      await sub.cancel();
+    });
+
+    test('BloodAudioBridge forwards error from native events', () async {
+      final controller = StreamController<Object?>.broadcast();
+      final bridge = BloodAudioBridge(
+        methodChannel: const MethodChannel('fake_unused_blood_audio'),
+        eventChannel: _FakeEventChannel(controller),
+      );
+      bridge.startListening();
+      final commands = <BloodAudioRemoteCommand>[];
+      final sub = bridge.remoteCommands.listen(commands.add);
+      controller.add(<String, Object?>{'action': 'pause', 'error': 'stream_resolve_failed'});
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(commands, hasLength(1));
+      expect(commands.single.action, BloodAudioRemoteAction.pause);
+      expect(commands.single.error, 'stream_resolve_failed');
+      // Events without an error still parse cleanly.
+      controller.add(<String, Object?>{'action': 'play'});
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(commands, hasLength(2));
+      expect(commands.last.action, BloodAudioRemoteAction.play);
+      expect(commands.last.error, isNull);
+      await sub.cancel();
+      await bridge.dispose();
+      await controller.close();
+    });
+
     // --- Wave 3P6: typed provider error details + lyricsSearch wiring ---
 
     test('SearchKind.lyrics calls lyricsSearch when available and maps candidates', () async {
@@ -1538,6 +1706,198 @@ void main() {
       expect(s, contains('errorCode=rate_limited'));
       expect(s, contains('providerCode=HTTP_429'));
       expect(s, contains('retryAfterMs=3000'));
+    });
+  });
+
+  group('BloodCoreHost track meta persistence', () {
+    late Directory tempDir;
+
+    setUp(() async {
+      tempDir = await Directory.systemTemp.createTemp('blood_meta_persist_test');
+    });
+
+    tearDown(() async {
+      if (tempDir.existsSync()) await tempDir.delete(recursive: true);
+    });
+
+    BloodCoreHost buildHost() => BloodCoreHost(
+      transport: CallbackBloodTransport(_FakeBloodServer(session: '101').exchange),
+      sessionId: 101,
+      audioBridge: NoopBloodAudioBridge(),
+      supportDirectory: tempDir.path,
+      positionTickInterval: null,
+    );
+
+    File metaFile() =>
+        File('${tempDir.path}${Platform.pathSeparator}track_meta_catalog.json');
+
+    test('registered track metadata round-trips across a cold restart', () async {
+      const meta = BloodTrackMeta(
+        id: '100001',
+        title: "Don't Worry Be Happy",
+        artist: 'Bobby McFerrin',
+        album: 'Simple Pleasures',
+        albumId: 'album:simple-pleasures',
+        artistId: 'artist:bobby-mcferrin',
+        durationMs: 288000,
+        discNumber: 1,
+        trackNumber: 4,
+        artworkAsset: 'asset://artwork/100001',
+        explicit: true,
+        pluginId: 'ytm',
+        providerId: 'watch?v=abc123',
+      );
+
+      final host1 = buildHost();
+      await host1.start();
+      host1.registerTrackMeta(meta);
+      await host1.dispose(); // dispose flushes pending metadata writes.
+      expect(await metaFile().exists(), isTrue);
+
+      final host2 = buildHost();
+      await host2.start();
+      final restored = host2.metaForTrackId('100001');
+      expect(restored.title, "Don't Worry Be Happy");
+      expect(restored.artist, 'Bobby McFerrin');
+      expect(restored.album, 'Simple Pleasures');
+      expect(restored.albumId, 'album:simple-pleasures');
+      expect(restored.artistId, 'artist:bobby-mcferrin');
+      expect(restored.durationMs, 288000);
+      expect(restored.discNumber, 1);
+      expect(restored.trackNumber, 4);
+      expect(restored.artworkAsset, 'asset://artwork/100001');
+      expect(restored.explicit, isTrue);
+      expect(restored.pluginId, 'ytm');
+      expect(restored.providerId, 'watch?v=abc123');
+
+      // Reverse map restored: the raw remote key resolves to the canonical id
+      // (without restoration it would derive an unrelated 'local' hash id).
+      final enqueued = await host2.enqueueTrack('ytm/watch?v=abc123');
+      expect(enqueued, isNotNull);
+      final snap = await host2.playbackApi.queueSnapshot(
+        host2.queueRevision,
+        host2.libraryRevision,
+      );
+      expect(
+        snap!.entries.any(
+          (e) => e.track.id == '100001' && e.track.title == "Don't Worry Be Happy",
+        ),
+        isTrue,
+      );
+      await host2.dispose();
+    });
+
+    test('saveSearchHit flushes metadata to disk before returning', () async {
+      final host = buildHost();
+      await host.start();
+      const hit = SearchHitItem(
+        id: 'remote-hit-1',
+        providerId: 'watch?v=abc123',
+        pluginId: 'ytm',
+        providerName: 'YouTube Music',
+        kind: SearchKind.tracks,
+        title: "Don't Worry Be Happy",
+        subtitle: 'Bobby McFerrin',
+        artists: 'Bobby McFerrin',
+        album: 'Simple Pleasures',
+        durationMs: 288000,
+        artworkAsset: 'asset://artwork/100001',
+      );
+      final result = await host.searchBackend.saveSearchHit(hit);
+      expect(result.problem, isNull);
+      final savedId = result.savedId;
+      expect(savedId, BloodCoreHost.deriveTrackId('ytm', 'watch?v=abc123'));
+
+      // The metadata file must already exist on disk — no dispose required,
+      // so even an immediate force-stop keeps the saved track's metadata.
+      final file = metaFile();
+      expect(await file.exists(), isTrue);
+      final decoded = jsonDecode(await file.readAsString()) as Map<String, Object?>;
+      final tracks = (decoded['tracks'] as List<Object?>).cast<List<Object?>>();
+      final row = tracks.firstWhere(
+        (r) => r.isNotEmpty && r[0] == savedId,
+        orElse: () => <Object?>[],
+      );
+      expect(row, isNotEmpty);
+      expect(row[1], "Don't Worry Be Happy");
+      expect(row[2], 'Bobby McFerrin');
+      expect(row[9], 'asset://artwork/100001');
+      expect(row[11], 'ytm');
+      expect(row[12], 'watch?v=abc123');
+      await host.dispose();
+    });
+
+    test('corrupt metadata file is ignored cleanly on start', () async {
+      metaFile().writeAsStringSync('{ this is not valid json !!');
+      final host = buildHost();
+      await host.start(); // must not throw
+      expect(host.isStarted, isTrue);
+      // Unknown ids still synthesize the safe fallback metadata.
+      expect(host.metaForTrackId('100001').title, 'Track #100001');
+      // And the host remains fully functional.
+      expect(await host.enqueueTrack('42'), isNotNull);
+      await host.dispose();
+    });
+
+    test('partially malformed metadata rows are skipped individually', () async {
+      metaFile().writeAsStringSync(
+        jsonEncode(<String, Object?>{
+          'v': 1,
+          'tracks': [
+            <Object?>[
+              '100002',
+              'Good Track',
+              'Good Artist',
+              'Good Album',
+              'album:good',
+              'artist:good',
+              1000,
+              1,
+              1,
+              null,
+              false,
+              'ytm',
+              'prov-2',
+            ],
+            <Object?>['bad', 42], // malformed row: too short / wrong types
+            'not-a-row',
+          ],
+        }),
+      );
+      final host = buildHost();
+      await host.start();
+      final restored = host.metaForTrackId('100002');
+      expect(restored.title, 'Good Track');
+      expect(restored.artist, 'Good Artist');
+      expect(restored.pluginId, 'ytm');
+      expect(restored.providerId, 'prov-2');
+      await host.dispose();
+    });
+
+    test('hosts without a support directory persist nothing and stay in-memory', () async {
+      final host = BloodCoreHost(
+        transport: CallbackBloodTransport(_FakeBloodServer(session: '101').exchange),
+        sessionId: 101,
+        audioBridge: NoopBloodAudioBridge(),
+        positionTickInterval: null,
+      );
+      await host.start();
+      host.registerTrackMeta(
+        const BloodTrackMeta(
+          id: '100003',
+          title: 'In Memory Only',
+          artist: 'Test Artist',
+          album: 'Test Album',
+          albumId: 'album:test',
+          artistId: 'artist:test',
+          durationMs: 1000,
+          pluginId: 'ytm',
+          providerId: 'prov-3',
+        ),
+      );
+      expect(host.metaForTrackId('100003').title, 'In Memory Only');
+      await host.dispose();
+      expect(tempDir.listSync(), isEmpty);
     });
   });
 

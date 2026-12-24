@@ -468,15 +468,29 @@ extension _BloodCatalogFetch on BloodCoreHost {
 
     Future<Map<String, Object?>?> invokeJson(String symbol) async {
       final payload = jsonEncode(<String, Object?>{'provider_id': providerId});
-      final raw = await Isolate.run(
-        () => _isolateCallVcpJson(libPath!, handle, symbol, pluginId, payload),
+      final result = await Isolate.run(
+        () => _isolateCallVcpJsonDetailed(libPath!, handle, symbol, pluginId, payload),
       );
-      if (raw == null) return null;
-      try {
-        return jsonDecode(raw) as Map<String, Object?>;
-      } catch (_) {
-        return null;
+      if (result.json case final json?) {
+        try {
+          return jsonDecode(json) as Map<String, Object?>;
+        } catch (error) {
+          debugPrint(
+            '[BloodCatalog] detail $symbol failed: pluginId=$pluginId '
+            'providerId=$providerId kind=$kind malformed JSON payload: $error',
+          );
+          return null;
+        }
       }
+      // Surface the typed failure detail on-device so "Tracks unavailable"
+      // reports are diagnosable immediately from logs.
+      debugPrint(
+        '[BloodCatalog] detail $symbol failed: pluginId=$pluginId '
+        'providerId=$providerId kind=$kind status=${result.code} '
+        'errorCode=${result.errorCode} providerCode=${result.providerCode} '
+        'retryAfterMs=${result.retryAfterMs}',
+      );
+      return null;
     }
 
     List<HostCatalogItem> mapTracks(List<ProviderCatalogTrack> tracks, String fallbackAlbum) {
@@ -582,7 +596,11 @@ extension _BloodCatalogFetch on BloodCoreHost {
           tracks: mapTracks(playlist.tracks, playlist.title),
         );
       }
-    } catch (_) {
+    } catch (error) {
+      debugPrint(
+        '[BloodCatalog] detail fetch failed: pluginId=$pluginId '
+        'providerId=$providerId kind=$kind error=$error',
+      );
       return null;
     }
     return null;
