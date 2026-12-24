@@ -949,13 +949,60 @@ void main() {
     expect(await first.future, FolderResult.cancelled);
     final bytes = <int>[9, 8, 7];
     final staleFile = await stageFile(root.path, bytes);
+    final foreignFile = await stageFile(root.path, bytes);
     harness.driver.emit(fileEvent(first.folderId, first.scanId, staleFile, bytes));
     harness.driver.emit(completeEvent(first.folderId, first.scanId, 'completed'));
-    harness.driver.emit(fileEvent('999999', second.scanId, staleFile, bytes));
+    harness.driver.emit(fileEvent('999999', second.scanId, foreignFile, bytes));
     harness.driver.emit(completeEvent(second.folderId, second.scanId, 'completed'));
+    await flush();
     await flush();
     expect(await second.future, FolderResult.completed);
     expect(publishedFiles(root.path), isEmpty);
+    // Fenced fileStaged events hand staging ownership back by deleting their
+    // .part files instead of stranding them until the next cold start.
+    expect(staleFile.existsSync(), isFalse);
+    expect(foreignFile.existsSync(), isFalse);
+  });
+
+  test('cold start releases native grants with no host catalog row', () async {
+    final root = await Directory.systemTemp.createTemp('blood-folder-orphan-grant-');
+    final harness = _Harness(root.path);
+    harness.driver.listRows.add(<String, Object?>{'folderId': '777', 'grantValid': true});
+    await harness.start();
+    addTearDown(() async {
+      await harness.dispose();
+      await root.delete(recursive: true);
+    });
+    await flush();
+    expect(
+      harness.driver.callsTo('stopFolder').where((call) => call.args['folderId'] == '777'),
+      hasLength(1),
+    );
+  });
+
+  test('stopFolder rolls back and fails when the folder catalog cannot persist', () async {
+    final root = await Directory.systemTemp.createTemp('blood-folder-stop-fail-');
+    final harness = await makeHarness(root.path);
+    addTearDown(() async {
+      await harness.dispose();
+      await root.delete(recursive: true);
+    });
+    final scan = await startPick(harness);
+    await finishPick(harness, scan, <List<int>>[
+      <int>[41, 42, 43],
+    ]);
+    expect(await scan.future, FolderResult.completed);
+    final catalog = File('${root.path}/local_folders_catalog.json');
+    await catalog.delete();
+    await Directory(catalog.path).create();
+    expect(await harness.host.stopFolder(scan.folderId), FolderResult.failed);
+    final folders = await harness.host.playbackApi.localFolders(
+      harness.host.libraryRevision,
+      0,
+      10,
+    );
+    expect(folders!.items.single.id, scan.folderId);
+    expect(folders.items.single.count, 1);
   });
 
   test('cancel and failed terminal states settle without losing the folder', () async {
