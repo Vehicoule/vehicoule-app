@@ -547,17 +547,6 @@ Future<Player> _playerWhere(BloodCoreHost host, bool Function(Player) predicate)
   }
 }
 
-Future<Position> _latestPosition(BloodCoreHost host) async {
-  await _pump();
-  Position? latest;
-  final subscription = host.events.listen((event) {
-    if (event is Position) latest = event;
-  });
-  await _pump();
-  await subscription.cancel();
-  return latest!;
-}
-
 void _addTeardown(BloodCoreHost host, _IntegrationWire wire, _IntegrationAudio audio) {
   addTearDown(() async {
     wire.releaseGates();
@@ -967,7 +956,7 @@ void main() {
     await wire.endedStarted!.future.timeout(const Duration(seconds: 2));
 
     clock.nowMs = 15000;
-    await Future<void>.delayed(const Duration(milliseconds: 20));
+    // The ended reply is held until the test releases it.
     expect(wire.positionReports, isEmpty);
     wire.endedGate!.complete();
     await _playerWhere(host, (player) => player.playing && player.track?.id == '43');
@@ -975,7 +964,13 @@ void main() {
     expect(secondLoad, isNot(firstLoad));
     expect(wire.positionReports, isEmpty);
 
-    final latest = await _latestPosition(host);
+    // Dispose in the microtask following a real tick. A timed pump can
+    // allow another tick between the last observed position and teardown.
+    final latest = await host.events
+        .where((event) => event is Position && event.positionMs > 0)
+        .cast<Position>()
+        .first
+        .timeout(const Duration(seconds: 2));
     await host.dispose();
     expect(wire.positionReports, hasLength(1));
     expect(wire.positionReports.single.load, secondLoad);

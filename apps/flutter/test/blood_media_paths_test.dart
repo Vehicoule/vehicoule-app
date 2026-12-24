@@ -11,12 +11,10 @@
 //
 // Run from the apps/flutter package root:
 //   flutter test --no-pub test/blood_media_paths_test.dart
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:vehicoule/blood/blood_audio_bridge.dart';
-import 'package:vehicoule/blood/blood_client.dart';
 import 'package:vehicoule/blood/blood_host.dart';
 import 'package:vehicoule/blood/blood_provider_client.dart';
 import 'package:vehicoule/playback.g.dart';
@@ -32,9 +30,7 @@ import 'blood_fixture_catalog.dart';
 // -----------------------------------------------------------------------------
 
 final class _MinimalFakeBloodServer {
-  _MinimalFakeBloodServer({this.session = '201'});
-
-  final String session;
+  final String session = '201';
   int _generation = 0;
 
   Future<List<String>> exchange(String raw) async {

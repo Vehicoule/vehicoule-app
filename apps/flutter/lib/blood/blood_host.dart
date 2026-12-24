@@ -1642,6 +1642,7 @@ final class BloodCoreHost {
     }
   }
 
+  // Called inside the serialized natural-end transition.
   // The core has already accepted the end and confirmed there is no next
   // occurrence. Never retry a lost append reply or advance a stale load.
   Future<PlaybackResult?> _continueAfterQueue() async {
@@ -1669,6 +1670,7 @@ final class BloodCoreHost {
       maxRecommendations: 10,
     );
     if (ids.isEmpty) return null;
+    final pendingStart = _pendingContextTrackIds.length;
     _pendingContextTrackIds.addAll(ids);
     try {
       final appended = await _client.enqueueMany(ids);
@@ -1688,7 +1690,7 @@ final class BloodCoreHost {
       }
       return null;
     } finally {
-      _pendingContextTrackIds.removeWhere(ids.contains);
+      _pendingContextTrackIds.removeRange(pendingStart, pendingStart + ids.length);
     }
   }
 
