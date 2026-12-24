@@ -776,6 +776,33 @@ Future<void> flush() async {
   for (var i = 0; i < 60; i++) {
     await Future<void>.delayed(Duration.zero);
   }
+  // Let unawaited best-effort catalog tmp+rename writes reach the filesystem
+  // before tests inspect downloads_catalog.json directly (slower on CI hosts).
+  for (var i = 0; i < 10; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+  }
+}
+
+/// Polls the durable catalog until [matches] accepts its single row (or a
+/// short timeout elapses), avoiding filesystem timing flakes on CI.
+Future<List<Object?>> _waitForSingleCatalogRow(
+  String supportDir,
+  bool Function(List<Object?> row) matches, {
+  Duration timeout = const Duration(seconds: 3),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (true) {
+    try {
+      final rows = catalogRows(supportDir);
+      if (rows.length == 1 && matches(rows.single)) return rows.single;
+    } catch (_) {
+      // The file may be between rename steps; retry until the deadline.
+    }
+    if (!DateTime.now().isBefore(deadline)) {
+      return catalogRows(supportDir).single;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
 }
 
 Future<_Harness> _makeHarness() async {
@@ -1120,7 +1147,10 @@ void main() {
         });
         await flush();
         expect(h.wire.jobs[started.job]!.phase, 'published');
-        final publishedRow = catalogRows(h.supportDir).single;
+        final publishedRow = await _waitForSingleCatalogRow(
+          h.supportDir,
+          (row) => row.contains('published') && row.contains('a' * 64),
+        );
         expect(publishedRow, contains('published'));
         expect(publishedRow, contains('a' * 64));
 
