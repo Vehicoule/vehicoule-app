@@ -2,9 +2,73 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/blood/local_folder_import.dart';
 import 'package:vehicoule/main.dart';
+import 'package:vehicoule/music/audio_import.dart';
+import 'package:vehicoule/music/track_actions.dart';
 import 'package:vehicoule/playback.g.dart';
 import 'package:vehicoule/theme.dart';
+
+const _pickFolderChannel = 'dev.flutter.pigeon.vehicoule.AudioImportApi.pickFolder';
+
+class _FolderPickCounters {
+  int injected = 0;
+  int pigeon = 0;
+}
+
+TrackActions _noopActions() =>
+    TrackActions(current: null, playing: false, play: (_) => null, favorite: (_) => null);
+
+Future<_FolderPickCounters> _pumpFolderHub(
+  WidgetTester tester, {
+  required bool withScope,
+  required FolderResult result,
+}) async {
+  final counters = _FolderPickCounters();
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMessageHandler(_pickFolderChannel, (_) async {
+    counters.pigeon++;
+    return AudioImportApi.pigeonChannelCodec.encodeMessage([result]);
+  });
+  addTearDown(() => messenger.setMockMessageHandler(_pickFolderChannel, null));
+
+  Future<FolderResult> injected() async {
+    counters.injected++;
+    return result;
+  }
+
+  final scroll = ScrollController();
+  addTearDown(scroll.dispose);
+  final hub = AudioImport(scroll: scroll, header: 0, tracks: const [], actions: _noopActions());
+  await tester.pumpWidget(
+    MaterialApp(
+      locale: const Locale('en'),
+      supportedLocales: const [Locale('en'), Locale('fr')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      theme: playerTheme(Brightness.light),
+      home: Scaffold(
+        body: withScope
+            ? LocalFolderImportScope(
+                pickFolder: injected,
+                rescanFolder: (_) async => FolderResult.cancelled,
+                stopFolder: (_) async => FolderResult.cancelled,
+                child: hub,
+              )
+            : hub,
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+  return counters;
+}
+
+Future<void> _tapFolderButton(WidgetTester tester) async {
+  final button = find.byKey(const ValueKey('audio-import-track-folder'));
+  await tester.ensureVisible(button);
+  await tester.pumpAndSettle();
+  await tester.tap(button);
+  await tester.pumpAndSettle();
+}
 
 void main() {
   for (final dark in [false, true]) {
@@ -90,4 +154,66 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+
+  group('LocalFolderImportScope folder pick wiring', () {
+    testWidgets('completed pick uses the injected scope and shows no error', (tester) async {
+      final counters = await _pumpFolderHub(
+        tester,
+        withScope: true,
+        result: FolderResult.completed,
+      );
+      await _tapFolderButton(tester);
+      expect(counters.injected, 1);
+      expect(counters.pigeon, 0);
+      expect(find.textContaining('revoked'), findsNothing);
+      expect(find.textContaining('Could not track'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('cancelled pick uses the injected scope and shows no error', (tester) async {
+      final counters = await _pumpFolderHub(
+        tester,
+        withScope: true,
+        result: FolderResult.cancelled,
+      );
+      await _tapFolderButton(tester);
+      expect(counters.injected, 1);
+      expect(counters.pigeon, 0);
+      expect(find.textContaining('revoked'), findsNothing);
+      expect(find.textContaining('Could not track'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('revoked pick uses the injected scope and shows the revoked error', (tester) async {
+      final counters = await _pumpFolderHub(tester, withScope: true, result: FolderResult.revoked);
+      await _tapFolderButton(tester);
+      expect(counters.injected, 1);
+      expect(counters.pigeon, 0);
+      expect(find.textContaining('Access to this folder was revoked'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('failed pick uses the injected scope and shows the track-failed error', (
+      tester,
+    ) async {
+      final counters = await _pumpFolderHub(tester, withScope: true, result: FolderResult.failed);
+      await _tapFolderButton(tester);
+      expect(counters.injected, 1);
+      expect(counters.pigeon, 0);
+      expect(find.textContaining('Could not track this folder'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('hub falls back to the Pigeon channel without a scope', (tester) async {
+      final counters = await _pumpFolderHub(
+        tester,
+        withScope: false,
+        result: FolderResult.cancelled,
+      );
+      await _tapFolderButton(tester);
+      expect(counters.injected, 0);
+      expect(counters.pigeon, 1);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

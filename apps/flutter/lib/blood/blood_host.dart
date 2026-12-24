@@ -4,6 +4,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' hide Size;
 
@@ -21,6 +22,7 @@ import 'blood_client.dart';
 import 'continuation_preference.dart';
 import 'download_client.dart';
 import 'local_audio_import.dart';
+import 'local_folder_import.dart';
 import 'offline_store.dart';
 import 'blood_owner.dart';
 import 'blood_provider_client.dart';
@@ -324,7 +326,7 @@ final class BloodHostUnavailableException implements Exception {
 /// track identity exposed to Flutter. Only metadata and the opaque file ID are
 /// stored here — never a path, URL, provider identity or credential.
 final class _LocalAudioRecord {
-  const _LocalAudioRecord({
+  _LocalAudioRecord({
     required this.trackId,
     required this.fileId,
     required this.title,
@@ -333,6 +335,9 @@ final class _LocalAudioRecord {
     required this.durationMs,
     required this.size,
     required this.sha256,
+    this.origin = 'local-import',
+    this.folderId,
+    this.revoked = false,
   });
 
   final String trackId;
@@ -344,6 +349,15 @@ final class _LocalAudioRecord {
   final int size;
   final String sha256;
 
+  /// `local-import` for an individual pick and `folder-import` for a copy
+  /// first published by a folder scan. Membership is kept in the folder
+  /// catalog because one digest can be shared by several folders.
+  String origin;
+  String? folderId;
+  bool revoked;
+
+  /// The original eight positions are the v1 row layout. V2 appends origin,
+  /// folderId and revoked; readers accept a short v1 row as local-import.
   List<Object?> toJson() => <Object?>[
     trackId,
     fileId,
@@ -353,18 +367,42 @@ final class _LocalAudioRecord {
     durationMs,
     size,
     sha256,
+    origin,
+    folderId,
+    revoked,
   ];
 
   static _LocalAudioRecord? fromJson(Object? raw) {
-    if (raw is! List || raw.length < 8) return null;
-    final trackId = raw[0];
-    final fileId = raw[1];
-    final title = raw[2];
-    final artist = raw[3];
-    final album = raw[4];
-    final durationMs = raw[5];
-    final size = raw[6];
-    final sha256 = raw[7];
+    Object? value = raw;
+    // Accept named rows as a courtesy to early v2 prototypes, while writing
+    // the compact positional representation used by the existing catalog.
+    if (value is Map) {
+      value = <Object?>[
+        value['trackId'] ?? value['track_id'],
+        value['fileId'] ?? value['file_id'],
+        value['title'],
+        value['artist'],
+        value['album'],
+        value['durationMs'] ?? value['duration_ms'],
+        value['size'],
+        value['sha256'],
+        value['origin'],
+        value['folderId'] ?? value['folder_id'],
+        value['revoked'],
+      ];
+    }
+    if (value is! List || value.length < 8) return null;
+    final trackId = value[0];
+    final fileId = value[1];
+    final title = value[2];
+    final artist = value[3];
+    final album = value[4];
+    final durationMs = value[5];
+    final size = value[6];
+    final sha256 = value[7];
+    final origin = value.length > 8 && value[8] != null ? value[8] : 'local-import';
+    final folderId = value.length > 9 ? value[9] : null;
+    final revoked = value.length > 10 && value[10] != null ? value[10] : false;
     if (trackId is! String || !BloodCoreHost._isCanonicalU64(trackId)) return null;
     if (fileId is! String || !BloodCoreHost._isCanonicalU64(fileId)) return null;
     if (title is! String || title.isEmpty) return null;
@@ -372,6 +410,13 @@ final class _LocalAudioRecord {
     if (durationMs is! int || durationMs <= 0) return null;
     if (size is! int || size <= 0 || size > BloodCoreHost._maxLocalAudioBytes) return null;
     if (sha256 is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha256)) return null;
+    if (origin is! String || (origin != 'local-import' && origin != 'folder-import')) {
+      return null;
+    }
+    if (folderId != null && (folderId is! String || !BloodCoreHost._isCanonicalU64(folderId))) {
+      return null;
+    }
+    if (revoked is! bool) return null;
     return _LocalAudioRecord(
       trackId: trackId,
       fileId: fileId,
@@ -381,8 +426,96 @@ final class _LocalAudioRecord {
       durationMs: durationMs,
       size: size,
       sha256: sha256,
+      origin: origin,
+      folderId: folderId as String?,
+      revoked: revoked,
     );
   }
+}
+
+/// Durable host-side folder row. Grant material is deliberately absent:
+/// native owns it and only the opaque folder identity crosses the channel.
+final class _LocalFolderRecord {
+  _LocalFolderRecord({
+    required this.folderId,
+    required this.title,
+    this.revoked = false,
+    this.failed = false,
+    List<String>? fileIds,
+  }) : fileIds = fileIds ?? <String>[];
+
+  final String folderId;
+  String title;
+  bool revoked;
+  bool failed;
+  final List<String> fileIds;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'folderId': folderId,
+    'title': title,
+    'revoked': revoked,
+    'failed': failed,
+    'fileIds': List<String>.of(fileIds),
+  };
+
+  static _LocalFolderRecord? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final folderId = raw['folderId'];
+    final title = raw['title'];
+    final revoked = raw['revoked'] ?? false;
+    final failed = raw['failed'] ?? false;
+    final rawFileIds = raw['fileIds'] ?? const <Object?>[];
+    if (folderId is! String || !BloodCoreHost._isCanonicalU64(folderId)) return null;
+    if (title is! String || title.isEmpty || utf8.encode(title).length > 512) return null;
+    if (revoked is! bool || failed is! bool || rawFileIds is! List) return null;
+    final fileIds = <String>[];
+    final seen = <String>{};
+    for (final id in rawFileIds) {
+      if (id is! String || !BloodCoreHost._isCanonicalU64(id)) return null;
+      if (seen.add(id)) fileIds.add(id);
+    }
+    return _LocalFolderRecord(
+      folderId: folderId,
+      title: title,
+      revoked: revoked,
+      failed: failed,
+      fileIds: fileIds,
+    );
+  }
+}
+
+/// Result of the shared single/folder staged-audio publish pipeline.
+final class _LocalAudioPublishResult {
+  const _LocalAudioPublishResult(this.result, {this.record, this.changed = false});
+
+  final AudioImportResult result;
+  final _LocalAudioRecord? record;
+  final bool changed;
+}
+
+/// Live scan fencing and ordered event processing state.
+final class _FolderScanState {
+  _FolderScanState({
+    required this.folderId,
+    required this.scanId,
+    required this.rescan,
+    required Iterable<String> membershipSnapshot,
+  }) : membershipSnapshot = Set<String>.of(membershipSnapshot);
+
+  final String folderId;
+  final String scanId;
+  final bool rescan;
+  final Set<String> membershipSnapshot;
+  final Set<String> seenFileIds = <String>{};
+  final Set<String> seenDigests = <String>{};
+  final Completer<FolderResult> terminal = Completer<FolderResult>();
+  Future<void> eventChain = Future<void>.value();
+  bool finished = false;
+  FolderResult? result;
+  String? progressSeen;
+  String? progressImported;
+  String? progressSkipped;
+  String? progressBytes;
 }
 
 /// Durable metadata for one host-minted provider download job.
@@ -503,9 +636,12 @@ final class BloodCoreHost {
     this._providers,
     BloodAudioPort? audioBridge,
     BloodDownloadClient? downloadClient,
+    BloodLocalFolderPicker? folderClient,
+    BloodLocalFolderPicker? localFolderClient,
     List<BloodTrackMeta>? seedCatalog,
     String? supportDirectory,
     Duration timeout = const Duration(seconds: 10),
+    Duration folderScanTimeout = const Duration(minutes: 10),
     this._positionTickInterval = const Duration(milliseconds: 500),
     bool? includeSeedWhenLibraryEmpty,
     bool continueWithSimilarTracks = false,
@@ -514,11 +650,22 @@ final class BloodCoreHost {
   }) : _audioBridge = audioBridge ?? NoopBloodAudioBridge(),
        _downloadClient = downloadClient,
        _ownsDownloadClient = downloadClient == null,
+       _folderClient = folderClient ?? localFolderClient,
+       _ownsFolderClient = (folderClient ?? localFolderClient) == null,
+       _folderScanTimeout = folderScanTimeout,
        includeSeedWhenLibraryEmpty =
            includeSeedWhenLibraryEmpty ?? (seedCatalog?.isNotEmpty ?? false),
        _supportDirectory = supportDirectory {
     if (sessionId <= 0) {
       throw ArgumentError.value(sessionId, 'sessionId', 'must be positive');
+    }
+    if (folderScanTimeout <= Duration.zero) {
+      throw ArgumentError.value(folderScanTimeout, 'folderScanTimeout', 'must be positive');
+    }
+    if (folderClient != null &&
+        localFolderClient != null &&
+        !identical(folderClient, localFolderClient)) {
+      throw ArgumentError('pass only one of folderClient and localFolderClient');
     }
     final preferenceStore = supportDirectory == null
         ? null
@@ -782,6 +929,7 @@ final class BloodCoreHost {
   Future<void> _serialTail = Future<void>.value();
   bool _started = false;
   bool _disposed = false;
+  bool _disposing = false;
 
   // Canonical metadata & discovery registry (zero URLs / zero file paths).
   final Map<String, BloodTrackMeta> _catalog = <String, BloodTrackMeta>{};
@@ -794,10 +942,32 @@ final class BloodCoreHost {
   static const int _localAudioQuotaBytes = 2 * 1024 * 1024 * 1024;
   static const int _maxLocalAudioCatalogEntries = 2000;
   final Map<String, _LocalAudioRecord> _localAudioByTrackId = <String, _LocalAudioRecord>{};
+  final Map<String, _LocalAudioRecord> _localAudioBySha256 = <String, _LocalAudioRecord>{};
   final List<String> _localAudioOrder = <String>[];
+  final Set<String> _usedLocalFileIds = <String>{};
   OfflineStore? _offlineStore;
   bool _localAudioLoaded = false;
   Future<void>? _localAudioLoading;
+  Future<void> _localAudioCatalogWriteChain = Future<void>.value();
+
+  // Durable folder catalog and native folder-client lifecycle. The client is
+  // lazy for the same reason as downloads: headless hosts must not touch real
+  // platform channels merely because start() was called.
+  static const int _maxLocalFolderCatalogEntries = 500;
+  final Map<String, _LocalFolderRecord> _localFoldersById = <String, _LocalFolderRecord>{};
+  final List<String> _localFolderOrder = <String>[];
+  final Set<String> _usedFolderIds = <String>{};
+  final Set<String> _usedScanIds = <String>{};
+  final Map<String, _FolderScanState> _activeFolderScans = <String, _FolderScanState>{};
+  bool _localFoldersLoaded = false;
+  Future<void>? _localFoldersLoading;
+  Future<void> _localFolderCatalogWriteChain = Future<void>.value();
+  BloodLocalFolderPicker? _folderClient;
+  final bool _ownsFolderClient;
+  final Duration _folderScanTimeout;
+  StreamSubscription<BloodLocalFolderEvent>? _folderEventsSub;
+  int _lastFolderId = 0;
+  int _lastScanId = 0;
 
   // Provider download catalog. Durable metadata for host-minted download
   // jobs; the native adapter owns transfer bytes and the published files
@@ -1172,7 +1342,9 @@ final class BloodCoreHost {
       await continuationPreference.load();
       await _rehydrateTrackMetaCatalog();
       await _ensureLocalAudioLoaded();
+      await _ensureLocalFoldersLoaded();
       await _ensureDownloadsLoaded();
+      await _reconcileLocalAudioAndFolders();
       // The platform-channel download client is created lazily: at start only
       // when a client was injected or the durable catalog holds records to
       // reconcile (headless tests without native channels never touch real
@@ -1230,9 +1402,32 @@ final class BloodCoreHost {
   /// Stops timers, unsubscribes OS remote commands, stops native audio, and
   /// closes the Blood wire client, provider host, and native [WireOwner].
   Future<void> dispose() async {
-    if (_disposed) return;
+    if (_disposed || _disposing) return;
+    _disposing = true;
     _positionTimer?.cancel();
     _positionTimer = null;
+    // Fence folder waiters before waiting for the host serial chain. Native
+    // cancellation is best-effort; late events are ignored by the scan fence.
+    final activeFolderScans = List<_FolderScanState>.of(_activeFolderScans.values);
+    for (final scan in activeFolderScans) {
+      _completeFolderScan(scan, FolderResult.cancelled);
+      final client = _folderClient;
+      if (client != null) {
+        unawaited(
+          client.cancelScan(scan.folderId, scan.scanId).catchError((Object _) {
+            return BloodLocalFolderReply(
+              folderId: scan.folderId,
+              scanId: scan.scanId,
+              state: 'cancelled',
+            );
+          }),
+        );
+      }
+    }
+    try {
+      await _folderEventsSub?.cancel();
+    } catch (_) {}
+    _folderEventsSub = null;
     // Let adoption and seek transitions finish so their fence cannot suppress
     // the final position flush.
     await _serialTail;
@@ -1263,6 +1458,14 @@ final class BloodCoreHost {
       }
     }
     _downloadClient = null;
+    if (_ownsFolderClient) {
+      try {
+        await _folderClient?.dispose();
+      } catch (_) {
+        // Best-effort folder client shutdown.
+      }
+    }
+    _folderClient = null;
     // Flush any progress bytes deferred by the persist throttle (P3) before
     // awaiting the write chain, so a dispose never loses the latest counts.
     if (_downloadCatalogDirty) {
@@ -1272,6 +1475,12 @@ final class BloodCoreHost {
       await _downloadCatalogWriteChain;
     } catch (_) {
       // Best-effort catalog flush before teardown.
+    }
+    try {
+      await _localFolderCatalogWriteChain;
+      await _localAudioCatalogWriteChain;
+    } catch (_) {
+      // Best-effort local catalog flush before teardown.
     }
     _disposed = true;
     continuationPreference.dispose();
@@ -1296,103 +1505,973 @@ final class BloodCoreHost {
   }
 
   /// Imports one user-picked, host-staged audio file into the offline store.
-  ///
-  /// The host verifies the staged file's regular-file type and declared size,
-  /// streams it through [OfflineStore] under a fresh canonical u64 job ID
-  /// (which verifies the SHA-256 and publishes atomically to
-  /// `offline-v1/files/<fileId>.bin`), then records durable metadata and the
-  /// track in the local catalog. The staging file is owned by the caller and
-  /// is not deleted here. Provider identities are never attached.
+  /// The caller retains ownership of the single-pick staging file. Folder
+  /// events use the same pipeline with `deleteStaged: true`.
   Future<AudioImportResult> importLocalAudio(PickedLocalAudio picked) {
     return _serialized(() async {
-      if (_disposed) return AudioImportResult.failed;
-      final supportDir = _supportDirectory;
-      if (supportDir == null || supportDir.isEmpty) return AudioImportResult.failed;
-      if (picked.size <= 0 ||
-          picked.size > _maxLocalAudioBytes ||
-          picked.durationMs <= 0 ||
-          picked.title.isEmpty ||
-          !RegExp(r'^[0-9a-f]{64}$').hasMatch(picked.sha256)) {
-        return AudioImportResult.invalidAudio;
-      }
-      try {
-        final type = await FileSystemEntity.type(picked.file.path, followLinks: false);
-        if (type != FileSystemEntityType.file) return AudioImportResult.invalidAudio;
-        if (await picked.file.length() != picked.size) return AudioImportResult.invalidAudio;
-        await _ensureLocalAudioLoaded();
-        final store = await _ensureOfflineStore();
-        if (store == null) return AudioImportResult.failed;
-        final fileId = _nextLocalFileId(store);
-        final trackId = deriveTrackId('local', fileId);
-        final attempt = await store.startTransfer(
-          OfflineTransferRequest(
-            jobId: fileId,
-            expectedBytes: picked.size,
-            expectedSha256Hex: picked.sha256,
-            bytes: picked.file.openRead(),
-          ),
-        );
-        final OfflineJobSnapshot snapshot;
-        try {
-          snapshot = await store.waitForTerminal(fileId).timeout(const Duration(minutes: 2));
-        } on TimeoutException {
-          try {
-            await store.cancelTransfer(fileId, attempt: attempt.serial);
-          } catch (_) {
-            // Best-effort cleanup after an import timeout.
-          }
-          return AudioImportResult.failed;
-        }
-        if (snapshot.state != OfflineJobState.completed) {
-          final invalid =
-              snapshot.failureReason == 'digest mismatch' ||
-              snapshot.failureReason == 'size mismatch' ||
-              snapshot.failureReason?.startsWith('byte overflow') == true;
-          try {
-            await store.removeFile(fileId);
-          } catch (_) {
-            // The failed job is already terminal; stale manifest rows are
-            // reconciled on the next open.
-          }
-          return invalid ? AudioImportResult.invalidAudio : AudioImportResult.failed;
-        }
-        final record = _LocalAudioRecord(
-          trackId: trackId,
-          fileId: fileId,
-          title: picked.title,
-          artist: picked.artist,
-          album: picked.album,
-          durationMs: picked.durationMs,
-          size: picked.size,
-          sha256: picked.sha256,
-        );
-        _registerLocalAudioRecord(record);
-        try {
-          await _writeLocalAudioCatalog();
-        } catch (error) {
-          _localAudioByTrackId.remove(trackId);
-          _localAudioOrder.remove(trackId);
-          _catalog.remove(trackId);
-          try {
-            await store.removeFile(fileId);
-          } catch (_) {
-            // Best-effort rollback of a published copy with no catalog row.
-          }
-          debugPrint('[BloodHost] local audio catalog persist failed: $error');
-          return AudioImportResult.failed;
-        }
+      final outcome = await _publishStagedAudio(picked, origin: 'local-import');
+      if (outcome.changed) {
         _libraryRevision++;
         _publishPlayerSnapshot();
-        return AudioImportResult.imported;
-      } on OfflineStoreException {
-        return AudioImportResult.failed;
-      } on FileSystemException {
-        return AudioImportResult.failed;
+      }
+      return outcome.result;
+    });
+  }
+
+  /// Shared verified-publish path for individual picks and folder events.
+  /// The staged digest is checked before digest dedup, so a duplicate event
+  /// cannot launder unverified bytes into an existing membership.
+  Future<_LocalAudioPublishResult> _publishStagedAudio(
+    PickedLocalAudio picked, {
+    required String origin,
+    String? folderId,
+    bool deleteStaged = false,
+    void Function(String actualSha256)? onDigestVerified,
+  }) async {
+    try {
+      if (_disposed) {
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+      final supportDir = _supportDirectory;
+      if (supportDir == null || supportDir.isEmpty) {
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+      if ((origin != 'local-import' && origin != 'folder-import') ||
+          (origin == 'folder-import' && (folderId == null || !_isCanonicalU64(folderId))) ||
+          (origin == 'local-import' && folderId != null)) {
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+      if (!await _validateStagedAudioFile(picked, supportDir)) {
+        return const _LocalAudioPublishResult(AudioImportResult.invalidAudio);
+      }
+      final actualSha256 = await _hashLocalFile(picked.file).timeout(const Duration(seconds: 30));
+      onDigestVerified?.call(actualSha256);
+      final digestMatches = actualSha256 == picked.sha256;
+
+      await _ensureLocalAudioLoaded();
+      final store = await _ensureOfflineStore();
+      if (store == null) {
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+
+      // A mismatch still goes through OfflineStore so its terminal failure and
+      // manifest cleanup retain the established single-import behavior. It is
+      // never eligible for digest dedup.
+      final existing = digestMatches ? _localAudioBySha256[actualSha256] : null;
+      if (existing != null && !existing.revoked) {
+        if (await _localRecordMatchesPublishedFile(existing, store)) {
+          // Reuse is membership-only. In particular, a folder duplicate must
+          // not erase the origin of an earlier individual import; folder rows
+          // own the many-to-many membership relation.
+          var metadataChanged = false;
+          if (origin == 'folder-import' &&
+              existing.origin == 'folder-import' &&
+              existing.folderId == null) {
+            existing.folderId = folderId;
+            metadataChanged = true;
+            await _writeLocalAudioCatalog();
+          }
+          return _LocalAudioPublishResult(
+            AudioImportResult.imported,
+            record: existing,
+            changed: metadataChanged,
+          );
+        }
+        // A catalog hit is not sufficient after tampering. Hide and unlink
+        // the bad copy, then publish the newly verified staged bytes afresh.
+        await _markLocalAudioRevoked(existing);
+      }
+
+      final fileId = _nextLocalFileId(store);
+      final trackId = deriveTrackId('local', fileId);
+      final attempt = await store.startTransfer(
+        OfflineTransferRequest(
+          jobId: fileId,
+          expectedBytes: picked.size,
+          expectedSha256Hex: picked.sha256,
+          bytes: picked.file.openRead(),
+        ),
+      );
+      final OfflineJobSnapshot snapshot;
+      try {
+        snapshot = await store.waitForTerminal(fileId).timeout(const Duration(minutes: 2));
+      } on TimeoutException {
+        try {
+          await store.cancelTransfer(fileId, attempt: attempt.serial);
+        } catch (_) {
+          // Best-effort cleanup after an import timeout.
+        }
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+      if (snapshot.state != OfflineJobState.completed) {
+        final invalid =
+            snapshot.failureReason == 'digest mismatch' ||
+            snapshot.failureReason == 'size mismatch' ||
+            snapshot.failureReason?.startsWith('byte overflow') == true;
+        try {
+          await store.removeFile(fileId);
+        } catch (_) {
+          // Terminal failed jobs are reconciled on the next open.
+        }
+        return _LocalAudioPublishResult(
+          invalid ? AudioImportResult.invalidAudio : AudioImportResult.failed,
+        );
+      }
+
+      final record = _LocalAudioRecord(
+        trackId: trackId,
+        fileId: fileId,
+        title: picked.title,
+        artist: picked.artist,
+        album: picked.album,
+        durationMs: picked.durationMs,
+        size: picked.size,
+        sha256: actualSha256,
+        origin: origin,
+        folderId: folderId,
+      );
+      _registerLocalAudioRecord(record);
+      try {
+        await _writeLocalAudioCatalog();
       } catch (error) {
-        debugPrint('[BloodHost] local audio import failed: $error');
-        return AudioImportResult.failed;
+        _localAudioByTrackId.remove(trackId);
+        _localAudioOrder.remove(trackId);
+        _localAudioBySha256.remove(actualSha256);
+        _catalog.remove(trackId);
+        try {
+          await store.removeFile(fileId);
+        } catch (_) {
+          // Best-effort rollback of a published copy with no catalog row.
+        }
+        debugPrint('[BloodHost] local audio catalog persist failed: $error');
+        return const _LocalAudioPublishResult(AudioImportResult.failed);
+      }
+      await _beginAndVerifyLocalFile(record);
+      return _LocalAudioPublishResult(AudioImportResult.imported, record: record, changed: true);
+    } on TimeoutException {
+      return const _LocalAudioPublishResult(AudioImportResult.invalidAudio);
+    } on OfflineStoreException {
+      return const _LocalAudioPublishResult(AudioImportResult.failed);
+    } on FileSystemException {
+      return const _LocalAudioPublishResult(AudioImportResult.failed);
+    } catch (error) {
+      debugPrint('[BloodHost] local audio import failed: $error');
+      return const _LocalAudioPublishResult(AudioImportResult.failed);
+    } finally {
+      if (deleteStaged) await _deleteFolderStagedFile(picked.file);
+    }
+  }
+
+  Future<bool> _validateStagedAudioFile(PickedLocalAudio picked, String supportDir) async {
+    if (picked.size <= 0 ||
+        picked.size > _maxLocalAudioBytes ||
+        picked.durationMs <= 0 ||
+        picked.title.isEmpty ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(picked.sha256)) {
+      return false;
+    }
+    final fileName = picked.file.uri.pathSegments.last;
+    if (!RegExp(
+      r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.part$',
+    ).hasMatch(fileName)) {
+      return false;
+    }
+    final incoming = Directory(
+      '$supportDir${Platform.pathSeparator}offline-v1${Platform.pathSeparator}incoming',
+    );
+    if (picked.file.absolute.parent.path != incoming.absolute.path) return false;
+    final type = await FileSystemEntity.type(picked.file.path, followLinks: false);
+    if (type != FileSystemEntityType.file) return false;
+    return await picked.file.length() == picked.size;
+  }
+
+  Future<String> _hashLocalFile(File file) async =>
+      (await sha256.bind(file.openRead()).single).toString();
+
+  Future<void> _deleteFolderStagedFile(File file) async {
+    try {
+      final supportDir = _supportDirectory;
+      if (supportDir == null || supportDir.isEmpty) return;
+      final fileName = file.uri.pathSegments.last;
+      if (!RegExp(
+        r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\.part$',
+      ).hasMatch(fileName)) {
+        return;
+      }
+      final incoming = Directory(
+        '$supportDir${Platform.pathSeparator}offline-v1${Platform.pathSeparator}incoming',
+      );
+      if (file.absolute.parent.path != incoming.absolute.path) return;
+      if (await FileSystemEntity.type(file.path, followLinks: false) == FileSystemEntityType.file) {
+        await file.delete();
+      }
+    } catch (_) {
+      // Staging cleanup is best-effort and never changes the import result.
+    }
+  }
+
+  Future<bool> _localRecordMatchesPublishedFile(
+    _LocalAudioRecord record,
+    OfflineStore store,
+  ) async {
+    try {
+      final snapshot = store.job(record.fileId);
+      if (snapshot == null || !snapshot.isPublished) return false;
+      final file = _publishedLocalAudioFile(record.fileId);
+      if (file == null) return false;
+      if (await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file) {
+        return false;
+      }
+      if (await file.length() != record.size) return false;
+      final digest = await _hashLocalFile(file).timeout(const Duration(seconds: 30));
+      return digest == record.sha256;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  File? _publishedLocalAudioFile(String fileId) {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty || !_isCanonicalU64(fileId)) return null;
+    return File(
+      '$dir${Platform.pathSeparator}offline-v1${Platform.pathSeparator}files${Platform.pathSeparator}$fileId.bin',
+    );
+  }
+
+  File? get _localFoldersFile {
+    final dir = _supportDirectory;
+    if (dir == null || dir.isEmpty) return null;
+    return File('$dir${Platform.pathSeparator}local_folders_catalog.json');
+  }
+
+  Future<void> _ensureLocalFoldersLoaded() {
+    if (_localFoldersLoaded) return Future<void>.value();
+    return _localFoldersLoading ??= _loadLocalFoldersCatalog().whenComplete(() {
+      _localFoldersLoading = null;
+    });
+  }
+
+  Future<void> _loadLocalFoldersCatalog() async {
+    final file = _localFoldersFile;
+    final records = <_LocalFolderRecord>[];
+    final seenFolderIds = <String>{};
+    if (file != null) {
+      try {
+        if (await file.exists()) {
+          final decoded = jsonDecode(await file.readAsString());
+          if (decoded is Map) {
+            final folders = decoded['folders'];
+            if (folders is List) {
+              for (final raw in folders) {
+                final record = _LocalFolderRecord.fromJson(raw);
+                if (record == null || !seenFolderIds.add(record.folderId)) continue;
+                records.add(record);
+                if (records.length >= _maxLocalFolderCatalogEntries) break;
+              }
+            }
+          }
+        }
+      } catch (error) {
+        debugPrint('[BloodHost] local folders catalog rehydrate failed: $error');
+        records.clear();
+      }
+    }
+    for (final record in records) {
+      _localFoldersById[record.folderId] = record;
+      _localFolderOrder.add(record.folderId);
+      _usedFolderIds.add(record.folderId);
+      final numeric = int.tryParse(record.folderId);
+      if (numeric != null && numeric > _lastFolderId) _lastFolderId = numeric;
+    }
+    _localFoldersLoaded = true;
+  }
+
+  /// Atomic tmp+rename publication on a serialized chain. Corrupt or
+  /// unavailable storage is tolerated without taking down an active scan.
+  Future<void> _persistLocalFoldersCatalog() {
+    final file = _localFoldersFile;
+    if (file == null) return Future<void>.value();
+    _localFolderCatalogWriteChain = _localFolderCatalogWriteChain.then((_) async {
+      try {
+        final order = _localFolderOrder.length > _maxLocalFolderCatalogEntries
+            ? _localFolderOrder.sublist(_localFolderOrder.length - _maxLocalFolderCatalogEntries)
+            : _localFolderOrder;
+        final rows = <Object?>[
+          for (final folderId in order)
+            if (_localFoldersById[folderId] case final record?) record.toJson(),
+        ];
+        await file.parent.create(recursive: true);
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(
+          jsonEncode(<String, Object?>{'v': 1, 'folders': rows}),
+          flush: true,
+        );
+        await tmp.rename(file.path);
+      } catch (error) {
+        debugPrint('[BloodHost] local folders catalog persist failed: $error');
       }
     });
+    return _localFolderCatalogWriteChain;
+  }
+
+  void _putLocalFolderRecord(_LocalFolderRecord record) {
+    final isNew = !_localFoldersById.containsKey(record.folderId);
+    _localFoldersById[record.folderId] = record;
+    if (isNew) _localFolderOrder.add(record.folderId);
+    _usedFolderIds.add(record.folderId);
+    final numeric = int.tryParse(record.folderId);
+    if (numeric != null && numeric > _lastFolderId) _lastFolderId = numeric;
+  }
+
+  String _mintFolderId() {
+    var candidate = DateTime.now().microsecondsSinceEpoch;
+    if (candidate <= _lastFolderId) candidate = _lastFolderId + 1;
+    if (candidate <= 0) candidate = 1;
+    while (true) {
+      final id = '$candidate';
+      candidate += 1;
+      if (!_isCanonicalU64(id) ||
+          _usedFolderIds.contains(id) ||
+          _usedScanIds.contains(id) ||
+          _usedLocalFileIds.contains(id) ||
+          _usedDownloadIds.contains(id) ||
+          _localFoldersById.containsKey(id)) {
+        continue;
+      }
+      _usedFolderIds.add(id);
+      _lastFolderId = int.tryParse(id) ?? _lastFolderId;
+      return id;
+    }
+  }
+
+  String _mintScanId() {
+    var candidate = DateTime.now().microsecondsSinceEpoch;
+    if (candidate <= _lastScanId) candidate = _lastScanId + 1;
+    if (candidate <= 0) candidate = 1;
+    while (true) {
+      final id = '$candidate';
+      candidate += 1;
+      if (!_isCanonicalU64(id) ||
+          _usedScanIds.contains(id) ||
+          _usedFolderIds.contains(id) ||
+          _usedLocalFileIds.contains(id) ||
+          _usedDownloadIds.contains(id) ||
+          _activeFolderScans.values.any((scan) => scan.scanId == id)) {
+        continue;
+      }
+      _usedScanIds.add(id);
+      _lastScanId = int.tryParse(id) ?? _lastScanId;
+      return id;
+    }
+  }
+
+  BloodLocalFolderPicker? _ensureFolderClient() {
+    final existing = _folderClient;
+    if (existing != null) {
+      final supportDir = _supportDirectory;
+      if (supportDir != null && supportDir.isNotEmpty) {
+        existing.attachSupportDirectory(supportDir);
+      }
+      _startFolderEventListening();
+      return existing;
+    }
+    final supportDir = _supportDirectory;
+    if (supportDir == null || supportDir.isEmpty) return null;
+    final created = BloodLocalFolderPicker(supportDirectory: supportDir);
+    _folderClient = created;
+    _startFolderEventListening();
+    return created;
+  }
+
+  void _startFolderEventListening() {
+    if (_disposed || _folderEventsSub != null) return;
+    final client = _folderClient;
+    if (client == null) return;
+    _folderEventsSub = client.events.listen(
+      _handleLocalFolderEvent,
+      onError: (Object error) {
+        if (!_disposed) debugPrint('[BloodHost] folder event stream error: $error');
+      },
+    );
+  }
+
+  /// Picks a native folder grant and runs one fenced scan to its terminal
+  /// state. The native picker may return an existing folderId for a regrant.
+  Future<FolderResult> pickAndScanFolder() async {
+    String? requestedFolderId;
+    try {
+      if (_disposed) return FolderResult.failed;
+      await _ensureLocalAudioLoaded();
+      await _ensureLocalFoldersLoaded();
+      final client = _ensureFolderClient();
+      if (client == null) return FolderResult.failed;
+      requestedFolderId = _mintFolderId();
+      final picked = await client.pickFolder(folderId: requestedFolderId);
+      if (picked == null) return FolderResult.cancelled;
+      // A native tree dedup may return an existing folderId with either pick
+      // state; that identity is authoritative and is never path material.
+      final folderId = picked.folderId;
+      final scan = await _serialized(() async {
+        if (_disposed) return null;
+        final existing = _localFoldersById[folderId];
+        if (existing == null && _localFolderOrder.length >= _maxLocalFolderCatalogEntries) {
+          return null;
+        }
+        final row =
+            existing ?? _LocalFolderRecord(folderId: folderId, title: picked.title ?? 'Folder');
+        final folderChanged =
+            existing == null ||
+            row.title != (picked.title ?? row.title) ||
+            row.revoked ||
+            row.failed;
+        row.title = picked.title ?? row.title;
+        if (existing == null) _putLocalFolderRecord(row);
+        // Every successful pick is a fresh grant. Android reports `granted`
+        // for a same-ID regrant, while macOS reports `regranted`; both clear
+        // stale revocation/failure flags.
+        row.revoked = false;
+        row.failed = false;
+        await _persistLocalFoldersCatalog();
+        if (folderChanged) {
+          // A granted row is visible before its first terminal scan event;
+          // advance the revision now so existing page walks cannot observe it
+          // under the previous library snapshot.
+          _libraryRevision++;
+          _publishPlayerSnapshot();
+        }
+        return _startFolderScanLocked(row, rescan: existing != null);
+      });
+      if (scan == null) {
+        // Do not leave a native grant behind when the host catalog is full or
+        // the host was disposed while the picker was open.
+        try {
+          await client.stopFolder(folderId);
+        } catch (_) {}
+        return FolderResult.failed;
+      }
+      return await _awaitFolderScan(scan);
+    } on BloodLocalFolderException catch (error) {
+      await _markFolderPickError(requestedFolderId, error);
+      return _folderResultForError(error);
+    } catch (error) {
+      debugPrint('[BloodHost] folder pick failed: $error');
+      return FolderResult.failed;
+    }
+  }
+
+  Future<void> _markFolderPickError(String? folderId, BloodLocalFolderException error) async {
+    if (folderId == null || (error.code != 'revoked' && error.code != 'failed')) return;
+    try {
+      await _serialized(() async {
+        final row = _localFoldersById[folderId];
+        if (row == null) return;
+        if (error.code == 'revoked') {
+          row.revoked = true;
+        } else {
+          row.failed = true;
+        }
+        await _persistLocalFoldersCatalog();
+        _libraryRevision++;
+        _publishPlayerSnapshot();
+      });
+    } catch (_) {
+      // The original native result remains the primary outcome.
+    }
+  }
+
+  /// Alias used by scope installers that mirror the legacy pickFolder name.
+  Future<FolderResult> pickFolder() => pickAndScanFolder();
+
+  Future<FolderResult> rescanFolder(String folderId) async {
+    if (!_isCanonicalU64(folderId)) return FolderResult.failed;
+    try {
+      await _ensureLocalAudioLoaded();
+      await _ensureLocalFoldersLoaded();
+      final scan = await _serialized(() async {
+        final row = _localFoldersById[folderId];
+        if (row == null || _disposed) return null;
+        return _startFolderScanLocked(row, rescan: true);
+      });
+      if (scan == null) return FolderResult.failed;
+      return await _awaitFolderScan(scan);
+    } on BloodLocalFolderException catch (error) {
+      return _folderResultForError(error);
+    } catch (error) {
+      debugPrint('[BloodHost] folder rescan failed: $error');
+      return FolderResult.failed;
+    }
+  }
+
+  Future<FolderResult> stopFolder(String folderId) async {
+    if (!_isCanonicalU64(folderId)) return FolderResult.failed;
+    try {
+      await _ensureLocalAudioLoaded();
+      await _ensureLocalFoldersLoaded();
+      return await _serialized(() async {
+        final client = _ensureFolderClient();
+        if (client == null || _disposed) return FolderResult.failed;
+        final BloodLocalFolderReply reply;
+        try {
+          reply = await client.stopFolder(folderId);
+        } on BloodLocalFolderException catch (error) {
+          return _folderResultForError(error);
+        }
+        if (reply.folderId != folderId || reply.state != 'stopped') {
+          return FolderResult.failed;
+        }
+        final active = _activeFolderScans[folderId];
+        if (active != null) _completeFolderScan(active, FolderResult.cancelled);
+        final row = _localFoldersById[folderId];
+        if (row == null) return FolderResult.completed;
+
+        _localFoldersById.remove(folderId);
+        _localFolderOrder.remove(folderId);
+        var audioChanged = false;
+        final affectedFileIds = Set<String>.of(row.fileIds);
+        for (final record in _localAudioByTrackId.values) {
+          if (!affectedFileIds.contains(record.fileId) && record.folderId != folderId) continue;
+          _LocalFolderRecord? remaining;
+          for (final otherId in _localFolderOrder) {
+            final other = _localFoldersById[otherId];
+            if (other != null && other.fileIds.contains(record.fileId)) {
+              remaining = other;
+              break;
+            }
+          }
+          final nextFolderId = remaining?.folderId;
+          if (record.folderId != nextFolderId) {
+            record.folderId = nextFolderId;
+            audioChanged = true;
+          }
+        }
+        await _persistLocalFoldersCatalog();
+        if (audioChanged) await _writeLocalAudioCatalog();
+        _libraryRevision++;
+        _publishPlayerSnapshot();
+        // Published copies, tracks, favorites and history are intentionally
+        // retained. With no remaining membership they resurface as individuals.
+        return FolderResult.completed;
+      });
+    } catch (error) {
+      debugPrint('[BloodHost] folder stop failed: $error');
+      return FolderResult.failed;
+    }
+  }
+
+  Future<FolderResult> cancelFolderScan(String folderId, String scanId) async {
+    if (!_isCanonicalU64(folderId) || !_isCanonicalU64(scanId)) {
+      return FolderResult.failed;
+    }
+    final scan = _activeFolderScans[folderId];
+    if (scan == null || scan.scanId != scanId) return FolderResult.cancelled;
+    try {
+      final client = _ensureFolderClient();
+      if (client == null) return FolderResult.failed;
+      final reply = await client.cancelScan(folderId, scanId);
+      if (reply.folderId != folderId || reply.scanId != scanId || reply.state != 'cancelled') {
+        return FolderResult.failed;
+      }
+      // Native cancellation is idempotent and may not emit for an already
+      // finished scan. Queue our own terminal transition as a safe fallback.
+      _queueFolderTerminal(scan, 'cancelled');
+      return await _awaitFolderScan(scan);
+    } on BloodLocalFolderException catch (error) {
+      return _folderResultForError(error);
+    } catch (error) {
+      debugPrint('[BloodHost] folder cancel failed: $error');
+      return FolderResult.failed;
+    }
+  }
+
+  Future<FolderResult> cancelScan(String folderId, String scanId) =>
+      cancelFolderScan(folderId, scanId);
+
+  FolderResult _folderResultForError(BloodLocalFolderException error) {
+    switch (error.code) {
+      case 'revoked':
+        return FolderResult.revoked;
+      case 'cancelled':
+        return FolderResult.cancelled;
+      default:
+        return FolderResult.failed;
+    }
+  }
+
+  String _folderTerminalForError(BloodLocalFolderException error) =>
+      error.code == 'revoked' ? 'revoked' : 'failed';
+
+  /// Starts a scan while the caller holds [_serialized]. Registering the scan
+  /// before invoking native code ensures even an immediate fake/native event
+  /// is fenced and queued rather than lost.
+  Future<_FolderScanState> _startFolderScanLocked(
+    _LocalFolderRecord row, {
+    required bool rescan,
+  }) async {
+    final prior = _activeFolderScans[row.folderId];
+    if (prior != null) _completeFolderScan(prior, FolderResult.cancelled);
+    final scan = _FolderScanState(
+      folderId: row.folderId,
+      scanId: _mintScanId(),
+      rescan: rescan,
+      membershipSnapshot: row.fileIds,
+    );
+    _activeFolderScans[row.folderId] = scan;
+    final client = _ensureFolderClient();
+    if (client == null) {
+      _queueFolderTerminal(scan, 'failed');
+      return scan;
+    }
+    try {
+      final reply = await client.scanFolder(row.folderId, scan.scanId);
+      if (reply.folderId != row.folderId || reply.scanId != scan.scanId) {
+        _queueFolderTerminal(scan, 'failed');
+      } else if (reply.state == 'revoked') {
+        // Android replies revoked as a successful value; macOS may instead
+        // throw the same code. Both are terminal and idempotent with events.
+        _queueFolderTerminal(scan, 'revoked');
+      }
+    } on BloodLocalFolderException catch (error) {
+      _queueFolderTerminal(scan, _folderTerminalForError(error));
+    } catch (error) {
+      debugPrint('[BloodHost] native folder scan failed: $error');
+      _queueFolderTerminal(scan, 'failed');
+    }
+    return scan;
+  }
+
+  Future<FolderResult> _awaitFolderScan(_FolderScanState scan) async {
+    try {
+      final result = await scan.terminal.future.timeout(_folderScanTimeout);
+      // Terminal processing is chained after every earlier file event. During
+      // teardown the fence already won, so do not wait behind disposal.
+      if (!_disposed && !_disposing) await scan.eventChain;
+      return result;
+    } on TimeoutException {
+      // Queue the timeout outcome before native cancellation can emit its own
+      // terminal event, so a slow scan consistently settles as failed.
+      _queueFolderTerminal(scan, 'failed');
+      final client = _folderClient;
+      if (client != null) {
+        try {
+          await client.cancelScan(scan.folderId, scan.scanId);
+        } catch (_) {}
+      }
+      await scan.eventChain;
+      _completeFolderScan(scan, FolderResult.failed);
+      return FolderResult.failed;
+    }
+  }
+
+  void _queueFolderTerminal(_FolderScanState scan, String state) {
+    if (scan.finished) return;
+    scan.eventChain = scan.eventChain.then((_) => _processFolderTerminal(scan, state));
+  }
+
+  void _completeFolderScan(_FolderScanState scan, FolderResult result) {
+    if (scan.finished) return;
+    scan.finished = true;
+    scan.result = result;
+    if (identical(_activeFolderScans[scan.folderId], scan)) {
+      _activeFolderScans.remove(scan.folderId);
+    }
+    if (!scan.terminal.isCompleted) scan.terminal.complete(result);
+  }
+
+  bool _isCurrentFolderScan(_FolderScanState scan) =>
+      !_disposed &&
+      !_disposing &&
+      !scan.finished &&
+      identical(_activeFolderScans[scan.folderId], scan);
+
+  void _handleLocalFolderEvent(BloodLocalFolderEvent event) {
+    final scan = _activeFolderScans[event.folderId];
+    if (scan == null || scan.scanId != event.scanId || scan.finished) {
+      // Stale and foreign events are true no-ops. The native adapter retains
+      // ownership of their staging files and cleans them on cancel/preempt.
+      return;
+    }
+    scan.eventChain = scan.eventChain
+        .then((_) async {
+          if (!_isCurrentFolderScan(scan)) return;
+          if (event.kind == 'fileStaged') {
+            await _processFolderFileEvent(scan, event);
+          } else if (event.kind == 'scanProgress') {
+            scan.progressSeen = event.seen;
+            scan.progressImported = event.imported;
+            scan.progressSkipped = event.skipped;
+            scan.progressBytes = event.bytes;
+          } else if (event.kind == 'scanComplete') {
+            await _processFolderTerminal(scan, event.state ?? 'failed');
+          }
+        })
+        .then(
+          (_) {},
+          onError: (Object error) {
+            debugPrint('[BloodHost] folder event processing failed: $error');
+            if (event.kind == 'scanComplete') {
+              _completeFolderScan(scan, FolderResult.failed);
+            }
+          },
+        );
+  }
+
+  Future<void> _processFolderFileEvent(_FolderScanState scan, BloodLocalFolderEvent event) async {
+    final staged = event.staged;
+    if (staged == null) return;
+    try {
+      await _serialized(() async {
+        if (!_isCurrentFolderScan(scan)) return;
+        final outcome = await _publishStagedAudio(
+          staged,
+          origin: 'folder-import',
+          folderId: scan.folderId,
+          deleteStaged: true,
+          onDigestVerified: (digest) {
+            if (digest != staged.sha256) return;
+            scan.seenDigests.add(digest);
+            // Mark existing membership as seen as soon as the staged bytes
+            // are authenticated, even if a later publish step fails.
+            for (final candidate in _localAudioByTrackId.values) {
+              if (candidate.sha256 == digest) scan.seenFileIds.add(candidate.fileId);
+            }
+          },
+        );
+        final record = outcome.record;
+        if (outcome.result != AudioImportResult.imported || record == null) {
+          // A bad file is skipped, not scan-fatal.
+          debugPrint('[BloodHost] folder file skipped: ${outcome.result}');
+          return;
+        }
+        if (!_isCurrentFolderScan(scan)) return;
+        scan.seenFileIds.add(record.fileId);
+        final row = _localFoldersById[scan.folderId];
+        var membershipChanged = false;
+        if (row != null && !row.fileIds.contains(record.fileId)) {
+          row.fileIds.add(record.fileId);
+          membershipChanged = true;
+        }
+        if (membershipChanged) await _persistLocalFoldersCatalog();
+        if (outcome.changed || membershipChanged) {
+          _libraryRevision++;
+          _publishPlayerSnapshot();
+        }
+      });
+    } catch (error) {
+      // Import and persistence failures are isolated to this file.
+      debugPrint('[BloodHost] folder file import failed: $error');
+    }
+  }
+
+  Future<void> _processFolderTerminal(_FolderScanState scan, String state) async {
+    final result = switch (state) {
+      'completed' => FolderResult.completed,
+      'revoked' => FolderResult.revoked,
+      'cancelled' => FolderResult.cancelled,
+      _ => FolderResult.failed,
+    };
+    try {
+      await _serialized(() async {
+        if (!_isCurrentFolderScan(scan)) return;
+        final row = _localFoldersById[scan.folderId];
+        if (row == null) return;
+        if (scan.rescan && state == 'completed') {
+          row.fileIds.removeWhere((fileId) {
+            if (!scan.membershipSnapshot.contains(fileId) || scan.seenFileIds.contains(fileId)) {
+              return false;
+            }
+            // Digest-level seen marking protects an existing membership when
+            // its replacement publish fails after the bytes were verified.
+            for (final record in _localAudioByTrackId.values) {
+              if (record.fileId == fileId && scan.seenDigests.contains(record.sha256)) {
+                return false;
+              }
+            }
+            return true;
+          });
+        }
+        switch (state) {
+          case 'completed':
+            row.revoked = false;
+            row.failed = false;
+          case 'revoked':
+            row.revoked = true;
+          case 'failed':
+            row.failed = true;
+          case 'cancelled':
+            break;
+        }
+        await _persistLocalFoldersCatalog();
+        _libraryRevision++;
+        _publishPlayerSnapshot();
+      });
+    } catch (error) {
+      debugPrint('[BloodHost] folder terminal processing failed: $error');
+    } finally {
+      _completeFolderScan(scan, result);
+    }
+  }
+
+  /// Best-effort Blood registration for a newly published local copy. Older
+  /// servers without local_file.* return unknown_op; that must not undo an
+  /// otherwise verified host import or break unrelated host tests.
+  Future<void> _beginAndVerifyLocalFile(_LocalAudioRecord record) async {
+    try {
+      final begun = await _withReattach(
+        () => _client.beginLocalFile(record.fileId, ItemRef('track', record.trackId)),
+      );
+      await _withReattach(() => _client.verifyLocalFile(record.fileId, begun.verification));
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') {
+        debugPrint('[BloodHost] local_file begin/verify failed: ${error.code}');
+      }
+    } catch (error) {
+      // Verification tickets are session-local and expire on reconnect. Do
+      // not revoke a possibly conflicting existing owner after a failed verify.
+      debugPrint(
+        '[BloodHost] local_file begin/verify failed: ${_sanitizeEngineError(error.toString())}',
+      );
+    }
+  }
+
+  Future<void> _restoreLocalFile(_LocalAudioRecord record) async {
+    try {
+      await _withReattach(
+        () => _client.restoreLocalFile(record.fileId, ItemRef('track', record.trackId)),
+      );
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') {
+        debugPrint('[BloodHost] local_file restore failed: ${error.code}');
+      }
+    } catch (error) {
+      debugPrint(
+        '[BloodHost] local_file restore failed: ${_sanitizeEngineError(error.toString())}',
+      );
+    }
+  }
+
+  Future<void> _revokeLocalFileRegistration(_LocalAudioRecord record, {bool remove = false}) async {
+    try {
+      if (remove) {
+        await _withReattach(() => _client.removeLocalFile(record.fileId));
+      } else {
+        await _withReattach(() => _client.revokeLocalFile(record.fileId));
+      }
+    } on BridgeErrorException catch (error) {
+      if (error.code != 'unknown_op') {
+        debugPrint('[BloodHost] local_file revoke failed: ${error.code}');
+      }
+    } catch (error) {
+      debugPrint('[BloodHost] local_file revoke failed: ${_sanitizeEngineError(error.toString())}');
+    }
+  }
+
+  Future<void> _markLocalAudioRevoked(_LocalAudioRecord record) async {
+    if (record.revoked) return;
+    record.revoked = true;
+    _rebuildLocalAudioDigestIndex();
+    try {
+      await _writeLocalAudioCatalog();
+    } catch (error) {
+      debugPrint('[BloodHost] local audio revocation persist failed: $error');
+    }
+    await _revokeLocalFileRegistration(record);
+    _libraryRevision++;
+    _publishPlayerSnapshot();
+  }
+
+  /// Cold-start reconciliation of native grants and host-owned published
+  /// bytes. Grant loss never deletes copies; missing/tampered copies are
+  /// hidden and unlinked, while every surviving copy is restored in Blood.
+  Future<void> _reconcileLocalAudioAndFolders() async {
+    await _ensureLocalAudioLoaded();
+    await _ensureLocalFoldersLoaded();
+    if (_localAudioOrder.isEmpty && _localFolderOrder.isEmpty && _folderClient == null) {
+      return;
+    }
+    final store = await _ensureOfflineStore();
+    final client = (_folderClient != null || _localFolderOrder.isNotEmpty)
+        ? _ensureFolderClient()
+        : null;
+    var foldersChanged = false;
+    if (client != null) {
+      try {
+        final nativeRows = await client.listFolders();
+        final byId = <String, BloodLocalFolderGrant>{
+          for (final row in nativeRows) row.folderId: row,
+        };
+        for (final folderId in List<String>.of(_localFolderOrder)) {
+          final row = _localFoldersById[folderId];
+          if (row == null) continue;
+          final native = byId[folderId];
+          if ((native == null || !native.grantValid) && !row.revoked) {
+            row.revoked = true;
+            foldersChanged = true;
+          }
+        }
+      } on BloodLocalFolderException catch (error) {
+        // An unavailable adapter cannot prove a grant is lost. Keep the last
+        // durable state and retry on the next cold start.
+        if (error.code != 'channel_unavailable') {
+          debugPrint('[BloodHost] folder grant reconcile failed: ${error.code}');
+        }
+      } catch (error) {
+        debugPrint('[BloodHost] folder grant reconcile failed: $error');
+      }
+    }
+    if (foldersChanged) await _persistLocalFoldersCatalog();
+
+    var audioChanged = false;
+    if (store != null) {
+      for (final record in List<_LocalAudioRecord>.of(_localAudioByTrackId.values)) {
+        final valid = await _localRecordMatchesPublishedFile(record, store);
+        if (!valid) {
+          if (!record.revoked) {
+            record.revoked = true;
+            audioChanged = true;
+          }
+          await _revokeLocalFileRegistration(record);
+        } else {
+          if (record.revoked) {
+            record.revoked = false;
+            audioChanged = true;
+          }
+          await _restoreLocalFile(record);
+        }
+      }
+    }
+    if (audioChanged) {
+      _rebuildLocalAudioDigestIndex();
+      try {
+        await _writeLocalAudioCatalog();
+      } catch (error) {
+        debugPrint('[BloodHost] local audio reconcile persist failed: $error');
+      }
+    }
+    await _cleanupOrphanedFolderParts();
+    if (foldersChanged || audioChanged) {
+      _libraryRevision++;
+      _publishPlayerSnapshot();
+    }
+  }
+
+  Future<void> _cleanupOrphanedFolderParts() async {
+    final supportDir = _supportDirectory;
+    if (supportDir == null || supportDir.isEmpty) return;
+    final incoming = Directory(
+      '$supportDir${Platform.pathSeparator}offline-v1${Platform.pathSeparator}incoming',
+    );
+    try {
+      if (!await incoming.exists()) return;
+      await for (final entity in incoming.list(followLinks: false)) {
+        if (entity is File && entity.path.endsWith('.part')) {
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {
+      // Interrupted-scan cleanup is best-effort.
+    }
   }
 
   Future<OfflineStore?> _ensureOfflineStore() async {
@@ -1415,18 +2494,23 @@ final class BloodCoreHost {
     if (candidate <= 0) candidate = 1;
     while (true) {
       final id = '$candidate';
+      candidate += 1;
+      if (!_isCanonicalU64(id) ||
+          _usedLocalFileIds.contains(id) ||
+          _usedFolderIds.contains(id) ||
+          _usedScanIds.contains(id) ||
+          _usedDownloadIds.contains(id)) {
+        continue;
+      }
       final trackId = deriveTrackId('local', id);
-      final published = File(
-        '$_supportDirectory${Platform.pathSeparator}offline-v1'
-        '${Platform.pathSeparator}files${Platform.pathSeparator}$id.bin',
-      );
+      final published = _publishedLocalAudioFile(id);
       if (store.job(id) == null &&
           !_localAudioByTrackId.containsKey(trackId) &&
           !_catalog.containsKey(trackId) &&
-          !published.existsSync()) {
+          !(published?.existsSync() ?? false)) {
+        _usedLocalFileIds.add(id);
         return id;
       }
-      candidate += 1;
     }
   }
 
@@ -1469,6 +2553,7 @@ final class BloodCoreHost {
     for (final record in records.reversed) {
       _registerLocalAudioRecord(record);
     }
+    _rebuildLocalAudioDigestIndex();
     _localAudioLoaded = true;
   }
 
@@ -1477,6 +2562,8 @@ final class BloodCoreHost {
     _localAudioOrder
       ..remove(record.trackId)
       ..insert(0, record.trackId);
+    _localAudioBySha256[record.sha256] = record;
+    _usedLocalFileIds.add(record.fileId);
     _catalog[record.trackId] = BloodTrackMeta(
       id: record.trackId,
       title: record.title,
@@ -1488,32 +2575,58 @@ final class BloodCoreHost {
     );
   }
 
-  Future<void> _writeLocalAudioCatalog() async {
-    final file = _localAudioFile;
-    if (file == null) throw StateError('local audio catalog has no support directory');
-    final rows = <Object?>[
-      for (final trackId in _localAudioOrder)
-        if (_localAudioByTrackId[trackId] case final record?) record.toJson(),
-    ];
-    await file.parent.create(recursive: true);
-    final tmp = File('${file.path}.tmp');
-    await tmp.writeAsString(jsonEncode(<String, Object?>{'v': 1, 'tracks': rows}), flush: true);
-    await tmp.rename(file.path);
+  void _rebuildLocalAudioDigestIndex() {
+    _localAudioBySha256.clear();
+    // _localAudioOrder is newest first. Only the newest live record wins a
+    // digest; revoked rows remain as tombstones but never dedup new bytes.
+    for (final trackId in _localAudioOrder.reversed) {
+      final record = _localAudioByTrackId[trackId];
+      if (record == null || record.revoked) continue;
+      _localAudioBySha256[record.sha256] = record;
+    }
   }
 
-  Future<List<String>> _publishedLocalAudioTrackIds() async {
+  Future<void> _writeLocalAudioCatalog() {
+    final file = _localAudioFile;
+    if (file == null) {
+      return Future<void>.error(StateError('local audio catalog has no support directory'));
+    }
+    final next = _localAudioCatalogWriteChain.then((_) async {
+      final rows = <Object?>[
+        for (final trackId in _localAudioOrder)
+          if (_localAudioByTrackId[trackId] case final record?) record.toJson(),
+      ];
+      await file.parent.create(recursive: true);
+      final tmp = File('${file.path}.tmp');
+      await tmp.writeAsString(jsonEncode(<String, Object?>{'v': 2, 'tracks': rows}), flush: true);
+      await tmp.rename(file.path);
+    });
+    // Keep the chain usable after a failed write while returning the original
+    // error to the import rollback path.
+    _localAudioCatalogWriteChain = next.then((_) {}, onError: (Object _) {});
+    return next;
+  }
+
+  Future<List<_LocalAudioRecord>> _publishedLocalAudioRecords() async {
     await _ensureLocalAudioLoaded();
-    if (_localAudioOrder.isEmpty) return const <String>[];
+    if (_localAudioOrder.isEmpty) return const <_LocalAudioRecord>[];
     final store = await _ensureOfflineStore();
-    if (store == null) return const <String>[];
-    final ids = <String>[];
+    if (store == null) return const <_LocalAudioRecord>[];
+    final records = <_LocalAudioRecord>[];
     for (final trackId in _localAudioOrder) {
       final record = _localAudioByTrackId[trackId];
-      if (record == null) continue;
+      if (record == null || record.revoked) continue;
       final snapshot = store.job(record.fileId);
-      if (snapshot != null && snapshot.isPublished) ids.add(trackId);
+      if (snapshot == null || !snapshot.isPublished) continue;
+      final file = _publishedLocalAudioFile(record.fileId);
+      if (file == null ||
+          await FileSystemEntity.type(file.path, followLinks: false) != FileSystemEntityType.file ||
+          await file.length() != record.size) {
+        continue;
+      }
+      records.add(record);
     }
-    return ids;
+    return records;
   }
 
   /// Plays [meta] through the local-file port when it is a verified local
@@ -1525,6 +2638,13 @@ final class BloodCoreHost {
   Future<BloodAudioStatus?> _playTrackAudio(BloodTrackMeta meta, int positionMs) async {
     final local = _localAudioByTrackId[meta.id];
     if (local != null) {
+      final store = await _ensureOfflineStore();
+      if (local.revoked || store == null || !await _localRecordMatchesPublishedFile(local, store)) {
+        // Local imports never fall back to a provider. Hide and unlink a
+        // missing/tampered copy instead of playing unverified bytes.
+        await _markLocalAudioRevoked(local);
+        return null;
+      }
       final bridge = _audioBridge;
       if (bridge is! LocalAudioPort) return null;
       return (bridge as LocalAudioPort).playLocal(
@@ -2991,7 +4111,7 @@ final class BloodCoreHost {
       artist: meta.artist,
       liked: _favoriteTrackIds.contains(meta.id),
       artworkAsset: meta.artworkAsset,
-      imported: _localAudioByTrackId.containsKey(meta.id),
+      imported: _localAudioByTrackId[meta.id]?.revoked == false,
       listening: listening,
       discNumber: meta.discNumber,
       trackNumber: meta.trackNumber,
@@ -4061,13 +5181,16 @@ final class BloodCoreHost {
     return hash;
   }
 
+  static final BigInt _maxCanonicalU64 = BigInt.parse('18446744073709551615');
+
   static bool _isCanonicalU64(String value) {
-    if (value.isEmpty) return false;
+    if (value.isEmpty || value.length > 20) return false;
     if (value.length > 1 && value.startsWith('0')) return false;
     for (final unit in value.codeUnits) {
       if (unit < 48 || unit > 57) return false;
     }
-    return BigInt.tryParse(value) != null;
+    final parsed = BigInt.tryParse(value);
+    return parsed != null && parsed <= _maxCanonicalU64;
   }
 
   String _canonicalTrackId(String rawId) {

@@ -690,21 +690,99 @@ final class _BloodPlaybackApi implements PlaybackApi {
   }
 
   @override
-  Future<FolderPage?> localFolders(int revision, int offset, int limit) async {
-    if (revision != _host._libraryRevision) return null;
-    return FolderPage(items: const <LocalFolder>[]);
+  Future<FolderPage?> localFolders(int revision, int offset, int limit) {
+    return _host._serialized(() async {
+      if (revision != _host._libraryRevision) return null;
+      await _host._ensureLocalAudioLoaded();
+      await _host._ensureLocalFoldersLoaded();
+      final published = await _host._publishedLocalAudioRecords();
+      if (revision != _host._libraryRevision) return null;
+      final publishedByFileId = <String, _LocalAudioRecord>{
+        for (final record in published) record.fileId: record,
+      };
+      final rows = <_LocalFolderRecord>[
+        for (final folderId in _host._localFolderOrder) ?_host._localFoldersById[folderId],
+      ];
+      rows.sort((a, b) {
+        final byTitle = a.title.toLowerCase().compareTo(b.title.toLowerCase());
+        return byTitle != 0 ? byTitle : a.folderId.compareTo(b.folderId);
+      });
+      final start = offset.clamp(0, rows.length);
+      final end = limit <= 0 ? start : (start + limit).clamp(start, rows.length);
+      return FolderPage(
+        items: [
+          for (var i = start; i < end; i++)
+            () {
+              final row = rows[i];
+              final members = row.fileIds.toSet();
+              final count = members.where(publishedByFileId.containsKey).length;
+              return LocalFolder(
+                id: row.folderId,
+                title: row.title,
+                count: count,
+                revoked: row.revoked,
+                failed: row.failed,
+              );
+            }(),
+        ],
+      );
+    });
   }
 
   @override
   Future<MusicPage?> localTracks(int revision, String? folderId, int offset, int limit) {
     return _host._serialized(() async {
       if (revision != _host._libraryRevision) return null;
-      if (folderId != null) return MusicPage(tracks: const <Track>[]);
-      final ids = await _host._publishedLocalAudioTrackIds();
-      final start = offset.clamp(0, ids.length);
-      final end = limit <= 0 ? start : (start + limit).clamp(start, ids.length);
+      await _host._ensureLocalAudioLoaded();
+      await _host._ensureLocalFoldersLoaded();
+      final published = await _host._publishedLocalAudioRecords();
+      if (revision != _host._libraryRevision) return null;
+      final byFileId = <String, _LocalAudioRecord>{
+        for (final record in published) record.fileId: record,
+      };
+      final activeMembers = <String>{
+        for (final row in _host._localFoldersById.values) ...row.fileIds,
+      };
+      final selected = <_LocalAudioRecord>[];
+      if (folderId != null) {
+        final row = _host._localFoldersById[folderId];
+        if (row == null) return MusicPage(tracks: const <Track>[]);
+        final seen = <String>{};
+        for (final fileId in row.fileIds) {
+          if (!seen.add(fileId)) continue;
+          final record = byFileId[fileId];
+          if (record != null) selected.add(record);
+        }
+      } else {
+        // Individual picks and copies orphaned by stopFolder share this page;
+        // members of every still-tracked folder stay in their folder page.
+        for (final record in published) {
+          if (!activeMembers.contains(record.fileId)) selected.add(record);
+        }
+      }
+      // Match the legacy local-track listing: case-insensitive title, exact
+      // title, case-insensitive artist, exact artist, then canonical track ID.
+      // Membership and catalog insertion order never leak into page walks.
+      selected.sort((a, b) {
+        final aMeta = _host.metaForTrackId(a.trackId);
+        final bMeta = _host.metaForTrackId(b.trackId);
+        var comparison = aMeta.title.toLowerCase().compareTo(bMeta.title.toLowerCase());
+        if (comparison != 0) return comparison;
+        comparison = aMeta.title.compareTo(bMeta.title);
+        if (comparison != 0) return comparison;
+        comparison = aMeta.artist.toLowerCase().compareTo(bMeta.artist.toLowerCase());
+        if (comparison != 0) return comparison;
+        comparison = aMeta.artist.compareTo(bMeta.artist);
+        if (comparison != 0) return comparison;
+        return a.trackId.compareTo(b.trackId);
+      });
+      final start = offset.clamp(0, selected.length);
+      final end = limit <= 0 ? start : (start + limit).clamp(start, selected.length);
       return MusicPage(
-        tracks: [for (var i = start; i < end; i++) _host._buildTrack(ids[i], localOrigin: '')],
+        tracks: [
+          for (var i = start; i < end; i++)
+            _host._buildTrack(selected[i].trackId, localOrigin: folderId ?? ''),
+        ],
       );
     });
   }

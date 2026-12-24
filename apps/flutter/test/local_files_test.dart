@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:vehicoule/blood/local_folder_import.dart';
 import 'package:vehicoule/main.dart';
 import 'package:vehicoule/music/library_flow.dart';
+import 'package:vehicoule/music/local_files_flow.dart';
 import 'package:vehicoule/music/local_files_strings.dart';
 import 'package:vehicoule/music/media_collection.dart';
 import 'package:vehicoule/music/track_actions.dart';
@@ -1219,6 +1221,283 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+  });
+
+  group('LocalFolderImportScope folder action wiring', () {
+    testWidgets('pick, regrant, rescan and stop prefer the scope and never touch Pigeon', (
+      tester,
+    ) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(412, 860);
+      addTearDown(tester.view.reset);
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const playbackCodec = PlaybackApi.pigeonChannelCodec;
+      const importCodec = AudioImportApi.pigeonChannelCodec;
+
+      // The fake host catalog is whatever these mocks report on refresh; the
+      // point under test is scope vs Pigeon routing plus notice/state handling.
+      var folders = <LocalFolder>[];
+      final folderTracks = <String, List<Track>>{
+        'f-rev': [
+          Track(
+            id: 'rt-0',
+            title: 'Revoked Echo',
+            artist: 'June',
+            liked: false,
+            imported: true,
+            localOrigin: 'f-rev',
+          ),
+        ],
+        'f-fail': [
+          Track(
+            id: 'flt-0',
+            title: 'Partial Tape',
+            artist: 'Ari',
+            liked: false,
+            imported: true,
+            localOrigin: 'f-fail',
+          ),
+        ],
+        'f-ok': [
+          Track(
+            id: 'ft-0',
+            title: 'Folder Track 0',
+            artist: 'Noor',
+            liked: false,
+            imported: true,
+            localOrigin: 'f-ok',
+          ),
+        ],
+      };
+
+      var pigeonPick = 0;
+      var pigeonRescan = 0;
+      var pigeonStop = 0;
+
+      messenger.setMockMessageHandler(_localFoldersChannel, (data) async {
+        final args = playbackCodec.decodeMessage(data) as List;
+        final offset = args[1] as int;
+        final limit = args[2] as int;
+        return playbackCodec.encodeMessage([
+          FolderPage(items: folders.skip(offset).take(limit).toList()),
+        ]);
+      });
+      messenger.setMockMessageHandler(_localTracksChannel, (data) async {
+        final args = playbackCodec.decodeMessage(data) as List;
+        final folderId = args[1] as String?;
+        final offset = args[2] as int;
+        final limit = args[3] as int;
+        final source = folderId == null
+            ? const <Track>[]
+            : (folderTracks[folderId] ?? const <Track>[]);
+        return playbackCodec.encodeMessage([
+          MusicPage(tracks: source.skip(offset).take(limit).toList()),
+        ]);
+      });
+      messenger.setMockMessageHandler(_pickFolderChannel, (_) async {
+        pigeonPick++;
+        return importCodec.encodeMessage([FolderResult.cancelled]);
+      });
+      messenger.setMockMessageHandler(_rescanFolderChannel, (_) async {
+        pigeonRescan++;
+        return importCodec.encodeMessage([FolderResult.cancelled]);
+      });
+      messenger.setMockMessageHandler(_stopFolderChannel, (_) async {
+        pigeonStop++;
+        return importCodec.encodeMessage([FolderResult.cancelled]);
+      });
+      addTearDown(() {
+        messenger.setMockMessageHandler(_localFoldersChannel, null);
+        messenger.setMockMessageHandler(_localTracksChannel, null);
+        messenger.setMockMessageHandler(_pickFolderChannel, null);
+        messenger.setMockMessageHandler(_rescanFolderChannel, null);
+        messenger.setMockMessageHandler(_stopFolderChannel, null);
+      });
+
+      var pickResult = FolderResult.completed;
+      var rescanResult = FolderResult.completed;
+      var stopResult = FolderResult.completed;
+      var pickCalls = 0;
+      final rescanCalls = <String>[];
+      final stopCalls = <String>[];
+
+      void markHealthy(String id) {
+        folders = [
+          for (final f in folders)
+            if (f.id == id)
+              LocalFolder(id: f.id, title: f.title, count: f.count, revoked: false, failed: false)
+            else
+              f,
+        ];
+      }
+
+      Future<FolderResult> injectedPick() async {
+        pickCalls++;
+        if (pickResult == FolderResult.completed) {
+          if (pickCalls == 1) {
+            folders = [
+              LocalFolder(
+                id: 'f-rev',
+                title: 'SD Card Demos',
+                count: 1,
+                revoked: true,
+                failed: false,
+              ),
+              LocalFolder(
+                id: 'f-fail',
+                title: 'Field Tapes',
+                count: 1,
+                revoked: false,
+                failed: true,
+              ),
+              LocalFolder(
+                id: 'f-ok',
+                title: 'Studio Sessions',
+                count: 1,
+                revoked: false,
+                failed: false,
+              ),
+            ];
+          } else {
+            // A successful regrant clears the revoked flag host-side.
+            markHealthy('f-rev');
+          }
+        }
+        return pickResult;
+      }
+
+      Future<FolderResult> injectedRescan(String id) async {
+        rescanCalls.add(id);
+        if (rescanResult == FolderResult.completed) markHealthy(id);
+        return rescanResult;
+      }
+
+      Future<FolderResult> injectedStop(String id) async {
+        stopCalls.add(id);
+        if (stopResult == FolderResult.completed) {
+          folders = folders.where((f) => f.id != id).toList();
+        }
+        return stopResult;
+      }
+
+      final library = MusicLibrary(PlaybackApi());
+      addTearDown(library.dispose);
+      library.attach(1);
+
+      final flow = LocalFilesFlow(
+        open: true,
+        header: 0,
+        actions: TrackActions(
+          current: null,
+          playing: false,
+          play: (_) => null,
+          favorite: (_) => null,
+        ),
+        isTabActive: () => true,
+        onExit: () {},
+        builder: (page, bar) => Scaffold(body: page ?? const SizedBox.shrink()),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('en'),
+          supportedLocales: const [Locale('en'), Locale('fr')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          theme: playerTheme(Brightness.light),
+          home: MusicLibraryScope(
+            notifier: library,
+            command: (reader, action, track) async => true,
+            child: LocalFolderImportScope(
+              pickFolder: injectedPick,
+              rescanFolder: injectedRescan,
+              stopFolder: injectedStop,
+              child: flow,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final rootFeed = find.byKey(const PageStorageKey(('music', 'library', 'local-files')));
+      final rootScrollable = find.descendant(of: rootFeed, matching: find.byType(Scrollable));
+
+      Future<void> scrollRootToTop() async {
+        await tester.drag(rootScrollable, const Offset(0, 600));
+        await tester.pumpAndSettle();
+      }
+
+      // Root pick through the empty-state button routes to the scope.
+      await _tap(tester, find.byKey(const ValueKey('local-files-empty-track-folder')));
+      expect(pickCalls, 1);
+      expect(pigeonPick, 0);
+      await scrollRootToTop();
+      expect(find.textContaining('Folder added and scanned.'), findsOneWidget);
+
+      // Regrant from the revoked folder row: a revoked scope result maps to the
+      // warning notice, then a completed regrant clears the banner host-side.
+      pickResult = FolderResult.revoked;
+      await _tap(tester, find.byKey(const ValueKey(('local-folder-row-regrant', 'f-rev'))));
+      expect(pickCalls, 2);
+      expect(pigeonPick, 0);
+      await scrollRootToTop();
+      expect(find.textContaining('Access to this folder was revoked'), findsOneWidget);
+
+      pickResult = FolderResult.completed;
+      await _tap(tester, find.byKey(const ValueKey(('local-folder-row-regrant', 'f-rev'))));
+      expect(pickCalls, 3);
+      expect(pigeonPick, 0);
+      await scrollRootToTop();
+      expect(find.textContaining('Selected folder updated.'), findsOneWidget);
+      expect(find.byKey(const ValueKey(('local-folder-row-regrant', 'f-rev'))), findsNothing);
+
+      // Rescan from the failed folder row: revoked maps to the warning notice,
+      // then a completed rescan clears the failed flag host-side.
+      rescanResult = FolderResult.revoked;
+      await _tap(tester, find.byKey(const ValueKey(('local-folder-row-rescan', 'f-fail'))));
+      expect(rescanCalls, ['f-fail']);
+      expect(pigeonRescan, 0);
+      await scrollRootToTop();
+      expect(find.textContaining('Access to this folder was revoked'), findsOneWidget);
+
+      rescanResult = FolderResult.completed;
+      await _tap(tester, find.byKey(const ValueKey(('local-folder-row-rescan', 'f-fail'))));
+      expect(rescanCalls, ['f-fail', 'f-fail']);
+      expect(pigeonRescan, 0);
+      await scrollRootToTop();
+      expect(find.textContaining('Folder rescanned.'), findsOneWidget);
+      expect(find.byKey(const ValueKey(('local-folder-row-rescan', 'f-fail'))), findsNothing);
+
+      // Confirm-stop from the healthy folder detail routes to the scope, drops
+      // the folder, closes the detail, and shows the retained-copies notice.
+      await _tap(tester, find.text('Studio Sessions'));
+      expect(find.byKey(const ValueKey(('local-folder-detail', 'f-ok'))), findsOneWidget);
+      await _tap(tester, find.byKey(const ValueKey('local-folder-stop')));
+      await _tap(tester, find.byKey(const ValueKey('local-folder-stop-confirm')));
+      expect(stopCalls, ['f-ok']);
+      expect(pigeonStop, 0);
+      expect(find.byKey(const ValueKey(('local-folder-detail', 'f-ok'))), findsNothing);
+      await scrollRootToTop();
+      expect(find.textContaining('Stopped tracking'), findsOneWidget);
+      expect(find.textContaining('kept'), findsOneWidget);
+      expect(find.byKey(const ValueKey(('local-folder-row', 'f-ok'))), findsNothing);
+
+      // A failed stop keeps the detail open and shows the error notice.
+      await _tap(tester, find.text('SD Card Demos'));
+      expect(find.byKey(const ValueKey(('local-folder-detail', 'f-rev'))), findsOneWidget);
+      stopResult = FolderResult.failed;
+      await _tap(tester, find.byKey(const ValueKey('local-folder-stop')));
+      await _tap(tester, find.byKey(const ValueKey('local-folder-stop-confirm')));
+      expect(stopCalls, ['f-ok', 'f-rev']);
+      expect(pigeonStop, 0);
+      expect(find.byKey(const ValueKey(('local-folder-detail', 'f-rev'))), findsOneWidget);
+      expect(find.textContaining('Could not stop tracking this folder'), findsOneWidget);
+
+      expect(pigeonPick, 0);
+      expect(pigeonRescan, 0);
+      expect(pigeonStop, 0);
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('LocalFilesStrings EN/FR coverage', () {

@@ -9,6 +9,7 @@ import 'blood/blood_audio_bridge.dart';
 import 'blood/blood_host.dart';
 import 'blood/continuation_preference.dart';
 import 'blood/local_audio_import.dart';
+import 'blood/local_folder_import.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
 import 'explore/host_catalog_gateway.dart';
@@ -256,6 +257,40 @@ class _BloodHostAppState extends State<BloodHostApp> {
     }
   }
 
+  /// Runs one host folder call and maps the outcome onto [FolderResult]. The
+  /// host is read at call time so the scope callbacks stay valid across boot
+  /// retries, and a null host fails closed. Host methods already map native
+  /// failures onto [FolderResult]; the catches here keep any escaping
+  /// [PlatformException] (`revoked` maps to [FolderResult.revoked]) or other
+  /// error from reaching the UI as an unawaited exception.
+  Future<FolderResult> _folderResultFrom(
+    Future<FolderResult> Function(BloodCoreHost host) call,
+  ) async {
+    final host = _host;
+    if (host == null) return FolderResult.failed;
+    try {
+      return await call(host);
+    } on PlatformException catch (error) {
+      return error.code == 'revoked' ? FolderResult.revoked : FolderResult.failed;
+    } catch (_) {
+      return FolderResult.failed;
+    }
+  }
+
+  /// User-picked folder tracking for the Blood host: the native picker grants
+  /// a folder and the host runs one fenced scan to its terminal state.
+  Future<FolderResult> _pickBloodLocalFolder() =>
+      _folderResultFrom((host) => host.pickAndScanFolder());
+
+  /// Rescans one tracked folder through the Blood host.
+  Future<FolderResult> _rescanBloodLocalFolder(String folderId) =>
+      _folderResultFrom((host) => host.rescanFolder(folderId));
+
+  /// Stops tracking one folder through the Blood host. Published copies,
+  /// tracks, favorites and history are intentionally retained by the host.
+  Future<FolderResult> _stopBloodLocalFolder(String folderId) =>
+      _folderResultFrom((host) => host.stopFolder(folderId));
+
   @override
   void dispose() {
     _attempt++;
@@ -288,26 +323,31 @@ class _BloodHostAppState extends State<BloodHostApp> {
     final api = host.playbackApi;
     return LocalAudioImportScope(
       pickAudio: _pickBloodLocalAudio,
-      child: ContinuationPreferenceScope(
-        preference: host.continuationPreference,
-        child: VehicouleApp(
-          initialSettings: _initialSettings,
-          settingsRead: api.appSettings,
-          settingsWrite: api.updateAppSettings,
-          pluginsController: _plugins,
-          artworkStore: host.artworkStore,
-          searchBackend: host.searchBackend,
-          searchHistory: host.searchHistory,
-          home: PlaybackShell(
-            events: host.events,
-            send: api.send,
-            sendQueue: api.sendQueue,
-            readQueue: api.queueSnapshot,
-            readLyrics: api.fetchLyrics,
-            playbackApi: api,
-            homeGateway: host.homeGateway,
-            exploreGateway: host.exploreGateway,
-            playerActionsController: _playerActions,
+      child: LocalFolderImportScope(
+        pickFolder: _pickBloodLocalFolder,
+        rescanFolder: _rescanBloodLocalFolder,
+        stopFolder: _stopBloodLocalFolder,
+        child: ContinuationPreferenceScope(
+          preference: host.continuationPreference,
+          child: VehicouleApp(
+            initialSettings: _initialSettings,
+            settingsRead: api.appSettings,
+            settingsWrite: api.updateAppSettings,
+            pluginsController: _plugins,
+            artworkStore: host.artworkStore,
+            searchBackend: host.searchBackend,
+            searchHistory: host.searchHistory,
+            home: PlaybackShell(
+              events: host.events,
+              send: api.send,
+              sendQueue: api.sendQueue,
+              readQueue: api.queueSnapshot,
+              readLyrics: api.fetchLyrics,
+              playbackApi: api,
+              homeGateway: host.homeGateway,
+              exploreGateway: host.exploreGateway,
+              playerActionsController: _playerActions,
+            ),
           ),
         ),
       ),

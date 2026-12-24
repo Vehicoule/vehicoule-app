@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../blood/local_audio_import.dart';
+import '../blood/local_folder_import.dart';
 import '../playback.g.dart';
 import '../strings.dart';
 import '../ui/feed.dart';
@@ -68,6 +69,7 @@ class _AudioImportState extends State<AudioImport> {
 
   Future<void> _pickFolder() async {
     if (_isBusy || !(widget.isActive?.call() ?? true)) return;
+    final injectedScope = LocalFolderImportScope.maybeOf(context);
     setState(() {
       _busy = _ImportBusy.folder;
       _audioResult = null;
@@ -75,7 +77,9 @@ class _AudioImportState extends State<AudioImport> {
     });
     FolderResult result;
     try {
-      result = await AudioImportApi().pickFolder();
+      result = injectedScope != null
+          ? await injectedScope.pickFolder()
+          : await AudioImportApi().pickFolder();
     } on PlatformException {
       result = FolderResult.failed;
     } catch (_) {

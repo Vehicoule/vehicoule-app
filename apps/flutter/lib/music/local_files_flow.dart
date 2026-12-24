@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../blood/local_audio_import.dart';
+import '../blood/local_folder_import.dart';
 import '../music_library.dart';
 import '../playback.g.dart';
 import '../strings.dart';
@@ -733,6 +734,7 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
   Future<void> _pickFolder({required bool regrant}) async {
     if (_actionBusy || !mounted || !_open || !widget.isTabActive() || _reader == null) return;
     final reader = _reader;
+    final folderScope = LocalFolderImportScope.maybeOf(context);
     final startedFolderId = _openFolder?.id;
     widget.onCancelPointers?.call();
     cancelPointers();
@@ -746,7 +748,9 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
     });
     FolderResult result;
     try {
-      result = await AudioImportApi().pickFolder();
+      result = folderScope != null
+          ? await folderScope.pickFolder()
+          : await AudioImportApi().pickFolder();
     } on PlatformException {
       result = FolderResult.failed;
     } catch (_) {
@@ -839,6 +843,7 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
   Future<void> _rescanFolder(LocalFolder folder) async {
     if (_actionBusy || !mounted || !_open || !widget.isTabActive() || _reader == null) return;
     final reader = _reader;
+    final folderScope = LocalFolderImportScope.maybeOf(context);
     final inDetail = _openFolder?.id == folder.id;
     widget.onCancelPointers?.call();
     cancelPointers();
@@ -852,7 +857,9 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
     });
     FolderResult result;
     try {
-      result = await AudioImportApi().rescanFolder(folder.id);
+      result = folderScope != null
+          ? await folderScope.rescanFolder(folder.id)
+          : await AudioImportApi().rescanFolder(folder.id);
     } on PlatformException {
       result = FolderResult.failed;
     } catch (_) {
@@ -918,6 +925,7 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
   Future<void> _confirmStopFolder(LocalFolder folder) async {
     if (_actionBusy || !mounted || !_open || !widget.isTabActive() || _reader == null) return;
     final reader = _reader;
+    final folderScope = LocalFolderImportScope.maybeOf(context);
     widget.onCancelPointers?.call();
     cancelPointers();
     setState(() {
@@ -925,7 +933,9 @@ class LocalFilesFlowState extends State<LocalFilesFlow> {
     });
     FolderResult result;
     try {
-      result = await AudioImportApi().stopFolder(folder.id);
+      result = folderScope != null
+          ? await folderScope.stopFolder(folder.id)
+          : await AudioImportApi().stopFolder(folder.id);
     } on PlatformException {
       result = FolderResult.failed;
     } catch (_) {
