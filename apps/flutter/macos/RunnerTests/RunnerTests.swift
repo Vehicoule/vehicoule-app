@@ -1833,3 +1833,1427 @@ private extension Result {
     return false
   }
 }
+
+// MARK: - Local folder import test infrastructure
+
+/// Synthetic fixtures shared by the folder-import suites (offline only).
+private enum BloodFolderFixtures {
+  /// Minimal 16-bit PCM stereo WAV of silence (same construction as the
+  /// local-audio import tests).
+  static func makeWAV(frameCount: Int, sampleRate: Int = 44_100, channels: Int = 2) -> Data {
+    let bitsPerSample = 16
+    let blockAlign = channels * bitsPerSample / 8
+    let dataSize = frameCount * blockAlign
+    var data = Data()
+    data.append(contentsOf: Array("RIFF".utf8))
+    data.append(contentsOf: uint32LE(UInt32(36 + dataSize)))
+    data.append(contentsOf: Array("WAVE".utf8))
+    data.append(contentsOf: Array("fmt ".utf8))
+    data.append(contentsOf: uint32LE(16))
+    data.append(contentsOf: uint16LE(1))
+    data.append(contentsOf: uint16LE(UInt16(channels)))
+    data.append(contentsOf: uint32LE(UInt32(sampleRate)))
+    data.append(contentsOf: uint32LE(UInt32(sampleRate * blockAlign)))
+    data.append(contentsOf: uint16LE(UInt16(blockAlign)))
+    data.append(contentsOf: uint16LE(UInt16(bitsPerSample)))
+    data.append(contentsOf: Array("data".utf8))
+    data.append(contentsOf: uint32LE(UInt32(dataSize)))
+    data.append(Data(repeating: 0, count: dataSize))
+    return data
+  }
+
+  static func uint16LE(_ value: UInt16) -> [UInt8] {
+    [UInt8(value & 0xFF), UInt8(value >> 8)]
+  }
+
+  static func uint32LE(_ value: UInt32) -> [UInt8] {
+    [
+      UInt8(value & 0xFF),
+      UInt8((value >> 8) & 0xFF),
+      UInt8((value >> 16) & 0xFF),
+      UInt8(value >> 24),
+    ]
+  }
+
+  static func sha256Hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+}
+
+/// Scripted folder picker: returns the enqueued URLs (nil = user cancel).
+private final class FakeFolderPicker: BloodFolderPicking {
+  private let lock = NSLock()
+  private var results: [URL?] = []
+  private var calls = 0
+
+  func enqueue(_ url: URL?) {
+    lock.lock()
+    results.append(url)
+    lock.unlock()
+  }
+
+  func pickFolder() async -> URL? {
+    lock.lock()
+    defer { lock.unlock() }
+    calls += 1
+    if results.isEmpty { return nil }
+    return results.removeFirst()
+  }
+
+  var callCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return calls
+  }
+}
+
+/// Path-based fake bookmarking seam: "bookmark" bytes are the standardized
+/// path (test-only, temp directories). Scriptable failures simulate corrupt
+/// bookmarks, revoked access and bookmark-creation errors without touching
+/// real security-scoped resources.
+private final class FakeFolderBookmarking: BloodFolderBookmarking {
+  private let lock = NSLock()
+  var allowAccess = true
+  var failResolution = false
+  var failBookmarkCreation = false
+
+  func makeBookmark(for url: URL) throws -> Data {
+    lock.lock()
+    let fail = failBookmarkCreation
+    lock.unlock()
+    if fail { throw BloodLocalFolderError.failed("scripted bookmark failure") }
+    return Data(url.standardizedFileURL.path.utf8)
+  }
+
+  func resolve(_ bookmark: Data) -> URL? {
+    lock.lock()
+    let fail = failResolution
+    lock.unlock()
+    guard !fail,
+          let path = String(data: bookmark, encoding: .utf8),
+          path.hasPrefix("/")
+    else { return nil }
+    return URL(fileURLWithPath: path, isDirectory: true)
+  }
+
+  func beginAccessing(_ url: URL) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return allowAccess
+  }
+
+  func endAccessing(_ url: URL) {}
+}
+
+/// Scripted enumerator for adapter tests that need a specific outcome
+/// without building a real tree.
+private final class FakeFolderEnumerator: BloodFolderEnumerating {
+  var outcome: BloodFolderEnumerationOutcome = .completed
+  var candidates: [URL] = []
+  var skippedFiles = 0
+
+  func enumerate(
+    root: URL,
+    limits: BloodFolderScanLimits,
+    isCancelled: () -> Bool,
+    onSkippedFile: () -> Void,
+    onCandidate: (URL) async -> Void
+  ) async -> BloodFolderEnumerationOutcome {
+    for _ in 0..<skippedFiles {
+      if isCancelled() { return .cancelled }
+      onSkippedFile()
+    }
+    for url in candidates {
+      if isCancelled() { return .cancelled }
+      await onCandidate(url)
+    }
+    return outcome
+  }
+}
+
+/// Collects folder events; `waitForTerminal` polls for the terminal
+/// `scanComplete` of a scanId.
+private final class BloodFolderEventCollector {
+  private let lock = NSLock()
+  private var events: [[String: Any]] = []
+
+  func emit(_ event: [String: Any]) {
+    lock.lock()
+    events.append(event)
+    lock.unlock()
+  }
+
+  var snapshot: [[String: Any]] {
+    lock.lock()
+    defer { lock.unlock() }
+    return events
+  }
+
+  func events(named name: String, scanId: String? = nil) -> [[String: Any]] {
+    lock.lock()
+    defer { lock.unlock() }
+    return events.filter {
+      ($0["event"] as? String) == name
+        && (scanId == nil || ($0["scanId"] as? String) == scanId)
+    }
+  }
+
+  func waitForTerminal(scanId: String, timeout: TimeInterval = 15) async -> [String: Any]? {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if let found = events(named: "scanComplete", scanId: scanId).first {
+        return found
+      }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return events(named: "scanComplete", scanId: scanId).first
+  }
+}
+
+/// Blocks the scan's staging thread inside the `stagingHook` seam until the
+/// test opens the gate. Exactly one invocation blocks (the first one past
+/// `passThrough`); a safety timeout keeps a failed test from hanging the
+/// suite.
+private final class StagingGate {
+  private let lock = NSLock()
+  private let enteredSemaphore = DispatchSemaphore(value: 0)
+  private let releaseSemaphore = DispatchSemaphore(value: 0)
+  private let passThrough: Int
+  private var callCount = 0
+  private var blocked = false
+
+  init(passThrough: Int = 0) {
+    self.passThrough = passThrough
+  }
+
+  func hook(_ url: URL) async {
+    lock.lock()
+    callCount += 1
+    let shouldBlock = callCount > passThrough && !blocked
+    if shouldBlock { blocked = true }
+    lock.unlock()
+    guard shouldBlock else { return }
+    enteredSemaphore.signal()
+    _ = releaseSemaphore.wait(timeout: .now() + 30)
+  }
+
+  func waitUntilBlocked(timeout: TimeInterval = 15) -> Bool {
+    enteredSemaphore.wait(timeout: .now() + timeout) == .success
+  }
+
+  func open() {
+    releaseSemaphore.signal()
+  }
+
+  var calls: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return callCount
+  }
+}
+
+// MARK: - Audio pre-filter tests
+
+final class BloodFolderAudioFilterTests: XCTestCase {
+  func testAudioMimePrefixAcceptsRegardlessOfExtension() {
+    XCTAssertTrue(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.bin", mime: "audio/mpeg", isDirectory: false, isVirtual: false
+      )
+    )
+    XCTAssertTrue(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track", mime: "Audio/OGG", isDirectory: false, isVirtual: false
+      )
+    )
+  }
+
+  func testApplicationOggAccepts() {
+    XCTAssertTrue(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "stream.bin", mime: "application/ogg", isDirectory: false, isVirtual: false
+      )
+    )
+  }
+
+  func testConcreteNonAudioMimeRejectsEvenWithAudioExtension() {
+    XCTAssertFalse(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.mp3", mime: "video/mp4", isDirectory: false, isVirtual: false
+      )
+    )
+    XCTAssertFalse(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.wav", mime: "text/plain", isDirectory: false, isVirtual: false
+      )
+    )
+  }
+
+  func testOctetStreamAndMissingMimeFallBackToExtension() {
+    XCTAssertTrue(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.flac", mime: "application/octet-stream",
+        isDirectory: false, isVirtual: false
+      )
+    )
+    XCTAssertTrue(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "song.WAV", mime: nil, isDirectory: false, isVirtual: false
+      )
+    )
+    XCTAssertFalse(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "notes.txt", mime: nil, isDirectory: false, isVirtual: false
+      )
+    )
+  }
+
+  func testExtensionEdgeCasesReject() {
+    for name in ["noextension", ".mp3", "track.", ""] {
+      XCTAssertFalse(
+        BloodFolderAudioFilter.isAudioCandidate(
+          name: name, mime: nil, isDirectory: false, isVirtual: false
+        ),
+        "expected rejection for \(name)"
+      )
+    }
+  }
+
+  func testDirectoryAndVirtualReject() {
+    XCTAssertFalse(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.mp3", mime: "audio/mpeg", isDirectory: true, isVirtual: false
+      )
+    )
+    XCTAssertFalse(
+      BloodFolderAudioFilter.isAudioCandidate(
+        name: "track.mp3", mime: "audio/mpeg", isDirectory: false, isVirtual: true
+      )
+    )
+  }
+
+  func testAllowlistMatchesLegacyFolderImport() {
+    // Copied verbatim from android FolderImport.kt (24 entries; the design
+    // doc says 23 but the legacy source list has 24).
+    let legacy: Set<String> = [
+      "aac", "aif", "aiff", "alac", "amr", "ape", "caf", "dff", "dsf", "flac",
+      "m4a", "mid", "midi", "mka", "mp3", "mp4a", "oga", "ogg", "opus", "spx",
+      "wav", "wave", "wma", "wv",
+    ]
+    XCTAssertEqual(BloodFolderAudioFilter.allowedExtensions, legacy)
+  }
+
+  func testMimeTypeDerivation() {
+    XCTAssertEqual(
+      BloodFolderAudioFilter.mimeType(for: URL(fileURLWithPath: "/tmp/track.mp3")),
+      "audio/mpeg"
+    )
+    XCTAssertNil(BloodFolderAudioFilter.mimeType(for: URL(fileURLWithPath: "/tmp/noext")))
+    XCTAssertNil(
+      BloodFolderAudioFilter.mimeType(for: URL(fileURLWithPath: "/tmp/track.zzzqqq"))
+    )
+  }
+}
+
+// MARK: - Folder grant store tests
+
+final class BloodFileFolderGrantStoreTests: XCTestCase {
+  private var tempDir: URL!
+  private var foldersDir: URL!
+  private var treeDir: URL!
+  private var otherDir: URL!
+  private var bookmarking: FakeFolderBookmarking!
+  private var store: BloodFileFolderGrantStore!
+
+  override func setUpWithError() throws {
+    tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("BloodFileFolderGrantStoreTests-\(UUID().uuidString)")
+    foldersDir = tempDir.appendingPathComponent("folders", isDirectory: true)
+    treeDir = tempDir.appendingPathComponent("Music", isDirectory: true)
+    otherDir = tempDir.appendingPathComponent("Other", isDirectory: true)
+    try FileManager.default.createDirectory(at: treeDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+    bookmarking = FakeFolderBookmarking()
+    store = BloodFileFolderGrantStore(foldersDir: foldersDir, bookmarking: bookmarking)
+  }
+
+  override func tearDownWithError() throws {
+    try? FileManager.default.removeItem(at: tempDir)
+  }
+
+  private func fingerprint(_ url: URL) -> String {
+    BloodLocalFoldersAdapter.fingerprint(for: url)
+  }
+
+  func testStoreCreatesBookmarkAndGrantsEntryAndResolves() throws {
+    let fp = fingerprint(treeDir)
+    try store.store(
+      folderId: "7", url: treeDir, title: "Music", fingerprint: fp
+    )
+
+    // Bookmark file holds the (fake) bookmark bytes at the canonical path.
+    let bookmarkURL = foldersDir.appendingPathComponent("7.bookmark")
+    let bookmark = try Data(contentsOf: bookmarkURL)
+    XCTAssertEqual(String(data: bookmark, encoding: .utf8), treeDir.standardizedFileURL.path)
+
+    // grants.json carries only backup metadata: title + fingerprint.
+    let grantsData = try Data(contentsOf: foldersDir.appendingPathComponent("grants.json"))
+    let grants = try JSONDecoder().decode(
+      [String: BloodFolderGrantEntry].self, from: grantsData
+    )
+    XCTAssertEqual(grants.count, 1)
+    XCTAssertEqual(grants["7"]?.title, "Music")
+    XCTAssertEqual(grants["7"]?.fingerprint, fp)
+    XCTAssertEqual(fp.count, 64)
+
+    // Round-trip: resolve returns a session rooted at the directory.
+    let session = try XCTUnwrap(store.resolve(folderId: "7"))
+    XCTAssertEqual(session.rootURL.standardizedFileURL.path, treeDir.standardizedFileURL.path)
+    XCTAssertTrue(session.beginAccess())
+    session.endAccess()
+
+    XCTAssertEqual(store.folderIDs(), ["7"])
+  }
+
+  func testResolveMissingAndCorruptBookmarks() throws {
+    XCTAssertNil(store.resolve(folderId: "99"))
+
+    // Corrupt bookmark file with a grants entry: unresolvable but listed.
+    try FileManager.default.createDirectory(at: foldersDir, withIntermediateDirectories: true)
+    try Data("garbage".utf8).write(to: foldersDir.appendingPathComponent("5.bookmark"))
+    bookmarking.failResolution = true
+    try store.store(folderId: "5", url: treeDir, title: "Music", fingerprint: fingerprint(treeDir))
+    XCTAssertNil(store.resolve(folderId: "5"))
+    XCTAssertEqual(store.folderIDs(), ["5"])
+  }
+
+  func testRemoveIsIdempotentAndCleansUp() throws {
+    try store.store(folderId: "7", url: treeDir, title: "Music", fingerprint: fingerprint(treeDir))
+    try store.remove(folderId: "7")
+    XCTAssertNil(try? Data(contentsOf: foldersDir.appendingPathComponent("7.bookmark")))
+    XCTAssertNil(try? Data(contentsOf: foldersDir.appendingPathComponent("grants.json")))
+    XCTAssertEqual(store.folderIDs(), [])
+    // Idempotent: removing again does not throw.
+    try store.remove(folderId: "7")
+  }
+
+  func testFolderIDMatchingFingerprintDeduplicates() throws {
+    try store.store(folderId: "7", url: treeDir, title: "Music", fingerprint: fingerprint(treeDir))
+    try store.store(folderId: "8", url: otherDir, title: "Other", fingerprint: fingerprint(otherDir))
+
+    XCTAssertEqual(store.folderID(matchingFingerprint: fingerprint(treeDir)), "7")
+    XCTAssertEqual(store.folderID(matchingFingerprint: fingerprint(otherDir)), "8")
+    let stranger = tempDir.appendingPathComponent("Stranger", isDirectory: true)
+    XCTAssertNil(store.folderID(matchingFingerprint: fingerprint(stranger)))
+  }
+
+  func testGrantsLoadDropsInvalidEntries() throws {
+    try FileManager.default.createDirectory(at: foldersDir, withIntermediateDirectories: true)
+    let validFP = String(repeating: "a", count: 64)
+    let grants: [String: Any] = [
+      "1": ["title": "Ok", "fingerprint": validFP],
+      "01": ["title": "NonCanonical", "fingerprint": validFP],
+      "2": ["title": "BadFP", "fingerprint": "xyz"],
+      "3": ["title": String(repeating: "t", count: 600), "fingerprint": validFP],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: grants)
+    try data.write(to: foldersDir.appendingPathComponent("grants.json"))
+
+    XCTAssertEqual(store.folderIDs(), ["1"])
+    XCTAssertEqual(store.folderID(matchingFingerprint: validFP), "1")
+  }
+
+  func testStoreRejectsNonCanonicalFolderIDs() {
+    for bad in ["01", "-1", "abc", "../etc", ""] {
+      XCTAssertThrowsError(
+        try store.store(folderId: bad, url: treeDir, title: "T", fingerprint: String(repeating: "a", count: 64))
+      )
+    }
+  }
+}
+
+// MARK: - Local folders adapter tests
+
+final class BloodLocalFoldersAdapterTests: XCTestCase {
+  private var tempDir: URL!
+  private var supportDir: URL!
+  private var treeDir: URL!
+  private var otherDir: URL!
+  private var picker: FakeFolderPicker!
+  private var bookmarking: FakeFolderBookmarking!
+  private var collector: BloodFolderEventCollector!
+
+  override func setUpWithError() throws {
+    tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("BloodLocalFoldersAdapterTests-\(UUID().uuidString)")
+    supportDir = tempDir.appendingPathComponent("support", isDirectory: true)
+    treeDir = tempDir.appendingPathComponent("Music", isDirectory: true)
+    otherDir = tempDir.appendingPathComponent("Other", isDirectory: true)
+    try FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: treeDir, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: otherDir, withIntermediateDirectories: true)
+    picker = FakeFolderPicker()
+    bookmarking = FakeFolderBookmarking()
+    collector = BloodFolderEventCollector()
+  }
+
+  override func tearDownWithError() throws {
+    try? FileManager.default.removeItem(at: tempDir)
+  }
+
+  // MARK: Helpers
+
+  private func makeAdapter(
+    enumerator: BloodFolderEnumerating? = nil,
+    configure: (inout BloodLocalFoldersConfiguration) -> Void = { _ in }
+  ) -> BloodLocalFoldersAdapter {
+    var configuration = BloodLocalFoldersConfiguration(
+      supportDir: supportDir,
+      picker: picker,
+      grantStore: BloodFileFolderGrantStore(
+        foldersDir: BloodOfflineLayout.folders(in: supportDir),
+        bookmarking: bookmarking
+      ),
+      enumerator: enumerator ?? BloodFileFolderEnumerator(),
+      eventHandler: { [weak collector] event in collector?.emit(event) }
+    )
+    configure(&configuration)
+    return BloodLocalFoldersAdapter(configuration: configuration)
+  }
+
+  /// Creates a grant by picking `url` under `folderId`; fails the test on
+  /// any error.
+  private func pickGrant(
+    adapter: BloodLocalFoldersAdapter, folderId: String, url: URL
+  ) async -> [String: Any] {
+    picker.enqueue(url)
+    let outcome = await adapter.pickFolder(folderId: folderId)
+    guard case .success(let map) = outcome, let map = map else {
+      XCTFail("pickFolder failed: \(outcome)")
+      return [:]
+    }
+    return map
+  }
+
+  private func writeWAV(_ name: String, in directory: URL, frameCount: Int = 44_100) throws -> Data {
+    let wav = BloodFolderFixtures.makeWAV(frameCount: frameCount)
+    try wav.write(to: directory.appendingPathComponent(name))
+    return wav
+  }
+
+  private func incomingParts() -> [String] {
+    let incoming = BloodOfflineLayout.incoming(in: supportDir)
+    guard
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: incoming, includingPropertiesForKeys: nil
+      )
+    else { return [] }
+    return entries.map { $0.lastPathComponent }.filter { $0.hasSuffix(".part") }.sorted()
+  }
+
+  private func waitUntil(timeout: TimeInterval = 10, _ predicate: () -> Bool) async -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if predicate() { return true }
+      try? await Task.sleep(nanoseconds: 10_000_000)
+    }
+    return predicate()
+  }
+
+  /// Settles the scan loop after a gate opens: the remaining work is a
+  /// fenced emit plus an enumerator cancel check (microseconds).
+  private func settleScanLoop() async {
+    try? await Task.sleep(nanoseconds: 500_000_000)
+  }
+
+  // MARK: pickFolder
+
+  func testPickFolderGrantsNewTree() async throws {
+    let adapter = makeAdapter()
+    let map = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    XCTAssertEqual(map["folderId"] as? String, "7")
+    XCTAssertEqual(map["title"] as? String, "Music")
+    XCTAssertEqual(map["state"] as? String, "granted")
+    XCTAssertEqual(Set(map.keys), ["folderId", "title", "state"])
+
+    let foldersDir = BloodOfflineLayout.folders(in: supportDir)
+    XCTAssertNotNil(try? Data(contentsOf: foldersDir.appendingPathComponent("7.bookmark")))
+    XCTAssertNotNil(try? Data(contentsOf: foldersDir.appendingPathComponent("grants.json")))
+  }
+
+  func testPickFolderCancelReturnsNil() async throws {
+    let adapter = makeAdapter()
+    picker.enqueue(nil)
+    let outcome = await adapter.pickFolder(folderId: "7")
+    guard case .success(let map) = outcome else {
+      return XCTFail("expected success, got \(outcome)")
+    }
+    XCTAssertNil(map)
+  }
+
+  func testPickFolderDuplicateTreeReturnsExistingFolderId() async throws {
+    let adapter = makeAdapter()
+    let first = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    XCTAssertEqual(first["state"] as? String, "granted")
+
+    // Re-picking the same tree under a fresh id returns the existing id.
+    picker.enqueue(treeDir)
+    let second = await adapter.pickFolder(folderId: "8")
+    guard case .success(let map) = second, let map = map else {
+      return XCTFail("expected success, got \(second)")
+    }
+    XCTAssertEqual(map["folderId"] as? String, "7")
+    XCTAssertEqual(map["state"] as? String, "regranted")
+    XCTAssertEqual(map["title"] as? String, "Music")
+
+    let store = BloodFileFolderGrantStore(
+      foldersDir: BloodOfflineLayout.folders(in: supportDir), bookmarking: bookmarking
+    )
+    XCTAssertEqual(store.folderIDs(), ["7"])
+
+    // A different tree under the requested id is a fresh grant.
+    let third = await pickGrant(adapter: adapter, folderId: "8", url: otherDir)
+    XCTAssertEqual(third["folderId"] as? String, "8")
+    XCTAssertEqual(third["state"] as? String, "granted")
+    XCTAssertEqual(store.folderIDs(), ["7", "8"])
+  }
+
+  func testPickFolderRejectsNonDirectory() async throws {
+    let adapter = makeAdapter()
+    let fileURL = treeDir.appendingPathComponent("file.wav")
+    try BloodFolderFixtures.makeWAV(frameCount: 44_100).write(to: fileURL)
+    picker.enqueue(fileURL)
+
+    let outcome = await adapter.pickFolder(folderId: "7")
+    guard case .failure(let error) = outcome else {
+      return XCTFail("expected failure, got \(outcome)")
+    }
+    XCTAssertEqual(error.code, "failed")
+  }
+
+  func testPickFolderBookmarkFailureMapsToFailed() async throws {
+    let adapter = makeAdapter()
+    bookmarking.failBookmarkCreation = true
+    picker.enqueue(treeDir)
+
+    let outcome = await adapter.pickFolder(folderId: "7")
+    guard case .failure(let error) = outcome else {
+      return XCTFail("expected failure, got \(outcome)")
+    }
+    XCTAssertEqual(error.code, "failed")
+  }
+
+  // MARK: scanFolder — staging, filtering, counters
+
+  func testScanFolderStagesValidAudioAndSkipsFiltered() async throws {
+    let wavA = try writeWAV("a.wav", in: treeDir)
+    let wavB = try writeWAV("b.wav", in: treeDir)
+    try Data("not audio".utf8).write(to: treeDir.appendingPathComponent("notes.txt"))
+    try writeWAV(".hidden.wav", in: treeDir)
+    let subDir = treeDir.appendingPathComponent("sub", isDirectory: true)
+    try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+    let wavC = try writeWAV("c.wav", in: subDir)
+
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    guard case .success(let reply) = outcome else {
+      return XCTFail("scanFolder failed: \(outcome)")
+    }
+    XCTAssertEqual(reply["folderId"] as? String, "7")
+    XCTAssertEqual(reply["scanId"] as? String, "100")
+    XCTAssertEqual(reply["state"] as? String, "started")
+    XCTAssertEqual(Set(reply.keys), ["folderId", "scanId", "state"])
+
+    let terminal = await collector.waitForTerminal(scanId: "100")
+    let complete = try XCTUnwrap(terminal)
+    XCTAssertEqual(complete["event"] as? String, "scanComplete")
+    XCTAssertEqual(complete["folderId"] as? String, "7")
+    XCTAssertEqual(complete["state"] as? String, "completed")
+    // 5 file nodes seen (a, b, notes.txt, .hidden.wav, sub/c.wav);
+    // 3 staged, 2 skipped (notes.txt, .hidden.wav).
+    XCTAssertEqual(complete["seen"] as? String, "5")
+    XCTAssertEqual(complete["imported"] as? String, "3")
+    XCTAssertEqual(complete["skipped"] as? String, "2")
+
+    // fileStaged events: one per WAV, with staging name, bytes, digest and
+    // metadata; titles fall back to the source basename.
+    let staged = collector.events(named: "fileStaged", scanId: "100")
+    XCTAssertEqual(staged.count, 3)
+    let stagedByTitle = Dictionary(uniqueKeysWithValues: staged.map {
+      (($0["title"] as? String) ?? "", $0)
+    })
+    for (name, wav) in [("a.wav", wavA), ("b.wav", wavB), ("c.wav", wavC)] {
+      let event = try XCTUnwrap(stagedByTitle[name])
+      XCTAssertEqual(event["folderId"] as? String, "7")
+      XCTAssertEqual(event["scanId"] as? String, "100")
+      let fileName = try XCTUnwrap(event["fileName"] as? String)
+      XCTAssertTrue(fileName.hasSuffix(".part"))
+      XCTAssertEqual(fileName.count, 36 + ".part".count)
+      XCTAssertFalse(fileName.contains("/"))
+      XCTAssertEqual(event["size"] as? String, String(wav.count))
+      XCTAssertEqual(event["sha256"] as? String, BloodFolderFixtures.sha256Hex(wav))
+      XCTAssertEqual(event["durationMs"] as? String, "1000")
+      XCTAssertEqual(event["artist"] as? String, "")
+      XCTAssertEqual(event["album"] as? String, "")
+
+      // The staged file exists under incoming/ and matches the digest.
+      let stagedURL = BloodOfflineLayout.incoming(in: supportDir)
+        .appendingPathComponent(fileName)
+      let stagedData = try Data(contentsOf: stagedURL)
+      XCTAssertEqual(stagedData.count, wav.count)
+      XCTAssertEqual(BloodFolderFixtures.sha256Hex(stagedData), event["sha256"] as? String)
+    }
+
+    // Event sequence: every fileStaged precedes the terminal, which is last.
+    let snapshot = collector.snapshot
+    XCTAssertEqual(snapshot.last?["event"] as? String, "scanComplete")
+    let terminalIndex = try XCTUnwrap(snapshot.lastIndex(where: { $0["event"] as? String == "scanComplete" }))
+    for (index, event) in snapshot.enumerated() where event["event"] as? String == "fileStaged" {
+      XCTAssertLessThan(index, terminalIndex)
+    }
+  }
+
+  func testScanFolderInvalidAudioIsSkippedNotFatal() async throws {
+    // Pre-filter passes (audio MIME) but AVFoundation validation fails.
+    try Data("garbage bytes".utf8).write(to: treeDir.appendingPathComponent("garbage.mp3"))
+    try Data("garbage bytes".utf8).write(to: treeDir.appendingPathComponent("garbage.flac"))
+    let wav = try writeWAV("real.wav", in: treeDir)
+
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+    XCTAssertEqual(terminal["seen"] as? String, "3")
+    XCTAssertEqual(terminal["imported"] as? String, "1")
+    XCTAssertEqual(terminal["skipped"] as? String, "2")
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 1)
+    XCTAssertEqual(
+      collector.events(named: "fileStaged", scanId: "100").first?["sha256"] as? String,
+      BloodFolderFixtures.sha256Hex(wav)
+    )
+  }
+
+  func testScanFolderOversizeSkippedWithoutFailing() async throws {
+    let bigURL = treeDir.appendingPathComponent("big.wav")
+    XCTAssertTrue(FileManager.default.createFile(atPath: bigURL.path, contents: nil))
+    let handle = try FileHandle(forWritingTo: bigURL)
+    try handle.truncate(atOffset: UInt64(BloodFolderScanLimits().maxFileBytes) + 1)
+    try handle.close()
+    try writeWAV("small.wav", in: treeDir)
+
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+    XCTAssertEqual(terminal["seen"] as? String, "2")
+    XCTAssertEqual(terminal["imported"] as? String, "1")
+    XCTAssertEqual(terminal["skipped"] as? String, "1")
+  }
+
+  func testScanFolderSymlinkAndHiddenSkipped() async throws {
+    let wav = try writeWAV("real.wav", in: treeDir)
+    try writeWAV(".hidden.wav", in: treeDir)
+    try FileManager.default.createSymbolicLink(
+      at: treeDir.appendingPathComponent("link.wav"),
+      withDestinationURL: treeDir.appendingPathComponent("real.wav")
+    )
+
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+    XCTAssertEqual(terminal["seen"] as? String, "3")
+    XCTAssertEqual(terminal["imported"] as? String, "1")
+    XCTAssertEqual(terminal["skipped"] as? String, "2")
+    XCTAssertEqual(
+      collector.events(named: "fileStaged", scanId: "100").first?["sha256"] as? String,
+      BloodFolderFixtures.sha256Hex(wav)
+    )
+  }
+
+  // MARK: scanFolder — bounds
+
+  func testScanFolderDepthBoundFails() async throws {
+    var deep: URL = treeDir
+    for component in ["d1", "d2", "d3"] {
+      deep = deep.appendingPathComponent(component, isDirectory: true)
+      try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+    }
+    try writeWAV("x.wav", in: deep)
+
+    let adapter = makeAdapter { $0.limits.maxDepth = 2 }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "failed")
+  }
+
+  func testScanFolderDirectoryBoundFails() async throws {
+    for name in ["sub1", "sub2"] {
+      try FileManager.default.createDirectory(
+        at: treeDir.appendingPathComponent(name, isDirectory: true),
+        withIntermediateDirectories: true
+      )
+    }
+
+    let adapter = makeAdapter { $0.limits.maxDirectories = 1 }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "failed")
+  }
+
+  func testScanFolderEntriesBoundFails() async throws {
+    for name in ["a.wav", "b.wav", "c.wav"] {
+      try writeWAV(name, in: treeDir)
+    }
+
+    let adapter = makeAdapter { $0.limits.maxEntries = 2 }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "failed")
+  }
+
+  func testScanFolderRootUnreadableMapsToRevoked() async throws {
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    // Remove the tree after the grant was stored: the bookmark still
+    // resolves (fake seam) but the root can no longer be listed.
+    try FileManager.default.removeItem(at: treeDir)
+
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "revoked")
+  }
+
+  // MARK: scanFolder — grant validation
+
+  func testScanFolderMissingGrantRepliesRevokedAndEmitsTerminal() async throws {
+    let adapter = makeAdapter()
+    let outcome = await adapter.scanFolder(folderId: "9", scanId: "100")
+    guard case .failure(let error) = outcome else {
+      return XCTFail("expected revoked, got \(outcome)")
+    }
+    XCTAssertEqual(error.code, "revoked")
+
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["event"] as? String, "scanComplete")
+    XCTAssertEqual(terminal["folderId"] as? String, "9")
+    XCTAssertEqual(terminal["scanId"] as? String, "100")
+    XCTAssertEqual(terminal["state"] as? String, "revoked")
+  }
+
+  func testScanFolderRevokedAccessRepliesRevokedAndEmitsTerminal() async throws {
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    bookmarking.allowAccess = false
+
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    guard case .failure(let error) = outcome else {
+      return XCTFail("expected revoked, got \(outcome)")
+    }
+    XCTAssertEqual(error.code, "revoked")
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "revoked")
+  }
+
+  func testScanFolderCorruptBookmarkRepliesRevoked() async throws {
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    bookmarking.failResolution = true
+
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    guard case .failure(let error) = outcome else {
+      return XCTFail("expected revoked, got \(outcome)")
+    }
+    XCTAssertEqual(error.code, "revoked")
+  }
+
+  // MARK: Progress throttling
+
+  func testScanProgressThrottleByteDelta() async throws {
+    for name in ["a.wav", "b.wav", "c.wav"] {
+      try writeWAV(name, in: treeDir)
+    }
+    let adapter = makeAdapter {
+      $0.progressThrottleInterval = 3600
+      $0.progressThrottleBytes = 1
+    }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+
+    // One progress event per staged file (each grows bytes by >= 1).
+    let progress = collector.events(named: "scanProgress", scanId: "100")
+    XCTAssertEqual(progress.count, 3)
+    var lastBytes: Int64 = 0
+    for event in progress {
+      XCTAssertEqual(event["folderId"] as? String, "7")
+      XCTAssertEqual(event["scanId"] as? String, "100")
+      let bytes = try XCTUnwrap(Int64(try XCTUnwrap(event["bytes"] as? String)))
+      XCTAssertGreaterThan(bytes, lastBytes)
+      lastBytes = bytes
+      // Counters are canonical decimal strings and consistent.
+      let seen = try XCTUnwrap(Int(try XCTUnwrap(event["seen"] as? String)))
+      let imported = try XCTUnwrap(Int(try XCTUnwrap(event["imported"] as? String)))
+      let skipped = try XCTUnwrap(Int(try XCTUnwrap(event["skipped"] as? String)))
+      XCTAssertEqual(seen, imported + skipped)
+    }
+  }
+
+  func testScanProgressThrottleFrozenClockSilencesProgress() async throws {
+    for name in ["a.wav", "b.wav", "c.wav"] {
+      try writeWAV(name, in: treeDir)
+    }
+    let frozen = Date(timeIntervalSince1970: 1_000_000)
+    let adapter = makeAdapter {
+      $0.progressThrottleInterval = 0.5
+      $0.progressThrottleBytes = 1024 * 1024
+      $0.now = { frozen }
+    }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+
+    // No clock advance and under 1 MiB: no progress events; the terminal
+    // event bypasses the throttle entirely.
+    XCTAssertEqual(collector.events(named: "scanProgress", scanId: "100").count, 0)
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 3)
+  }
+
+  func testScanProgressThrottleTimeInterval() async throws {
+    for name in ["a.wav", "b.wav", "c.wav"] {
+      try writeWAV(name, in: treeDir)
+    }
+    let start = Date(timeIntervalSince1970: 1_000_000)
+    let counter = LockedCounter()
+    let adapter = makeAdapter {
+      $0.progressThrottleInterval = 0.5
+      $0.progressThrottleBytes = 1024 * 1024
+      $0.now = { start.addingTimeInterval(TimeInterval(counter.increment())) }
+    }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+
+    // The clock advances one second per read: every throttle check emits.
+    XCTAssertEqual(collector.events(named: "scanProgress", scanId: "100").count, 3)
+  }
+
+  // MARK: cancelScan
+
+  func testCancelScanDeletesUnannouncedPartAndEmitsTerminal() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    try writeWAV("b.wav", in: treeDir)
+    let gate = StagingGate()
+    let adapter = makeAdapter { $0.stagingHook = { url in await gate.hook(url) } }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    let outcome = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(outcome.isSuccess)
+    XCTAssertTrue(gate.waitUntilBlocked())
+
+    let reply = await adapter.cancelScan(folderId: "7", scanId: "100")
+    XCTAssertEqual(reply["folderId"] as? String, "7")
+    XCTAssertEqual(reply["scanId"] as? String, "100")
+    XCTAssertEqual(reply["state"] as? String, "cancelled")
+
+    // Terminal emitted exactly once, before the gate opens.
+    let terminals = collector.events(named: "scanComplete", scanId: "100")
+    XCTAssertEqual(terminals.count, 1)
+    XCTAssertEqual(terminals.first?["state"] as? String, "cancelled")
+
+    gate.open()
+    await settleScanLoop()
+
+    // The copied-but-unannounced part was harvested and deleted; no
+    // fileStaged ever went out; nothing was emitted after the terminal.
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 0)
+    XCTAssertEqual(incomingParts(), [])
+    let scanEvents = collector.snapshot.filter { ($0["scanId"] as? String) == "100" }
+    XCTAssertEqual(scanEvents.last?["event"] as? String, "scanComplete")
+    XCTAssertEqual(scanEvents.count, 1)
+
+    // Idempotent: a second cancel replies the same map, emits nothing.
+    let again = await adapter.cancelScan(folderId: "7", scanId: "100")
+    XCTAssertEqual(again["state"] as? String, "cancelled")
+    XCTAssertEqual(collector.events(named: "scanComplete", scanId: "100").count, 1)
+  }
+
+  func testCancelScanKeepsAnnouncedStagedFiles() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    try writeWAV("b.wav", in: treeDir)
+    let gate = StagingGate(passThrough: 1)
+    let adapter = makeAdapter { $0.stagingHook = { url in await gate.hook(url) } }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(gate.waitUntilBlocked())
+    // First file was already announced before the gate blocked the second.
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 1)
+
+    _ = await adapter.cancelScan(folderId: "7", scanId: "100")
+    gate.open()
+    await settleScanLoop()
+
+    // The announced staged file survives; the in-flight second part is gone.
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 1)
+    XCTAssertEqual(incomingParts().count, 1)
+    let terminals = collector.events(named: "scanComplete", scanId: "100")
+    XCTAssertEqual(terminals.count, 1)
+    XCTAssertEqual(terminals.first?["state"] as? String, "cancelled")
+  }
+
+  func testCancelScanMismatchedScanIdIsNoOp() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    let gate = StagingGate()
+    let adapter = makeAdapter { $0.stagingHook = { url in await gate.hook(url) } }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(gate.waitUntilBlocked())
+
+    // Cancelling a different scanId must not touch the active scan.
+    let reply = await adapter.cancelScan(folderId: "7", scanId: "999")
+    XCTAssertEqual(reply["scanId"] as? String, "999")
+    XCTAssertEqual(reply["state"] as? String, "cancelled")
+    XCTAssertEqual(collector.events(named: "scanComplete").count, 0)
+
+    gate.open()
+    let terminalRaw = await collector.waitForTerminal(scanId: "100")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+    XCTAssertEqual(collector.events(named: "scanComplete", scanId: "999").count, 0)
+  }
+
+  // MARK: Preemption
+
+  func testPreemptingScanSilencesPriorScan() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    try writeWAV("b.wav", in: treeDir)
+    let gate = StagingGate()
+    let adapter = makeAdapter { $0.stagingHook = { url in await gate.hook(url) } }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(gate.waitUntilBlocked())
+    let eventsBeforePreempt = collector.snapshot.filter { ($0["scanId"] as? String) == "100" }
+
+    // A new scan on the same folder preempts the blocked one.
+    let second = await adapter.scanFolder(folderId: "7", scanId: "200")
+    guard case .success(let reply) = second else {
+      return XCTFail("expected started, got \(second)")
+    }
+    XCTAssertEqual(reply["state"] as? String, "started")
+    XCTAssertEqual(reply["scanId"] as? String, "200")
+
+    gate.open()
+    let terminalRaw = await collector.waitForTerminal(scanId: "200")
+    let terminal = try XCTUnwrap(terminalRaw)
+    XCTAssertEqual(terminal["state"] as? String, "completed")
+    XCTAssertEqual(terminal["imported"] as? String, "2")
+    await settleScanLoop()
+
+    // The preempted scan emitted nothing further: no terminal, no new events.
+    XCTAssertEqual(collector.events(named: "scanComplete", scanId: "100").count, 0)
+    let eventsAfter = collector.snapshot.filter { ($0["scanId"] as? String) == "100" }
+    XCTAssertEqual(eventsAfter.count, eventsBeforePreempt.count)
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 0)
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "200").count, 2)
+  }
+
+  // MARK: stopFolder
+
+  func testStopFolderStopsScanAndRemovesGrant() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    try writeWAV("b.wav", in: treeDir)
+    let gate = StagingGate(passThrough: 1)
+    let adapter = makeAdapter { $0.stagingHook = { url in await gate.hook(url) } }
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+
+    _ = await adapter.scanFolder(folderId: "7", scanId: "100")
+    XCTAssertTrue(gate.waitUntilBlocked())
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 1)
+
+    let outcome = await adapter.stopFolder(folderId: "7")
+    guard case .success(let reply) = outcome else {
+      return XCTFail("stopFolder failed: \(outcome)")
+    }
+    XCTAssertEqual(reply["folderId"] as? String, "7")
+    XCTAssertEqual(reply["state"] as? String, "stopped")
+    XCTAssertEqual(Set(reply.keys), ["folderId", "state"])
+
+    // The active scan got its terminal; the grant is gone.
+    let terminals = collector.events(named: "scanComplete", scanId: "100")
+    XCTAssertEqual(terminals.count, 1)
+    XCTAssertEqual(terminals.first?["state"] as? String, "cancelled")
+    let foldersDir = BloodOfflineLayout.folders(in: supportDir)
+    XCTAssertNil(try? Data(contentsOf: foldersDir.appendingPathComponent("7.bookmark")))
+
+    gate.open()
+    await settleScanLoop()
+
+    // Announced staged files are never deleted by stopFolder.
+    XCTAssertEqual(incomingParts().count, 1)
+    XCTAssertEqual(collector.events(named: "fileStaged", scanId: "100").count, 1)
+
+    // listFolders no longer reports the folder; stopFolder is idempotent.
+    let list = await adapter.listFolders()
+    XCTAssertEqual((list["folders"] as? [[String: Any]])?.count, 0)
+    let again = await adapter.stopFolder(folderId: "7")
+    guard case .success(let againReply) = again else {
+      return XCTFail("second stopFolder failed: \(again)")
+    }
+    XCTAssertEqual(againReply["state"] as? String, "stopped")
+  }
+
+  func testStopFolderWithoutGrantIsIdempotent() async throws {
+    let adapter = makeAdapter()
+    let outcome = await adapter.stopFolder(folderId: "42")
+    guard case .success(let reply) = outcome else {
+      return XCTFail("expected success, got \(outcome)")
+    }
+    XCTAssertEqual(reply["folderId"] as? String, "42")
+    XCTAssertEqual(reply["state"] as? String, "stopped")
+  }
+
+  // MARK: listFolders
+
+  func testListFoldersReportsGrantValidity() async throws {
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    _ = await pickGrant(adapter: adapter, folderId: "8", url: otherDir)
+
+    // Corrupt folder 8's bookmark on disk.
+    let foldersDir = BloodOfflineLayout.folders(in: supportDir)
+    try Data("garbage".utf8).write(to: foldersDir.appendingPathComponent("8.bookmark"))
+
+    let list = await adapter.listFolders()
+    let rows = try XCTUnwrap(list["folders"] as? [[String: Any]])
+    XCTAssertEqual(rows.count, 2)
+    // Sorted ascending by canonical u64; no paths exposed.
+    XCTAssertEqual(rows[0]["folderId"] as? String, "7")
+    XCTAssertEqual(rows[0]["grantValid"] as? Bool, true)
+    XCTAssertEqual(rows[1]["folderId"] as? String, "8")
+    XCTAssertEqual(rows[1]["grantValid"] as? Bool, false)
+    XCTAssertEqual(Set(rows[0].keys), ["folderId", "grantValid"])
+
+    // Revoked access invalidates every grant.
+    bookmarking.allowAccess = false
+    let revokedList = await adapter.listFolders()
+    let revokedRows = try XCTUnwrap(revokedList["folders"] as? [[String: Any]])
+    XCTAssertEqual(revokedRows.count, 2)
+    XCTAssertTrue(revokedRows.allSatisfy { ($0["grantValid"] as? Bool) == false })
+  }
+
+  func testListFoldersIncludesGrantsEntryWithMissingBookmark() async throws {
+    let adapter = makeAdapter()
+    _ = await pickGrant(adapter: adapter, folderId: "7", url: treeDir)
+    let foldersDir = BloodOfflineLayout.folders(in: supportDir)
+    try FileManager.default.removeItem(at: foldersDir.appendingPathComponent("7.bookmark"))
+
+    let list = await adapter.listFolders()
+    let rows = try XCTUnwrap(list["folders"] as? [[String: Any]])
+    XCTAssertEqual(rows.count, 1)
+    XCTAssertEqual(rows[0]["folderId"] as? String, "7")
+    XCTAssertEqual(rows[0]["grantValid"] as? Bool, false)
+  }
+
+  func testListFoldersEmptyWhenNoGrants() async throws {
+    let adapter = makeAdapter()
+    let list = await adapter.listFolders()
+    XCTAssertEqual((list["folders"] as? [[String: Any]])?.count, 0)
+  }
+
+  // MARK: Channel hygiene
+
+  func testNoForbiddenKeysOrPathsInRepliesAndEvents() async throws {
+    try writeWAV("a.wav", in: treeDir)
+    try Data("x".utf8).write(to: treeDir.appendingPathComponent("notes.txt"))
+    let adapter = makeAdapter()
+
+    var replies: [Any] = []
+    picker.enqueue(treeDir)
+    let pick = await adapter.pickFolder(folderId: "7")
+    if case .success(let map) = pick, let map = map { replies.append(map) }
+
+    let scan = await adapter.scanFolder(folderId: "7", scanId: "100")
+    if case .success(let map) = scan { replies.append(map) }
+    _ = await collector.waitForTerminal(scanId: "100")
+
+    replies.append(await adapter.cancelScan(folderId: "7", scanId: "100"))
+    let stop = await adapter.stopFolder(folderId: "7")
+    if case .success(let map) = stop { replies.append(map) }
+    replies.append(await adapter.listFolders())
+
+    for reply in replies {
+      assertNoForbiddenContent(reply, tempPath: tempDir.path)
+    }
+    for event in collector.snapshot {
+      assertNoForbiddenContent(event, tempPath: tempDir.path)
+    }
+    XCTAssertFalse(collector.snapshot.isEmpty)
+  }
+
+  /// Recursively rejects uri/path/url/bookmark keys and any string value
+  /// carrying a filesystem path or URL.
+  private func assertNoForbiddenContent(
+    _ value: Any, tempPath: String, file: StaticString = #file, line: UInt = #line
+  ) {
+    let forbiddenKeys = ["uri", "path", "url", "bookmark"]
+    func walk(_ node: Any) {
+      if let map = node as? [String: Any] {
+        for (key, val) in map {
+          XCTAssertFalse(
+            forbiddenKeys.contains { key.lowercased().contains($0) },
+            "forbidden key '\(key)' in \(map)", file: file, line: line
+          )
+          walk(val)
+        }
+      } else if let array = node as? [Any] {
+        for val in array { walk(val) }
+      } else if let string = node as? String {
+        XCTAssertFalse(string.contains(tempPath), "path leaked: \(string)", file: file, line: line)
+        XCTAssertFalse(string.contains("://"), "URL leaked: \(string)", file: file, line: line)
+        XCTAssertFalse(string.contains("/"), "path separator leaked: \(string)", file: file, line: line)
+      }
+    }
+    walk(value)
+  }
+}
+
+/// Lock-guarded counter for scripted clocks.
+private final class LockedCounter {
+  private let lock = NSLock()
+  private var value = 0
+
+  func increment() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    value += 1
+    return value
+  }
+}
+
+// MARK: - Bridge argument parsing tests
+
+final class BloodLocalFoldersBridgeParsingTests: XCTestCase {
+  func testParseFolderArgumentsAcceptsCanonicalID() {
+    guard case .success(let folderId) = BloodLocalFoldersBridge.parseFolderArguments(
+      ["folderId": "7"]
+    ) else {
+      return XCTFail("expected success")
+    }
+    XCTAssertEqual(folderId, "7")
+  }
+
+  func testParseFolderArgumentsRejectsBadInput() {
+    let badInputs: [Any?] = [
+      nil,
+      "not-a-map",
+      [:],
+      ["folderId": 7],
+      ["folderId": "01"],
+      ["folderId": "-1"],
+      ["folderId": "abc"],
+      ["folderId": "18446744073709551616"],
+      ["folderId": "1.0"],
+      ["folderId": ""],
+    ]
+    for input in badInputs {
+      guard case .failure(let error) = BloodLocalFoldersBridge.parseFolderArguments(input) else {
+        return XCTFail("expected invalid_args for \(String(describing: input))")
+      }
+      XCTAssertEqual(error.code, "invalid_args")
+    }
+  }
+
+  func testParseScanArgumentsAcceptsCanonicalPair() {
+    guard case .success(let args) = BloodLocalFoldersBridge.parseScanArguments(
+      ["folderId": "7", "scanId": "100"]
+    ) else {
+      return XCTFail("expected success")
+    }
+    XCTAssertEqual(args.folderId, "7")
+    XCTAssertEqual(args.scanId, "100")
+  }
+
+  func testParseScanArgumentsRejectsBadInput() {
+    let badInputs: [Any?] = [
+      nil,
+      [:],
+      ["folderId": "7"],
+      ["scanId": "100"],
+      ["folderId": "7", "scanId": "0100"],
+      ["folderId": "x", "scanId": "100"],
+      ["folderId": "7", "scanId": 100],
+    ]
+    for input in badInputs {
+      guard case .failure(let error) = BloodLocalFoldersBridge.parseScanArguments(input) else {
+        return XCTFail("expected invalid_args for \(String(describing: input))")
+      }
+      XCTAssertEqual(error.code, "invalid_args")
+    }
+  }
+
+  func testErrorCodes() {
+    XCTAssertEqual(BloodLocalFolderError.invalidArgs("x").code, "invalid_args")
+    XCTAssertEqual(BloodLocalFolderError.revoked("x").code, "revoked")
+    XCTAssertEqual(BloodLocalFolderError.failed("x").code, "failed")
+    XCTAssertEqual(BloodLocalFolderError.revoked("boom").message, "boom")
+  }
+}
+
+// MARK: - Local audio import folder-seam tests
+
+final class BloodLocalAudioImportFolderSeamTests: XCTestCase {
+  private var tempDir: URL!
+  private var supportDir: URL!
+  private var sourceDir: URL!
+
+  override func setUpWithError() throws {
+    tempDir = FileManager.default.temporaryDirectory
+      .appendingPathComponent("BloodLocalAudioImportFolderSeamTests-\(UUID().uuidString)")
+    supportDir = tempDir.appendingPathComponent("support", isDirectory: true)
+    sourceDir = tempDir.appendingPathComponent("picked", isDirectory: true)
+    try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+  }
+
+  override func tearDownWithError() throws {
+    try? FileManager.default.removeItem(at: tempDir)
+  }
+
+  private func incomingParts() -> [String] {
+    let incoming = BloodOfflineLayout.incoming(in: supportDir)
+    guard
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: incoming, includingPropertiesForKeys: nil
+      )
+    else { return [] }
+    return entries.map { $0.lastPathComponent }.sorted()
+  }
+
+  func testCallerChosenStagingFileNameIsRespected() async throws {
+    let wav = BloodFolderFixtures.makeWAV(frameCount: 44_100)
+    let sourceURL = sourceDir.appendingPathComponent("tone.wav")
+    try wav.write(to: sourceURL)
+
+    let outcome = await BloodLocalAudioImport.importAudio(
+      sourceURL: sourceURL, supportDir: supportDir, stagingFileName: "custom.part"
+    )
+    guard case .success(let map) = outcome else {
+      return XCTFail("import failed: \(outcome)")
+    }
+    XCTAssertEqual(map["fileName"] as? String, "custom.part")
+    XCTAssertEqual(incomingParts(), ["custom.part"])
+    let staged = try Data(
+      contentsOf: BloodOfflineLayout.incoming(in: supportDir)
+        .appendingPathComponent("custom.part")
+    )
+    XCTAssertEqual(staged.count, wav.count)
+  }
+
+  func testInvalidStagingFileNamesAreRejected() async throws {
+    let wav = BloodFolderFixtures.makeWAV(frameCount: 44_100)
+    let sourceURL = sourceDir.appendingPathComponent("tone.wav")
+    try wav.write(to: sourceURL)
+
+    for bad in ["a/b.part", ".hidden.part", "noext", "", "UPPER.PART"] {
+      let outcome = await BloodLocalAudioImport.importAudio(
+        sourceURL: sourceURL, supportDir: supportDir, stagingFileName: bad
+      )
+      guard case .failure(.failed) = outcome else {
+        return XCTFail("expected failed for '\(bad)', got \(outcome)")
+      }
+    }
+    XCTAssertEqual(incomingParts(), [])
+  }
+
+  func testCancelBeforeStartReturnsCancelledWithoutLeftovers() async throws {
+    let wav = BloodFolderFixtures.makeWAV(frameCount: 44_100)
+    let sourceURL = sourceDir.appendingPathComponent("tone.wav")
+    try wav.write(to: sourceURL)
+
+    let outcome = await BloodLocalAudioImport.importAudio(
+      sourceURL: sourceURL, supportDir: supportDir, isCancelled: { true }
+    )
+    guard case .failure(.cancelled) = outcome else {
+      return XCTFail("expected cancelled, got \(outcome)")
+    }
+    XCTAssertEqual(incomingParts(), [])
+  }
+
+  func testCancelMidCopyDeletesPartial() async throws {
+    // 3 MiB of WAV data: several copy chunks.
+    let wav = BloodFolderFixtures.makeWAV(frameCount: 800_000)
+    let sourceURL = sourceDir.appendingPathComponent("big.wav")
+    try wav.write(to: sourceURL)
+
+    // Allow the entry checks, then cancel at the first chunk boundary.
+    let counter = LockedCounter()
+    let outcome = await BloodLocalAudioImport.importAudio(
+      sourceURL: sourceURL,
+      supportDir: supportDir,
+      isCancelled: { counter.increment() > 2 }
+    )
+    guard case .failure(.cancelled) = outcome else {
+      return XCTFail("expected cancelled, got \(outcome)")
+    }
+    XCTAssertEqual(incomingParts(), [])
+  }
+
+  func testMaxBytesParameterOverridesCap() async throws {
+    let wav = BloodFolderFixtures.makeWAV(frameCount: 44_100)
+    let sourceURL = sourceDir.appendingPathComponent("tone.wav")
+    try wav.write(to: sourceURL)
+
+    let tooSmall = await BloodLocalAudioImport.importAudio(
+      sourceURL: sourceURL, supportDir: supportDir, maxBytes: 100
+    )
+    guard case .failure(.invalidAudio) = tooSmall else {
+      return XCTFail("expected invalidAudio, got \(tooSmall)")
+    }
+
+    let generous = await BloodLocalAudioImport.importAudio(
+      sourceURL: sourceURL, supportDir: supportDir, maxBytes: 1024 * 1024
+    )
+    guard case .success = generous else {
+      return XCTFail("expected success, got \(generous)")
+    }
+  }
+}

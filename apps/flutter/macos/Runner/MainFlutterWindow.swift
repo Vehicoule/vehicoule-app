@@ -92,6 +92,7 @@ enum BloodOfflineLayout {
   static let incomingName = "incoming"
   static let filesName = "files"
   static let downloadsName = "downloads"
+  static let foldersName = "folders"
 
   static func root(in supportDir: URL) -> URL {
     supportDir.appendingPathComponent(rootName, isDirectory: true)
@@ -107,6 +108,13 @@ enum BloodOfflineLayout {
 
   static func downloads(in supportDir: URL) -> URL {
     root(in: supportDir).appendingPathComponent(downloadsName, isDirectory: true)
+  }
+
+  /// App-private folder-grant storage: `folders/<folderId>.bookmark` security
+  /// scopes plus the `folders/grants.json` backup metadata map. Native-only:
+  /// no path, URI, URL or bookmark byte ever crosses to Dart.
+  static func folders(in supportDir: URL) -> URL {
+    root(in: supportDir).appendingPathComponent(foldersName, isDirectory: true)
   }
 }
 
@@ -154,16 +162,33 @@ enum BloodLocalAudioImport {
   enum ImportError: Error {
     case invalidAudio(String)
     case failed(String)
+    /// Cooperative cancellation requested through `isCancelled` (folder
+    /// scans); the staging file is deleted before this is returned.
+    case cancelled
   }
 
   /// Imports one user-selected audio file into
   /// `supportDir/offline-v1/incoming/<UUID>.part`. Runs off the main thread;
   /// the caller holds any security-scoped access for the source URL for the
   /// whole call.
+  ///
+  /// `maxBytes` overrides the 256 MiB cap (folder scans pass their unified
+  /// per-file bound). `stagingFileName` lets a caller choose the staging
+  /// basename (folder scans register the in-flight `.part` for cancellation
+  /// harvesting); it must be a plain `<name>.part` basename. `isCancelled` is
+  /// polled before staging starts and between copy chunks; when it returns
+  /// true the staging file is deleted and `.cancelled` is returned.
   static func importAudio(
     sourceURL: URL,
-    supportDir: URL
+    supportDir: URL,
+    maxBytes: Int64? = nil,
+    stagingFileName: String? = nil,
+    isCancelled: (() -> Bool)? = nil
   ) async -> Result<[String: Any], ImportError> {
+    let byteCap = maxBytes ?? Self.maxBytes
+    if isCancelled?() == true {
+      return .failure(.cancelled)
+    }
     // Reject non-regular or out-of-bounds sources before touching
     // AVFoundation. lstat refuses symlinks and directories.
     var info = stat()
@@ -174,7 +199,7 @@ enum BloodLocalAudioImport {
       return .failure(.invalidAudio("source is not a regular file"))
     }
     let sourceSize = Int64(info.st_size)
-    guard sourceSize > 0, sourceSize <= maxBytes else {
+    guard sourceSize > 0, sourceSize <= byteCap else {
       return .failure(.invalidAudio("source size out of bounds"))
     }
 
@@ -227,8 +252,25 @@ enum BloodLocalAudioImport {
     } catch {
       return .failure(.failed("cannot create the staging directory"))
     }
-    let fileName = UUID().uuidString.lowercased() + ".part"
+    let fileName: String
+    if let requested = stagingFileName {
+      // Caller-chosen basenames must stay plain `<name>.part` files directly
+      // under the incoming directory: no separators, no dot-files, bounded.
+      guard !requested.isEmpty, requested.utf8.count <= 255,
+            requested.hasSuffix(".part"), !requested.hasPrefix("."),
+            requested == (requested as NSString).lastPathComponent
+      else {
+        return .failure(.failed("invalid staging file name"))
+      }
+      fileName = requested
+    } else {
+      fileName = UUID().uuidString.lowercased() + ".part"
+    }
     let stagingURL = incomingDir.appendingPathComponent(fileName, isDirectory: false)
+
+    if isCancelled?() == true {
+      return .failure(.cancelled)
+    }
 
     var context = CC_SHA256_CTX()
     guard CC_SHA256_Init(&context) == 1 else {
@@ -253,6 +295,10 @@ enum BloodLocalAudioImport {
 
     var total: Int64 = 0
     while true {
+      if isCancelled?() == true {
+        try? FileManager.default.removeItem(at: stagingURL)
+        return .failure(.cancelled)
+      }
       let chunk: Data
       do {
         chunk = try input.read(upToCount: chunkBytes) ?? Data()
@@ -271,7 +317,7 @@ enum BloodLocalAudioImport {
         CC_SHA256_Update(&context, bytes.baseAddress, CC_LONG(chunk.count))
       }
       total += Int64(chunk.count)
-      if total > maxBytes {
+      if total > byteCap {
         // The source grew past the cap while copying.
         try? FileManager.default.removeItem(at: stagingURL)
         return .failure(.invalidAudio("source exceeds the 256 MiB cap"))
@@ -2733,6 +2779,7 @@ final class BloodDownloadsBridge: NSObject, FlutterStreamHandler {
 class MainFlutterWindow: NSWindow {
   private var audioBridge: BloodAudioBridge?
   private var localAudioBridge: BloodLocalAudioBridge?
+  private var localFoldersBridge: BloodLocalFoldersBridge?
   private var downloadsBridge: BloodDownloadsBridge?
 
   override func awakeFromNib() {
@@ -2748,6 +2795,10 @@ class MainFlutterWindow: NSWindow {
       messenger: flutterViewController.engine.binaryMessenger,
       window: self
     )
+    localFoldersBridge = BloodLocalFoldersBridge(
+      messenger: flutterViewController.engine.binaryMessenger,
+      window: self
+    )
     downloadsBridge = BloodDownloadsBridge(
       messenger: flutterViewController.engine.binaryMessenger
     )
@@ -2760,6 +2811,8 @@ class MainFlutterWindow: NSWindow {
     audioBridge = nil
     localAudioBridge?.release()
     localAudioBridge = nil
+    localFoldersBridge?.release()
+    localFoldersBridge = nil
     downloadsBridge?.release()
     downloadsBridge = nil
     super.close()
@@ -3673,8 +3726,1295 @@ private final class BloodLocalAudioBridge: NSObject {
           result(FlutterError(code: "invalid_audio", message: message, details: nil))
         case .failure(.failed(let message)):
           result(FlutterError(code: "failed", message: message, details: nil))
+        case .failure(.cancelled):
+          // Unreachable for single picks (no cancellation source is passed).
+          result(FlutterError(code: "failed", message: "import cancelled", details: nil))
         }
       }
     }
+  }
+}
+
+// MARK: - Local folder imports (M6 native adapter)
+
+/// Channel error codes for `org.vehicoule/blood_local_folders`:
+/// `invalid_args`, `revoked`, `failed`.
+enum BloodLocalFolderError: Error {
+  case invalidArgs(String)
+  case revoked(String)
+  case failed(String)
+
+  var code: String {
+    switch self {
+    case .invalidArgs: return "invalid_args"
+    case .revoked: return "revoked"
+    case .failed: return "failed"
+    }
+  }
+
+  var message: String {
+    switch self {
+    case .invalidArgs(let message), .revoked(let message), .failed(let message):
+      return message
+    }
+  }
+}
+
+/// Legacy scan bounds (mirrors Android `FolderBounds`): BFS depth 32,
+/// 4096 directories, 50000 entries, 256 MiB per file (unified with
+/// `BloodLocalAudioImport.maxBytes` so staged copies stay publishable).
+struct BloodFolderScanLimits {
+  var maxDepth = 32
+  var maxDirectories = 4096
+  var maxEntries = 50_000
+  var maxFileBytes: Int64 = 256 * 1024 * 1024
+}
+
+/// Outcome of a folder enumeration. The adapter maps these to terminal
+/// scan states: `completed` → "completed", `boundExceeded` → "failed"
+/// (legacy fails the scan when a traversal bound is hit), `rootUnreadable`
+/// → "revoked" (the grant yields no usable tree), `cancelled` → "cancelled".
+enum BloodFolderEnumerationOutcome: Equatable {
+  case completed
+  case cancelled
+  case boundExceeded
+  case rootUnreadable
+}
+
+/// Legacy audio pre-filter (mirrors Android `isAudioDocument`): a MIME type
+/// of `audio/*` or `application/ogg` accepts; any other concrete MIME
+/// rejects; an absent or `application/octet-stream` MIME falls back to the
+/// extension allowlist copied verbatim from `FolderImport.kt`.
+enum BloodFolderAudioFilter {
+  static let allowedExtensions: Set<String> = [
+    "aac", "aif", "aiff", "alac", "amr", "ape", "caf", "dff", "dsf", "flac",
+    "m4a", "mid", "midi", "mka", "mp3", "mp4a", "oga", "ogg", "opus", "spx",
+    "wav", "wave", "wma", "wv",
+  ]
+
+  static func isAudioCandidate(
+    name: String, mime: String?, isDirectory: Bool, isVirtual: Bool
+  ) -> Bool {
+    if isDirectory || isVirtual { return false }
+    let normalized = mime?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+    if !normalized.isEmpty {
+      if normalized.hasPrefix("audio/") || normalized == "application/ogg" { return true }
+      if normalized != "application/octet-stream" { return false }
+    }
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let dot = trimmed.lastIndex(of: "."),
+          dot != trimmed.startIndex,
+          dot != trimmed.index(before: trimmed.endIndex)
+    else { return false }
+    let ext = trimmed[trimmed.index(after: dot)...].lowercased()
+    return allowedExtensions.contains(ext)
+  }
+
+  /// Derives the MIME type from the file extension via UniformTypeIdentifiers
+  /// (the macOS equivalent of the SAF provider MIME on Android).
+  static func mimeType(for url: URL) -> String? {
+    let ext = url.pathExtension.lowercased()
+    guard !ext.isEmpty else { return nil }
+    return UTType(filenameExtension: ext)?.preferredMIMEType
+  }
+}
+
+/// Injectable seam for security-scoped bookmark creation, resolution and
+/// access. Production uses App Sandbox security-scoped bookmarks
+/// (`.withSecurityScope`); tests inject a path-based fake rooted in temp
+/// directories so no real user files or sandbox grants are touched.
+protocol BloodFolderBookmarking: AnyObject {
+  func makeBookmark(for url: URL) throws -> Data
+  /// Returns the resolved directory URL, or nil when the bookmark is
+  /// corrupt or unresolvable. Stale-but-resolvable bookmarks still return
+  /// a URL; `beginAccessing` is the authoritative validity check.
+  func resolve(_ bookmark: Data) -> URL?
+  func beginAccessing(_ url: URL) -> Bool
+  func endAccessing(_ url: URL)
+}
+
+/// Production bookmarking: security-scoped bookmarks under the App Sandbox
+/// `user-selected.read-only` entitlement (present in both entitlements files).
+final class BloodSecurityScopedFolderBookmarking: BloodFolderBookmarking {
+  func makeBookmark(for url: URL) throws -> Data {
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer {
+      if accessed { url.stopAccessingSecurityScopedResource() }
+    }
+    return try url.bookmarkData(
+      options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil
+    )
+  }
+
+  func resolve(_ bookmark: Data) -> URL? {
+    var isStale = false
+    guard
+      let url = try? URL(
+        resolvingBookmarkData: bookmark,
+        options: .withSecurityScope,
+        relativeTo: nil,
+        bookmarkDataIsStale: &isStale
+      )
+    else { return nil }
+    return url
+  }
+
+  func beginAccessing(_ url: URL) -> Bool {
+    url.startAccessingSecurityScopedResource()
+  }
+
+  func endAccessing(_ url: URL) {
+    url.stopAccessingSecurityScopedResource()
+  }
+}
+
+/// A resolved folder grant held for the duration of one scan (or one
+/// listFolders validation pass). `beginAccess()` must succeed before the
+/// root URL is read; `endAccess()` balances it exactly once.
+protocol BloodFolderGrantSession: AnyObject {
+  var rootURL: URL { get }
+  func beginAccess() -> Bool
+  func endAccess()
+}
+
+/// Injectable grant-store seam. Production persists security-scoped
+/// bookmarks at `offline-v1/folders/<folderId>.bookmark` plus backup
+/// metadata (title + fingerprint) in `offline-v1/folders/grants.json`;
+/// tests use the same file store rooted in a temp directory with a fake
+/// bookmarking seam. No path, URI, URL or bookmark byte ever leaves this
+/// store across the channel.
+protocol BloodFolderGrantStoring: AnyObject {
+  /// Creates or refreshes the grant for `folderId` rooted at `url`.
+  func store(folderId: String, url: URL, title: String, fingerprint: String) throws
+  /// Resolves the stored grant; nil when the bookmark is missing, corrupt
+  /// or unresolvable. The returned session has not begun access yet.
+  func resolve(folderId: String) -> BloodFolderGrantSession?
+  /// Deletes the bookmark file and the grants.json entry. Idempotent.
+  func remove(folderId: String) throws
+  /// All known folderIds (union of grants.json keys and bookmark files),
+  /// sorted ascending by canonical u64 value.
+  func folderIDs() -> [String]
+  /// Repeat-pick dedup: the folderId whose stored fingerprint matches, if any.
+  func folderID(matchingFingerprint fingerprint: String) -> String?
+}
+
+/// Backup metadata persisted in `grants.json`. The fingerprint is the
+/// SHA-256 of the standardized, symlink-resolved directory path; it never
+/// appears in any reply or event map.
+struct BloodFolderGrantEntry: Codable {
+  var title: String
+  var fingerprint: String
+}
+
+/// File-backed grant store under `offline-v1/folders`. All writes are
+/// atomic (temporary file + fsync + rename over the destination, mirroring
+/// `BloodDownloadSidecar`). grants.json is read strictly: entries with
+/// non-canonical folderIds, malformed fingerprints or oversized titles are
+/// dropped on load.
+final class BloodFileFolderGrantStore: BloodFolderGrantStoring {
+  private let foldersDir: URL
+  private let bookmarking: BloodFolderBookmarking
+  private let lock = NSLock()
+
+  init(foldersDir: URL, bookmarking: BloodFolderBookmarking) {
+    self.foldersDir = foldersDir
+    self.bookmarking = bookmarking
+  }
+
+  private func bookmarkURL(_ folderId: String) -> URL {
+    foldersDir.appendingPathComponent("\(folderId).bookmark", isDirectory: false)
+  }
+
+  private var grantsURL: URL {
+    foldersDir.appendingPathComponent("grants.json", isDirectory: false)
+  }
+
+  func store(folderId: String, url: URL, title: String, fingerprint: String) throws {
+    guard BloodLocalFileResolver.parseCanonicalID(folderId) != nil else {
+      throw BloodLocalFolderError.invalidArgs("folderId must be a canonical u64 decimal string")
+    }
+    let bookmark: Data
+    do {
+      bookmark = try bookmarking.makeBookmark(for: url)
+    } catch {
+      throw BloodLocalFolderError.failed("cannot create the folder bookmark")
+    }
+    try writeAtomically(bookmark, to: bookmarkURL(folderId))
+    lock.lock()
+    defer { lock.unlock() }
+    var grants = loadGrantsLocked()
+    grants[folderId] = BloodFolderGrantEntry(title: title, fingerprint: fingerprint)
+    try saveGrantsLocked(grants)
+  }
+
+  func resolve(folderId: String) -> BloodFolderGrantSession? {
+    guard BloodLocalFileResolver.parseCanonicalID(folderId) != nil else { return nil }
+    guard let data = try? Data(contentsOf: bookmarkURL(folderId)) else { return nil }
+    guard let url = bookmarking.resolve(data) else { return nil }
+    return BloodFileGrantSession(rootURL: url, bookmarking: bookmarking)
+  }
+
+  func remove(folderId: String) throws {
+    guard BloodLocalFileResolver.parseCanonicalID(folderId) != nil else {
+      throw BloodLocalFolderError.invalidArgs("folderId must be a canonical u64 decimal string")
+    }
+    try? FileManager.default.removeItem(at: bookmarkURL(folderId))
+    lock.lock()
+    defer { lock.unlock() }
+    var grants = loadGrantsLocked()
+    guard grants.removeValue(forKey: folderId) != nil else { return }
+    if grants.isEmpty {
+      try? FileManager.default.removeItem(at: grantsURL)
+    } else {
+      try saveGrantsLocked(grants)
+    }
+  }
+
+  func folderIDs() -> [String] {
+    lock.lock()
+    defer { lock.unlock() }
+    var ids = Set(loadGrantsLocked().keys)
+    if let entries = try? FileManager.default.contentsOfDirectory(
+      at: foldersDir, includingPropertiesForKeys: nil
+    ) {
+      for entry in entries {
+        let name = entry.lastPathComponent
+        guard name.hasSuffix(".bookmark") else { continue }
+        let id = String(name.dropLast(".bookmark".count))
+        if BloodLocalFileResolver.parseCanonicalID(id) != nil { ids.insert(id) }
+      }
+    }
+    return ids.sorted { (UInt64($0) ?? 0) < (UInt64($1) ?? 0) }
+  }
+
+  func folderID(matchingFingerprint fingerprint: String) -> String? {
+    lock.lock()
+    defer { lock.unlock() }
+    let grants = loadGrantsLocked()
+    return grants.keys.sorted { (UInt64($0) ?? 0) < (UInt64($1) ?? 0) }
+      .first { grants[$0]?.fingerprint == fingerprint }
+  }
+
+  // MARK: grants.json (caller holds `lock`)
+
+  private func loadGrantsLocked() -> [String: BloodFolderGrantEntry] {
+    guard let data = try? Data(contentsOf: grantsURL),
+          let decoded = try? JSONDecoder().decode(
+            [String: BloodFolderGrantEntry].self, from: data
+          )
+    else { return [:] }
+    var grants: [String: BloodFolderGrantEntry] = [:]
+    for (folderId, entry) in decoded {
+      guard BloodLocalFileResolver.parseCanonicalID(folderId) != nil,
+            Self.isValidFingerprint(entry.fingerprint),
+            entry.title.utf8.count <= 512
+      else { continue }
+      grants[folderId] = entry
+    }
+    return grants
+  }
+
+  private func saveGrantsLocked(_ grants: [String: BloodFolderGrantEntry]) throws {
+    let data = try JSONEncoder().encode(grants)
+    try writeAtomically(data, to: grantsURL)
+  }
+
+  static func isValidFingerprint(_ fingerprint: String) -> Bool {
+    fingerprint.count == 64
+      && fingerprint.allSatisfy { $0.isNumber || ("a"..."f").contains($0) }
+  }
+
+  /// Atomic write: temporary file + fsync + rename(2) over the destination
+  /// + directory fsync, mirroring `BloodDownloadSidecar.write`.
+  private func writeAtomically(_ data: Data, to destination: URL) throws {
+    let directory = destination.deletingLastPathComponent()
+    do {
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    } catch {
+      throw BloodLocalFolderError.failed("cannot create the folder grant directory")
+    }
+    let temporary = directory.appendingPathComponent(
+      ".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false
+    )
+    guard FileManager.default.createFile(atPath: temporary.path, contents: data) else {
+      throw BloodLocalFolderError.failed("cannot create the grant temporary file")
+    }
+    do {
+      let handle = try FileHandle(forWritingTo: temporary)
+      try handle.synchronize()
+      try handle.close()
+    } catch {
+      try? FileManager.default.removeItem(at: temporary)
+      throw BloodLocalFolderError.failed("cannot flush the grant temporary file")
+    }
+    if rename(temporary.path, destination.path) != 0 {
+      try? FileManager.default.removeItem(at: temporary)
+      throw BloodLocalFolderError.failed("cannot commit the grant file")
+    }
+    BloodDownloadStorage.fsyncDirectory(directory)
+  }
+}
+
+/// Session returned by `BloodFileFolderGrantStore.resolve`; balances the
+/// security-scoped access calls exactly once. Used from a single thread.
+final class BloodFileGrantSession: BloodFolderGrantSession {
+  let rootURL: URL
+  private let bookmarking: BloodFolderBookmarking
+  private var accessing = false
+
+  init(rootURL: URL, bookmarking: BloodFolderBookmarking) {
+    self.rootURL = rootURL
+    self.bookmarking = bookmarking
+  }
+
+  func beginAccess() -> Bool {
+    let granted = bookmarking.beginAccessing(rootURL)
+    accessing = granted
+    return granted
+  }
+
+  func endAccess() {
+    guard accessing else { return }
+    accessing = false
+    bookmarking.endAccessing(rootURL)
+  }
+}
+
+/// Injectable folder-picker seam. Production presents an `NSOpenPanel`
+/// (`canChooseDirectories`, single selection) as a sheet on the Flutter
+/// window; tests inject scripted fakes. Returns nil when the user cancels.
+protocol BloodFolderPicking: AnyObject {
+  func pickFolder() async -> URL?
+}
+
+final class BloodOpenPanelFolderPicker: BloodFolderPicking {
+  private weak var window: NSWindow?
+
+  init(window: NSWindow?) {
+    self.window = window
+  }
+
+  func pickFolder() async -> URL? {
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { [weak self] in
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        let completion: (NSApplication.ModalResponse) -> Void = { response in
+          guard response == .OK, let url = panel.url else {
+            continuation.resume(returning: nil)
+            return
+          }
+          continuation.resume(returning: url)
+        }
+        if let window = self?.window {
+          panel.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+          completion(panel.runModal())
+        }
+      }
+    }
+  }
+}
+
+/// Injectable enumerator seam. Production (`BloodFileFolderEnumerator`)
+/// walks the tree breadth-first off the main thread with lstat-based node
+/// classification: symlinks and other non-regular nodes, hidden entries
+/// (dot-names), oversize files and non-audio candidates are skipped without
+/// failing the scan; traversal bounds mirror the legacy Android policy.
+/// Every non-directory entry examined triggers exactly one callback:
+/// `onSkippedFile` or `onCandidate`.
+protocol BloodFolderEnumerating: AnyObject {
+  func enumerate(
+    root: URL,
+    limits: BloodFolderScanLimits,
+    isCancelled: () -> Bool,
+    onSkippedFile: () -> Void,
+    onCandidate: (URL) async -> Void
+  ) async -> BloodFolderEnumerationOutcome
+}
+
+final class BloodFileFolderEnumerator: BloodFolderEnumerating {
+  /// Best-effort iCloud dataless (virtual) detection via the private
+  /// resource key; unsupported systems simply report not-dataless.
+  private static let datalessKey = URLResourceKey(rawValue: "NSURLIsDatalessKey")
+
+  func enumerate(
+    root: URL,
+    limits: BloodFolderScanLimits,
+    isCancelled: () -> Bool,
+    onSkippedFile: () -> Void,
+    onCandidate: (URL) async -> Void
+  ) async -> BloodFolderEnumerationOutcome {
+    var queue: [(url: URL, depth: Int)] = [(root, 0)]
+    var head = 0
+    var directoriesVisited = 0
+    var entriesVisited = 0
+    while head < queue.count {
+      if isCancelled() { return .cancelled }
+      let (directory, depth) = queue[head]
+      head += 1
+      directoriesVisited += 1
+      if directoriesVisited > limits.maxDirectories { return .boundExceeded }
+      let entries: [URL]
+      do {
+        entries = try FileManager.default.contentsOfDirectory(
+          at: directory, includingPropertiesForKeys: nil
+        )
+      } catch {
+        // An unreadable root means the grant yields no usable tree
+        // (revoked); an unreadable subdirectory is skipped without failing
+        // the scan (macOS has no SecurityException equivalent to
+        // distinguish mid-scan revocation from plain I/O errors).
+        if directory == root { return .rootUnreadable }
+        continue
+      }
+      entriesVisited += entries.count
+      if entriesVisited > limits.maxEntries { return .boundExceeded }
+      for entry in entries {
+        if isCancelled() { return .cancelled }
+        let name = entry.lastPathComponent
+        var info = stat()
+        guard lstat(entry.path, &info) == 0 else {
+          onSkippedFile()
+          continue
+        }
+        let mode = Int(info.st_mode) & Int(S_IFMT)
+        if mode == Int(S_IFDIR) {
+          if name.hasPrefix(".") { continue }
+          // Legacy policy: exceeding the depth bound fails the scan.
+          if depth + 1 > limits.maxDepth { return .boundExceeded }
+          queue.append((entry, depth + 1))
+          continue
+        }
+        // Non-directory node: exactly one callback per entry.
+        guard mode == Int(S_IFREG) else {
+          // Symlinks, fifos and other virtual nodes are never followed.
+          onSkippedFile()
+          continue
+        }
+        if name.hasPrefix(".") {
+          onSkippedFile()
+          continue
+        }
+        if Int64(info.st_size) > limits.maxFileBytes {
+          onSkippedFile()
+          continue
+        }
+        let mime = BloodFolderAudioFilter.mimeType(for: entry)
+        guard
+          BloodFolderAudioFilter.isAudioCandidate(
+            name: name, mime: mime, isDirectory: false, isVirtual: false
+          )
+        else {
+          onSkippedFile()
+          continue
+        }
+        if Self.isDataless(entry) {
+          onSkippedFile()
+          continue
+        }
+        await onCandidate(entry)
+      }
+    }
+    return .completed
+  }
+
+  private static func isDataless(_ url: URL) -> Bool {
+    guard let values = try? url.resourceValues(forKeys: [datalessKey]) else { return false }
+    return values.allValues[datalessKey] as? Bool ?? false
+  }
+}
+
+/// Configuration for `BloodLocalFoldersAdapter`, mirroring
+/// `BloodDownloadConfiguration`: production wires real seams, tests inject
+/// fakes and shrink bounds/thresholds.
+struct BloodLocalFoldersConfiguration {
+  let supportDir: URL
+  let picker: BloodFolderPicking
+  let grantStore: BloodFolderGrantStoring
+  let enumerator: BloodFolderEnumerating
+  /// Event sink for `fileStaged` / `scanProgress` / `scanComplete` maps.
+  /// Invoked while the adapter registry lock is held, so it must never call
+  /// back into the adapter synchronously (the production bridge dispatches
+  /// asynchronously to the main queue; test collectors append under their
+  /// own lock).
+  let eventHandler: ([String: Any]) -> Void
+  var limits = BloodFolderScanLimits()
+  var progressThrottleInterval: TimeInterval = 0.5
+  var progressThrottleBytes: Int64 = 1024 * 1024
+  /// Test seam: invoked on the staging thread after a candidate file has
+  /// been copied but before its `fileStaged` event is emitted, so tests can
+  /// deterministically cancel or preempt mid-staging.
+  var stagingHook: ((URL) async -> Void)?
+  var now: () -> Date = { Date() }
+}
+
+/// Cancellation flag for one active scan, mirroring
+/// `BloodDownloadTransferFlags` (cancel only; folder scans have no pause).
+private final class BloodFolderScanFlags {
+  private let lock = NSLock()
+  private var cancel = false
+
+  func requestCancel() {
+    lock.lock()
+    cancel = true
+    lock.unlock()
+  }
+
+  var cancelRequested: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancel
+  }
+}
+
+/// Live scan counters shared between the scan loop and the cancelling
+/// thread (cancelScan/stopFolder read them for the terminal event).
+/// Lock ordering rule: the adapter registry lock may be held while taking
+/// this lock, never the reverse.
+private final class BloodFolderScanProgress {
+  private let lock = NSLock()
+  private var seen = 0
+  var imported = 0
+  private var skipped = 0
+  private var bytes: Int64 = 0
+  private var fatalFailed = false
+
+  struct Snapshot {
+    var seen = 0
+    var imported = 0
+    var skipped = 0
+    var bytes: Int64 = 0
+    var fatalFailed = false
+  }
+
+  func recordSkippedFile() {
+    lock.lock()
+    seen += 1
+    skipped += 1
+    lock.unlock()
+  }
+
+  func recordCandidateSeen() {
+    lock.lock()
+    seen += 1
+    lock.unlock()
+  }
+
+  func recordStaged(size: Int64) {
+    lock.lock()
+    imported += 1
+    bytes += size
+    lock.unlock()
+  }
+
+  func recordSkippedCandidate() {
+    lock.lock()
+    skipped += 1
+    lock.unlock()
+  }
+
+  func recordFatalFailure() {
+    lock.lock()
+    fatalFailed = true
+    lock.unlock()
+  }
+
+  var fatalFailedValue: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return fatalFailed
+  }
+
+  func snapshot() -> Snapshot {
+    lock.lock()
+    defer { lock.unlock() }
+    return Snapshot(
+      seen: seen, imported: imported, skipped: skipped, bytes: bytes,
+      fatalFailed: fatalFailed
+    )
+  }
+}
+
+/// One active scan registered in the adapter. `partFiles` is guarded by the
+/// adapter registry lock (in-flight `.part` URLs harvested on
+/// cancel/preempt/stop); everything else is immutable or self-locked.
+private final class BloodFolderScanState {
+  let folderId: String
+  let scanId: String
+  let flags = BloodFolderScanFlags()
+  let progress = BloodFolderScanProgress()
+  var partFiles: [URL] = []
+
+  init(folderId: String, scanId: String) {
+    self.folderId = folderId
+    self.scanId = scanId
+  }
+}
+
+/// Native folder-import engine behind `org.vehicoule/blood_local_folders`.
+/// Owns the grant store (app-private bookmarks + grants.json), the
+/// one-active-scan-per-folder registry with scanId fencing, and the scan
+/// loop that stages validated audio into `offline-v1/incoming/<uuid>.part`
+/// reusing `BloodLocalAudioImport`. Native only stages; the Dart host
+/// publishes through `OfflineStore`. All u64 values cross as canonical
+/// decimal strings; replies and events never contain paths, URIs, URLs or
+/// bookmark material.
+final class BloodLocalFoldersAdapter {
+  private let configuration: BloodLocalFoldersConfiguration
+  private let lock = NSLock()
+  private var activeScans: [String: BloodFolderScanState] = [:]
+
+  init(configuration: BloodLocalFoldersConfiguration) {
+    self.configuration = configuration
+    try? FileManager.default.createDirectory(
+      at: BloodOfflineLayout.folders(in: configuration.supportDir),
+      withIntermediateDirectories: true
+    )
+    try? FileManager.default.createDirectory(
+      at: BloodOfflineLayout.incoming(in: configuration.supportDir),
+      withIntermediateDirectories: true
+    )
+  }
+
+  // MARK: Validation helpers
+
+  static func isCanonical(_ value: String) -> Bool {
+    BloodLocalFileResolver.parseCanonicalID(value) != nil
+  }
+
+  /// SHA-256 of the standardized, symlink-resolved directory path. Kept
+  /// only inside the app-private grants.json map for repeat-pick dedup.
+  static func fingerprint(for directoryURL: URL) -> String {
+    let resolved = directoryURL.standardizedFileURL.resolvingSymlinksInPath()
+    let digest = SHA256.hash(data: Data(resolved.path.utf8))
+    return BloodDownloadStorage.hexDigest(digest)
+  }
+
+  /// Folder title from the last path component (legacy `fallbackFolderTitle`
+  /// policy: trimmed, at most 512 bytes, "Folder" when empty).
+  static func folderTitle(for directoryURL: URL) -> String {
+    let raw = directoryURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+    if raw.isEmpty || raw == "/" { return "Folder" }
+    if raw.utf8.count <= 512 { return raw }
+    return String(decoding: raw.utf8.prefix(512), as: UTF8.self)
+  }
+
+  // MARK: pickFolder
+
+  /// Shows the picker and stores the grant. Repeat picks of an already
+  /// granted tree return the existing folderId with state "regranted"
+  /// (bookmark refreshed); new trees are stored under the requested
+  /// folderId with state "granted". Cancel replies nil.
+  func pickFolder(folderId: String) async -> Result<[String: Any]?, BloodLocalFolderError> {
+    guard let picked = await configuration.picker.pickFolder() else {
+      return .success(nil)
+    }
+    var info = stat()
+    guard lstat(picked.path, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFDIR) else {
+      return .failure(.failed("picked URL is not a directory"))
+    }
+    let fingerprint = Self.fingerprint(for: picked)
+    let title = Self.folderTitle(for: picked)
+    do {
+      if let existing = configuration.grantStore.folderID(matchingFingerprint: fingerprint) {
+        try configuration.grantStore.store(
+          folderId: existing, url: picked, title: title, fingerprint: fingerprint
+        )
+        return .success([
+          "folderId": existing, "title": title, "state": "regranted",
+        ])
+      }
+      try configuration.grantStore.store(
+        folderId: folderId, url: picked, title: title, fingerprint: fingerprint
+      )
+      return .success([
+        "folderId": folderId, "title": title, "state": "granted",
+      ])
+    } catch let error as BloodLocalFolderError {
+      return .failure(error)
+    } catch {
+      return .failure(.failed("cannot store the folder grant"))
+    }
+  }
+
+  // MARK: scanFolder
+
+  /// Registers a new scan on `folderId` (preempting any prior scan on the
+  /// same folder), validates the grant and starts the scan loop detached.
+  /// Replies `{folderId, scanId, state: "started"}`; a missing/invalid/
+  /// revoked grant emits the terminal `scanComplete` "revoked" event and
+  /// replies `revoked`.
+  func scanFolder(folderId: String, scanId: String) async -> Result<[String: Any], BloodLocalFolderError> {
+    let state = BloodFolderScanState(folderId: folderId, scanId: scanId)
+    var harvested: [URL] = []
+    lock.lock()
+    if let prior = activeScans.removeValue(forKey: folderId) {
+      prior.flags.requestCancel()
+      harvested = prior.partFiles
+      prior.partFiles = []
+    }
+    activeScans[folderId] = state
+    lock.unlock()
+    deleteFiles(harvested)
+
+    guard let session = configuration.grantStore.resolve(folderId: folderId) else {
+      revokeScan(state)
+      return .failure(.revoked("no stored grant for this folder"))
+    }
+    guard session.beginAccess() else {
+      revokeScan(state)
+      return .failure(.revoked("folder grant is revoked"))
+    }
+    Task.detached { [weak self] in
+      guard let self = self else {
+        // The adapter was released before the loop started: balance the
+        // security-scope access begun in scanFolder.
+        session.endAccess()
+        return
+      }
+      await self.runScan(state: state, session: session)
+    }
+    return .success(["folderId": folderId, "scanId": scanId, "state": "started"])
+  }
+
+  /// Emits the terminal "revoked" event while the scan is still current,
+  /// then unregisters it. A scan preempted in the meantime emits nothing.
+  private func revokeScan(_ state: BloodFolderScanState) {
+    lock.lock()
+    if activeScans[state.folderId] === state {
+      configuration.eventHandler(
+        scanCompleteEvent(state, terminalState: "revoked", state.progress.snapshot())
+      )
+      activeScans.removeValue(forKey: state.folderId)
+    }
+    lock.unlock()
+  }
+
+  // MARK: cancelScan
+
+  /// Aborts the active scan matching (folderId, scanId): deletes its
+  /// in-flight `.part` files and emits the terminal "cancelled" event.
+  /// Idempotent: unknown or already-finished scans reply the same map
+  /// without emitting anything.
+  func cancelScan(folderId: String, scanId: String) async -> [String: Any] {
+    var harvested: [URL] = []
+    lock.lock()
+    if let state = activeScans[folderId], state.scanId == scanId {
+      activeScans.removeValue(forKey: folderId)
+      state.flags.requestCancel()
+      harvested = state.partFiles
+      state.partFiles = []
+      configuration.eventHandler(
+        scanCompleteEvent(state, terminalState: "cancelled", state.progress.snapshot())
+      )
+    }
+    lock.unlock()
+    deleteFiles(harvested)
+    return ["folderId": folderId, "scanId": scanId, "state": "cancelled"]
+  }
+
+  // MARK: stopFolder
+
+  /// Stops any active scan on the folder (terminal "cancelled" for that
+  /// scan), deletes the bookmark file and the grants.json entry. Never
+  /// deletes published copies or already-announced staged files. Idempotent.
+  func stopFolder(folderId: String) async -> Result<[String: Any], BloodLocalFolderError> {
+    var harvested: [URL] = []
+    lock.lock()
+    if let state = activeScans.removeValue(forKey: folderId) {
+      state.flags.requestCancel()
+      harvested = state.partFiles
+      state.partFiles = []
+      configuration.eventHandler(
+        scanCompleteEvent(state, terminalState: "cancelled", state.progress.snapshot())
+      )
+    }
+    lock.unlock()
+    deleteFiles(harvested)
+    do {
+      try configuration.grantStore.remove(folderId: folderId)
+    } catch let error as BloodLocalFolderError {
+      return .failure(error)
+    } catch {
+      return .failure(.failed("cannot remove the folder grant"))
+    }
+    return .success(["folderId": folderId, "state": "stopped"])
+  }
+
+  // MARK: listFolders
+
+  /// Cold-start reconciliation: resolves every stored grant and validates
+  /// it with a begin/end security-scope access pass. Missing or corrupt
+  /// bookmarks report `grantValid: false`. No paths are exposed.
+  func listFolders() async -> [String: Any] {
+    var rows: [[String: Any]] = []
+    for folderId in configuration.grantStore.folderIDs() {
+      var grantValid = false
+      if let session = configuration.grantStore.resolve(folderId: folderId) {
+        grantValid = session.beginAccess()
+        if grantValid { session.endAccess() }
+      }
+      rows.append(["folderId": folderId, "grantValid": grantValid])
+    }
+    return ["folders": rows]
+  }
+
+  // MARK: Scan loop
+
+  private func runScan(state: BloodFolderScanState, session: BloodFolderGrantSession) async {
+    defer { session.endAccess() }
+    guard isCurrent(state) else { return }
+    let progress = state.progress
+    let throttle = BloodDownloadProgressThrottle(
+      interval: configuration.progressThrottleInterval,
+      byteDelta: configuration.progressThrottleBytes,
+      now: configuration.now()
+    )
+    let outcome = await configuration.enumerator.enumerate(
+      root: session.rootURL,
+      limits: configuration.limits,
+      isCancelled: { [weak self] in self?.scanStopRequested(state) ?? true },
+      onSkippedFile: { [weak self] in
+        guard let self = self else { return }
+        progress.recordSkippedFile()
+        self.emitThrottledProgress(state, throttle: throttle)
+      },
+      onCandidate: { [weak self] url in
+        guard let self = self else { return }
+        await self.stageCandidate(url, state: state, throttle: throttle)
+      }
+    )
+
+    // Terminal emission, fenced: a preempted or cancelled scan emits
+    // nothing further (the canceller already emitted its terminal event,
+    // or preemption silences the stale scan entirely).
+    lock.lock()
+    guard activeScans[state.folderId] === state else {
+      lock.unlock()
+      return
+    }
+    activeScans.removeValue(forKey: state.folderId)
+    let snapshot = progress.snapshot()
+    let terminalState: String
+    if snapshot.fatalFailed {
+      terminalState = "failed"
+    } else {
+      switch outcome {
+      case .completed: terminalState = "completed"
+      case .boundExceeded: terminalState = "failed"
+      case .rootUnreadable: terminalState = "revoked"
+      case .cancelled: terminalState = "cancelled"
+      }
+    }
+    configuration.eventHandler(scanCompleteEvent(state, terminalState: terminalState, snapshot))
+    lock.unlock()
+  }
+
+  /// Stops the enumeration when the scan was cancelled/preempted, is no
+  /// longer current, or hit a fatal staging I/O failure.
+  private func scanStopRequested(_ state: BloodFolderScanState) -> Bool {
+    if state.flags.cancelRequested { return true }
+    if state.progress.fatalFailedValue { return true }
+    return !isCurrent(state)
+  }
+
+  /// Validates and stages one candidate file, then emits `fileStaged`.
+  /// Validation failures (invalid audio) are skipped, not scan-fatal;
+  /// staging I/O failures fail the scan (legacy policy).
+  private func stageCandidate(
+    _ url: URL, state: BloodFolderScanState, throttle: BloodDownloadProgressThrottle
+  ) async {
+    let progress = state.progress
+    progress.recordCandidateSeen()
+    let fileName = UUID().uuidString.lowercased() + ".part"
+    let partURL = BloodOfflineLayout.incoming(in: configuration.supportDir)
+      .appendingPathComponent(fileName, isDirectory: false)
+    registerPart(partURL, state: state)
+    let outcome = await BloodLocalAudioImport.importAudio(
+      sourceURL: url,
+      supportDir: configuration.supportDir,
+      maxBytes: configuration.limits.maxFileBytes,
+      stagingFileName: fileName,
+      isCancelled: { [weak self] in self?.scanStopRequested(state) ?? true }
+    )
+    switch outcome {
+    case .success(let map):
+      await configuration.stagingHook?(partURL)
+      let size = (map["size"] as? NSNumber)?.int64Value ?? 0
+      let durationMs = (map["durationMs"] as? NSNumber)?.int64Value ?? 0
+      let event: [String: Any] = [
+        "event": "fileStaged",
+        "folderId": state.folderId,
+        "scanId": state.scanId,
+        "fileName": map["fileName"] as? String ?? fileName,
+        "title": map["title"] as? String ?? "",
+        "artist": map["artist"] as? String ?? "",
+        "album": map["album"] as? String ?? "",
+        "durationMs": String(durationMs),
+        "size": String(size),
+        "sha256": map["sha256"] as? String ?? "",
+      ]
+      // Emit + unregister atomically under the registry lock so a
+      // concurrent cancel either harvests the part before the event (the
+      // event is then fenced out) or after it (the host owns the file).
+      lock.lock()
+      if activeScans[state.folderId] === state {
+        configuration.eventHandler(event)
+        state.partFiles.removeAll { $0 == partURL }
+        progress.recordStaged(size: size)
+        lock.unlock()
+      } else {
+        lock.unlock()
+        try? FileManager.default.removeItem(at: partURL)
+        progress.recordSkippedCandidate()
+      }
+    case .failure(.invalidAudio):
+      unregisterPart(partURL, state: state)
+      progress.recordSkippedCandidate()
+    case .failure(.cancelled):
+      unregisterPart(partURL, state: state)
+    case .failure(.failed):
+      unregisterPart(partURL, state: state)
+      progress.recordSkippedCandidate()
+      progress.recordFatalFailure()
+    }
+    emitThrottledProgress(state, throttle: throttle)
+  }
+
+  // MARK: Event maps
+
+  private func progressEvent(
+    _ state: BloodFolderScanState, _ snapshot: BloodFolderScanProgress.Snapshot
+  ) -> [String: Any] {
+    [
+      "event": "scanProgress",
+      "folderId": state.folderId,
+      "scanId": state.scanId,
+      "seen": String(snapshot.seen),
+      "imported": String(snapshot.imported),
+      "skipped": String(snapshot.skipped),
+      "bytes": String(snapshot.bytes),
+    ]
+  }
+
+  private func scanCompleteEvent(
+    _ state: BloodFolderScanState,
+    terminalState: String,
+    _ snapshot: BloodFolderScanProgress.Snapshot
+  ) -> [String: Any] {
+    [
+      "event": "scanComplete",
+      "folderId": state.folderId,
+      "scanId": state.scanId,
+      "state": terminalState,
+      "seen": String(snapshot.seen),
+      "imported": String(snapshot.imported),
+      "skipped": String(snapshot.skipped),
+    ]
+  }
+
+  private func emitThrottledProgress(
+    _ state: BloodFolderScanState, throttle: BloodDownloadProgressThrottle
+  ) {
+    let snapshot = state.progress.snapshot()
+    guard throttle.shouldEmit(bytes: snapshot.bytes, now: configuration.now()) else { return }
+    emitIfCurrent(state, progressEvent(state, snapshot))
+  }
+
+  // MARK: Registry fencing
+
+  private func isCurrent(_ state: BloodFolderScanState) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return activeScans[state.folderId] === state
+  }
+
+  /// Emits only while the scan is still the registered one for its folder;
+  /// stale scanIds emit nothing further. The event handler is invoked under
+  /// the registry lock (see `BloodLocalFoldersConfiguration.eventHandler`).
+  private func emitIfCurrent(_ state: BloodFolderScanState, _ event: [String: Any]) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard activeScans[state.folderId] === state else { return }
+    configuration.eventHandler(event)
+  }
+
+  private func registerPart(_ url: URL, state: BloodFolderScanState) {
+    lock.lock()
+    if activeScans[state.folderId] === state {
+      state.partFiles.append(url)
+    }
+    lock.unlock()
+  }
+
+  private func unregisterPart(_ url: URL, state: BloodFolderScanState) {
+    lock.lock()
+    state.partFiles.removeAll { $0 == url }
+    lock.unlock()
+  }
+
+  private func deleteFiles(_ urls: [URL]) {
+    for url in urls {
+      try? FileManager.default.removeItem(at: url)
+    }
+  }
+
+  // MARK: Lifecycle
+
+  /// Cancels all active scans and deletes their in-flight partials without
+  /// emitting events (the bridge is being released).
+  func shutdown() {
+    var harvested: [URL] = []
+    lock.lock()
+    for state in activeScans.values {
+      state.flags.requestCancel()
+      harvested.append(contentsOf: state.partFiles)
+      state.partFiles = []
+    }
+    activeScans.removeAll()
+    lock.unlock()
+    deleteFiles(harvested)
+  }
+}
+
+/// Flutter channel glue for local folder imports: method channel
+/// `org.vehicoule/blood_local_folders`, event channel
+/// `org.vehicoule/blood_local_folder_events`. Registered in
+/// `MainFlutterWindow` alongside the local audio bridge and released on
+/// window close. Replies and events never contain paths, URIs, URLs or
+/// bookmark material; all u64 values are canonical decimal strings.
+///
+/// Methods: `pickFolder {folderId}` (nil reply = cancelled),
+/// `scanFolder {folderId, scanId}`, `cancelScan {folderId, scanId}`,
+/// `stopFolder {folderId}`, `listFolders {}`. Events carry an `event` key:
+/// `fileStaged`, `scanProgress`, `scanComplete`.
+final class BloodLocalFoldersBridge: NSObject, FlutterStreamHandler {
+  static let methodChannelName = "org.vehicoule/blood_local_folders"
+  static let eventChannelName = "org.vehicoule/blood_local_folder_events"
+
+  /// Forwards adapter events to the Dart event sink once the bridge exists
+  /// (the adapter is constructed before `super.init`, so the closure captures
+  /// this box instead of `self`).
+  private final class EventBox {
+    weak var bridge: BloodLocalFoldersBridge?
+    func emit(_ event: [String: Any]) { bridge?.dispatchEvent(event) }
+  }
+
+  private let methodChannel: FlutterMethodChannel
+  private let eventChannel: FlutterEventChannel
+  private let adapter: BloodLocalFoldersAdapter?
+  private var eventBox: EventBox?
+  private let lock = NSLock()
+  private var eventSink: FlutterEventSink?
+  private var released = false
+
+  init(
+    messenger: FlutterBinaryMessenger, window: NSWindow,
+    adapter: BloodLocalFoldersAdapter? = nil
+  ) {
+    methodChannel = FlutterMethodChannel(
+      name: Self.methodChannelName, binaryMessenger: messenger
+    )
+    eventChannel = FlutterEventChannel(
+      name: Self.eventChannelName, binaryMessenger: messenger
+    )
+    if let adapter = adapter {
+      self.adapter = adapter
+    } else if let supportDir = BloodSupportDirectory.resolve() {
+      let box = EventBox()
+      eventBox = box
+      let configuration = BloodLocalFoldersConfiguration(
+        supportDir: supportDir,
+        picker: BloodOpenPanelFolderPicker(window: window),
+        grantStore: BloodFileFolderGrantStore(
+          foldersDir: BloodOfflineLayout.folders(in: supportDir),
+          bookmarking: BloodSecurityScopedFolderBookmarking()
+        ),
+        enumerator: BloodFileFolderEnumerator(),
+        eventHandler: { [weak box] event in box?.emit(event) }
+      )
+      self.adapter = BloodLocalFoldersAdapter(configuration: configuration)
+    } else {
+      self.adapter = nil
+    }
+    super.init()
+    eventBox?.bridge = self
+    methodChannel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handle(call, result: result)
+    }
+    eventChannel.setStreamHandler(self)
+  }
+
+  // MARK: FlutterStreamHandler
+
+  func onListen(
+    withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    lock.lock()
+    eventSink = events
+    lock.unlock()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    lock.lock()
+    eventSink = nil
+    lock.unlock()
+    return nil
+  }
+
+  private func dispatchEvent(_ event: [String: Any]) {
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.lock.lock()
+      let sink = self.eventSink
+      let isReleased = self.released
+      self.lock.unlock()
+      if !isReleased { sink?(event) }
+    }
+  }
+
+  // MARK: Method channel
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    lock.lock()
+    let isReleased = released
+    lock.unlock()
+    guard !isReleased else {
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    guard let adapter = adapter else {
+      result(FlutterError(code: "failed", message: "no app support directory", details: nil))
+      return
+    }
+    switch call.method {
+    case "pickFolder":
+      let parsed = Self.parseFolderArguments(call.arguments)
+      Task.detached(priority: .userInitiated) {
+        let outcome: Result<[String: Any]?, BloodLocalFolderError>
+        switch parsed {
+        case .failure(let error): outcome = .failure(error)
+        case .success(let folderId): outcome = await adapter.pickFolder(folderId: folderId)
+        }
+        Self.reply(result, outcome)
+      }
+    case "scanFolder":
+      let parsed = Self.parseScanArguments(call.arguments)
+      Task.detached(priority: .userInitiated) {
+        let outcome: Result<[String: Any]?, BloodLocalFolderError>
+        switch parsed {
+        case .failure(let error): outcome = .failure(error)
+        case .success(let args):
+          outcome = await adapter.scanFolder(folderId: args.folderId, scanId: args.scanId)
+            .map { Optional($0) }
+        }
+        Self.reply(result, outcome)
+      }
+    case "cancelScan":
+      let parsed = Self.parseScanArguments(call.arguments)
+      Task.detached(priority: .userInitiated) {
+        let outcome: Result<[String: Any]?, BloodLocalFolderError>
+        switch parsed {
+        case .failure(let error): outcome = .failure(error)
+        case .success(let args):
+          outcome = .success(
+            await adapter.cancelScan(folderId: args.folderId, scanId: args.scanId)
+          )
+        }
+        Self.reply(result, outcome)
+      }
+    case "stopFolder":
+      let parsed = Self.parseFolderArguments(call.arguments)
+      Task.detached(priority: .userInitiated) {
+        let outcome: Result<[String: Any]?, BloodLocalFolderError>
+        switch parsed {
+        case .failure(let error): outcome = .failure(error)
+        case .success(let folderId):
+          outcome = await adapter.stopFolder(folderId: folderId).map { Optional($0) }
+        }
+        Self.reply(result, outcome)
+      }
+    case "listFolders":
+      Task.detached(priority: .userInitiated) {
+        let reply = await adapter.listFolders()
+        Self.reply(result, .success(reply))
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private static func reply(
+    _ result: @escaping FlutterResult,
+    _ outcome: Result<[String: Any]?, BloodLocalFolderError>
+  ) {
+    DispatchQueue.main.async {
+      switch outcome {
+      case .success(let map):
+        result(map)
+      case .failure(let error):
+        result(FlutterError(code: error.code, message: error.message, details: nil))
+      }
+    }
+  }
+
+  // MARK: Argument parsing (internal for tests)
+
+  static func parseFolderArguments(
+    _ arguments: Any?
+  ) -> Result<String, BloodLocalFolderError> {
+    guard let args = arguments as? [String: Any] else {
+      return .failure(.invalidArgs("arguments must be a map"))
+    }
+    guard let folderId = args["folderId"] as? String,
+          BloodLocalFoldersAdapter.isCanonical(folderId)
+    else {
+      return .failure(.invalidArgs("folderId must be a canonical u64 decimal string"))
+    }
+    return .success(folderId)
+  }
+
+  static func parseScanArguments(
+    _ arguments: Any?
+  ) -> Result<(folderId: String, scanId: String), BloodLocalFolderError> {
+    guard let args = arguments as? [String: Any] else {
+      return .failure(.invalidArgs("arguments must be a map"))
+    }
+    guard let folderId = args["folderId"] as? String,
+          BloodLocalFoldersAdapter.isCanonical(folderId)
+    else {
+      return .failure(.invalidArgs("folderId must be a canonical u64 decimal string"))
+    }
+    guard let scanId = args["scanId"] as? String,
+          BloodLocalFoldersAdapter.isCanonical(scanId)
+    else {
+      return .failure(.invalidArgs("scanId must be a canonical u64 decimal string"))
+    }
+    return .success((folderId: folderId, scanId: scanId))
+  }
+
+  // MARK: Lifecycle
+
+  func release() {
+    lock.lock()
+    if released {
+      lock.unlock()
+      return
+    }
+    released = true
+    eventSink = nil
+    lock.unlock()
+    adapter?.shutdown()
+    methodChannel.setMethodCallHandler(nil)
+    eventChannel.setStreamHandler(nil)
   }
 }
