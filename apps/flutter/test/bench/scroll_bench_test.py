@@ -680,7 +680,7 @@ class CliAndTemplateTests(unittest.TestCase):
             (fake_app / "android/local.properties").write_text(f"flutter.sdk={fake_sdk}\n")
             (fake_app / "android/settings.gradle.kts").write_text("// settings\n")
             (fake_app / "android/app/src/main/AndroidManifest.xml").write_text(
-                '<application android:label="Vehicoule"/>\n'
+                '<application android:label="${appLabel}"/>\n'
             )
             activity = Path("android/app/src/main/kotlin/org/vehicoule/flutter/MainActivity.kt")
             (fake_app / activity).parent.mkdir(parents=True)

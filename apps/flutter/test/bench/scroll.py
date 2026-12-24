@@ -138,7 +138,7 @@ def stage(root, *, source, run=subprocess.run, offline=False):
     )
     replace(
         android / "app/src/main/AndroidManifest.xml",
-        'android:label="Vehicoule"',
+        'android:label="${appLabel}"',
         'android:label="Vehicoule Scroll Test"',
     )
     # Only the benchmark window stays awake, without changing device settings.
