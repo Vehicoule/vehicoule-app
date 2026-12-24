@@ -396,10 +396,8 @@ void main() {
 
     test('kind gap: kindGapProviders exposed without blocking results or failing', () async {
       final backend = FakeSearchBackend();
-      backend.unifiedResponder = (query, kind) => SearchResponse(
-        query: query,
-        kindGapProviders: ['YouTube Music'],
-      );
+      backend.unifiedResponder = (query, kind) =>
+          SearchResponse(query: query, kindGapProviders: ['YouTube Music']);
       final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
       addTearDown(controller.dispose);
       controller.setQuery('gappy');
@@ -1159,7 +1157,9 @@ void main() {
       expect(find.text('Lyric Only Match'), findsOneWidget);
     });
 
-    testWidgets('failedProviders banner co-renders with empty results prompt', (tester) async {
+    testWidgets('failedProviders banner replaces the contradictory no-results prompt', (
+      tester,
+    ) async {
       final backend = FakeSearchBackend();
       backend.unifiedResponder = (query, kind) =>
           SearchResponse(query: query, failedProviders: const ['BrokenProvider']);
@@ -1170,7 +1170,24 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('search-partial-failure-banner')), findsOneWidget);
-      expect(find.textContaining('No results for'), findsOneWidget);
+      // The banner explains the emptiness; "No results for …" must not
+      // contradict it.
+      expect(find.textContaining('No results for'), findsNothing);
+    });
+
+    testWidgets('kind-gap banner replaces the contradictory no-results prompt', (tester) async {
+      final backend = FakeSearchBackend();
+      backend.unifiedResponder = (query, kind) =>
+          SearchResponse(query: query, kindGapProviders: const ['YouTube Music']);
+      final controller = UnifiedSearchController(backend: backend, debounce: Duration.zero);
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(wrapPage(controller));
+      controller.setKind(SearchKind.albums);
+      controller.setQuery('missing');
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('search-kind-gap-banner')), findsOneWidget);
+      expect(find.textContaining('No results for'), findsNothing);
     });
 
     testWidgets('widget double-tap on Save deduplicates backend saveSearchHit calls', (

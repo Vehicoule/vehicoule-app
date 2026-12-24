@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../ui/press.dart';
@@ -186,12 +185,20 @@ class _SearchPageState extends State<SearchPage> {
                 final localHits = controller.localHits;
                 final remoteHits = controller.remoteHits;
                 final lyricMatches = controller.lyricMatches;
+                final failedProviders = controller.failedProviders;
+                final kindGapProviders = controller.kindGapProviders;
                 final hasQuery = controller.hasQuery;
                 final searching = controller.searching;
+                // "No results" is only honest for a clean zero-hit answer.
+                // When a failure or kind-gap banner already explains the
+                // emptiness, showing "No results for …" alongside it would
+                // contradict the banner, so the prompt stays hidden.
                 final isEmpty =
                     hasQuery &&
                     !searching &&
                     problem == null &&
+                    failedProviders.isEmpty &&
+                    kindGapProviders.isEmpty &&
                     localHits.isEmpty &&
                     remoteHits.isEmpty &&
                     lyricMatches.isEmpty;

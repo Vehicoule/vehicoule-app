@@ -232,7 +232,10 @@ final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext 
           // unsupported_format from lyricsSearch).
           if (!plugin.capabilities.contains('lyrics')) {
             // Attempted but incapable of lyrics: a capability gap, not an
-            // outage, and not a clean zero-hit answer either.
+            // outage, and not a clean zero-hit answer either. Surface the
+            // gap so an empty Lyrics screen explains itself instead of
+            // silently showing nothing.
+            kindGapProviders.add(plugin.name);
             kindGaps++;
             continue;
           }
@@ -262,6 +265,7 @@ final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext 
             }
             BloodCoreHost._logProviderErrorDetail('lyrics', plugin.id, e);
           } catch (e) {
+            failedProviders.add(plugin.name);
             unexpectedFailures++;
             debugPrint('[BloodSearch] provider ${plugin.id} lyrics unexpected: $e');
           }
@@ -305,6 +309,10 @@ final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext 
             }
             BloodCoreHost._logProviderErrorDetail('lyrics', plugin.id, e);
           } catch (e) {
+            // Enrichment stays out of the problem counters, but an
+            // unexpected error still surfaces the provider name so the
+            // failure is never silently swallowed.
+            failedProviders.add(plugin.name);
             debugPrint('[BloodSearch] provider ${plugin.id} lyrics unexpected: $e');
           }
         }
@@ -315,20 +323,25 @@ final class _BloodSearchBackend implements SearchBackend, SearchPlaybackContext 
     if (universe == SearchUniverse.music) {
       _commitMusicSearchContext(localHits: localHits, remoteHits: remoteHits);
     }
+    // A plugin that failed both the primary search and the optional lyrics
+    // enrichment must appear once in the banner, not once per failed call.
+    // First-occurrence order is preserved.
+    final distinctFailedProviders = failedProviders.toSet().toList();
+    final distinctKindGapProviders = kindGapProviders.toSet().toList();
     return SearchResponse(
       query: query,
       localHits: localHits,
       remoteHits: remoteHits,
       lyricMatches: lyricMatches,
-      failedProviders: failedProviders,
-      kindGapProviders: kindGapProviders,
+      failedProviders: distinctFailedProviders,
+      kindGapProviders: distinctKindGapProviders,
       problem: _deriveEmptySearchProblem(
         universe: universe,
         localHits: localHits,
         remoteHits: remoteHits,
         lyricMatches: lyricMatches,
-        failedProviders: failedProviders,
-        kindGapProviders: kindGapProviders,
+        failedProviders: distinctFailedProviders,
+        kindGapProviders: distinctKindGapProviders,
         attemptedProviders: attemptedProviders,
         cleanCompletions: cleanCompletions,
         kindGaps: kindGaps,
