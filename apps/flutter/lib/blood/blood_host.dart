@@ -815,6 +815,11 @@ final class BloodCoreHost {
   Future<void> _downloadCatalogWriteChain = Future<void>.value();
   final Map<String, int> _downloadLastPumpMs = <String, int>{};
   final Map<String, int> _downloadLastPublishMs = <String, int>{};
+  final Map<String, int> _downloadLastPersistMs = <String, int>{};
+
+  /// Set when a throttled progress persist was deferred; cleared by the next
+  /// [_persistDownloadsCatalog] write and flushed on [dispose].
+  bool _downloadCatalogDirty = false;
 
   /// Every job/source identity minted this session or loaded from disk.
   /// Blood identities are single-use per session, so minted IDs are never
@@ -1258,6 +1263,11 @@ final class BloodCoreHost {
       }
     }
     _downloadClient = null;
+    // Flush any progress bytes deferred by the persist throttle (P3) before
+    // awaiting the write chain, so a dispose never loses the latest counts.
+    if (_downloadCatalogDirty) {
+      await _persistDownloadsCatalog();
+    }
     try {
       await _downloadCatalogWriteChain;
     } catch (_) {
@@ -1651,9 +1661,12 @@ final class BloodCoreHost {
   /// Atomic (tmp + rename) durable write of the catalog, serialized through
   /// [_downloadCatalogWriteChain]. Best-effort: failures are logged and never
   /// propagate. Bounded to the most recent [_maxDownloadCatalogEntries] rows.
+  /// Clears [_downloadCatalogDirty] because the write snapshots every
+  /// in-memory record, including bytes deferred by the progress throttle.
   Future<void> _persistDownloadsCatalog() {
     final file = _downloadsCatalogFile;
     if (file == null) return Future<void>.value();
+    _downloadCatalogDirty = false;
     _downloadCatalogWriteChain = _downloadCatalogWriteChain.then((_) async {
       try {
         final order = _downloadOrder.length > _maxDownloadCatalogEntries
@@ -1677,6 +1690,21 @@ final class BloodCoreHost {
     return _downloadCatalogWriteChain;
   }
 
+  /// Throttled durable persist for progress-only byte updates (P3): at most
+  /// one catalog write per second per job. The in-memory record always carries
+  /// the latest bytes, so a deferred write is picked up by the next throttled
+  /// window, any phase-transition persist, or the [dispose] flush. Phase
+  /// transitions, starts and terminal events keep immediate persists.
+  void _persistDownloadProgressThrottled(String jobId) {
+    _downloadCatalogDirty = true;
+    final now = _monotonicNowMsValue();
+    final lastPersist = _downloadLastPersistMs[jobId] ?? 0;
+    if (now - lastPersist >= 1000) {
+      _downloadLastPersistMs[jobId] = now;
+      unawaited(_persistDownloadsCatalog());
+    }
+  }
+
   void _putDownloadRecord(_DownloadRecord record) {
     final isNew = !_downloadsByJobId.containsKey(record.jobId);
     _downloadsByJobId[record.jobId] = record;
@@ -1690,6 +1718,7 @@ final class BloodCoreHost {
     _downloadOrder.remove(jobId);
     _downloadLastPumpMs.remove(jobId);
     _downloadLastPublishMs.remove(jobId);
+    _downloadLastPersistMs.remove(jobId);
     _downloadPumpChains.remove(jobId);
   }
 
@@ -1762,9 +1791,23 @@ final class BloodCoreHost {
     );
   }
 
+  /// Publishes a refresh for a download phase transition or catalog mutation:
+  /// bumps [_libraryRevision] (fencing MusicLibrary readers) and emits a
+  /// player snapshot. Only phase transitions, starts, terminal events, removes
+  /// and restores may bump the revision.
   void _publishDownloadRefresh() {
     if (_disposed) return;
     _libraryRevision++;
+    _publishPlayerSnapshot();
+  }
+
+  /// Publishes a player snapshot for a progress-only byte update WITHOUT
+  /// bumping [_libraryRevision] (P2 revision fence race): progress bytes must
+  /// not invalidate MusicLibrary readers or fence in-flight manageDownload
+  /// cancel/retry/remove actions. The catalog record already carries the
+  /// latest bytes, so offlinePage reads at the current revision see them.
+  void _publishDownloadProgressRefresh() {
+    if (_disposed) return;
     _publishPlayerSnapshot();
   }
 
@@ -1898,10 +1941,13 @@ final class BloodCoreHost {
   }
 
   /// Handles one validated native transfer event. Unknown jobs and stale
-  /// attempt serials are fenced out (D34); catalog state is updated and
-  /// persisted on every event, Blood pumps are best-effort and ordered, and
-  /// UI refreshes are throttled to at most one per second per job for
-  /// progress.
+  /// attempt serials are fenced out (D34); catalog state is updated on every
+  /// event, Blood pumps are best-effort and ordered, and UI refreshes are
+  /// throttled to at most one per second per job for progress. Progress-only
+  /// updates persist throttled (≤1/sec/job) and publish without bumping
+  /// [_libraryRevision]; phase transitions persist immediately and bump the
+  /// revision. A paused event carrying `rate_limited` maps to the failed
+  /// phase so the row stays retryable through manageDownload (P3).
   void _handleDownloadEvent(BloodDownloadEvent event) {
     if (_disposed) return;
     final record = _downloadsByJobId[event.jobId];
@@ -1914,7 +1960,9 @@ final class BloodCoreHost {
       case 'progress':
         record.bytes = event.bytes;
         if (event.totalBytes != null) record.totalBytes = event.totalBytes;
-        unawaited(_persistDownloadsCatalog());
+        // P3: throttle durable progress persists to ≤1/sec/job; the in-memory
+        // record already carries the latest bytes for the next flush.
+        _persistDownloadProgressThrottled(jobId);
         final now = _monotonicNowMsValue();
         final lastPump = _downloadLastPumpMs[jobId] ?? 0;
         if (now - lastPump >= 1000) {
@@ -1929,18 +1977,37 @@ final class BloodCoreHost {
         final lastPublish = _downloadLastPublishMs[jobId] ?? 0;
         if (now - lastPublish >= 1000) {
           _downloadLastPublishMs[jobId] = now;
-          _publishDownloadRefresh();
+          // P2: progress-only updates must not bump _libraryRevision.
+          _publishDownloadProgressRefresh();
         }
       case 'paused':
-        record.phase = 'paused';
+        // P3 429 recovery: a native pause carrying rate_limited (+retryAfterMs)
+        // means the adapter honored a bounded Retry-After and stopped. The
+        // Pigeon OfflineAction set has no resume, so the coherent recoverable
+        // policy is to surface the row as failed (canRetry + canRemove) and
+        // pump `failed` to Blood so download.retry mints a fresh attempt; the
+        // user-driven retry then restarts the transfer (fresh identities when
+        // the native side reports source_conflict). A plain pause without an
+        // error keeps the paused phase and mirrors into Blood as before.
+        final rateLimited = event.error == 'rate_limited';
+        record.phase = rateLimited ? 'failed' : 'paused';
         record.bytes = event.bytes;
         if (event.totalBytes != null) record.totalBytes = event.totalBytes;
         unawaited(_persistDownloadsCatalog());
         _publishDownloadRefresh();
-        // Spontaneous native pause (e.g. rate_limited): mirror into Blood.
-        unawaited(
-          _enqueueDownloadPump(jobId, () => _bestEffortBloodPause(jobId, sourceId, attempt)),
-        );
+        if (rateLimited) {
+          unawaited(
+            _enqueueDownloadPump(
+              jobId,
+              () => _pumpDownloadFailed(jobId, sourceId, attempt, 'transfer'),
+            ),
+          );
+        } else {
+          // Spontaneous native pause: mirror into Blood.
+          unawaited(
+            _enqueueDownloadPump(jobId, () => _bestEffortBloodPause(jobId, sourceId, attempt)),
+          );
+        }
       case 'resumed':
         record.phase = 'active';
         record.bytes = event.bytes;
@@ -2419,6 +2486,29 @@ final class BloodCoreHost {
       );
     } on BloodDownloadException catch (error) {
       debugPrint('[BloodHost] native retry startDownload failed: ${error.code}');
+      // P3 source_conflict loop: the native side still holds the old source
+      // identity (e.g. a published file exists at files/<sourceId>.bin or a
+      // staging partial blocks the fresh attempt). Reusing the same identities
+      // would loop failing forever, so retire the stale record — Blood remove
+      // uses the fresh attempt serial minted above — and restart through the
+      // start flow with freshly minted job/source IDs.
+      if (error.code == 'source_conflict' ||
+          error.code == 'download_conflict' ||
+          error.code == 'publish_conflict') {
+        await _enqueueDownloadPump(
+          record.jobId,
+          () => _pumpDownloadFailed(
+            record.jobId,
+            record.sourceId,
+            newAttempt,
+            _bloodErrorForNativeException(error),
+          ),
+        );
+        record.attempt = newAttempt;
+        record.phase = 'failed';
+        await _retireDownloadRecord(record);
+        return _flowStartDownload(record.trackId);
+      }
       await _enqueueDownloadPump(
         record.jobId,
         () => _pumpDownloadFailed(

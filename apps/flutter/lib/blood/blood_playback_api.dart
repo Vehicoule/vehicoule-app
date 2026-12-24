@@ -729,6 +729,10 @@ final class _BloodPlaybackApi implements PlaybackApi {
   /// exclusive playback origin on playable copies. Phases map to statuses:
   /// active/verifying → downloading, paused → queued, published → completed,
   /// failed/revoked → failed, cancelled → cancelled.
+  ///
+  /// A native 429 rate-limited pause is already stored as `failed` by the
+  /// host (the Pigeon action set has no resume), so these rows surface with
+  /// `canRetry: true` and the user-driven retry restarts the transfer.
   OfflineEntry _buildOfflineEntry(_DownloadRecord record) {
     final status = switch (record.phase) {
       'active' || 'verifying' => OfflineStatus.downloading,

@@ -1482,6 +1482,250 @@ void main() {
       expect(h.wire.startLog, isEmpty);
       expect(h.driver.callsTo('startDownload'), isEmpty);
     });
+
+    test(
+      'progress events do not bump library revision; manageDownload succeeds mid-download',
+      () async {
+        final h = await _makeHarness();
+        final host = h.host!;
+        h.registerTrack('video-1');
+        final trackId = h.trackIdFor('video-1');
+        expect(await host.startTrackDownload(trackId), isTrue);
+        final started = h.wire.startLog.single;
+
+        final revAfterStart = host.libraryRevision;
+
+        // Emit several progress events, advancing the clock past the publish
+        // throttle window each time so the publish path fires every time.
+        for (var i = 1; i <= 5; i++) {
+          h.clock.now += 1000;
+          h.driver.emit(<String, Object?>{
+            'jobId': started.job,
+            'attempt': '1',
+            'action': 'progress',
+            'bytes': '${i * 1024}',
+            'totalBytes': '10240',
+          });
+          await flush();
+        }
+
+        // P2: progress-only updates must not bump the library revision.
+        expect(host.libraryRevision, revAfterStart);
+
+        // The catalog record carries the latest bytes in memory, so an
+        // offlinePage read at the unchanged revision sees them.
+        final transfers = await host.playbackApi.offlinePage(host.libraryRevision, true, 0, 10);
+        expect(transfers!.items.single.downloadedBytes, 5120);
+        expect(transfers.items.single.totalBytes, 10240);
+
+        // manageDownload cancel succeeds with the current revision mid-download.
+        expect(
+          await host.playbackApi.manageDownload(
+            host.libraryRevision,
+            started.job,
+            '1',
+            OfflineAction.cancel,
+          ),
+          isNull,
+        );
+        expect(h.wire.jobs[started.job]!.phase, 'cancelled');
+
+        // Retry also succeeds at the (new) current revision.
+        expect(
+          await host.playbackApi.manageDownload(
+            host.libraryRevision,
+            started.job,
+            '1',
+            OfflineAction.retry,
+          ),
+          isNull,
+        );
+        expect(h.wire.jobs[started.job]!.phase, 'active');
+        expect(h.wire.jobs[started.job]!.serial, 2);
+
+        // Remove succeeds too.
+        expect(
+          await host.playbackApi.manageDownload(
+            host.libraryRevision,
+            started.job,
+            '2',
+            OfflineAction.remove,
+          ),
+          isNull,
+        );
+        expect(h.wire.jobs, isEmpty);
+      },
+    );
+
+    test('progress catalog persists are throttled to one per second per job', () async {
+      final h = await _makeHarness();
+      final host = h.host!;
+      h.registerTrack('video-1');
+      expect(await host.startTrackDownload(h.trackIdFor('video-1')), isTrue);
+      final started = h.wire.startLog.single;
+
+      // First progress event persists immediately (no prior persist timestamp).
+      h.clock.now += 1000;
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'progress',
+        'bytes': '100',
+      });
+      await flush();
+      var rows = catalogRows(h.supportDir);
+      expect(rows.single[7], '100');
+
+      // Two more events within the same one-second window are throttled: the
+      // durable file keeps the first persisted value while the in-memory
+      // record tracks the latest bytes.
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'progress',
+        'bytes': '200',
+      });
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'progress',
+        'bytes': '300',
+      });
+      await flush();
+      rows = catalogRows(h.supportDir);
+      expect(rows.single[7], '100');
+
+      final transfers = await host.playbackApi.offlinePage(host.libraryRevision, true, 0, 10);
+      expect(transfers!.items.single.downloadedBytes, 300);
+
+      // After the window elapses, the next progress event persists again and
+      // the durable file catches up to the latest in-memory bytes.
+      h.clock.now += 1000;
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'progress',
+        'bytes': '400',
+      });
+      await flush();
+      rows = catalogRows(h.supportDir);
+      expect(rows.single[7], '400');
+    });
+
+    test('retry on native source_conflict retires and restarts with fresh identities', () async {
+      final h = await _makeHarness();
+      final host = h.host!;
+      h.registerTrack('video-1');
+      final trackId = h.trackIdFor('video-1');
+      expect(await host.startTrackDownload(trackId), isTrue);
+      final started = h.wire.startLog.single;
+
+      // Fail the job so it becomes retryable.
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'failed',
+        'bytes': '128',
+        'error': 'timeout',
+      });
+      await flush();
+      expect(h.wire.jobs[started.job]!.phase, 'failed');
+
+      // Arm the native channel to refuse startDownload for the stale job with
+      // source_conflict; every other call keeps the default fake behavior.
+      h.driver.onInvoke = (method, args) {
+        if (method == 'startDownload' && args['jobId'] == started.job) {
+          throw PlatformException(code: 'source_conflict', message: 'published file exists');
+        }
+        switch (method) {
+          case 'startDownload':
+            return <String, Object?>{'jobId': args['jobId'], 'state': 'downloading', 'bytes': '0'};
+          case 'removeDownload':
+            return <String, Object?>{'jobId': args['jobId'], 'state': 'removed'};
+          case 'listDownloads':
+            return <String, Object?>{'downloads': List<Map<String, Object?>>.of(h.driver.listRows)};
+          default:
+            throw UnimplementedError(method);
+        }
+      };
+
+      // P3: retry must not loop on the same identities. The stale record is
+      // retired and the start flow mints fresh job/source IDs.
+      expect(
+        await host.playbackApi.manageDownload(
+          host.libraryRevision,
+          started.job,
+          '1',
+          OfflineAction.retry,
+        ),
+        isNull,
+      );
+      await flush();
+
+      expect(h.wire.startLog, hasLength(2));
+      final fresh = h.wire.startLog[1];
+      expect(fresh.job, isNot(started.job));
+      expect(fresh.sourceId, isNot(started.sourceId));
+      expect(fresh.trackId, trackId);
+      expect(h.wire.jobs.containsKey(started.job), isFalse);
+      expect(h.wire.jobs[fresh.job]!.phase, 'active');
+
+      // The catalog only carries the fresh record.
+      final rows = catalogRows(h.supportDir);
+      expect(rows, hasLength(1));
+      expect(rows.single, contains(fresh.job));
+      expect(rows.single, contains('active'));
+    });
+
+    test('rate_limited pause maps to failed with canRetry; retry restarts the transfer', () async {
+      final h = await _makeHarness();
+      final host = h.host!;
+      h.registerTrack('video-1');
+      final trackId = h.trackIdFor('video-1');
+      expect(await host.startTrackDownload(trackId), isTrue);
+      final started = h.wire.startLog.single;
+
+      // Native emits paused + rate_limited (429 with a bounded Retry-After).
+      h.driver.emit(<String, Object?>{
+        'jobId': started.job,
+        'attempt': '1',
+        'action': 'paused',
+        'bytes': '2048',
+        'error': 'rate_limited',
+        'retryAfterMs': 5000,
+      });
+      await flush();
+
+      // P3: the catalog marks the row failed (recoverable), not paused, and
+      // Blood receives a failed pump so download.retry mints a fresh attempt.
+      expect(catalogRows(h.supportDir).single, contains('failed'));
+      expect(h.wire.jobs[started.job]!.phase, 'failed');
+
+      // The offline page surfaces canRetry + canRemove, not canCancel.
+      final transfers = await host.playbackApi.offlinePage(host.libraryRevision, true, 0, 10);
+      final entry = transfers!.items.single;
+      expect(entry.status, OfflineStatus.failed);
+      expect(entry.canRetry, isTrue);
+      expect(entry.canRemove, isTrue);
+      expect(entry.canCancel, isFalse);
+      expect(entry.downloadedBytes, 2048);
+
+      // User-driven retry restarts the transfer on the same identities with a
+      // fresh attempt serial.
+      expect(
+        await host.playbackApi.manageDownload(
+          host.libraryRevision,
+          started.job,
+          '1',
+          OfflineAction.retry,
+        ),
+        isNull,
+      );
+      await flush();
+      expect(h.wire.jobs[started.job]!.phase, 'active');
+      expect(h.wire.jobs[started.job]!.serial, 2);
+      expect(catalogRows(h.supportDir).single, contains('active'));
+    });
   });
 
   group('cold start reconciliation', () {
