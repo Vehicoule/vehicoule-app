@@ -1,5 +1,3 @@
-import 'dart:math' as math;
-
 import '../playback.g.dart';
 import 'explore_model.dart';
 import 'explore_repository.dart';
@@ -375,10 +373,10 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
     final newAlbums = freshCollections.isNotEmpty ? freshCollections : firstShelfAlbums;
 
     // Build categories: mood shelves populate Moods & moments; genuine genre
-    // shelves populate Genres. When no genuine genre shelves exist, only keep
-    // an even pair (2, 4, or 6) of browseable collection shelves (excluding
-    // track-only shelves already surfaced in Trending), or omit Genres when
-    // fewer than 2 distinct collection shelves remain.
+    // shelves populate Genres. When no genuine genre shelves exist, Genres
+    // stays empty — non-genre shelves (Featured picks, Quick picks, etc.)
+    // are never disguised as genre categories. They still surface in
+    // Discover, Trending, and New albums & singles.
     ExploreCategory toCategory(_ProcessedShelf s, ExploreCategoryKind kind) => ExploreCategory(
       id: s.categoryId,
       kind: kind,
@@ -402,22 +400,9 @@ final class HostExploreCatalogSource implements ExploreCatalogSource {
         if (s.moodIcon != null) toCategory(s, ExploreCategoryKind.mood),
     ];
 
-    final genuineGenres = [
-      for (final s in processed)
-        if (s.isGenuineGenre) s,
-    ];
-    if (genuineGenres.isNotEmpty) {
-      for (final s in genuineGenres) {
+    for (final s in processed) {
+      if (s.isGenuineGenre) {
         categories.add(toCategory(s, ExploreCategoryKind.genre));
-      }
-    } else {
-      final browseableCollections = [
-        for (final s in processed)
-          if (s.moodIcon == null && s.isBrowseableCollection) s,
-      ];
-      final evenCount = math.min(6, (browseableCollections.length ~/ 2) * 2);
-      for (var i = 0; i < evenCount; i++) {
-        categories.add(toCategory(browseableCollections[i], ExploreCategoryKind.genre));
       }
     }
 
@@ -734,8 +719,6 @@ final class _ProcessedShelf {
   final bool isGenuineGenre;
 
   bool get hasRealAlbums => collectionEntries.any((entry) => entry.isAlbum);
-  bool get isBrowseableCollection =>
-      collectionEntries.isNotEmpty || (tracks.isEmpty && artists.isNotEmpty);
 }
 
 /// Release-safe catalog source for builds with no active catalog plugin.

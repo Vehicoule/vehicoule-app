@@ -195,12 +195,7 @@ final class NativeBloodProviderAdapter implements BloodProviderAdapter {
     String? universe,
     String? locale,
     String? continuation,
-  }) => host.catalogHome(
-    pluginId,
-    universe: universe,
-    locale: locale,
-    continuation: continuation,
-  );
+  }) => host.catalogHome(pluginId, universe: universe, locale: locale, continuation: continuation);
 
   @override
   ProviderCatalogAlbumResult catalogAlbum(
@@ -2830,59 +2825,7 @@ final class _BloodHomeGateway implements HomeCatalogGateway {
         }
         continue;
       }
-      // Fallback for test/offline providers that do not implement catalog_home.
-      if (!plugin.capabilities.contains('search')) continue;
-      try {
-        final res = providers.search(
-          plugin.id,
-          query: 'Queen Bohemian Rhapsody',
-          kind: 'tracks',
-          limit: 10,
-          universe: 'music',
-        );
-        if (res.items.isEmpty) continue;
-        final items = <HomeShelfItem>[];
-        for (final item in res.items) {
-          final trackId = BloodCoreHost.deriveTrackId(item.pluginId, item.providerId);
-          final artist = item.artists.isEmpty ? plugin.name : item.artists.join(', ');
-          final album = item.album ?? item.title;
-          _host.registerTrackMeta(
-            BloodTrackMeta(
-              id: trackId,
-              title: item.title,
-              artist: artist,
-              album: album,
-              albumId: 'album:${BloodCoreHost.deriveTrackId(item.pluginId, album)}',
-              artistId: 'artist:${BloodCoreHost.deriveTrackId(item.pluginId, artist)}',
-              durationMs: item.durationMs ?? 210000,
-              artworkAsset: item.artworkAsset,
-              pluginId: item.pluginId,
-              providerId: item.providerId,
-            ),
-          );
-          items.add(
-            HomeShelfItem(
-              pluginId: item.pluginId,
-              providerId: item.providerId,
-              kind: HomeItemKind.tryParse(item.kind) ?? HomeItemKind.track,
-              title: item.title,
-              subtitle: artist,
-              artworkAsset: item.artworkAsset,
-            ),
-          );
-        }
-        shelves.add(
-          AttributedHomeShelf(
-            id: 'shelf:${plugin.id}:featured',
-            pluginId: plugin.id,
-            providerName: plugin.name,
-            title: plugin.name,
-            items: List<HomeShelfItem>.unmodifiable(items),
-          ),
-        );
-      } on ProviderHostException {
-        // Offline or cooling down — omit failed provider shelf cleanly.
-      }
+      // Plugins without catalog_home contribute no shelves; empty stays empty.
     }
     _host._cachedHomeShelves = List<AttributedHomeShelf>.unmodifiable(shelves);
     _host._homeVersion++;
@@ -2987,7 +2930,10 @@ final class _BloodExploreGateway implements HostExploreGateway {
   @override
   Future<List<HostCatalogShelf>> loadCatalogHome() async {
     final shelves = <HostCatalogShelf>[];
-    final ids = _host._effectiveLibraryTrackIds();
+    // Only surface real user-saved library tracks as "Featured Tracks".
+    // Seed catalog fallback is intentionally excluded: Explore must never
+    // present demo seed data as the user's real library.
+    final ids = _host._savedTrackOrder;
     if (ids.isNotEmpty) {
       shelves.add(
         HostCatalogShelf(
@@ -3052,46 +2998,8 @@ final class _BloodExploreGateway implements HostExploreGateway {
               ),
             );
           }
-          continue;
         }
-        if (!plugin.capabilities.contains('search')) continue;
-        try {
-          final res = providers.search(
-            plugin.id,
-            query: 'Queen Bohemian Rhapsody',
-            kind: 'tracks',
-            limit: 10,
-            universe: 'music',
-          );
-          if (res.items.isEmpty) continue;
-          shelves.add(
-            HostCatalogShelf(
-              pluginId: plugin.id,
-              providerId: 'shelf:${plugin.id}',
-              providerName: plugin.name,
-              title: plugin.name,
-              items: [
-                for (final item in res.items)
-                  HostCatalogItem(
-                    pluginId: item.pluginId,
-                    providerId: item.providerId,
-                    providerName: plugin.name,
-                    title: item.title,
-                    kind: switch (item.kind) {
-                      'album' => HostCatalogItemKind.album,
-                      'artist' => HostCatalogItemKind.artist,
-                      'playlist' => HostCatalogItemKind.playlist,
-                      _ => HostCatalogItemKind.track,
-                    },
-                    subtitle: item.artists.isEmpty ? null : item.artists.join(', '),
-                    artworkAsset: item.artworkAsset,
-                  ),
-              ],
-            ),
-          );
-        } on ProviderHostException {
-          // Skip unavailable/offline provider cleanly.
-        }
+        // Plugins without catalog_home contribute no shelves; empty stays empty.
       }
     }
     return List<HostCatalogShelf>.unmodifiable(shelves);
@@ -3253,13 +3161,7 @@ typedef _VcpInvokeDartFn = int Function(
   Pointer<Uint8>,
   int,
 );
-typedef _VcpArtworkNativeFn = Int64 Function(
-  Uint64,
-  Pointer<Uint8>,
-  Size,
-  Pointer<Uint8>,
-  Size,
-);
+typedef _VcpArtworkNativeFn = Int64 Function(Uint64, Pointer<Uint8>, Size, Pointer<Uint8>, Size);
 typedef _VcpArtworkDartFn = int Function(int, Pointer<Uint8>, int, Pointer<Uint8>, int);
 
 final _hostMalloc = DynamicLibrary.process()
@@ -3532,9 +3434,7 @@ final class _BloodArtworkSource implements ArtworkByteSource {
     final libPath = providers.libraryPath;
     final handle = providers.nativeHandle;
     if (libPath != null && handle != 0) {
-      final packed = await Isolate.run(
-        () => _isolateCallVcpArtwork(libPath, handle, mediaId),
-      );
+      final packed = await Isolate.run(() => _isolateCallVcpArtwork(libPath, handle, mediaId));
       if (packed == null || packed.length <= 4) return null;
       return ArtworkPayload(
         bytes: Uint8List.fromList(packed.sublist(4)),

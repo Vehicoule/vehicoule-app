@@ -484,35 +484,35 @@ void main() {
       },
     );
 
-    test(
-      'falls back to even pairs of browseable collection shelves when no genuine genres exist',
-      () async {
-        final source = HostExploreCatalogSource(
-          _FakeGateway(
-            shelves: [
-              _shelf('Quick picks', [_item('t1', 'Track 1', providerId: 't1')]),
-              _shelf('Song mixes', [
-                _item('m1', 'Mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
-              ]),
-              _shelf('Trending community playlists', [
-                _item('c1', 'Comm 1', providerId: 'pl-c1', kind: HostCatalogItemKind.playlist),
-              ]),
-              _shelf('Fresh drops', [
-                _item('f1', 'Drop 1', providerId: 'al-f1', kind: HostCatalogItemKind.album),
-              ]),
-            ],
-          ),
-        );
-        await source.load();
-        final catalog = source.build(const []);
+    test('non-genre shelves are NOT labeled as genres when no genuine genres exist', () async {
+      final source = HostExploreCatalogSource(
+        _FakeGateway(
+          shelves: [
+            _shelf('Quick picks', [_item('t1', 'Track 1', providerId: 't1')]),
+            _shelf('Song mixes', [
+              _item('m1', 'Mix 1', providerId: 'pl-m1', kind: HostCatalogItemKind.playlist),
+            ]),
+            _shelf('Trending community playlists', [
+              _item('c1', 'Comm 1', providerId: 'pl-c1', kind: HostCatalogItemKind.playlist),
+            ]),
+            _shelf('Fresh drops', [
+              _item('f1', 'Drop 1', providerId: 'al-f1', kind: HostCatalogItemKind.album),
+            ]),
+          ],
+        ),
+      );
+      await source.load();
+      final catalog = source.build(const []);
 
-        // 3 browseable collection shelves -> trimmed to even pair of 2 (track-only Quick picks excluded).
-        expect(catalog.categories.map((c) => c.title), [
-          'Song mixes',
-          'Trending community playlists',
-        ]);
-      },
-    );
+      // No genuine genre shelves -> Genres stays empty. Non-genre shelves
+      // (Quick picks, Song mixes, etc.) are never disguised as genres.
+      expect(catalog.categories, isEmpty);
+
+      // ...but they still surface in Discover, Trending, and New albums.
+      expect(catalog.discoverCarousel, isNotEmpty);
+      expect(catalog.tracks, isNotEmpty);
+      expect(catalog.newAlbums, isNotEmpty);
+    });
 
     test(
       'artistName never falls back to providerName when subtitle is null or matches providerName',
@@ -773,8 +773,9 @@ void main() {
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await loadPlayerFonts(tester);
 
-      // Live-provider shape: mood shelf up front, then collection shelves and
-      // chart tracks, all from one provider with provider-echo subtitles.
+      // Live-provider shape: mood shelf up front, then collection shelves,
+      // chart tracks, and a genuine genre shelf, all from one provider with
+      // provider-echo subtitles.
       final gateway = _FakeGateway(
         shelves: [
           _shelf('A sweet winter...', [
@@ -828,6 +829,16 @@ void main() {
               providerName: 'YouTube Music',
               kind: HostCatalogItemKind.album,
               artworkAsset: 'mauve.jpg',
+            ),
+          ], providerName: 'YouTube Music'),
+          _shelf('Pop', [
+            _item(
+              'p1',
+              'Pop Album',
+              subtitle: 'Luna',
+              providerId: 'al-p1',
+              providerName: 'YouTube Music',
+              kind: HostCatalogItemKind.album,
             ),
           ], providerName: 'YouTube Music'),
         ],
