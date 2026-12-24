@@ -3,10 +3,12 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-/// Method channel name registered by `MainFlutterWindow.swift` on macOS.
+/// Method channel name registered by `MainFlutterWindow.swift` (macOS) and
+/// `BloodAudioBridge.kt` (Android).
 const String bloodAudioMethodChannelName = 'org.vehicoule/blood_audio';
 
-/// Event channel name registered by `MainFlutterWindow.swift` on macOS.
+/// Event channel name registered by `MainFlutterWindow.swift` (macOS) and
+/// `BloodAudioBridge.kt` (Android).
 const String bloodAudioEventChannelName = 'org.vehicoule/blood_audio_events';
 
 /// OS remote transport command emitted by `MPRemoteCommandCenter` or
@@ -116,14 +118,32 @@ abstract interface class BloodAudioPort {
 }
 
 /// Platform-channel [BloodAudioPort] wired to `org.vehicoule/blood_audio` and
-/// `org.vehicoule/blood_audio_events` in `MainFlutterWindow.swift`.
+/// `org.vehicoule/blood_audio_events` in `MainFlutterWindow.swift` (macOS) and
+/// `BloodAudioBridge.kt` (Android).
 ///
-/// Degrades cleanly when the native channel is unavailable (e.g. non-macOS
-/// targets or headless test environments).
+/// Degrades cleanly when the native channel is unavailable (e.g. headless test
+/// environments).
 final class BloodAudioBridge implements BloodAudioPort {
   BloodAudioBridge({MethodChannel? methodChannel, EventChannel? eventChannel})
     : _methodChannel = methodChannel ?? const MethodChannel(bloodAudioMethodChannelName),
       _eventChannel = eventChannel ?? const EventChannel(bloodAudioEventChannelName);
+
+  /// Queries the Android host (`BloodAudioBridge.kt`) for the app's private
+  /// non-backed-up support directory (`Context.noBackupFilesDir`).
+  ///
+  /// Returns `null` when the channel is unavailable or yields an empty path.
+  static Future<String?> resolveAndroidSupportDirectory({MethodChannel? channel}) async {
+    final target = channel ?? const MethodChannel(bloodAudioMethodChannelName);
+    try {
+      final path = await target.invokeMethod<String>('supportDir');
+      if (path == null || path.isEmpty) return null;
+      return path;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 
   final MethodChannel _methodChannel;
   final EventChannel _eventChannel;

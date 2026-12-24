@@ -357,6 +357,7 @@ class MainActivity : FlutterActivity(), AudioImportApi {
     private var searchBridge: SearchBridge? = null
     private var catalogBridge: CatalogBridge? = null
     private var remoteArtwork: RemoteArtworkRegistry? = null
+    private var bloodAudioBridge: BloodAudioBridge? = null
 
     override suspend fun pickAudio(): AudioImportResult {
         val outcome = picker.pick(
@@ -447,6 +448,10 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         catalogBridge = CatalogBridge(runtime, artworkRegistry).also {
             it.attach(messenger)
         }
+        bloodAudioBridge?.release()
+        bloodAudioBridge = BloodAudioBridge(applicationContext).also {
+            it.attach(messenger)
+        }
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -467,6 +472,8 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         catalogBridge = null
         remoteArtwork?.clear()
         remoteArtwork = null
+        bloodAudioBridge?.release()
+        bloodAudioBridge = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -474,6 +481,8 @@ class MainActivity : FlutterActivity(), AudioImportApi {
         picker.cancel()
         folderImport?.cancelActive()
         folderImport = null
+        bloodAudioBridge?.release()
+        bloodAudioBridge = null
         super.onDestroy()
     }
 }

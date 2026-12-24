@@ -291,6 +291,7 @@ final class BloodCoreHost {
     int? sessionId,
     String? ownerLibraryPath,
     String? providerLibraryPath,
+    String? supportDirectory,
     String? checkpointPath,
     String? providerTrustDir,
     String checkpointNamespace = 'blood-v1',
@@ -327,7 +328,9 @@ final class BloodCoreHost {
       resolvedCheckpoint = checkpointPath;
       resolvedTrustDir = providerTrustDir;
     } else {
-      final supportDir = _resolveSupportDirectory();
+      final supportDir = (supportDirectory != null && supportDirectory.isNotEmpty)
+          ? supportDirectory
+          : _resolveSupportDirectory();
       resolvedCheckpoint = selectShellPath(supportDir, checkpointNamespace);
       resolvedTrustDir =
           providerTrustDir ?? '$supportDir${Platform.pathSeparator}$checkpointNamespace-providers';
@@ -365,7 +368,8 @@ final class BloodCoreHost {
     }
 
     final effectiveAudio =
-        audioBridge ?? (Platform.isMacOS ? BloodAudioBridge() : NoopBloodAudioBridge());
+        audioBridge ??
+        ((Platform.isMacOS || Platform.isAndroid) ? BloodAudioBridge() : NoopBloodAudioBridge());
 
     return BloodCoreHost(
       transport: WireOwnerBloodTransport(owner),

@@ -30,12 +30,46 @@ val hasReleaseSigning = listOf(
     releaseKeyPassword,
 ).all { it != null }
 
+val bloodSdkDir = (project.findProperty("vehicouleBloodSdk") as String?)?.takeIf { it.isNotBlank() }
+val appIdSuffix = (project.findProperty("vehicouleAppIdSuffix") as String?)?.takeIf { it.isNotBlank() }
+
 val rustJniLibs = layout.buildDirectory.dir("rust/jniLibs")
 val buildRustFfi = tasks.register<Exec>("buildRustFfi") {
     commandLine("bash", rootProject.file("../../android/build-rust-ffi.sh"), "build", rustJniLibs.get().asFile)
 }
 
-tasks.named("preBuild") { dependsOn(buildRustFfi) }
+val bloodJniLibs = layout.buildDirectory.dir("blood/jniLibs")
+val stageBloodSdkJniLibs = if (bloodSdkDir != null) {
+    val sdkSourceDir = file(bloodSdkDir)
+    val bloodLibs = listOf(
+        "libvehicoule_blood.so",
+        "libvehicoule_owner.so",
+        "libvehicoule_providers.so",
+    )
+    tasks.register<Copy>("stageBloodSdkJniLibs") {
+        doFirst {
+            val missing = bloodLibs.filter { !sdkSourceDir.resolve(it).isFile }
+            if (missing.isNotEmpty()) {
+                throw GradleException(
+                    "Missing Blood SDK libraries in ${sdkSourceDir.absolutePath}: ${missing.joinToString(", ")}"
+                )
+            }
+        }
+        from(sdkSourceDir) {
+            bloodLibs.forEach { include(it) }
+        }
+        into(bloodJniLibs.map { it.dir("arm64-v8a") })
+    }
+} else {
+    null
+}
+
+tasks.named("preBuild") {
+    dependsOn(buildRustFfi)
+    if (stageBloodSdkJniLibs != null) {
+        dependsOn(stageBloodSdkJniLibs)
+    }
+}
 
 android {
     namespace = "org.vehicoule.flutter"
@@ -47,6 +81,9 @@ android {
 
     sourceSets.getByName("main").apply {
         jniLibs.directories.add(rustJniLibs.get().asFile.absolutePath)
+        if (bloodSdkDir != null) {
+            jniLibs.directories.add(bloodJniLibs.get().asFile.absolutePath)
+        }
     }
 
     sourceSets.matching { it.name == "release" || it.name == "profile" }.configureEach {
@@ -60,11 +97,21 @@ android {
 
     defaultConfig {
         applicationId = "org.vehicoule.flutter"
+        manifestPlaceholders["appLabel"] = if (appIdSuffix != null) "Vehicoule Blood" else "Vehicoule"
+        if (appIdSuffix != null) {
+            applicationIdSuffix = appIdSuffix
+        }
         minSdk = 28
         targetSdk = 37
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk { abiFilters += "arm64-v8a" }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 
     if (hasReleaseSigning) {

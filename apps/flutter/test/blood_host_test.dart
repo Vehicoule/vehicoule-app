@@ -1345,6 +1345,60 @@ void main() {
       expect(find.textContaining('missing dylib in test'), findsOneWidget);
       expect(find.text('Retry'), findsOneWidget);
     });
+
+    testWidgets('boots asynchronously via openHostAsync and cleans up on dispose', (tester) async {
+      final server = _FakeBloodServer(session: '203');
+      final audio = _RecordingAudioBridge();
+      final completer = Completer<BloodCoreHost>();
+
+      tester.view.physicalSize = const Size(420, 840);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(BloodHostApp(openHostAsync: () => completer.future));
+      expect(find.byType(CircularProgressIndicator), findsOneWidget);
+
+      completer.complete(
+        BloodCoreHost(
+          transport: CallbackBloodTransport(server.exchange),
+          sessionId: 203,
+          providers: _FakeProviderAdapter(),
+          audioBridge: audio,
+          positionTickInterval: null,
+        ),
+      );
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(find.byType(PlaybackShell), findsOneWidget);
+      expect(find.text('Midnight Transit'), findsWidgets);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      expect(audio.calls, contains('stop'));
+    });
+
+    test('resolveAndroidSupportDirectory reads supportDir and degrades gracefully', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const channel = MethodChannel('org.vehicoule/blood_audio_support_test');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+      // Without a handler, returns null gracefully.
+      expect(await BloodAudioBridge.resolveAndroidSupportDirectory(channel: channel), isNull);
+
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        expect(call.method, 'supportDir');
+        return '/data/user/0/org.vehicoule.flutter.blood/no_backup';
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      expect(
+        await BloodAudioBridge.resolveAndroidSupportDirectory(channel: channel),
+        '/data/user/0/org.vehicoule.flutter.blood/no_backup',
+      );
+    });
   });
 
   group('Native Blood FFI + Provider Wasm integration', () {

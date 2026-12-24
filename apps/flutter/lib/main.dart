@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'artwork/artwork_scope.dart';
+import 'blood/blood_audio_bridge.dart';
 import 'blood/blood_host.dart';
 import 'artwork/artwork_store.dart';
 import 'artwork/pigeon_artwork_source.dart';
@@ -44,7 +45,20 @@ Future<void> main() async {
   final useBloodHost = (macos && _hostMode != 'pigeon') || (android && _hostMode == 'blood');
   if (useBloodHost) {
     runApp(
-      BloodHostApp(openHost: () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode)),
+      BloodHostApp(
+        openHostAsync: android
+            ? () async {
+                final supportDir = await BloodAudioBridge.resolveAndroidSupportDirectory();
+                return BloodCoreHost.openNative(
+                  supportDirectory: supportDir,
+                  providerLiveMode: _providerLiveMode,
+                );
+              }
+            : null,
+        openHost: android
+            ? null
+            : () => BloodCoreHost.openNative(providerLiveMode: _providerLiveMode),
+      ),
     );
     return;
   }
@@ -85,10 +99,17 @@ Future<void> main() async {
 /// Stateful host wrapper managing [BloodCoreHost] startup, hydration, and clean
 /// teardown around the full [VehicouleApp] + [PlaybackShell].
 class BloodHostApp extends StatefulWidget {
-  const BloodHostApp({super.key, this.host, this.openHost, this.ownsHost = true});
+  const BloodHostApp({
+    super.key,
+    this.host,
+    this.openHost,
+    this.openHostAsync,
+    this.ownsHost = true,
+  });
 
   final BloodCoreHost? host;
   final BloodCoreHost Function()? openHost;
+  final Future<BloodCoreHost> Function()? openHostAsync;
   final bool ownsHost;
 
   @override
@@ -115,6 +136,13 @@ class _BloodHostAppState extends State<BloodHostApp> {
     _ready = false;
     _startupError = null;
 
+    final asyncOpener = widget.openHostAsync;
+    if (widget.host == null && widget.openHost == null && asyncOpener != null) {
+      if (!fromInit && mounted) setState(() {});
+      unawaited(_openAndStartAsync(asyncOpener, attempt));
+      return;
+    }
+
     BloodCoreHost host;
     try {
       host = widget.host ?? (widget.openHost ?? BloodCoreHost.openNative)();
@@ -129,6 +157,25 @@ class _BloodHostAppState extends State<BloodHostApp> {
     _playerActions = host.createPlayerActionsController();
     if (!fromInit && mounted) setState(() {});
     unawaited(_startHost(host, attempt));
+  }
+
+  Future<void> _openAndStartAsync(Future<BloodCoreHost> Function() opener, int attempt) async {
+    final BloodCoreHost host;
+    try {
+      host = await opener();
+    } catch (error) {
+      if (!mounted || attempt != _attempt) return;
+      setState(() => _startupError = '$error');
+      return;
+    }
+    if (!mounted || attempt != _attempt) {
+      if (widget.ownsHost) unawaited(host.dispose());
+      return;
+    }
+    _host = host;
+    _plugins = host.createPluginsController();
+    _playerActions = host.createPlayerActionsController();
+    await _startHost(host, attempt);
   }
 
   Future<void> _startHost(BloodCoreHost host, int attempt) async {
